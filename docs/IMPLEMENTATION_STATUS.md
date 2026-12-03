@@ -42,6 +42,7 @@
 | 命令行索引重建与检索（`weftleaf-cli index rebuild --vault <id>` / `status` / `scan` / `search` / `vaults`） | 已验证 | 跨进程实测 CLI 重建与检索通过，且 `weftleaf-cli` 保持零 GPUI/SQLite/pulldown-cmark/notify 依赖 |
 | 原生只读 Markdown 预览（零 WebView）、右侧大纲/反链面板、标签侧栏、快速打开（`Ctrl+P`）、全库搜索（`Ctrl+Shift+F`）、命令面板（`Ctrl+Shift+P`）、历史导航与快捷键 | 已实现待验证 | 代码编译与 Release 窗口启动已通过；预览排版、本地图片展示、快捷键焦点切换与多档缩放视觉体验需人工真机交互复核 |
 | 界面精简与应用图标（图标化工具栏、居中快速打开入口、分段视图切换、去除 PID/Profile/Pipe/修订号等诊断文字、Lucide 文件图标、`assets/weftleaf.svg` 母版 + 多尺寸 `weftleaf.ico` 经 `build.rs` 写入 exe 资源 ID 1） | 已实现待验证 | Debug 构建、clippy、desktop 测试通过；浅色/深色窗口截图（PrintWindow）确认标题栏与任务栏图标资源已加载、诊断信息移至状态栏悬浮提示；DPI 多档缩放与真机交互未复核 |
+| 左侧栏文件树改版（图标工具栏：新建笔记/新建文件夹（daemon 无建目录接口，按钮禁用并标注暂未支持）/排序四档/定位当前笔记/全部折叠/标签视图；侧栏搜索框经 daemon `quick_open` 全库按名筛选；可折叠懒加载树 + 缩进引导线；vault 名与刷新移至底部） | 已实现待验证 | `cargo check/clippy -D warnings/test --locked` 通过，新增排序/祖先路径/树状态单测；额外 Lucide 图标经 `icon_assets!` 按需嵌入；浅色主题 PrintWindow 截图确认工具栏、搜索框、折叠树与缩进引导线、选中态及 `--file` 启动自动展开定位；DPI 多档缩放、深色主题与点击交互未真机复核 |
 | 可复现 V1（2,000 篇）/ V2（10,000 篇）数据集基准与多进程资源实测 | 已验证 | 固定 seed `20261203`，见 [scripts/bench-s2.ps1](../scripts/bench-s2.ps1)、[s2-benchmark.json](verification/s2-benchmark.json) 与 [s2-verification.md](verification/s2-verification.md) |
 
 ## 后续阶段（本轮边界之外）

@@ -1,24 +1,25 @@
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    AppContext as _, Context, Div, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
 use weftleaf_core::{
-    CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntry, DirectoryEntryKind,
-    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, IndexGeneration, IndexState,
-    IndexStatus, LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest,
-    LocateSourceResponse, NoteMetadata, OperationId, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest, SearchHit,
-    SearchNotesRequest, SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId,
-    VaultSummary,
+    CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
+    DocumentReadMode, DocumentWriteOptions, IndexGeneration, IndexState, IndexStatus, LineEnding,
+    LinkKind, LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, NoteMetadata,
+    OperationId, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest,
+    SaveDocumentOutcome, SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange,
+    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
 };
 
 use crate::commands::{
@@ -31,13 +32,16 @@ use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle};
 use crate::theme::{ThemePreference, WeftleafPalette, apply_theme};
 use crate::view_models::{
-    ActiveOverlay, EditorSession, ExternalChangeNotice, InspectorTab, NavigationHistory,
-    PendingNavigation, SaveState, SidebarTab, StaleLocateNotice, ViewMode,
+    ActiveOverlay, EditorSession, ExternalChangeNotice, FileSortOrder, FileTree, InspectorTab,
+    NavigationHistory, PendingNavigation, SaveState, SidebarTab, StaleLocateNotice, ViewMode,
+    ancestor_dirs, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
 const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Guard against pathological nesting when rendering expanded folders.
+const MAX_TREE_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
@@ -64,8 +68,11 @@ pub struct WeftleafApp {
     // Vault & directory navigation state
     pub(crate) vault: Option<VaultSummary>,
     pending_startup_file: Option<String>,
+    /// Folder new notes are created in: the last folder clicked in the tree,
+    /// or the folder of the last file opened from it.
     current_dir: String,
-    entries: Vec<DirectoryEntry>,
+    file_tree: FileTree,
+    sort_order: FileSortOrder,
     vault_tags: Vec<TagSummary>,
     unresolved_recoveries: usize,
     nav_loading: bool,
@@ -74,6 +81,11 @@ pub struct WeftleafApp {
     // Inline new-note prompt state
     new_note_open: bool,
     new_note_input: Entity<InputState>,
+
+    // Sidebar file-name filter (vault-wide, served by the daemon's index)
+    sidebar_filter_input: Entity<InputState>,
+    sidebar_filter_items: Vec<QuickOpenItem>,
+    sidebar_filter_loading: bool,
 
     // Active editing session & preview/metadata state
     pub(crate) editor: EditorAdapter,
@@ -113,7 +125,7 @@ pub struct WeftleafApp {
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
     latest_open_seq: u64,
-    latest_list_seq: u64,
+    latest_sidebar_filter_seq: u64,
     latest_quick_open_seq: u64,
     latest_search_seq: u64,
     latest_metadata_seq: u64,
@@ -122,7 +134,10 @@ pub struct WeftleafApp {
     _status_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
-    _list_task: Option<Task<()>>,
+    /// One in-flight listing per directory; a newer request for the same
+    /// directory replaces (and thereby cancels) the older one.
+    _tree_tasks: HashMap<String, Task<()>>,
+    _sidebar_filter_task: Option<Task<()>>,
     _tags_task: Option<Task<()>>,
     _doc_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
@@ -162,6 +177,8 @@ impl WeftleafApp {
 
         let new_note_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入笔记名称，如 架构笔记.md"));
+        let sidebar_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入并开始搜索…"));
         let quick_open_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入文件名、路径、标题或标签…"));
         let search_input = cx.new(|cx| {
@@ -177,6 +194,26 @@ impl WeftleafApp {
                     view.submit_new_note(window, cx);
                 }
             });
+
+        let sidebar_filter_sub = cx.subscribe_in(
+            &sidebar_filter_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => view.run_sidebar_filter(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    if let Some(first) = view.sidebar_filter_items.first().cloned() {
+                        view.request_open_document_at_line(
+                            first.relative_path,
+                            None,
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let quick_open_sub = cx.subscribe_in(
             &quick_open_input,
@@ -264,13 +301,17 @@ impl WeftleafApp {
             vault: None,
             pending_startup_file: startup.file,
             current_dir: String::new(),
-            entries: Vec::new(),
+            file_tree: FileTree::default(),
+            sort_order: FileSortOrder::default(),
             vault_tags: Vec::new(),
             unresolved_recoveries: 0,
             nav_loading: false,
             history: NavigationHistory::default(),
             new_note_open: false,
             new_note_input,
+            sidebar_filter_input,
+            sidebar_filter_items: Vec::new(),
+            sidebar_filter_loading: false,
             editor,
             session: None,
             preview_cache: PreviewCache::default(),
@@ -302,14 +343,15 @@ impl WeftleafApp {
             index_rebuilding: false,
             latest_status_seq: 0,
             latest_open_seq: 0,
-            latest_list_seq: 0,
+            latest_sidebar_filter_seq: 0,
             latest_quick_open_seq: 0,
             latest_search_seq: 0,
             latest_metadata_seq: 0,
             _status_task: None,
             _startup_task: None,
             _vault_task: None,
-            _list_task: None,
+            _tree_tasks: HashMap::new(),
+            _sidebar_filter_task: None,
             _tags_task: None,
             _doc_task: None,
             _save_task: None,
@@ -326,6 +368,7 @@ impl WeftleafApp {
             _locate_task: None,
             _subscriptions: vec![
                 new_note_sub,
+                sidebar_filter_sub,
                 quick_open_sub,
                 search_sub,
                 command_sub,
@@ -608,6 +651,12 @@ impl WeftleafApp {
                         view.persist_user_config(cx);
                         view.vault = Some(vault);
                         view.current_dir.clear();
+                        view.file_tree.reset();
+                        view._tree_tasks.clear();
+                        view.sidebar_filter_items.clear();
+                        view.sidebar_filter_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
                         view.session = None;
                         view.note_metadata = None;
                         view.vault_tags.clear();
@@ -631,6 +680,7 @@ impl WeftleafApp {
         self._vault_task = Some(task);
     }
 
+    /// Loads (or reloads) one directory level of the sidebar tree.
     fn load_directory_listing(
         &mut self,
         vault_id: VaultId,
@@ -638,27 +688,31 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.latest_list_seq = self.latest_list_seq.saturating_add(1);
-        let seq = self.latest_list_seq;
-        self.nav_loading = true;
+        let generation = self.file_tree.generation();
+        self.file_tree.mark_loading(&relative_dir);
         cx.notify();
 
         let client = self.service_client.clone();
+        let dir_key = relative_dir.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let list_res = client.list_directory(vault_id, relative_dir.clone()).await;
             let rec_res = client.list_recoveries(vault_id).await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if seq != view.latest_list_seq {
+                if view.file_tree.generation() != generation
+                    || view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id)
+                {
                     return;
                 }
-                view.nav_loading = false;
+                view.file_tree.finish_loading(&relative_dir);
                 if let Ok(recs) = rec_res {
                     view.unresolved_recoveries = recs.len();
                 }
                 match list_res {
                     Ok(listing) => {
-                        view.current_dir = listing.relative_dir;
-                        let auto_open = if view.session.is_none() && view.current_dir.is_empty() {
+                        let from_startup = view.session.is_none()
+                            && relative_dir.is_empty()
+                            && view.pending_startup_file.is_some();
+                        let auto_open = if view.session.is_none() && relative_dir.is_empty() {
                             view.pending_startup_file.take().or_else(|| {
                                 listing
                                     .entries
@@ -669,19 +723,153 @@ impl WeftleafApp {
                         } else {
                             None
                         };
-                        view.entries = listing.entries;
+                        view.file_tree.insert_listing(
+                            relative_dir.clone(),
+                            listing.entries,
+                            view.sort_order,
+                        );
                         if let Some(first_md) = auto_open {
+                            // A file named explicitly at startup is revealed in the tree.
+                            if from_startup {
+                                view.current_dir = parent_dir(&first_md).to_string();
+                                view.reveal_in_tree(&first_md, false, window, cx);
+                            }
                             view.open_document_now(first_md, None, false, window, cx);
                         }
                     }
                     Err(err) => {
+                        // A folder that vanished should not stay expanded forever.
+                        view.file_tree.set_expanded(&relative_dir, false);
                         view.banner_error = Some(err);
                     }
                 }
                 cx.notify();
             });
         });
-        self._list_task = Some(task);
+        self._tree_tasks.insert(dir_key, task);
+    }
+
+    /// Reloads the root and every expanded folder, keeping expansion state.
+    fn refresh_file_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        for dir in self.file_tree.refresh_targets() {
+            self.load_directory_listing(vault_id, dir, window, cx);
+        }
+    }
+
+    fn toggle_tree_folder(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let expand = !self.file_tree.is_expanded(&dir);
+        self.file_tree.set_expanded(&dir, expand);
+        self.current_dir = dir.clone();
+        if expand && !self.file_tree.is_loaded(&dir) && !self.file_tree.is_loading(&dir) {
+            self.load_directory_listing(vault_id, dir, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Expands every ancestor folder of `relative_path` (loading listings that
+    /// are missing) and optionally re-lists its own folder, e.g. after a create.
+    fn reveal_in_tree(
+        &mut self,
+        relative_path: &str,
+        reload_parent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        for dir in ancestor_dirs(relative_path) {
+            self.file_tree.set_expanded(&dir, true);
+            if !self.file_tree.is_loaded(&dir) && !self.file_tree.is_loading(&dir) {
+                self.load_directory_listing(vault_id, dir, window, cx);
+            }
+        }
+        if reload_parent {
+            self.load_directory_listing(
+                vault_id,
+                parent_dir(relative_path).to_string(),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn reveal_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.session.as_ref().map(|s| s.relative_path.clone()) else {
+            return;
+        };
+        self.sidebar_tab = SidebarTab::Files;
+        self.current_dir = parent_dir(&path).to_string();
+        self.reveal_in_tree(&path, false, window, cx);
+    }
+
+    fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
+        self.sort_order = self.sort_order.cycle();
+        self.file_tree.resort(self.sort_order);
+        cx.notify();
+    }
+
+    fn run_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.latest_sidebar_filter_seq = self.latest_sidebar_filter_seq.saturating_add(1);
+        let seq = self.latest_sidebar_filter_seq;
+        let query = self
+            .sidebar_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            self.sidebar_filter_items.clear();
+            self.sidebar_filter_loading = false;
+            cx.notify();
+            return;
+        };
+        if query.is_empty() {
+            self.sidebar_filter_items.clear();
+            self.sidebar_filter_loading = false;
+            self._sidebar_filter_task = None;
+            cx.notify();
+            return;
+        }
+        self.sidebar_filter_loading = true;
+        cx.notify();
+
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let res = client
+                .quick_open(QuickOpenRequest {
+                    vault_id,
+                    query,
+                    tag_filter: None,
+                    limit: Some(50),
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if seq != view.latest_sidebar_filter_seq
+                    || view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id)
+                {
+                    return;
+                }
+                view.sidebar_filter_loading = false;
+                match res {
+                    Ok(items) => view.sidebar_filter_items = items,
+                    Err(err) => {
+                        view.sidebar_filter_items.clear();
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sidebar_filter_task = Some(task);
     }
 
     fn load_vault_tags(&mut self, vault_id: VaultId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1189,7 +1377,6 @@ impl WeftleafApp {
             .trim_end_matches(".markdown");
         let initial_content = format!("# {stem}\n\n");
         let client = self.service_client.clone();
-        let current_dir = self.current_dir.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client
@@ -1204,12 +1391,13 @@ impl WeftleafApp {
                 match res {
                     Ok(doc) => {
                         let text = doc.content.clone();
+                        let created_path = doc.relative_path.clone();
                         if let Some(prev) = view.session.as_ref().map(|s| s.relative_path.clone()) {
                             view.history.push_visit(prev);
                         }
                         view.session = Some(EditorSession::from_opened(doc));
                         view.editor.load_document_text(&text, window, cx);
-                        view.load_directory_listing(vault_id, current_dir, window, cx);
+                        view.reveal_in_tree(&created_path, true, window, cx);
                         view.refresh_index_status(window, cx);
                     }
                     Err(err) => {
@@ -1476,7 +1664,6 @@ impl WeftleafApp {
         let copy_path = build_conflict_copy_path(&orig);
         let content = self.editor.current_text(cx);
         let client = self.service_client.clone();
-        let current_dir = self.current_dir.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client
@@ -1491,11 +1678,12 @@ impl WeftleafApp {
                 match res {
                     Ok(doc) => {
                         let text = doc.content.clone();
+                        let created_path = doc.relative_path.clone();
                         view.info_notice =
                             Some(format!("已另存为独立副本：`{}`", doc.relative_path));
                         view.session = Some(EditorSession::from_opened(doc));
                         view.editor.load_document_text(&text, window, cx);
-                        view.load_directory_listing(vault_id, current_dir, window, cx);
+                        view.reveal_in_tree(&created_path, true, window, cx);
                         view.refresh_active_note_metadata(window, cx);
                     }
                     Err(err) => {
@@ -1684,17 +1872,6 @@ impl WeftleafApp {
             ));
             cx.notify();
         }
-    }
-
-    fn navigate_up_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
-            return;
-        };
-        let parent = match self.current_dir.rsplit_once('/') {
-            Some((prefix, _)) => prefix.to_string(),
-            None => String::new(),
-        };
-        self.load_directory_listing(vault_id, parent, window, cx);
     }
 
     pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1995,160 +2172,110 @@ impl WeftleafApp {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let active_path = self.session.as_ref().map(|s| s.relative_path.as_str());
+        let has_vault = self.vault.is_some();
+        let has_session = self.session.is_some();
+        let on_tags = self.sidebar_tab == SidebarTab::Tags;
+        let filter_query = self
+            .sidebar_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
 
-        let header = if let Some(vault) = &self.vault {
-            let vault_id = vault.vault_id;
-            let cur_dir = self.current_dir.clone();
-            let on_files = self.sidebar_tab == SidebarTab::Files;
-            let tab = |id: &'static str, label: String, selected: bool| {
-                div()
-                    .id(id)
-                    .flex()
-                    .flex_1()
-                    .justify_center()
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .text_size(px(12.0))
-                    .cursor_pointer()
-                    .when(selected, |el| {
-                        el.bg(p.panel_bg)
-                            .text_color(p.text_primary)
-                            .font_weight(FontWeight::MEDIUM)
-                            .shadow_xs()
-                    })
-                    .when(!selected, |el| {
-                        el.text_color(p.text_secondary)
-                            .hover(move |s| s.text_color(p.text_primary))
-                    })
-                    .child(label)
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(Icon::new(IconName::BookOpen).small().text_color(p.accent))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(vault.display_name.clone()),
-                                ),
-                        )
-                        .child(
-                            icon_button("refresh-dir", IconName::RefreshCw, "刷新目录")
-                                .xsmall()
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.load_directory_listing(
-                                        vault_id,
-                                        cur_dir.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    view.load_vault_tags(vault_id, window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .p(px(2.0))
-                        .gap(px(2.0))
-                        .rounded(px(7.0))
-                        .bg(p.hover_bg)
-                        .child(tab("sb-tab-files", "文件".to_string(), on_files).on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.sidebar_tab = SidebarTab::Files;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            tab(
-                                "sb-tab-tags",
-                                if self.vault_tags.is_empty() {
-                                    "标签".to_string()
-                                } else {
-                                    format!("标签 {}", self.vault_tags.len())
-                                },
-                                !on_files,
-                            )
-                            .on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.sidebar_tab = SidebarTab::Tags;
-                                    if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
-                                        view.load_vault_tags(vid, window, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                )
-                .when(on_files && !self.current_dir.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
-                            .text_color(p.text_secondary)
-                            .child(
-                                icon_button("dir-up", IconName::ArrowUp, "上级目录")
-                                    .xsmall()
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.navigate_up_dir(window, cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("/{}", self.current_dir)),
-                            ),
-                    )
-                })
+        // ── Toolbar: compact icon row, centred like a native file explorer ──
+        let sort_icon = if self.sort_order.is_descending() {
+            AssetIcon::ArrowDownWideNarrow
         } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .pt(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(p.text_secondary)
-                        .child("尚未打开笔记目录"),
-                )
-                .child(
-                    Button::new("sidebar-open-vault")
-                        .primary()
-                        .small()
-                        .icon(IconName::FolderOpen)
-                        .label("选择笔记目录…")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.prompt_open_vault(window, cx);
-                        })),
-                )
+            AssetIcon::ArrowUpNarrowWide
         };
+        let tags_tip = if on_tags {
+            "返回文件列表".to_string()
+        } else if self.vault_tags.is_empty() {
+            "标签".to_string()
+        } else {
+            format!("标签（{}）", self.vault_tags.len())
+        };
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(
+                icon_button("sb-new-note", AssetIcon::SquarePen, "新建笔记 (Ctrl+N)")
+                    .disabled(!has_vault)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.toggle_new_note_panel(window, cx);
+                    })),
+            )
+            .child(
+                // The daemon has no create-directory operation yet; keep the
+                // affordance visible but explicitly unavailable.
+                icon_button(
+                    "sb-new-folder",
+                    AssetIcon::FolderPlus,
+                    "新建文件夹（暂未支持）",
+                )
+                .disabled(true),
+            )
+            .child(
+                icon_button(
+                    "sb-sort",
+                    sort_icon,
+                    format!("排序：{}（点击切换）", self.sort_order.label()),
+                )
+                .disabled(!has_vault)
+                .on_click(cx.listener(|view, _, _, cx| view.cycle_sort_order(cx))),
+            )
+            .child(
+                icon_button(
+                    "sb-reveal",
+                    AssetIcon::LocateFixed,
+                    "在文件树中定位当前笔记",
+                )
+                .disabled(!has_session)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.reveal_active_file(window, cx);
+                })),
+            )
+            .child(
+                icon_button("sb-collapse", AssetIcon::ChevronsDownUp, "全部折叠")
+                    .disabled(!self.file_tree.has_expanded())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.file_tree.collapse_all();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                icon_button("sb-tags", AssetIcon::Tag, tags_tip)
+                    .selected(on_tags)
+                    .disabled(!has_vault)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.sidebar_tab == SidebarTab::Tags {
+                            view.sidebar_tab = SidebarTab::Files;
+                        } else {
+                            view.sidebar_tab = SidebarTab::Tags;
+                            if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
+                                view.load_vault_tags(vid, window, cx);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
 
+        let search = div().child(
+            Input::new(&self.sidebar_filter_input)
+                .small()
+                .cleanable(true)
+                .disabled(!has_vault)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(p.text_secondary),
+                ),
+        );
+
+        // ── Body ──
         let mut list_body = div()
             .id("vault-sidebar-scroll")
             .flex()
@@ -2158,150 +2285,148 @@ impl WeftleafApp {
             .gap(px(1.0))
             .overflow_y_scroll();
 
-        let hint = |text: &'static str| {
-            div()
-                .px(px(8.0))
-                .py(px(6.0))
-                .text_size(px(12.0))
-                .text_color(p.text_secondary)
-                .child(text)
-        };
-
-        match self.sidebar_tab {
-            SidebarTab::Files => {
-                if self.nav_loading {
-                    list_body = list_body.child(hint("正在读取目录…"));
-                } else if self.vault.is_some() && self.entries.is_empty() {
-                    list_body = list_body.child(hint("这里还没有笔记，点击上方 + 新建"));
-                } else {
-                    for (idx, entry) in self.entries.iter().enumerate() {
-                        let is_selected = active_path == Some(entry.relative_path.as_str());
-                        let rel = entry.relative_path.clone();
-                        let kind = entry.kind;
-                        let vault_id_opt = self.vault.as_ref().map(|v| v.vault_id);
-
-                        let (icon, icon_color) = match kind {
-                            DirectoryEntryKind::Directory => (IconName::Folder, p.accent),
-                            DirectoryEntryKind::MarkdownFile => {
-                                (IconName::FileText, p.text_secondary)
-                            }
-                            DirectoryEntryKind::OtherFile => (IconName::File, p.text_secondary),
-                        };
-                        let label = match kind {
-                            DirectoryEntryKind::MarkdownFile => {
-                                display_note_name(&entry.name).to_string()
-                            }
-                            _ => entry.name.clone(),
-                        };
-                        let text_color = match kind {
-                            DirectoryEntryKind::OtherFile => p.text_secondary,
-                            _ => p.text_primary,
-                        };
-
-                        list_body = list_body.child(
-                            div()
-                                .id(("file-entry", idx))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .text_size(px(13.0))
-                                .text_color(text_color)
-                                .cursor_pointer()
-                                .when(is_selected, |el| {
-                                    el.bg(p.selected_bg).font_weight(FontWeight::MEDIUM)
-                                })
-                                .hover(move |s| {
-                                    s.bg(if is_selected {
-                                        p.selected_bg
-                                    } else {
-                                        p.hover_bg
-                                    })
-                                })
-                                .on_click(cx.listener(move |view, _, window, cx| match kind {
-                                    DirectoryEntryKind::Directory => {
-                                        if let Some(vid) = vault_id_opt {
-                                            view.load_directory_listing(
-                                                vid,
-                                                rel.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    DirectoryEntryKind::MarkdownFile
-                                    | DirectoryEntryKind::OtherFile => {
-                                        view.request_open_document_at_line(
-                                            rel.clone(),
-                                            None,
-                                            true,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(Icon::new(icon).small().text_color(if is_selected {
-                                    p.accent
-                                } else {
-                                    icon_color
-                                }))
-                                .child(div().min_w_0().truncate().child(label)),
-                        );
-                    }
-                }
+        if !has_vault {
+            list_body = list_body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .px(px(4.0))
+                    .pt(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child("尚未打开笔记目录"),
+                    )
+                    .child(
+                        Button::new("sidebar-open-vault")
+                            .primary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("选择笔记目录…")
+                            .loading(self.nav_loading)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.prompt_open_vault(window, cx);
+                            })),
+                    ),
+            );
+        } else if !filter_query.is_empty() {
+            if self.sidebar_filter_items.is_empty() {
+                list_body = list_body.child(tree_hint(
+                    if self.sidebar_filter_loading {
+                        "正在搜索…"
+                    } else {
+                        "没有匹配的笔记"
+                    },
+                    p,
+                ));
             }
-            SidebarTab::Tags => {
-                if self.vault_tags.is_empty() {
-                    list_body =
-                        list_body.child(hint("暂无标签（支持 frontmatter tags 与正文 #标签）"));
-                } else {
-                    for (idx, t) in self.vault_tags.iter().enumerate() {
-                        let tag_name = t.tag.clone();
-                        list_body = list_body.child(
+            let active_path = self.session.as_ref().map(|s| s.relative_path.as_str());
+            for (idx, item) in self.sidebar_filter_items.iter().enumerate() {
+                let rel = item.relative_path.clone();
+                let is_selected = active_path == Some(rel.as_str());
+                let file_name = rel.rsplit('/').next().unwrap_or(&rel);
+                let label = display_note_name(file_name).to_string();
+                let folder = parent_dir(&rel).to_string();
+                list_body = list_body.child(
+                    div()
+                        .id(("sb-filter-hit", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .when(is_selected, |el| el.bg(p.selected_bg))
+                        .hover(move |s| {
+                            s.bg(if is_selected {
+                                p.selected_bg
+                            } else {
+                                p.hover_bg
+                            })
+                        })
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.current_dir = parent_dir(&rel).to_string();
+                            view.request_open_document_at_line(rel.clone(), None, true, window, cx);
+                        }))
+                        .child(
                             div()
-                                .id(("tag-entry", idx))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .text_size(px(12.5))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.5))
                                 .text_color(p.text_primary)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover_bg))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_search_with_tag(tag_name.clone(), window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(p.accent)
-                                        .child(format!("#{}", t.tag)),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .rounded_full()
-                                        .bg(p.hover_bg)
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_secondary)
-                                        .child(format!("{}", t.note_count)),
-                                ),
-                        );
-                    }
+                                .child(label),
+                        )
+                        .when(!folder.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child(folder),
+                            )
+                        }),
+                );
+            }
+        } else if on_tags {
+            if self.vault_tags.is_empty() {
+                list_body = list_body.child(tree_hint(
+                    "暂无标签（支持 frontmatter tags 与正文 #标签）",
+                    p,
+                ));
+            } else {
+                for (idx, t) in self.vault_tags.iter().enumerate() {
+                    let tag_name = t.tag.clone();
+                    list_body = list_body.child(
+                        div()
+                            .id(("tag-entry", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .text_size(px(13.0))
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover_bg))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_search_with_tag(tag_name.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.accent)
+                                    .child(format!("#{}", t.tag)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .rounded_full()
+                                    .bg(p.hover_bg)
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{}", t.note_count)),
+                            ),
+                    );
                 }
             }
+        } else if !self.file_tree.is_loaded("") {
+            list_body = list_body.child(tree_hint("正在读取目录…", p));
+        } else if self.file_tree.children("").is_some_and(|c| c.is_empty()) {
+            list_body = list_body.child(tree_hint("这里还没有笔记，点击上方按钮新建", p));
+        } else {
+            list_body = list_body.child(self.render_tree_level("", 0, cx));
         }
 
         // Only surface background-service state when the user must act on it;
         // diagnostics (PID, profile, pipe) live in the status-bar tooltip.
-        let show_footer = self.unresolved_recoveries > 0 || self.daemon_error.is_some();
+        let show_alerts = self.unresolved_recoveries > 0 || self.daemon_error.is_some();
 
         div()
             .flex()
@@ -2311,11 +2436,18 @@ impl WeftleafApp {
             .bg(p.sidebar_bg)
             .border_r_1()
             .border_color(p.border)
-            .px(px(10.0))
-            .py(px(12.0))
-            .gap(px(10.0))
-            .child(header)
+            .px(px(8.0))
+            .pt(px(8.0))
+            .pb(px(8.0))
+            .gap(px(8.0))
+            .child(toolbar)
+            .child(search)
             .when(self.new_note_open, |el| {
+                let target = if self.current_dir.is_empty() {
+                    "新建到：根目录".to_string()
+                } else {
+                    format!("新建到：/{}", self.current_dir)
+                };
                 el.child(
                     div()
                         .flex()
@@ -2326,6 +2458,14 @@ impl WeftleafApp {
                         .bg(p.panel_bg)
                         .border_1()
                         .border_color(p.border)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .child(target),
+                        )
                         .child(Input::new(&self.new_note_input))
                         .child(
                             div()
@@ -2356,7 +2496,7 @@ impl WeftleafApp {
                 )
             })
             .child(list_body)
-            .when(show_footer, |el| {
+            .when(show_alerts, |el| {
                 el.child(
                     div()
                         .pt(px(8.0))
@@ -2406,6 +2546,131 @@ impl WeftleafApp {
                         }),
                 )
             })
+            .when_some(self.vault.as_ref(), |el, vault| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .pt(px(6.0))
+                        .px(px(4.0))
+                        .border_t_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(Icon::new(IconName::BookOpen).small().text_color(p.accent))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .child(vault.display_name.clone()),
+                                ),
+                        )
+                        .child(
+                            icon_button("refresh-dir", IconName::RefreshCw, "刷新文件树")
+                                .xsmall()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.refresh_file_tree(window, cx);
+                                    if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
+                                        view.load_vault_tags(vid, window, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
+    }
+
+    /// One level of the collapsible file tree. Expanded folders nest their
+    /// children inside a container whose left border acts as the indent guide.
+    fn render_tree_level(&self, dir: &str, depth: usize, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let active_path = self.session.as_ref().map(|s| s.relative_path.as_str());
+        let mut level = div().flex().flex_col().gap(px(1.0));
+
+        let Some(entries) = self.file_tree.children(dir) else {
+            if self.file_tree.is_loading(dir) {
+                level = level.child(tree_hint("正在读取…", p));
+            }
+            return level;
+        };
+        if entries.is_empty() {
+            return level.child(tree_hint("空文件夹", p));
+        }
+
+        for entry in entries {
+            let rel = entry.relative_path.clone();
+            let row_id = SharedString::from(format!("tree:{rel}"));
+            match entry.kind {
+                DirectoryEntryKind::Directory => {
+                    let expanded = self.file_tree.is_expanded(&rel);
+                    let click_rel = rel.clone();
+                    level = level.child(
+                        tree_row(row_id, p, false)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.toggle_tree_folder(click_rel.clone(), window, cx);
+                            }))
+                            .child(
+                                div().flex().flex_none().w(px(16.0)).justify_center().child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .small()
+                                    .text_color(p.text_secondary),
+                                ),
+                            )
+                            .child(div().min_w_0().truncate().child(entry.name.clone())),
+                    );
+                    if expanded && depth < MAX_TREE_DEPTH {
+                        level = level.child(
+                            div()
+                                .ml(px(14.0))
+                                .pl(px(4.0))
+                                .border_l_1()
+                                .border_color(p.border)
+                                .child(self.render_tree_level(&rel, depth + 1, cx)),
+                        );
+                    }
+                }
+                DirectoryEntryKind::MarkdownFile | DirectoryEntryKind::OtherFile => {
+                    let is_selected = active_path == Some(rel.as_str());
+                    let is_markdown = entry.kind == DirectoryEntryKind::MarkdownFile;
+                    let label = if is_markdown {
+                        display_note_name(&entry.name).to_string()
+                    } else {
+                        entry.name.clone()
+                    };
+                    level = level.child(
+                        tree_row(row_id, p, is_selected)
+                            .when(!is_markdown, |el| el.text_color(p.text_secondary))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.current_dir = parent_dir(&rel).to_string();
+                                view.request_open_document_at_line(
+                                    rel.clone(),
+                                    None,
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(div().flex_none().w(px(16.0)))
+                            .child(div().min_w_0().truncate().child(label)),
+                    );
+                }
+            }
+        }
+        level
     }
 
     fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3054,7 +3319,11 @@ fn app_logo(size: f32) -> impl IntoElement {
 }
 
 /// Square ghost toolbar button with an icon and a tooltip in place of a text label.
-fn icon_button(id: &'static str, icon: IconName, tooltip: impl Into<SharedString>) -> Button {
+fn icon_button(
+    id: &'static str,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
     Button::new(id).ghost().small().icon(icon).tooltip(tooltip)
 }
 
@@ -3087,6 +3356,36 @@ fn display_note_name(name: &str) -> &str {
         .or_else(|| name.strip_suffix(".markdown"))
         .filter(|stem| !stem.is_empty())
         .unwrap_or(name)
+}
+
+/// Shared row chrome for the sidebar file tree (folders and files).
+fn tree_row(id: SharedString, p: WeftleafPalette, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(28.0))
+        .pl(px(4.0))
+        .pr(px(8.0))
+        .rounded(px(5.0))
+        .text_size(px(13.5))
+        .text_color(p.text_primary)
+        .cursor_pointer()
+        .when(selected, |el| {
+            el.bg(p.selected_bg).font_weight(FontWeight::MEDIUM)
+        })
+        .hover(move |s| s.bg(if selected { p.selected_bg } else { p.hover_bg }))
+}
+
+fn tree_hint(text: &'static str, p: WeftleafPalette) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(6.0))
+        .text_size(px(12.0))
+        .text_color(p.text_secondary)
+        .child(text)
 }
 
 impl Drop for WeftleafApp {

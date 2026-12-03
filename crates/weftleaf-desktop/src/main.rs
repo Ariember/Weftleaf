@@ -12,7 +12,11 @@ mod views;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AppContext as _, AssetSource, Bounds, SharedString, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
+};
+use std::borrow::Cow;
 use tracing::error;
 use weftleaf_protocol::ProfilePaths;
 
@@ -87,6 +91,39 @@ struct Args {
     inspector: bool,
 }
 
+// Icons beyond GPUI Kit's default component bundle, embedded selectively so
+// the binary does not carry the whole Lucide catalog.
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        SquarePen,
+        FolderPlus,
+        ChevronsDownUp,
+        LocateFixed,
+        Tag,
+        ArrowUpNarrowWide,
+        ArrowDownWideNarrow
+    ]
+);
+
+/// Default component icons plus the few extra icons the UI uses.
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut all = gpui_kit::assets::Assets.list(path)?;
+        all.extend(ExtraIcons.list(path)?);
+        Ok(all)
+    }
+}
+
 fn main() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -127,7 +164,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale("zh-CN");

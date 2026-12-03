@@ -2763,11 +2763,6 @@ impl WeftleafApp {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let has_vault = self.vault.is_some();
-        let can_save = self
-            .session
-            .as_ref()
-            .is_some_and(|s| !s.is_readonly() && !matches!(s.save_state, SaveState::Saving));
-        let dirty = self.session.as_ref().is_some_and(|s| s.dirty);
         // A persistent "已保存" pill is noise; only surface states that need attention.
         let save_badge = self
             .session
@@ -2917,8 +2912,9 @@ impl WeftleafApp {
                 el.child(ViewMode::ALL.iter().copied().fold(
                     Segmented::new("top-view-mode", p).selected(selected_mode),
                     |seg, m| {
-                        seg.item(
-                            m.label(),
+                        seg.icon_item(
+                            m.icon(),
+                            format!("{} (Ctrl+Shift+V)", m.label()),
                             cx.listener(move |view, _, window, cx| {
                                 view.set_view_mode(m, window, cx);
                             }),
@@ -2938,22 +2934,6 @@ impl WeftleafApp {
                     .selected(self.inspector_open)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_inspector(cx);
-                    })),
-                )
-                .child(
-                    labeled_icon_button(
-                        "save-note",
-                        WeftleafIcon::Check,
-                        "保存",
-                        icon_size::BUTTON_LABEL,
-                        false,
-                    )
-                    .when(dirty, |b| b.primary())
-                    .when(!dirty, |b| b.ghost())
-                    .tooltip("保存 (Ctrl+S)")
-                    .disabled(!can_save)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.save_active_document(false, window, cx);
                     })),
                 )
             });

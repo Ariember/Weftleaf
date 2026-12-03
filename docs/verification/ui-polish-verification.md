@@ -49,3 +49,27 @@
 ## 已知遗留（非本轮引入）
 
 - 预览中 CJK 避头尾：截图可见全角右括号「）」出现在行首，属 `weftleaf-markdown` 内联流换行规则，待后续处理。
+
+## 后续增量：顶栏图标化视图切换与移除保存按钮（2026-12-03）
+
+### 改动内容
+
+1. **新增笔形图标 `pen-line.svg`（第 59 枚 Line-Duotone SVG 图标）**：
+   - `crates/weftleaf-desktop/assets/icons/pen-line.svg` 与 `crates/weftleaf-desktop/src/icons.rs`（`WeftleafIcon::PenLine`）：24×24 网格、`1.65px` 描边与 `0.14` 浅墨填充，与 `book-open.svg`、`eye.svg` 视觉重量一致。
+2. **图标分段控件支持**：
+   - `crates/weftleaf-desktop/src/ui.rs`：`Segmented` 新增 `icon_item(icon, tooltip, on_click)`，图标分段轨道总高 32px（`28px` 滑块 + `2px` 同心内衬、`18px` 图标），与顶栏右侧 `32×32` 图标按钮及居中搜索框等高对齐，悬停显示原生 `Tooltip`。
+   - `crates/weftleaf-desktop/src/view_models.rs`：新增 `ViewMode::icon()` 映射（`Source -> PenLine`、`Split -> BookOpen`、`Preview -> Eye`）及对应单元测试。
+3. **顶栏视图切换改图标 & 移除保存按钮**：
+   - `crates/weftleaf-desktop/src/views.rs`：`render_top_bar` 的 `top-view-mode` 分段控件改用笔 / 书页 / 眼睛三枚图标（悬停提示 `源码 / 分栏 / 预览 (Ctrl+Shift+V)`），并移除顶栏手动「保存」按钮（当前为实时自动保存，保留 `Ctrl+S` 快捷键、命令面板保存与非 `Saved` 状态的异常/保存中徽标）。
+
+### 自动化校验
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt -p weftleaf-desktop -- --check` | 通过 |
+| `cargo clippy -p weftleaf-desktop --all-targets --locked -- -D warnings` | 零警告通过 |
+| `cargo test -p weftleaf-desktop --locked` | **27/27 通过**（含 `all_custom_icons_are_valid_svgs_and_loadable`、`view_mode_icons_map_to_distinct_glyphs`） |
+
+### 真机人工验证项（未验证）
+
+- 顶栏三枚图标分段按钮（浅色/深色主题）的像素清晰度、滑块切换动画、悬停 Tooltip 与多档 DPI 显示待真机打开应用核验。

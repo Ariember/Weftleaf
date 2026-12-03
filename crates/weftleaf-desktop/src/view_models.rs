@@ -10,6 +10,8 @@ use weftleaf_core::{
     TextEncodingInfo, VaultId,
 };
 
+use crate::icons::WeftleafIcon;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveState {
     Saved,
@@ -297,6 +299,14 @@ impl ViewMode {
             Self::Source => "源码",
             Self::Split => "分栏",
             Self::Preview => "预览",
+        }
+    }
+
+    pub fn icon(self) -> WeftleafIcon {
+        match self {
+            Self::Source => WeftleafIcon::PenLine,
+            Self::Split => WeftleafIcon::BookOpen,
+            Self::Preview => WeftleafIcon::Eye,
         }
     }
 }
@@ -893,5 +903,12 @@ mod tests {
             names(&entries),
             ["未命名 10.md", "未命名 2.md", "未命名 1.md", "未命名.md"]
         );
+    }
+
+    #[test]
+    fn view_mode_icons_map_to_distinct_glyphs() {
+        assert_eq!(ViewMode::Source.icon(), WeftleafIcon::PenLine);
+        assert_eq!(ViewMode::Split.icon(), WeftleafIcon::BookOpen);
+        assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::Eye);
     }
 }

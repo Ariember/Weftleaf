@@ -12,7 +12,7 @@ The glyph outline comes from Noto Serif SC (Black), licensed under the SIL Open 
 
 # Weftleaf UI icon set (`assets/icons/`)
 
-All 55 UI icons used across `weftleaf-desktop` (including overrides for internal `gpui-component` input/editor search controls) are custom-designed in the **Weftleaf Line-Duotone** style:
+All 59 UI icons used across `weftleaf-desktop` (including overrides for internal `gpui-component` input/editor search controls) are custom-designed in the **Weftleaf Line-Duotone** style:
 
 - 24×24 optical grid, `1.65px` rounded stroke weight (`stroke="currentColor"`).
 - Subtle ink-wash duotone fills (`fill="currentColor" fill-opacity="0.08"–"0.22"`) that adapt automatically to light/dark themes and semantic accent/status colors via GPUI's monochrome SVG tinting.

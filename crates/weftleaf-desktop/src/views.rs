@@ -1,13 +1,15 @@
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, div, px,
+    AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntry, DirectoryEntryKind,
@@ -1722,185 +1724,273 @@ impl WeftleafApp {
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let theme_label = format!("主题: {}", self.theme_pref.label());
+        let has_vault = self.vault.is_some();
         let can_save = self
             .session
             .as_ref()
             .is_some_and(|s| !s.is_readonly() && !matches!(s.save_state, SaveState::Saving));
-        let save_badge = self.session.as_ref().map(|s| &s.save_state);
+        let dirty = self.session.as_ref().is_some_and(|s| s.dirty);
+        // A persistent "已保存" pill is noise; only surface states that need attention.
+        let save_badge = self
+            .session
+            .as_ref()
+            .map(|s| &s.save_state)
+            .filter(|s| !matches!(s, SaveState::Saved));
+        let theme_icon = if p.is_dark {
+            IconName::Moon
+        } else {
+            IconName::Sun
+        };
+        let theme_tip = format!("主题：{}（点击切换）", self.theme_pref.label());
+        let mode = self.view_mode;
+
+        let left = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                icon_button(
+                    "toggle-sidebar",
+                    if self.sidebar_open {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    },
+                    "切换侧栏 (Ctrl+B)",
+                )
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
+            )
+            .child(
+                icon_button("nav-back", IconName::ChevronLeft, "后退 (Alt+←)")
+                    .disabled(!self.history.can_go_back())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.navigate_back(window, cx);
+                    })),
+            )
+            .child(
+                icon_button("nav-forward", IconName::ChevronRight, "前进 (Alt+→)")
+                    .disabled(!self.history.can_go_forward())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.navigate_forward(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .ml(px(8.0))
+                    .child(app_logo(20.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("笺织"),
+                    ),
+            )
+            .child(div().w(px(1.0)).h(px(16.0)).mx(px(10.0)).bg(p.border))
+            .child(
+                icon_button("open-vault", IconName::FolderOpen, "打开笔记目录 (Ctrl+O)").on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.prompt_open_vault(window, cx);
+                    }),
+                ),
+            )
+            .child(
+                icon_button("new-note", IconName::Plus, "新建笔记 (Ctrl+N)").on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.toggle_new_note_panel(window, cx);
+                    },
+                )),
+            );
+
+        let center = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id("quick-open-field")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w(px(320.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(p.sidebar_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(px(12.5))
+                    .text_color(p.text_secondary)
+                    .when(has_vault, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.border_color(p.accent).bg(p.panel_bg))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_quick_open(window, cx);
+                            }))
+                    })
+                    .when(!has_vault, |el| el.opacity(0.55))
+                    .child(
+                        Icon::new(IconName::FileText)
+                            .small()
+                            .text_color(p.text_secondary),
+                    )
+                    .child(div().flex_1().truncate().child("跳转到笔记…"))
+                    .child(kbd_hint("Ctrl P", p)),
+            )
+            .child(
+                icon_button(
+                    "global-search-btn",
+                    IconName::Search,
+                    "全库搜索 (Ctrl+Shift+F)",
+                )
+                .disabled(!has_vault)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_global_search(None, window, cx);
+                })),
+            );
+
+        let right = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_end()
+            .gap(px(4.0))
+            .when_some(save_badge, |el, state| {
+                let (bg, fg) = match state {
+                    SaveState::Saved => (p.accent_soft, p.status_ok),
+                    SaveState::Unsaved | SaveState::Saving => (p.status_warn_bg, p.status_warn),
+                    SaveState::Conflict { .. }
+                    | SaveState::CommittedWithConflict { .. }
+                    | SaveState::Error { .. } => (p.status_err_bg, p.status_err),
+                };
+                el.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .mr(px(4.0))
+                        .rounded_full()
+                        .bg(bg)
+                        .text_color(fg)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(state.badge_label()),
+                )
+            })
+            .when(self.session.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .p(px(2.0))
+                        .gap(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(p.hover_bg)
+                        .children(
+                            [
+                                ("vm-source", ViewMode::Source),
+                                ("vm-split", ViewMode::Split),
+                                ("vm-preview", ViewMode::Preview),
+                            ]
+                            .into_iter()
+                            .map(|(id, m)| {
+                                let selected = mode == m;
+                                div()
+                                    .id(id)
+                                    .px(px(10.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.bg(p.panel_bg)
+                                            .text_color(p.text_primary)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .shadow_xs()
+                                    })
+                                    .when(!selected, |el| {
+                                        el.text_color(p.text_secondary)
+                                            .hover(move |s| s.text_color(p.text_primary))
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.set_view_mode(m, cx);
+                                    }))
+                                    .child(m.label())
+                            }),
+                        ),
+                )
+                .child(
+                    icon_button(
+                        "toggle-inspector-btn",
+                        if self.inspector_open {
+                            IconName::PanelRightClose
+                        } else {
+                            IconName::PanelRightOpen
+                        },
+                        "大纲 / 反链 (Ctrl+Shift+O)",
+                    )
+                    .selected(self.inspector_open)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_inspector(cx);
+                    })),
+                )
+                .child(
+                    Button::new("save-note")
+                        .small()
+                        .when(dirty, |b| b.primary())
+                        .when(!dirty, |b| b.ghost())
+                        .icon(IconName::Check)
+                        .label("保存")
+                        .tooltip("保存 (Ctrl+S)")
+                        .disabled(!can_save)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.save_active_document(false, window, cx);
+                        })),
+                )
+            })
+            .child(div().w(px(1.0)).h(px(16.0)).mx(px(6.0)).bg(p.border))
+            .child(
+                icon_button(
+                    "cmd-palette-btn",
+                    IconName::SquareTerminal,
+                    "命令面板 (Ctrl+Shift+P)",
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_command_palette(window, cx);
+                })),
+            )
+            .child(
+                icon_button("cycle-theme", theme_icon, theme_tip).on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.cycle_theme(window, cx);
+                    },
+                )),
+            );
 
         div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .px(px(12.0))
+            .gap(px(12.0))
+            .h(px(46.0))
+            .px(px(10.0))
             .bg(p.window_bg)
             .border_b_1()
             .border_color(p.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Button::new("toggle-sidebar")
-                            .ghost()
-                            .compact()
-                            .label(if self.sidebar_open {
-                                "侧栏"
-                            } else {
-                                "显示侧栏"
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
-                    )
-                    .child(
-                        Button::new("nav-back")
-                            .ghost()
-                            .compact()
-                            .label("←")
-                            .disabled(!self.history.can_go_back())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.navigate_back(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("nav-forward")
-                            .ghost()
-                            .compact()
-                            .label("→")
-                            .disabled(!self.history.can_go_forward())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.navigate_forward(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Weftleaf · 笺织"),
-                    )
-                    .child(
-                        Button::new("open-vault")
-                            .outline()
-                            .compact()
-                            .label("目录")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.prompt_open_vault(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("new-note")
-                            .outline()
-                            .compact()
-                            .label("新建")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.toggle_new_note_panel(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("quick-open-btn")
-                            .outline()
-                            .compact()
-                            .label("快速打开 (Ctrl+P)")
-                            .disabled(self.vault.is_none())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_quick_open(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("global-search-btn")
-                            .outline()
-                            .compact()
-                            .label("搜索 (Ctrl+Shift+F)")
-                            .disabled(self.vault.is_none())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_global_search(None, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("save-note")
-                            .primary()
-                            .compact()
-                            .label("保存")
-                            .disabled(!can_save)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.save_active_document(false, window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when_some(save_badge, |el, state| {
-                        let (bg, fg) = match state {
-                            SaveState::Saved => (p.accent_soft, p.status_ok),
-                            SaveState::Unsaved | SaveState::Saving => {
-                                (p.status_warn_bg, p.status_warn)
-                            }
-                            SaveState::Conflict { .. }
-                            | SaveState::CommittedWithConflict { .. }
-                            | SaveState::Error { .. } => (p.status_err_bg, p.status_err),
-                        };
-                        el.child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(bg)
-                                .text_color(fg)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(state.badge_label()),
-                        )
-                    })
-                    .when(self.session.is_some(), |el| {
-                        el.child(
-                            Button::new("view-mode-btn")
-                                .outline()
-                                .compact()
-                                .label(format!("视图: {}", self.view_mode.label()))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.set_view_mode(view.view_mode.cycle(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("toggle-inspector-btn")
-                                .compact()
-                                .when(self.inspector_open, |b| b.primary())
-                                .when(!self.inspector_open, |b| b.outline())
-                                .label("大纲/反链")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.toggle_inspector(cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("cmd-palette-btn")
-                            .ghost()
-                            .compact()
-                            .label("命令")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_command_palette(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("cycle-theme")
-                            .outline()
-                            .compact()
-                            .label(theme_label)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.cycle_theme(window, cx);
-                            })),
-                    ),
-            )
+            .child(left)
+            .child(center)
+            .child(right)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1910,28 +2000,61 @@ impl WeftleafApp {
         let header = if let Some(vault) = &self.vault {
             let vault_id = vault.vault_id;
             let cur_dir = self.current_dir.clone();
+            let on_files = self.sidebar_tab == SidebarTab::Files;
+            let tab = |id: &'static str, label: String, selected: bool| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_1()
+                    .justify_center()
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(p.panel_bg)
+                            .text_color(p.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .shadow_xs()
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(p.text_secondary)
+                            .hover(move |s| s.text_color(p.text_primary))
+                    })
+                    .child(label)
+            };
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(10.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(vault.display_name.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(Icon::new(IconName::BookOpen).small().text_color(p.accent))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(vault.display_name.clone()),
+                                ),
                         )
                         .child(
-                            Button::new("refresh-dir")
-                                .ghost()
-                                .compact()
-                                .label("刷新")
+                            icon_button("refresh-dir", IconName::RefreshCw, "刷新目录")
+                                .xsmall()
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.load_directory_listing(
                                         vault_id,
@@ -1947,72 +2070,78 @@ impl WeftleafApp {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(4.0))
+                        .p(px(2.0))
+                        .gap(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(p.hover_bg)
+                        .child(tab("sb-tab-files", "文件".to_string(), on_files).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.sidebar_tab = SidebarTab::Files;
+                                cx.notify();
+                            }),
+                        ))
                         .child(
-                            Button::new("sb-tab-files")
-                                .compact()
-                                .when(self.sidebar_tab == SidebarTab::Files, |b| b.primary())
-                                .when(self.sidebar_tab != SidebarTab::Files, |b| b.ghost())
-                                .label("文件")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.sidebar_tab = SidebarTab::Files;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("sb-tab-tags")
-                                .compact()
-                                .when(self.sidebar_tab == SidebarTab::Tags, |b| b.primary())
-                                .when(self.sidebar_tab != SidebarTab::Tags, |b| b.ghost())
-                                .label(format!("标签 ({})", self.vault_tags.len()))
-                                .on_click(cx.listener(|view, _, window, cx| {
+                            tab(
+                                "sb-tab-tags",
+                                if self.vault_tags.is_empty() {
+                                    "标签".to_string()
+                                } else {
+                                    format!("标签 {}", self.vault_tags.len())
+                                },
+                                !on_files,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
                                     view.sidebar_tab = SidebarTab::Tags;
                                     if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
                                         view.load_vault_tags(vid, window, cx);
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         ),
                 )
-                .when(
-                    self.sidebar_tab == SidebarTab::Files && !self.current_dir.is_empty(),
-                    |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(11.0))
-                                .text_color(p.text_secondary)
-                                .child(format!("/{}", self.current_dir))
-                                .child(
-                                    Button::new("dir-up")
-                                        .ghost()
-                                        .compact()
-                                        .label("上级")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.navigate_up_dir(window, cx);
-                                        })),
-                                ),
-                        )
-                    },
-                )
+                .when(on_files && !self.current_dir.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .child(
+                                icon_button("dir-up", IconName::ArrowUp, "上级目录")
+                                    .xsmall()
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.navigate_up_dir(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("/{}", self.current_dir)),
+                            ),
+                    )
+                })
         } else {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(10.0))
+                .pt(px(8.0))
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(p.text_secondary)
-                        .child("尚未打开本地笔记库目录"),
+                        .child("尚未打开笔记目录"),
                 )
                 .child(
                     Button::new("sidebar-open-vault")
                         .primary()
-                        .compact()
+                        .small()
+                        .icon(IconName::FolderOpen)
                         .label("选择笔记目录…")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.prompt_open_vault(window, cx);
@@ -2026,29 +2155,24 @@ impl WeftleafApp {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .overflow_y_scroll();
+
+        let hint = |text: &'static str| {
+            div()
+                .px(px(8.0))
+                .py(px(6.0))
+                .text_size(px(12.0))
+                .text_color(p.text_secondary)
+                .child(text)
+        };
 
         match self.sidebar_tab {
             SidebarTab::Files => {
                 if self.nav_loading {
-                    list_body = list_body.child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .child("正在读取目录…"),
-                    );
+                    list_body = list_body.child(hint("正在读取目录…"));
                 } else if self.vault.is_some() && self.entries.is_empty() {
-                    list_body = list_body.child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .child("当前目录暂无文件，可点击「新建」"),
-                    );
+                    list_body = list_body.child(hint("这里还没有笔记，点击上方 + 新建"));
                 } else {
                     for (idx, entry) in self.entries.iter().enumerate() {
                         let is_selected = active_path == Some(entry.relative_path.as_str());
@@ -2056,12 +2180,19 @@ impl WeftleafApp {
                         let kind = entry.kind;
                         let vault_id_opt = self.vault.as_ref().map(|v| v.vault_id);
 
-                        let prefix = match kind {
-                            DirectoryEntryKind::Directory => "▸ ",
-                            DirectoryEntryKind::MarkdownFile => "• ",
-                            DirectoryEntryKind::OtherFile => "  ",
+                        let (icon, icon_color) = match kind {
+                            DirectoryEntryKind::Directory => (IconName::Folder, p.accent),
+                            DirectoryEntryKind::MarkdownFile => {
+                                (IconName::FileText, p.text_secondary)
+                            }
+                            DirectoryEntryKind::OtherFile => (IconName::File, p.text_secondary),
                         };
-                        let label = format!("{prefix}{}", entry.name);
+                        let label = match kind {
+                            DirectoryEntryKind::MarkdownFile => {
+                                display_note_name(&entry.name).to_string()
+                            }
+                            _ => entry.name.clone(),
+                        };
                         let text_color = match kind {
                             DirectoryEntryKind::OtherFile => p.text_secondary,
                             _ => p.text_primary,
@@ -2070,11 +2201,16 @@ impl WeftleafApp {
                         list_body = list_body.child(
                             div()
                                 .id(("file-entry", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
                                 .px(px(8.0))
-                                .py(px(6.0))
+                                .py(px(5.0))
                                 .rounded(px(6.0))
                                 .text_size(px(13.0))
                                 .text_color(text_color)
+                                .cursor_pointer()
                                 .when(is_selected, |el| {
                                     el.bg(p.selected_bg).font_weight(FontWeight::MEDIUM)
                                 })
@@ -2107,23 +2243,20 @@ impl WeftleafApp {
                                         );
                                     }
                                 }))
-                                .child(label),
+                                .child(Icon::new(icon).small().text_color(if is_selected {
+                                    p.accent
+                                } else {
+                                    icon_color
+                                }))
+                                .child(div().min_w_0().truncate().child(label)),
                         );
                     }
                 }
             }
             SidebarTab::Tags => {
                 if self.vault_tags.is_empty() {
-                    list_body = list_body.child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .child(
-                                "当前笔记库暂未索引到标签（支持 frontmatter tags 与正文 #标签）",
-                            ),
-                    );
+                    list_body =
+                        list_body.child(hint("暂无标签（支持 frontmatter tags 与正文 #标签）"));
                 } else {
                     for (idx, t) in self.vault_tags.iter().enumerate() {
                         let tag_name = t.tag.clone();
@@ -2135,17 +2268,27 @@ impl WeftleafApp {
                                 .items_center()
                                 .justify_between()
                                 .px(px(8.0))
-                                .py(px(6.0))
+                                .py(px(5.0))
                                 .rounded(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(p.text_primary)
+                                .cursor_pointer()
                                 .hover(move |s| s.bg(p.hover_bg))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.open_search_with_tag(tag_name.clone(), window, cx);
                                 }))
-                                .child(div().text_color(p.accent).child(format!("#{}", t.tag)))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(p.accent)
+                                        .child(format!("#{}", t.tag)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .rounded_full()
+                                        .bg(p.hover_bg)
                                         .text_size(px(11.0))
                                         .text_color(p.text_secondary)
                                         .child(format!("{}", t.note_count)),
@@ -2156,26 +2299,20 @@ impl WeftleafApp {
             }
         }
 
-        let daemon_footer = if let Some(status) = &self.daemon_status {
-            format!(
-                "weftleafd PID {} · {} 客户端",
-                status.pid, status.active_clients
-            )
-        } else if let Some(err) = &self.daemon_error {
-            format!("后台断开: {}", err.code)
-        } else {
-            "后台连接中…".to_string()
-        };
+        // Only surface background-service state when the user must act on it;
+        // diagnostics (PID, profile, pipe) live in the status-bar tooltip.
+        let show_footer = self.unresolved_recoveries > 0 || self.daemon_error.is_some();
 
         div()
             .flex()
             .flex_col()
-            .w(px(260.0))
+            .w(px(256.0))
             .h_full()
             .bg(p.sidebar_bg)
             .border_r_1()
             .border_color(p.border)
-            .p(px(12.0))
+            .px(px(10.0))
+            .py(px(12.0))
             .gap(px(10.0))
             .child(header)
             .when(self.new_note_open, |el| {
@@ -2183,9 +2320,9 @@ impl WeftleafApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .p(px(8.0))
-                        .rounded(px(6.0))
+                        .rounded(px(8.0))
                         .bg(p.panel_bg)
                         .border_1()
                         .border_color(p.border)
@@ -2194,81 +2331,81 @@ impl WeftleafApp {
                             div()
                                 .flex()
                                 .flex_row()
+                                .justify_end()
                                 .gap(px(6.0))
-                                .child(
-                                    Button::new("confirm-new-note")
-                                        .primary()
-                                        .compact()
-                                        .label("创建")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.submit_new_note(window, cx);
-                                        })),
-                                )
                                 .child(
                                     Button::new("cancel-new-note")
                                         .ghost()
-                                        .compact()
+                                        .small()
                                         .label("取消")
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.new_note_open = false;
                                             cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("confirm-new-note")
+                                        .primary()
+                                        .small()
+                                        .label("创建")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.submit_new_note(window, cx);
                                         })),
                                 ),
                         ),
                 )
             })
             .child(list_body)
-            .child(
-                div()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(p.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .when(self.unresolved_recoveries > 0, |el| {
-                        el.child(div().text_size(px(11.0)).text_color(p.status_warn).child(
-                            format!(
-                                "未解决恢复项: {}（保存在 .weftleaf/recovery）",
-                                self.unresolved_recoveries
-                            ),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(p.text_secondary)
-                            .child(daemon_footer)
-                            .child(
-                                Button::new("sidebar-refresh-daemon")
-                                    .ghost()
-                                    .compact()
-                                    .label(if self.daemon_loading { "…" } else { "重连" })
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.refresh_daemon_status(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(p.text_secondary)
-                            .child(format!(
-                                "Profile: {}",
-                                self.service_client.profile_display()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(p.text_secondary)
-                            .child(format!("Pipe: {}", self.service_client.pipe_name())),
-                    ),
-            )
+            .when(show_footer, |el| {
+                el.child(
+                    div()
+                        .pt(px(8.0))
+                        .border_t_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .when(self.unresolved_recoveries > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(p.status_warn)
+                                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                    .child(format!(
+                                        "{} 个未处理的恢复草稿",
+                                        self.unresolved_recoveries
+                                    )),
+                            )
+                        })
+                        .when(self.daemon_error.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(11.5))
+                                    .text_color(p.status_err)
+                                    .child("后台服务已断开")
+                                    .child(
+                                        Button::new("sidebar-refresh-daemon")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::RefreshCw)
+                                            .label("重连")
+                                            .loading(self.daemon_loading)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.refresh_daemon_status(cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            })
     }
 
     fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2752,39 +2889,63 @@ impl WeftleafApp {
         let p = self.palette;
         let metrics = self.editor.metrics(cx);
 
-        let index_summary = if self.index_rebuilding {
-            "索引重建中…".to_string()
-        } else if let Some(st) = &self.index_status {
-            format!(
-                "索引 {} · gen {} · {} 篇",
-                st.state, st.generation, st.indexed_sources
-            )
-        } else if let Some(status) = &self.daemon_status {
-            format!(
-                "索引 {} · gen {} · {} 篇",
-                status.index_state, status.index_generation, status.indexed_sources
-            )
+        let index_state = self
+            .index_status
+            .as_ref()
+            .map(|st| (st.state, st.generation.to_string(), st.indexed_sources))
+            .or_else(|| {
+                self.daemon_status.as_ref().map(|s| {
+                    (
+                        s.index_state,
+                        s.index_generation.to_string(),
+                        s.indexed_sources,
+                    )
+                })
+            });
+
+        let status_text: String = if self.daemon_error.is_some() {
+            "后台服务已断开".to_string()
+        } else if self.daemon_status.is_none() {
+            "正在连接后台服务…".to_string()
+        } else if self.index_rebuilding {
+            "正在重建索引…".to_string()
         } else {
-            "索引未知".to_string()
+            match index_state {
+                Some((IndexState::Ready, _, n)) => format!("已索引 {n} 篇笔记"),
+                Some((IndexState::Indexing, _, _)) => "正在索引…".to_string(),
+                Some((IndexState::Stale, _, _)) => "索引待更新".to_string(),
+                Some((IndexState::Unavailable, _, _)) => "索引不可用".to_string(),
+                None => "已连接".to_string(),
+            }
         };
 
-        let daemon_summary = if let Some(status) = &self.daemon_status {
-            format!(
-                "weftleafd PID {} · {} 客户端 · {index_summary}",
+        // Diagnostics stay reachable on hover instead of cluttering the chrome.
+        let mut diag = Vec::new();
+        if let Some(status) = &self.daemon_status {
+            diag.push(format!(
+                "weftleafd PID {} · {} 个客户端",
                 status.pid, status.active_clients
-            )
-        } else if let Some(err) = &self.daemon_error {
-            format!("后台断开: {}", err.code)
-        } else {
-            "后台连接中…".to_string()
-        };
+            ));
+        }
+        if let Some(err) = &self.daemon_error {
+            diag.push(format!("错误: {}", err.code));
+        }
+        if let Some((state, generation, n)) = &index_state {
+            diag.push(format!("索引 {state} · gen {generation} · {n} 篇"));
+        }
+        diag.push(format!(
+            "Profile: {}",
+            self.service_client.profile_display()
+        ));
+        diag.push(format!("Pipe: {}", self.service_client.pipe_name()));
+        let diag_text: SharedString = diag.join("\n").into();
 
-        let dot_color = if self.daemon_status.is_some() {
-            p.status_ok
-        } else if self.daemon_error.is_some() {
+        let dot_color = if self.daemon_error.is_some() {
             p.status_err
-        } else {
+        } else if self.daemon_status.is_none() || self.index_rebuilding {
             p.status_warn
+        } else {
+            p.status_ok
         };
 
         let encoding_text: SharedString = self
@@ -2798,29 +2959,50 @@ impl WeftleafApp {
             .flex_row()
             .items_center()
             .justify_between()
-            .h(px(28.0))
+            .h(px(26.0))
             .px(px(12.0))
             .bg(p.window_bg)
             .border_t_1()
             .border_color(p.border)
-            .text_size(px(12.0))
+            .text_size(px(11.5))
             .text_color(p.text_secondary)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().size(px(7.0)).rounded_full().bg(dot_color))
-                    .child(daemon_summary)
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("status-service")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(diag_text.clone()).build(window, cx)
+                            })
+                            .child(div().size(px(7.0)).rounded_full().bg(dot_color))
+                            .child(status_text),
+                    )
                     .when(self.vault.is_some() && !self.index_rebuilding, |el| {
                         el.child(
-                            Button::new("status-rebuild-idx")
-                                .ghost()
-                                .compact()
-                                .label("重建索引")
+                            icon_button("status-rebuild-idx", IconName::RotateCw, "重建索引")
+                                .xsmall()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.rebuild_active_vault_index(window, cx);
+                                })),
+                        )
+                    })
+                    .when(self.daemon_error.is_some(), |el| {
+                        el.child(
+                            Button::new("status-reconnect")
+                                .ghost()
+                                .xsmall()
+                                .label("重连")
+                                .loading(self.daemon_loading)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.refresh_daemon_status(cx);
                                 })),
                         )
                     }),
@@ -2830,22 +3012,20 @@ impl WeftleafApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(16.0))
                     .when(metrics.is_composing, |el| {
                         el.child(
                             div()
                                 .text_color(p.accent)
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("IME 组合中"),
+                                .child("输入法组合中"),
                         )
                     })
-                    .when_some(self.session.as_ref(), |el, s| el.child(s.short_revision()))
-                    .child(format!("行 {}, 列 {}", metrics.line, metrics.column))
-                    .child(format!(
-                        "{} 行 · {} 字符",
-                        metrics.line_count, metrics.char_count
-                    ))
-                    .child(encoding_text),
+                    .when(self.session.is_some(), |el| {
+                        el.child(format!("行 {}，列 {}", metrics.line, metrics.column))
+                            .child(format!("{} 字", metrics.char_count))
+                            .child(encoding_text)
+                    }),
             )
     }
 }
@@ -2859,6 +3039,54 @@ fn build_conflict_copy_path(original: &str) -> String {
     } else {
         format!("{original}.conflict-{short}.md")
     }
+}
+
+static APP_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/weftleaf-128.png").to_vec(),
+    ))
+});
+
+/// Full-colour app mark (the same artwork as the executable icon).
+fn app_logo(size: f32) -> impl IntoElement {
+    img(APP_LOGO.clone()).size(px(size)).flex_none()
+}
+
+/// Square ghost toolbar button with an icon and a tooltip in place of a text label.
+fn icon_button(id: &'static str, icon: IconName, tooltip: impl Into<SharedString>) -> Button {
+    Button::new(id).ghost().small().icon(icon).tooltip(tooltip)
+}
+
+fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.panel_bg)
+        .text_size(px(10.5))
+        .text_color(p.text_secondary)
+        .child(keys)
+}
+
+fn shortcut_hint(keys: &'static str, label: &'static str, p: WeftleafPalette) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(kbd_hint(keys, p))
+        .child(label)
+}
+
+/// Note names are shown without their Markdown extension; other files keep theirs.
+fn display_note_name(name: &str) -> &str {
+    name.strip_suffix(".md")
+        .or_else(|| name.strip_suffix(".markdown"))
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(name)
 }
 
 impl Drop for WeftleafApp {
@@ -2981,25 +3209,71 @@ impl Render for WeftleafApp {
                                         .border_color(p.border)
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text_primary)
-                                                .child(format!(
-                                                    "{}{}",
-                                                    session.relative_path,
-                                                    if session.dirty { " *" } else { "" }
-                                                )),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(IconName::FileText)
+                                                        .small()
+                                                        .text_color(p.text_secondary),
+                                                )
+                                                .when_some(
+                                                    session
+                                                        .relative_path
+                                                        .rsplit_once('/')
+                                                        .map(|(dir, _)| dir.replace('/', " / ")),
+                                                    |el, dir| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .text_color(p.text_secondary)
+                                                                .child(format!("{dir} /")),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.text_primary)
+                                                        .child(
+                                                            display_note_name(
+                                                                session
+                                                                    .relative_path
+                                                                    .rsplit('/')
+                                                                    .next()
+                                                                    .unwrap_or(
+                                                                        &session.relative_path,
+                                                                    ),
+                                                            )
+                                                            .to_string(),
+                                                        ),
+                                                )
+                                                .when(session.dirty, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .size(px(7.0))
+                                                            .rounded_full()
+                                                            .bg(p.status_warn),
+                                                    )
+                                                }),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(p.text_secondary)
-                                                .child(format!(
-                                                    "{} · {}",
-                                                    session.short_revision(),
-                                                    session.encoding_badge()
-                                                )),
-                                        ),
+                                        .when(session.is_readonly(), |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(p.status_warn_bg)
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.status_warn)
+                                                    .child("只读"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -3042,27 +3316,56 @@ impl Render for WeftleafApp {
                                         .flex_1()
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(10.0))
+                                        .gap(px(14.0))
+                                        .child(app_logo(72.0))
                                         .child(
                                             div()
-                                                .text_size(px(16.0))
+                                                .mt(px(4.0))
+                                                .text_size(px(20.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.text_primary)
-                                                .child("Weftleaf · 笺织"),
+                                                .child("笺织 Weftleaf"),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(13.0))
                                                 .text_color(p.text_secondary)
-                                                .child("打开一个本地 Markdown 目录，或使用 Ctrl+P 快速打开 / Ctrl+Shift+F 全库检索。"),
+                                                .child(if self.vault.is_some() {
+                                                    "从左侧选择一篇笔记，或新建一篇开始写作"
+                                                } else {
+                                                    "本地 Markdown 笔记，安静、可靠、属于你"
+                                                }),
                                         )
+                                        .when(self.vault.is_none(), |el| {
+                                            el.child(
+                                                Button::new("empty-open-vault")
+                                                    .primary()
+                                                    .mt(px(6.0))
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("打开笔记目录")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.prompt_open_vault(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
                                         .child(
-                                            Button::new("empty-open-vault")
-                                                .primary()
-                                                .label("打开本地 Markdown 目录")
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.prompt_open_vault(window, cx);
-                                                })),
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(18.0))
+                                                .mt(px(10.0))
+                                                .text_size(px(12.0))
+                                                .text_color(p.text_secondary)
+                                                .child(shortcut_hint("Ctrl P", "快速打开", p))
+                                                .child(shortcut_hint("Ctrl Shift F", "全库搜索", p))
+                                                .child(shortcut_hint("Ctrl N", "新建笔记", p))
+                                                .child(shortcut_hint(
+                                                    "Ctrl Shift P",
+                                                    "命令面板",
+                                                    p,
+                                                )),
                                         ),
                                 )
                             }),

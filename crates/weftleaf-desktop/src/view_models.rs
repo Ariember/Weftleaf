@@ -93,15 +93,6 @@ impl EditorSession {
         }
     }
 
-    pub fn short_revision(&self) -> String {
-        let s = self.base_revision.as_str();
-        if s.len() > 13 {
-            format!("{}…", &s[..13])
-        } else {
-            s.to_string()
-        }
-    }
-
     pub fn encoding_badge(&self) -> String {
         let bom = if self.encoding.has_utf8_bom {
             "UTF-8 BOM"

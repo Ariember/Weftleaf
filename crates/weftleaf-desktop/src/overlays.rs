@@ -4,6 +4,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -49,7 +50,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     },
     PaletteCommandEntry {
         id: PaletteCommandId::GlobalSearch,
-        label: "全库全文搜索（中文与代码符号）",
+        label: "全库全文搜索",
         shortcut: "Ctrl+Shift+F",
         keywords: "search find fts 全库 搜索 检索",
     },
@@ -67,61 +68,61 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     },
     PaletteCommandEntry {
         id: PaletteCommandId::OpenVault,
-        label: "打开本地笔记库目录",
+        label: "打开笔记目录",
         shortcut: "Ctrl+O",
         keywords: "open vault folder directory 打开 目录 笔记库",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleSidebar,
-        label: "切换左侧导航栏",
+        label: "切换侧栏",
         shortcut: "Ctrl+B",
         keywords: "sidebar toggle files tags 侧栏 导航",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleInspector,
-        label: "切换右侧大纲与反链面板",
+        label: "切换大纲 / 反链面板",
         shortcut: "Ctrl+Shift+O",
         keywords: "inspector outline backlinks 大纲 反链 右侧",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModeSource,
-        label: "切换到纯源码编辑模式",
+        label: "视图：源码",
         shortcut: "",
         keywords: "source edit mode 源码 编辑",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModeSplit,
-        label: "切换到源码 + 只读预览分栏模式",
+        label: "视图：分栏",
         shortcut: "Ctrl+Shift+V",
         keywords: "split preview mode 分栏 预览",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModePreview,
-        label: "切换到独立原生只读预览模式",
+        label: "视图：预览",
         shortcut: "",
         keywords: "preview readonly markdown 预览 只读",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CycleTheme,
-        label: "切换界面主题（跟随系统 / 浅色 / 深色）",
+        label: "切换主题",
         shortcut: "",
         keywords: "theme light dark system 主题 深色 浅色",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::TriggerIndexScan,
-        label: "触发当前库增量索引扫描",
+        label: "增量扫描当前库",
         shortcut: "",
         keywords: "index scan rescan 增量 扫描 索引",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::RebuildIndex,
-        label: "重建当前库派生索引（保留持久状态与恢复记录）",
+        label: "重建索引",
         shortcut: "",
         keywords: "index rebuild fts 重建 索引",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::RefreshDaemon,
-        label: "刷新后台服务状态（weftleafd）",
+        label: "重新连接后台服务",
         shortcut: "",
         keywords: "daemon status reconnect 后台 状态 重连",
     },
@@ -195,10 +196,10 @@ impl WeftleafApp {
                     .gap(px(4.0))
                     .child(
                         Button::new("insp-tab-outline")
-                            .compact()
-                            .when(self.inspector_tab == InspectorTab::Outline, |b| b.primary())
-                            .when(self.inspector_tab != InspectorTab::Outline, |b| b.ghost())
-                            .label(format!("大纲 ({})", headings.len()))
+                            .ghost()
+                            .small()
+                            .selected(self.inspector_tab == InspectorTab::Outline)
+                            .label(format!("大纲 {}", headings.len()))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.inspector_tab = InspectorTab::Outline;
                                 cx.notify();
@@ -206,12 +207,10 @@ impl WeftleafApp {
                     )
                     .child(
                         Button::new("insp-tab-backlinks")
-                            .compact()
-                            .when(self.inspector_tab == InspectorTab::Backlinks, |b| {
-                                b.primary()
-                            })
-                            .when(self.inspector_tab != InspectorTab::Backlinks, |b| b.ghost())
-                            .label(format!("反链 ({backlink_count})"))
+                            .ghost()
+                            .small()
+                            .selected(self.inspector_tab == InspectorTab::Backlinks)
+                            .label(format!("反链 {backlink_count}"))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.inspector_tab = InspectorTab::Backlinks;
                                 cx.notify();
@@ -221,8 +220,9 @@ impl WeftleafApp {
             .child(
                 Button::new("insp-close")
                     .ghost()
-                    .compact()
-                    .label("×")
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip("关闭面板")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.inspector_open = false;
                         cx.notify();
@@ -246,7 +246,7 @@ impl WeftleafApp {
                             .py(px(8.0))
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
-                            .child("当前文档尚无标题（添加 `# 标题` 后自动更新大纲）"),
+                            .child("暂无标题，用 # 开头的行会出现在这里"),
                     );
                 } else {
                     for (idx, h) in headings.into_iter().enumerate() {
@@ -428,7 +428,7 @@ impl WeftleafApp {
                             .py(px(8.0))
                             .text_size(px(12.0))
                             .text_color(p.text_secondary)
-                            .child("当前文档尚未完成索引（保存或点击状态栏索引刷新后可见反链）"),
+                            .child("索引完成后将在这里显示反链"),
                     );
                 }
             }
@@ -593,7 +593,7 @@ impl WeftleafApp {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("快速打开（Ctrl+P）· 按 Enter 打开首项"),
+                            .child("快速打开"),
                     )
                     .child(
                         Button::new("qo-close")
@@ -700,7 +700,7 @@ impl WeftleafApp {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("全库搜索（Ctrl+Shift+F）"),
+                            .child("全库搜索"),
                     )
                     .child(
                         Button::new("search-close")
@@ -909,7 +909,7 @@ impl WeftleafApp {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("命令面板（Ctrl+Shift+P）· 仅列当前阶段已实现能力"),
+                            .child("命令面板"),
                     )
                     .child(
                         Button::new("cmd-close")

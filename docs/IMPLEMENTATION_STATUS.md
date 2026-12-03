@@ -41,6 +41,7 @@
 | 旧来源定位过期校验（`locate_source`） | 已验证 | 磁盘修改后返回 `StaleRevision` + 新版本摘要 + 标题重定位行号，删除文件返回 `deleted = true`，UI 显式横幅提示 |
 | 命令行索引重建与检索（`weftleaf-cli index rebuild --vault <id>` / `status` / `scan` / `search` / `vaults`） | 已验证 | 跨进程实测 CLI 重建与检索通过，且 `weftleaf-cli` 保持零 GPUI/SQLite/pulldown-cmark/notify 依赖 |
 | 原生只读 Markdown 预览（零 WebView）、右侧大纲/反链面板、标签侧栏、快速打开（`Ctrl+P`）、全库搜索（`Ctrl+Shift+F`）、命令面板（`Ctrl+Shift+P`）、历史导航与快捷键 | 已实现待验证 | 代码编译与 Release 窗口启动已通过；预览排版、本地图片展示、快捷键焦点切换与多档缩放视觉体验需人工真机交互复核 |
+| 界面精简与应用图标（图标化工具栏、居中快速打开入口、分段视图切换、去除 PID/Profile/Pipe/修订号等诊断文字、Lucide 文件图标、`assets/weftleaf.svg` 母版 + 多尺寸 `weftleaf.ico` 经 `build.rs` 写入 exe 资源 ID 1） | 已实现待验证 | Debug 构建、clippy、desktop 测试通过；浅色/深色窗口截图（PrintWindow）确认标题栏与任务栏图标资源已加载、诊断信息移至状态栏悬浮提示；DPI 多档缩放与真机交互未复核 |
 | 可复现 V1（2,000 篇）/ V2（10,000 篇）数据集基准与多进程资源实测 | 已验证 | 固定 seed `20261203`，见 [scripts/bench-s2.ps1](../scripts/bench-s2.ps1)、[s2-benchmark.json](verification/s2-benchmark.json) 与 [s2-verification.md](verification/s2-verification.md) |
 
 ## 后续阶段（本轮边界之外）

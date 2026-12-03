@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Weftleaf · 笺织 app icon (master, used for 40px and larger).
+       A leaf whose midrib is woven with two weft threads: one passes over, one under. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6A79F4"/>
+      <stop offset="1" stop-color="#3843B4"/>
+    </linearGradient>
+    <clipPath id="leafClip">
+      <path d="M66 190 C66 108 108 66 190 66 C190 148 148 190 66 190 Z"/>
+    </clipPath>
+  </defs>
+
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#bg)"/>
+
+  <!-- stem -->
+  <path d="M76 180 C64 192 56 198 46 204" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- leaf body -->
+  <path d="M66 190 C66 108 108 66 190 66 C190 148 148 190 66 190 Z" fill="#FFFFFF"/>
+
+  <g clip-path="url(#leafClip)" fill="none" stroke-linecap="round">
+    <!-- weft thread B (goes under the midrib) -->
+    <line x1="100" y1="56" x2="200" y2="156" stroke="#4652CC" stroke-width="11"/>
+    <line x1="143" y1="113" x2="157" y2="99" stroke="#FFFFFF" stroke-width="25" stroke-linecap="butt"/>
+    <!-- midrib -->
+    <line x1="72" y1="184" x2="184" y2="72" stroke="#4652CC" stroke-width="11"/>
+    <!-- weft thread A (goes over the midrib) -->
+    <line x1="99" y1="143" x2="113" y2="157" stroke="#FFFFFF" stroke-width="25" stroke-linecap="butt"/>
+    <line x1="56" y1="100" x2="156" y2="200" stroke="#4652CC" stroke-width="11"/>
+  </g>
+</svg>

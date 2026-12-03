@@ -237,23 +237,6 @@ impl WeftleafApp {
             .text_size(px(15.0))
             .line_height(relative(1.65));
 
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .pb(px(6.0))
-                .border_b_1()
-                .border_color(p.border)
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child("原生只读预览（点击区块可定位源码行，绝不反向改写原文）"),
-                ),
-        );
-
         if let Some(fm) = &parsed.preview.frontmatter {
             let mut fm_card = div()
                 .flex()
@@ -269,14 +252,7 @@ impl WeftleafApp {
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_secondary)
-                        .child(if fm.unknown_key_count > 0 {
-                            format!(
-                                "YAML Frontmatter（只读展示 · 保留 {} 个扩展字段原文）",
-                                fm.unknown_key_count
-                            )
-                        } else {
-                            "YAML Frontmatter（只读展示）".to_string()
-                        }),
+                        .child("属性"),
                 );
 
             for (k, v) in &fm.entries {
@@ -552,7 +528,7 @@ impl WeftleafApp {
                     div()
                         .text_size(px(11.0))
                         .text_color(p.text_secondary)
-                        .child("原始 HTML（仅原文展示，不执行脚本）"),
+                        .child("HTML 源码（未执行）"),
                 )
                 .child(
                     div()

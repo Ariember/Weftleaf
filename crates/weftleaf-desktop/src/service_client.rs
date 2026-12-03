@@ -52,7 +52,7 @@ enum ClientCommand {
         reply: oneshot::Sender<DaemonSnapshot>,
     },
     ServiceCall {
-        request: ServiceRequest,
+        request: Box<ServiceRequest>,
         reply: oneshot::Sender<Result<ServiceResponse, CoreError>>,
     },
     Shutdown,
@@ -99,7 +99,8 @@ impl ServiceClientHandle {
                             }
                             ClientCommand::ServiceCall { request, reply } => {
                                 let res =
-                                    send_request_with_reconnect(&profile, &mut conn, request).await;
+                                    send_request_with_reconnect(&profile, &mut conn, *request)
+                                        .await;
                                 let _ = reply.send(res);
                             }
                             ClientCommand::Shutdown => {
@@ -167,7 +168,7 @@ impl ServiceClientHandle {
         if self
             .tx
             .try_send(ClientCommand::ServiceCall {
-                request,
+                request: Box::new(request),
                 reply: reply_tx,
             })
             .is_err()

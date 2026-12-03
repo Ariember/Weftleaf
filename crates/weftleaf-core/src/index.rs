@@ -385,6 +385,10 @@ pub enum GraphNodeKind {
     Unresolved,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphNode {
     /// Stable node identifier (`source_id` for indexed notes, `unresolved:<key>` for ghost nodes).
@@ -401,6 +405,12 @@ pub struct GraphNode {
     pub relative_path: Option<String>,
     /// Number of unique incident edges in the returned graph.
     pub degree: u32,
+    /// Normalized tags extracted from this note (empty for unresolved nodes or older daemons).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Validated vault-relative attachment paths referenced by this note (images, embeds, non-note links).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +418,9 @@ pub struct GraphEdge {
     pub source: String,
     pub target: String,
     pub weight: u32,
+    /// True when both `source -> target` and `target -> source` links exist.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bidirectional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

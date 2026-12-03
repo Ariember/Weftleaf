@@ -1341,19 +1341,59 @@ impl IndexDb {
         }
 
         let total_notes = notes.len() as u64;
-        let mut ghosts: HashMap<String, GhostEntry> = HashMap::new();
-        let mut edge_weights: HashMap<(String, String), u32> = HashMap::new();
+        let mut note_tags: Vec<Vec<String>> = vec![Vec::new(); notes.len()];
+        let mut note_attachments: Vec<Vec<String>> = vec![Vec::new(); notes.len()];
 
-        let mut add_edge = |a: &str, b: &str| {
-            if a == b {
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source_id, tag
+                     FROM tags
+                     WHERE vault_id = ?1
+                     ORDER BY tag_lower ASC",
+                )
+                .map_err(map_index_sql_err)?;
+            let rows = stmt
+                .query_map(params![&vid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(map_index_sql_err)?;
+            for row in rows {
+                let (sid, tag) = row.map_err(map_index_sql_err)?;
+                if let Some(&src_idx) = by_source_id.get(&sid) {
+                    note_tags[src_idx].push(tag);
+                }
+            }
+        }
+
+        let mut ghosts: HashMap<String, GhostEntry> = HashMap::new();
+        // Canonical undirected key -> (forward_count for key.0->key.1, reverse_count for key.1->key.0)
+        let mut edge_counts: HashMap<(String, String), (u32, u32)> = HashMap::new();
+
+        let mut add_edge = |src: &str, dst: &str| {
+            if src == dst {
                 return;
             }
-            let key = if a < b {
-                (a.to_string(), b.to_string())
+            if src < dst {
+                let entry = edge_counts
+                    .entry((src.to_string(), dst.to_string()))
+                    .or_insert((0, 0));
+                entry.0 += 1;
             } else {
-                (b.to_string(), a.to_string())
-            };
-            *edge_weights.entry(key).or_insert(0) += 1;
+                let entry = edge_counts
+                    .entry((dst.to_string(), src.to_string()))
+                    .or_insert((0, 0));
+                entry.1 += 1;
+            }
+        };
+
+        let mut record_attachment = |src_idx: usize, path: String| {
+            if !note_attachments[src_idx]
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&path))
+            {
+                note_attachments[src_idx].push(path);
+            }
         };
 
         {
@@ -1382,9 +1422,6 @@ impl IndexDb {
                     continue;
                 };
                 let kind = str_to_link_kind(&kind_str);
-                if matches!(kind, LinkKind::MarkdownImage) {
-                    continue;
-                }
                 if is_external_url(&raw_target) || is_external_url(&target_path) {
                     continue;
                 }
@@ -1397,6 +1434,13 @@ impl IndexDb {
                 let src_id = &notes[src_idx].source_id_str;
 
                 match kind {
+                    LinkKind::MarkdownImage => {
+                        if let Ok(candidate_rel) = resolve_relative_path_from(src_rel, trimmed_path)
+                            && validate_relative_path(&candidate_rel, false).is_ok()
+                        {
+                            record_attachment(src_idx, candidate_rel);
+                        }
+                    }
                     LinkKind::MarkdownLink => {
                         let Ok(candidate_rel) = resolve_relative_path_from(src_rel, trimmed_path)
                         else {
@@ -1406,7 +1450,11 @@ impl IndexDb {
                             lookup_in_memory_path_with_md(&by_path_lower, &candidate_rel)
                         {
                             add_edge(src_id, &notes[dst_idx].source_id_str);
-                        } else if req.include_unresolved && looks_like_note_target(&candidate_rel) {
+                        } else if !looks_like_note_target(&candidate_rel) {
+                            if validate_relative_path(&candidate_rel, false).is_ok() {
+                                record_attachment(src_idx, candidate_rel);
+                            }
+                        } else if req.include_unresolved {
                             let ghost_key = strip_markdown_extension(&candidate_rel).to_lowercase();
                             let ghost_id = format!("unresolved:{ghost_key}");
                             let suggested = ensure_markdown_extension(&candidate_rel);
@@ -1442,7 +1490,9 @@ impl IndexDb {
                                 lookup_in_memory_path_with_md(&by_path_lower, &validated)
                             {
                                 add_edge(src_id, &notes[dst_idx].source_id_str);
-                            } else if req.include_unresolved && looks_like_note_target(&validated) {
+                            } else if !looks_like_note_target(&validated) {
+                                record_attachment(src_idx, validated);
+                            } else if req.include_unresolved {
                                 let ghost_key = strip_markdown_extension(&validated).to_lowercase();
                                 let ghost_id = format!("unresolved:{ghost_key}");
                                 let suggested = ensure_markdown_extension(&validated);
@@ -1473,7 +1523,13 @@ impl IndexDb {
                                     // Ambiguous wikilink: never pick a random target.
                                 }
                                 _ => {
-                                    if req.include_unresolved && looks_like_note_target(trimmed) {
+                                    if !looks_like_note_target(trimmed) {
+                                        if let Ok(validated) =
+                                            validate_relative_path(trimmed, false)
+                                        {
+                                            record_attachment(src_idx, validated);
+                                        }
+                                    } else if req.include_unresolved {
                                         let label_stem =
                                             strip_markdown_extension(trimmed).to_string();
                                         let ghost_key = label_stem.to_lowercase();
@@ -1512,22 +1568,23 @@ impl IndexDb {
                                 && cands.len() == 1
                             {
                                 add_edge(src_id, &notes[cands[0]].source_id_str);
+                            } else if !looks_like_note_target(&validated) {
+                                record_attachment(src_idx, validated);
                             }
                         }
                     }
-                    LinkKind::MarkdownImage => {}
                 }
             }
         }
 
         let mut degrees: HashMap<String, u32> = HashMap::new();
-        for (a, b) in edge_weights.keys() {
+        for (a, b) in edge_counts.keys() {
             *degrees.entry(a.clone()).or_insert(0) += 1;
             *degrees.entry(b.clone()).or_insert(0) += 1;
         }
 
         let mut nodes: Vec<GraphNode> = Vec::with_capacity(notes.len() + ghosts.len());
-        for note in notes {
+        for (idx, note) in notes.into_iter().enumerate() {
             let duplicate_stem = stem_counts.get(&note.stem_lower).copied().unwrap_or(0) > 1;
             let label = if duplicate_stem {
                 strip_markdown_extension(&note.relative_path).to_string()
@@ -1535,6 +1592,8 @@ impl IndexDb {
                 note.stem
             };
             let degree = degrees.get(&note.source_id_str).copied().unwrap_or(0);
+            let mut attachments = std::mem::take(&mut note_attachments[idx]);
+            attachments.sort();
             nodes.push(GraphNode {
                 id: note.source_id_str,
                 kind: GraphNodeKind::Note,
@@ -1543,6 +1602,8 @@ impl IndexDb {
                 source_id: Some(note.source_id),
                 relative_path: Some(note.relative_path),
                 degree,
+                tags: std::mem::take(&mut note_tags[idx]),
+                attachments,
             });
         }
         for ghost in ghosts.into_values() {
@@ -1558,6 +1619,8 @@ impl IndexDb {
                 source_id: None,
                 relative_path: Some(ghost.suggested_path),
                 degree,
+                tags: Vec::new(),
+                attachments: Vec::new(),
             });
         }
 
@@ -1586,13 +1649,19 @@ impl IndexDb {
         }
 
         let kept_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
-        let mut edges: Vec<GraphEdge> = edge_weights
+        let mut edges: Vec<GraphEdge> = edge_counts
             .into_iter()
             .filter(|((a, b), _)| kept_ids.contains(a.as_str()) && kept_ids.contains(b.as_str()))
-            .map(|((source, target), weight)| GraphEdge {
-                source,
-                target,
-                weight,
+            .map(|((a, b), (fwd, rev))| {
+                let weight = fwd + rev;
+                let bidirectional = fwd > 0 && rev > 0;
+                let (source, target) = if fwd == 0 && rev > 0 { (b, a) } else { (a, b) };
+                GraphEdge {
+                    source,
+                    target,
+                    weight,
+                    bidirectional,
+                }
             })
             .collect();
         edges.sort_by(|a, b| {

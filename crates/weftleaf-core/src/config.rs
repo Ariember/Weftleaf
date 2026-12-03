@@ -15,6 +15,145 @@ pub const PREVIEW_MAX_WIDTH_MAX: f32 = 1400.0;
 pub const AUTO_SAVE_DELAY_MS_MIN: u64 = 500;
 pub const AUTO_SAVE_DELAY_MS_MAX: u64 = 30_000;
 
+pub const GRAPH_TEXT_OPACITY_MIN: f32 = 0.0;
+pub const GRAPH_TEXT_OPACITY_MAX: f32 = 1.0;
+pub const GRAPH_NODE_SIZE_MIN: f32 = 0.4;
+pub const GRAPH_NODE_SIZE_MAX: f32 = 2.5;
+pub const GRAPH_LINK_THICKNESS_MIN: f32 = 0.4;
+pub const GRAPH_LINK_THICKNESS_MAX: f32 = 3.0;
+pub const GRAPH_CENTER_FORCE_MIN: f32 = 0.0;
+pub const GRAPH_CENTER_FORCE_MAX: f32 = 1.0;
+pub const GRAPH_REPEL_FORCE_MIN: f32 = 0.0;
+pub const GRAPH_REPEL_FORCE_MAX: f32 = 20.0;
+pub const GRAPH_LINK_FORCE_MIN: f32 = 0.0;
+pub const GRAPH_LINK_FORCE_MAX: f32 = 1.0;
+pub const GRAPH_LINK_DISTANCE_MIN: f32 = 30.0;
+pub const GRAPH_LINK_DISTANCE_MAX: f32 = 500.0;
+pub const GRAPH_MAX_COLOR_GROUPS: usize = 24;
+
+pub const DEFAULT_GRAPH_GROUP_COLOR: &str = "#7C5CFA";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphColorGroup {
+    pub query: String,
+    pub color: String,
+}
+
+impl Default for GraphColorGroup {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            color: DEFAULT_GRAPH_GROUP_COLOR.to_string(),
+        }
+    }
+}
+
+impl GraphColorGroup {
+    pub fn sanitize(&mut self) {
+        if !is_valid_hex_color(&self.color) {
+            self.color = DEFAULT_GRAPH_GROUP_COLOR.to_string();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphSettings {
+    pub show_tags: bool,
+    pub show_attachments: bool,
+    pub existing_only: bool,
+    pub show_orphans: bool,
+    pub color_groups: Vec<GraphColorGroup>,
+    pub show_arrows: bool,
+    pub text_opacity: f32,
+    pub node_size: f32,
+    pub link_thickness: f32,
+    pub center_force: f32,
+    pub repel_force: f32,
+    pub link_force: f32,
+    pub link_distance: f32,
+}
+
+impl Default for GraphSettings {
+    fn default() -> Self {
+        Self {
+            show_tags: false,
+            show_attachments: false,
+            existing_only: false,
+            show_orphans: true,
+            color_groups: Vec::new(),
+            show_arrows: false,
+            text_opacity: 0.85,
+            node_size: 1.0,
+            link_thickness: 1.0,
+            center_force: 0.50,
+            repel_force: 10.0,
+            link_force: 0.70,
+            link_distance: 120.0,
+        }
+    }
+}
+
+impl GraphSettings {
+    pub fn sanitize(&mut self) {
+        let defaults = Self::default();
+        self.text_opacity = clamp_finite(
+            self.text_opacity,
+            GRAPH_TEXT_OPACITY_MIN,
+            GRAPH_TEXT_OPACITY_MAX,
+            defaults.text_opacity,
+        );
+        self.node_size = clamp_finite(
+            self.node_size,
+            GRAPH_NODE_SIZE_MIN,
+            GRAPH_NODE_SIZE_MAX,
+            defaults.node_size,
+        );
+        self.link_thickness = clamp_finite(
+            self.link_thickness,
+            GRAPH_LINK_THICKNESS_MIN,
+            GRAPH_LINK_THICKNESS_MAX,
+            defaults.link_thickness,
+        );
+        self.center_force = clamp_finite(
+            self.center_force,
+            GRAPH_CENTER_FORCE_MIN,
+            GRAPH_CENTER_FORCE_MAX,
+            defaults.center_force,
+        );
+        self.repel_force = clamp_finite(
+            self.repel_force,
+            GRAPH_REPEL_FORCE_MIN,
+            GRAPH_REPEL_FORCE_MAX,
+            defaults.repel_force,
+        );
+        self.link_force = clamp_finite(
+            self.link_force,
+            GRAPH_LINK_FORCE_MIN,
+            GRAPH_LINK_FORCE_MAX,
+            defaults.link_force,
+        );
+        self.link_distance = clamp_finite(
+            self.link_distance,
+            GRAPH_LINK_DISTANCE_MIN,
+            GRAPH_LINK_DISTANCE_MAX,
+            defaults.link_distance,
+        );
+        if self.color_groups.len() > GRAPH_MAX_COLOR_GROUPS {
+            self.color_groups.truncate(GRAPH_MAX_COLOR_GROUPS);
+        }
+        for group in &mut self.color_groups {
+            group.sanitize();
+        }
+    }
+}
+
+fn is_valid_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserConfig {
@@ -43,6 +182,8 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_height: Option<f32>,
     pub sidebar_open: bool,
+    #[serde(default)]
+    pub graph: GraphSettings,
 }
 
 impl Default for UserConfig {
@@ -70,6 +211,7 @@ impl Default for UserConfig {
             window_width: None,
             window_height: None,
             sidebar_open: true,
+            graph: GraphSettings::default(),
         }
     }
 }
@@ -147,6 +289,7 @@ impl UserConfig {
         {
             self.window_height = None;
         }
+        self.graph.sanitize();
     }
 
     pub fn sanitized(&self) -> Self {
@@ -242,5 +385,50 @@ mod tests {
         assert_eq!(cfg.last_vault_path.as_deref(), Some("C:/notes"));
         assert_eq!(cfg.window_width, Some(1440.0));
         assert_eq!(cfg.window_height, Some(900.0));
+    }
+
+    #[test]
+    fn graph_settings_sanitize_clamps_bounds_and_validates_group_colors() {
+        let mut cfg = UserConfig {
+            graph: GraphSettings {
+                show_tags: true,
+                show_attachments: true,
+                existing_only: true,
+                show_orphans: false,
+                color_groups: vec![
+                    GraphColorGroup {
+                        query: "path:notes".to_string(),
+                        color: "#10B981".to_string(),
+                    },
+                    GraphColorGroup {
+                        query: "#rust".to_string(),
+                        color: "not-a-hex".to_string(),
+                    },
+                ],
+                show_arrows: true,
+                text_opacity: 4.5,
+                node_size: -1.0,
+                link_thickness: f32::NAN,
+                center_force: 9.0,
+                repel_force: 999.0,
+                link_force: -0.5,
+                link_distance: 2.0,
+            },
+            ..UserConfig::default()
+        };
+        cfg.sanitize();
+
+        assert_eq!(cfg.graph.text_opacity, GRAPH_TEXT_OPACITY_MAX);
+        assert_eq!(cfg.graph.node_size, GRAPH_NODE_SIZE_MIN);
+        assert_eq!(
+            cfg.graph.link_thickness,
+            GraphSettings::default().link_thickness
+        );
+        assert_eq!(cfg.graph.center_force, GRAPH_CENTER_FORCE_MAX);
+        assert_eq!(cfg.graph.repel_force, GRAPH_REPEL_FORCE_MAX);
+        assert_eq!(cfg.graph.link_force, GRAPH_LINK_FORCE_MIN);
+        assert_eq!(cfg.graph.link_distance, GRAPH_LINK_DISTANCE_MIN);
+        assert_eq!(cfg.graph.color_groups[0].color, "#10B981");
+        assert_eq!(cfg.graph.color_groups[1].color, DEFAULT_GRAPH_GROUP_COLOR);
     }
 }

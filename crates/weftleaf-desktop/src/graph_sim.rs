@@ -1,18 +1,17 @@
 //! Pure-Rust force-directed graph layout, Barnes-Hut repulsion, camera projection,
 //! and click-vs-drag pointer interaction state machine for Weftleaf's Relationship Graph.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
-use weftleaf_core::{GraphNodeKind, IndexGeneration, SourceId, VaultGraph, VaultId};
+use weftleaf_core::{GraphNodeKind, GraphSettings, IndexGeneration, SourceId, VaultGraph, VaultId};
 
 const GOLDEN_ANGLE: f32 = 2.399_963_2; // pi * (3 - sqrt(5))
-const REPULSION_STRENGTH: f32 = 10500.0;
+const BASE_REPULSION_STRENGTH: f32 = 10500.0;
 const SOFTENING_SQ: f32 = 400.0;
-const LINK_REST_LENGTH: f32 = 115.0;
-const LINK_STRENGTH: f32 = 0.055;
-const CENTER_GRAVITY: f32 = 0.008;
-const MIN_NODE_SPACING: f32 = 72.0;
+const BASE_LINK_STRENGTH: f32 = 0.055;
+const BASE_CENTER_GRAVITY: f32 = 0.008;
+const BASE_MIN_NODE_SPACING: f32 = 72.0;
 const COLLISION_STRENGTH: f32 = 0.42;
 const DAMPING: f32 = 0.84;
 const MAX_SPEED: f32 = 28.0;
@@ -27,14 +26,107 @@ pub const MIN_ZOOM: f32 = 0.15;
 pub const MAX_ZOOM: f32 = 4.0;
 pub const DRAG_THRESHOLD_PX: f32 = 5.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimNodeKind {
+    Note,
+    Unresolved,
+    Tag,
+    Attachment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphFilterOptions {
+    pub query: String,
+    pub show_tags: bool,
+    pub show_attachments: bool,
+    pub existing_only: bool,
+    pub show_orphans: bool,
+}
+
+impl Default for GraphFilterOptions {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            show_tags: false,
+            show_attachments: false,
+            existing_only: false,
+            show_orphans: true,
+        }
+    }
+}
+
+impl GraphFilterOptions {
+    pub fn from_settings(settings: &GraphSettings, query: String) -> Self {
+        Self {
+            query,
+            show_tags: settings.show_tags,
+            show_attachments: settings.show_attachments,
+            existing_only: settings.existing_only,
+            show_orphans: settings.show_orphans,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimForces {
+    pub center_force: f32,
+    pub repel_force: f32,
+    pub link_force: f32,
+    pub link_distance: f32,
+}
+
+impl Default for SimForces {
+    fn default() -> Self {
+        let d = GraphSettings::default();
+        Self {
+            center_force: d.center_force,
+            repel_force: d.repel_force,
+            link_force: d.link_force,
+            link_distance: d.link_distance,
+        }
+    }
+}
+
+impl SimForces {
+    pub fn from_settings(settings: &GraphSettings) -> Self {
+        Self {
+            center_force: settings.center_force,
+            repel_force: settings.repel_force,
+            link_force: settings.link_force,
+            link_distance: settings.link_distance,
+        }
+    }
+
+    fn repulsion_strength(&self) -> f32 {
+        (self.repel_force / 10.0).max(0.0) * BASE_REPULSION_STRENGTH
+    }
+
+    fn min_node_spacing(&self) -> f32 {
+        if self.repel_force <= 0.01 {
+            16.0
+        } else {
+            (self.repel_force / 10.0).clamp(0.25, 1.8) * BASE_MIN_NODE_SPACING
+        }
+    }
+
+    fn link_strength(&self) -> f32 {
+        (self.link_force / 0.70).max(0.0) * BASE_LINK_STRENGTH
+    }
+
+    fn center_gravity(&self) -> f32 {
+        (self.center_force / 0.50).max(0.0) * BASE_CENTER_GRAVITY
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SimNode {
     pub id: String,
-    pub kind: GraphNodeKind,
+    pub kind: SimNodeKind,
     pub label: String,
     pub title: Option<String>,
     pub source_id: Option<SourceId>,
     pub relative_path: Option<String>,
+    pub tags: Vec<String>,
     pub degree: u32,
     pub x: f32,
     pub y: f32,
@@ -44,17 +136,98 @@ pub struct SimNode {
 }
 
 impl SimNode {
-    pub fn world_radius(kind: GraphNodeKind, degree: u32) -> f32 {
+    pub fn world_radius(kind: SimNodeKind, degree: u32) -> f32 {
         let d = (degree as f32).sqrt();
         match kind {
-            GraphNodeKind::Note => (4.2 + d * 1.5).clamp(4.2, 9.8),
-            GraphNodeKind::Unresolved => (3.8 + d * 0.85).clamp(3.8, 6.2),
+            SimNodeKind::Note => (4.2 + d * 1.5).clamp(4.2, 9.8),
+            SimNodeKind::Unresolved => (3.8 + d * 0.85).clamp(3.8, 6.2),
+            SimNodeKind::Tag => (4.0 + d * 1.1).clamp(4.0, 7.6),
+            SimNodeKind::Attachment => (3.8 + d * 0.85).clamp(3.8, 6.4),
         }
     }
 
-    pub fn screen_radius(&self, zoom: f32) -> f32 {
-        (self.radius * zoom).clamp(3.0, 20.0)
+    pub fn screen_radius(&self, zoom: f32, size_scale: f32) -> f32 {
+        (self.radius * size_scale * zoom).clamp(2.4, 42.0)
     }
+}
+
+/// Evaluates an Obsidian-style graph filter / color-group query against a node.
+///
+/// Supported space-separated AND clauses (case-insensitive):
+/// - `path:<substr>` — matches `relative_path`
+/// - `file:<substr>` — matches `label` or file name
+/// - `tag:<tag>` or `#<tag>` — matches any attached tag (or tag node label)
+/// - plain text — matches `label`, `title`, `relative_path`, or any tag
+pub fn matches_graph_query(node: &SimNode, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    for token in trimmed.split_whitespace() {
+        let tok_lower = token.to_lowercase();
+        let matched = if let Some(rest) = tok_lower.strip_prefix("path:") {
+            let needle = rest.trim();
+            if needle.is_empty() {
+                true
+            } else {
+                node.relative_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(needle))
+            }
+        } else if let Some(rest) = tok_lower.strip_prefix("file:") {
+            let needle = rest.trim();
+            if needle.is_empty() {
+                true
+            } else {
+                node.label.to_lowercase().contains(needle)
+                    || node
+                        .relative_path
+                        .as_deref()
+                        .and_then(|p| p.rsplit('/').next())
+                        .is_some_and(|name| name.to_lowercase().contains(needle))
+            }
+        } else if let Some(rest) = tok_lower
+            .strip_prefix("tag:")
+            .or_else(|| tok_lower.strip_prefix('#'))
+        {
+            let needle = rest.trim_start_matches('#').trim();
+            if needle.is_empty() {
+                node.kind == SimNodeKind::Tag || !node.tags.is_empty()
+            } else {
+                (node.kind == SimNodeKind::Tag
+                    && node
+                        .label
+                        .trim_start_matches('#')
+                        .to_lowercase()
+                        .contains(needle))
+                    || node
+                        .tags
+                        .iter()
+                        .any(|t| t.trim_start_matches('#').to_lowercase().contains(needle))
+            }
+        } else {
+            node.label.to_lowercase().contains(&tok_lower)
+                || node
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.to_lowercase().contains(&tok_lower))
+                || node
+                    .relative_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&tok_lower))
+                || node
+                    .tags
+                    .iter()
+                    .any(|t| t.to_lowercase().contains(&tok_lower))
+        };
+
+        if !matched {
+            return false;
+        }
+    }
+
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +235,7 @@ pub struct SimEdge {
     pub a: usize,
     pub b: usize,
     pub weight: u32,
+    pub bidirectional: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,7 +351,7 @@ impl GraphCamera {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GraphSimulation {
     pub vault_id: Option<VaultId>,
     pub index_generation: Option<IndexGeneration>,
@@ -187,9 +361,31 @@ pub struct GraphSimulation {
     pub edges: Vec<SimEdge>,
     adjacency: Vec<Vec<usize>>,
     pub camera: GraphCamera,
+    pub forces: SimForces,
+    pub node_size_scale: f32,
     pub alpha: f32,
     pub pinned_node: Option<usize>,
     pub needs_initial_fit: bool,
+}
+
+impl Default for GraphSimulation {
+    fn default() -> Self {
+        Self {
+            vault_id: None,
+            index_generation: None,
+            total_notes: 0,
+            truncated: false,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            adjacency: Vec::new(),
+            camera: GraphCamera::default(),
+            forces: SimForces::default(),
+            node_size_scale: 1.0,
+            alpha: 0.0,
+            pinned_node: None,
+            needs_initial_fit: false,
+        }
+    }
 }
 
 impl GraphSimulation {
@@ -207,9 +403,44 @@ impl GraphSimulation {
         self.needs_initial_fit = false;
     }
 
-    /// Loads a fresh `VaultGraph` snapshot, preserving coordinates for nodes that already
-    /// existed in the same vault and running a fast warmup layout when the graph is new.
+    /// Updates force & visual radius scale parameters from user settings and reheats
+    /// the simulation when any physics force changed.
+    pub fn apply_settings(&mut self, settings: &GraphSettings) -> bool {
+        let next_forces = SimForces::from_settings(settings);
+        let forces_changed = next_forces != self.forces;
+        self.forces = next_forces;
+        self.node_size_scale = settings.node_size;
+        if forces_changed && !self.nodes.is_empty() {
+            self.reheat(0.45);
+        }
+        forces_changed
+    }
+
+    /// Convenience wrapper for tests that loads a `VaultGraph` with default filter options.
+    #[cfg(test)]
     pub fn load_graph(&mut self, graph: VaultGraph, preserve_positions: bool) {
+        self.apply_graph_snapshot(&graph, &GraphFilterOptions::default(), preserve_positions);
+    }
+
+    /// Projects a raw `VaultGraph` snapshot through client-side filter options (`tags`,
+    /// `attachments`, `existing_only`, `show_orphans`, and search `query`), preserving
+    /// coordinates for surviving nodes and running a fast warmup layout when new.
+    pub fn apply_graph_snapshot(
+        &mut self,
+        graph: &VaultGraph,
+        filter: &GraphFilterOptions,
+        preserve_positions: bool,
+    ) {
+        struct DraftNode {
+            id: String,
+            kind: SimNodeKind,
+            label: String,
+            title: Option<String>,
+            source_id: Option<SourceId>,
+            relative_path: Option<String>,
+            tags: Vec<String>,
+        }
+
         let same_vault = preserve_positions && self.vault_id == Some(graph.vault_id);
         let prev_positions: HashMap<String, (f32, f32)> = if same_vault {
             self.nodes
@@ -226,7 +457,130 @@ impl GraphSimulation {
         self.truncated = graph.truncated;
         self.pinned_node = None;
 
-        let n = graph.nodes.len();
+        // 1. Collect candidate nodes (existing notes, optional unresolved, optional tags & attachments).
+        let mut draft_nodes: Vec<DraftNode> = Vec::with_capacity(graph.nodes.len());
+        let mut raw_edges: Vec<(String, String, u32, bool)> = Vec::with_capacity(graph.edges.len());
+        let mut tag_nodes_seen: HashSet<String> = HashSet::new();
+        let mut attachment_nodes_seen: HashSet<String> = HashSet::new();
+
+        for raw in &graph.nodes {
+            if filter.existing_only && raw.kind == GraphNodeKind::Unresolved {
+                continue;
+            }
+            let kind = match raw.kind {
+                GraphNodeKind::Note => SimNodeKind::Note,
+                GraphNodeKind::Unresolved => SimNodeKind::Unresolved,
+            };
+            draft_nodes.push(DraftNode {
+                id: raw.id.clone(),
+                kind,
+                label: raw.label.clone(),
+                title: raw.title.clone(),
+                source_id: raw.source_id,
+                relative_path: raw.relative_path.clone(),
+                tags: raw.tags.clone(),
+            });
+
+            if filter.show_tags && raw.kind == GraphNodeKind::Note {
+                for tag in &raw.tags {
+                    let clean = tag.trim().trim_start_matches('#');
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let tag_key = clean.to_lowercase();
+                    let tag_id = format!("tag:{tag_key}");
+                    if tag_nodes_seen.insert(tag_key) {
+                        draft_nodes.push(DraftNode {
+                            id: tag_id.clone(),
+                            kind: SimNodeKind::Tag,
+                            label: format!("#{clean}"),
+                            title: None,
+                            source_id: None,
+                            relative_path: None,
+                            tags: vec![clean.to_string()],
+                        });
+                    }
+                    raw_edges.push((raw.id.clone(), tag_id, 1, false));
+                }
+            }
+
+            if filter.show_attachments && raw.kind == GraphNodeKind::Note {
+                for att in &raw.attachments {
+                    let clean = att.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let att_key = clean.to_lowercase();
+                    let att_id = format!("attachment:{att_key}");
+                    if attachment_nodes_seen.insert(att_key) {
+                        let label = clean.rsplit('/').next().unwrap_or(clean).to_string();
+                        draft_nodes.push(DraftNode {
+                            id: att_id.clone(),
+                            kind: SimNodeKind::Attachment,
+                            label,
+                            title: None,
+                            source_id: None,
+                            relative_path: Some(clean.to_string()),
+                            tags: Vec::new(),
+                        });
+                    }
+                    raw_edges.push((raw.id.clone(), att_id, 1, false));
+                }
+            }
+        }
+
+        for edge in &graph.edges {
+            raw_edges.push((
+                edge.source.clone(),
+                edge.target.clone(),
+                edge.weight,
+                edge.bidirectional,
+            ));
+        }
+
+        // 2. Apply search query filter when non-empty.
+        if !filter.query.trim().is_empty() {
+            let query = filter.query.as_str();
+            draft_nodes.retain(|d| {
+                let probe = SimNode {
+                    id: d.id.clone(),
+                    kind: d.kind,
+                    label: d.label.clone(),
+                    title: d.title.clone(),
+                    source_id: d.source_id,
+                    relative_path: d.relative_path.clone(),
+                    tags: d.tags.clone(),
+                    degree: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 4.0,
+                };
+                matches_graph_query(&probe, query)
+            });
+        }
+
+        // 3. Recompute edges & degrees on the remaining nodes, then drop orphans if requested.
+        let mut kept_ids: HashSet<String> = draft_nodes.iter().map(|d| d.id.clone()).collect();
+        let mut filtered_edges: Vec<(String, String, u32, bool)> = raw_edges
+            .into_iter()
+            .filter(|(a, b, _, _)| a != b && kept_ids.contains(a) && kept_ids.contains(b))
+            .collect();
+
+        let mut degrees: HashMap<String, u32> = HashMap::new();
+        for (a, b, _, _) in &filtered_edges {
+            *degrees.entry(a.clone()).or_insert(0) += 1;
+            *degrees.entry(b.clone()).or_insert(0) += 1;
+        }
+
+        if !filter.show_orphans {
+            draft_nodes.retain(|d| degrees.get(&d.id).copied().unwrap_or(0) > 0);
+            kept_ids = draft_nodes.iter().map(|d| d.id.clone()).collect();
+            filtered_edges.retain(|(a, b, _, _)| kept_ids.contains(a) && kept_ids.contains(b));
+        }
+
+        let n = draft_nodes.len();
         let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(n);
         let mut nodes = Vec::with_capacity(n);
         let mut new_indices = Vec::new();
@@ -234,10 +588,10 @@ impl GraphSimulation {
         // Place higher-degree hubs closer to the center on a deterministic golden-angle spiral.
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&i, &j| {
-            graph.nodes[j]
-                .degree
-                .cmp(&graph.nodes[i].degree)
-                .then_with(|| graph.nodes[i].id.cmp(&graph.nodes[j].id))
+            let di = degrees.get(&draft_nodes[i].id).copied().unwrap_or(0);
+            let dj = degrees.get(&draft_nodes[j].id).copied().unwrap_or(0);
+            dj.cmp(&di)
+                .then_with(|| draft_nodes[i].id.cmp(&draft_nodes[j].id))
         });
         let mut rank_of = vec![0usize; n];
         for (rank, &idx) in order.iter().enumerate() {
@@ -245,8 +599,9 @@ impl GraphSimulation {
         }
 
         let mut preserved_count = 0usize;
-        for (idx, raw) in graph.nodes.into_iter().enumerate() {
-            let radius = SimNode::world_radius(raw.kind, raw.degree);
+        for (idx, raw) in draft_nodes.into_iter().enumerate() {
+            let degree = degrees.get(&raw.id).copied().unwrap_or(0);
+            let radius = SimNode::world_radius(raw.kind, degree);
             let (x, y) = if let Some(&(px, py)) = prev_positions.get(&raw.id) {
                 preserved_count += 1;
                 (px, py)
@@ -266,7 +621,8 @@ impl GraphSimulation {
                 title: raw.title,
                 source_id: raw.source_id,
                 relative_path: raw.relative_path,
-                degree: raw.degree,
+                tags: raw.tags,
+                degree,
                 x,
                 y,
                 vx: 0.0,
@@ -275,16 +631,17 @@ impl GraphSimulation {
             });
         }
 
-        let mut edges = Vec::with_capacity(graph.edges.len());
+        let mut edges = Vec::with_capacity(filtered_edges.len());
         let mut adjacency = vec![Vec::new(); n];
-        for edge in graph.edges {
-            if let (Some(&a), Some(&b)) = (id_to_idx.get(&edge.source), id_to_idx.get(&edge.target))
+        for (src, dst, weight, bidirectional) in filtered_edges {
+            if let (Some(&a), Some(&b)) = (id_to_idx.get(&src), id_to_idx.get(&dst))
                 && a != b
             {
                 edges.push(SimEdge {
                     a,
                     b,
-                    weight: edge.weight,
+                    weight,
+                    bidirectional,
                 });
                 adjacency[a].push(b);
                 adjacency[b].push(a);
@@ -334,13 +691,15 @@ impl GraphSimulation {
             self.alpha = 0.24;
             self.needs_initial_fit = true;
         } else if !new_indices.is_empty() {
-            self.alpha = self.alpha.max(0.28);
+            self.alpha = self.alpha.max(0.32);
         } else {
-            self.alpha = self.alpha.max(0.08);
+            self.alpha = self.alpha.max(0.10);
         }
     }
 
-    pub fn relayout(&mut self, viewport_w: f32, viewport_h: f32) {
+    /// Re-seeds nodes into a compact spiral and runs the physics simulation live from `alpha = 1.0`
+    /// without synchronous warmup so the user can watch the graph animate into equilibrium.
+    pub fn animate_layout(&mut self, viewport_w: f32, viewport_h: f32) {
         let n = self.nodes.len();
         if n == 0 {
             return;
@@ -355,7 +714,7 @@ impl GraphSimulation {
         for (rank, &idx) in order.iter().enumerate() {
             let r = rank as f32;
             let jitter = stable_unit_hash(&self.nodes[idx].id);
-            let dist = 34.0 * (r + 0.6).sqrt();
+            let dist = 16.0 * (r + 0.5).sqrt();
             let angle = r * GOLDEN_ANGLE + jitter * 0.25 * TAU;
             self.nodes[idx].x = dist * angle.cos();
             self.nodes[idx].y = dist * angle.sin();
@@ -364,16 +723,10 @@ impl GraphSimulation {
         }
         self.pinned_node = None;
         self.alpha = 1.0;
-        let warmup_steps = if n > 600 { 45 } else { INITIAL_WARMUP_STEPS };
-        for _ in 0..warmup_steps {
-            self.step_internal(true);
-        }
-        self.alpha = 0.26;
         if viewport_w > 16.0 && viewport_h > 16.0 {
-            self.camera.fit_nodes(&self.nodes, viewport_w, viewport_h);
+            self.camera.center_x = 0.0;
+            self.camera.center_y = 0.0;
             self.needs_initial_fit = false;
-        } else {
-            self.needs_initial_fit = true;
         }
     }
 
@@ -424,6 +777,12 @@ impl GraphSimulation {
         let mut fx = vec![0.0_f32; n];
         let mut fy = vec![0.0_f32; n];
 
+        let repulsion_strength = self.forces.repulsion_strength();
+        let min_node_spacing = self.forces.min_node_spacing();
+        let link_strength = self.forces.link_strength();
+        let link_rest_length = self.forces.link_distance;
+        let center_gravity = self.forces.center_gravity();
+
         // 1. Repulsive forces (exact pairwise for small/medium vaults, Barnes-Hut for large vaults).
         if n <= BARNES_HUT_THRESHOLD {
             for i in 0..n {
@@ -440,8 +799,8 @@ impl GraphSimulation {
                     }
                     let dist = dist_sq.sqrt();
                     let inv_dist = 1.0 / dist;
-                    let mut force = REPULSION_STRENGTH / (dist_sq + SOFTENING_SQ);
-                    let min_sep = MIN_NODE_SPACING + self.nodes[i].radius + self.nodes[j].radius;
+                    let mut force = repulsion_strength / (dist_sq + SOFTENING_SQ);
+                    let min_sep = min_node_spacing + self.nodes[i].radius + self.nodes[j].radius;
                     if dist < min_sep {
                         force += (min_sep - dist) * COLLISION_STRENGTH;
                     }
@@ -456,48 +815,47 @@ impl GraphSimulation {
         } else {
             let tree = QuadTree::build(&self.nodes);
             for i in 0..n {
-                let (rx, ry) = tree.compute_repulsion(
-                    i,
-                    self.nodes[i].x,
-                    self.nodes[i].y,
-                    self.nodes[i].radius,
-                    &self.nodes,
-                );
+                let (rx, ry) =
+                    tree.compute_repulsion(i, &self.nodes, repulsion_strength, min_node_spacing);
                 fx[i] += rx;
                 fy[i] += ry;
             }
         }
 
         // 2. Spring attraction along edges.
-        for edge in &self.edges {
-            let a = edge.a;
-            let b = edge.b;
-            let dx = self.nodes[b].x - self.nodes[a].x;
-            let dy = self.nodes[b].y - self.nodes[a].y;
-            let dist = (dx * dx + dy * dy).sqrt().max(1e-3);
-            let deg_min = self.nodes[a].degree.min(self.nodes[b].degree).max(1) as f32;
-            let hub_pad = ((self.nodes[a].degree + self.nodes[b].degree) as f32).sqrt() * 8.0;
-            let rest_len = LINK_REST_LENGTH + hub_pad;
-            let strength = LINK_STRENGTH / deg_min.sqrt();
-            let displacement = dist - rest_len;
-            let pull = displacement * strength;
-            let ux = dx / dist;
-            let uy = dy / dist;
-            fx[a] += ux * pull;
-            fy[a] += uy * pull;
-            fx[b] -= ux * pull;
-            fy[b] -= uy * pull;
+        if link_strength > 0.0 {
+            for edge in &self.edges {
+                let a = edge.a;
+                let b = edge.b;
+                let dx = self.nodes[b].x - self.nodes[a].x;
+                let dy = self.nodes[b].y - self.nodes[a].y;
+                let dist = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let deg_min = self.nodes[a].degree.min(self.nodes[b].degree).max(1) as f32;
+                let hub_pad = ((self.nodes[a].degree + self.nodes[b].degree) as f32).sqrt() * 8.0;
+                let rest_len = link_rest_length + hub_pad;
+                let strength = link_strength / deg_min.sqrt();
+                let displacement = dist - rest_len;
+                let pull = displacement * strength;
+                let ux = dx / dist;
+                let uy = dy / dist;
+                fx[a] += ux * pull;
+                fy[a] += uy * pull;
+                fx[b] -= ux * pull;
+                fy[b] -= uy * pull;
+            }
         }
 
         // 3. Gentle center gravity (slightly stronger for isolated nodes so they stay nicely framed).
-        for i in 0..n {
-            let gravity = if self.nodes[i].degree == 0 {
-                CENTER_GRAVITY * 1.4
-            } else {
-                CENTER_GRAVITY
-            };
-            fx[i] -= self.nodes[i].x * gravity;
-            fy[i] -= self.nodes[i].y * gravity;
+        if center_gravity > 0.0 {
+            for i in 0..n {
+                let gravity = if self.nodes[i].degree == 0 {
+                    center_gravity * 1.4
+                } else {
+                    center_gravity
+                };
+                fx[i] -= self.nodes[i].x * gravity;
+                fy[i] -= self.nodes[i].y * gravity;
+            }
         }
 
         // 4. Integrate velocities and positions with cooling alpha.
@@ -547,7 +905,8 @@ impl GraphSimulation {
             let (nx, ny) = self
                 .camera
                 .world_to_screen(node.x, node.y, viewport_w, viewport_h);
-            let hit_r = (node.screen_radius(self.camera.zoom) + 6.0).max(12.0);
+            let hit_r =
+                (node.screen_radius(self.camera.zoom, self.node_size_scale) + 6.0).max(12.0);
             let dx = sx - nx;
             let dy = sy - ny;
             let dist_sq = dx * dx + dy * dy;
@@ -884,11 +1243,13 @@ impl QuadTree {
     fn compute_repulsion(
         &self,
         body_idx: usize,
-        bx: f32,
-        by: f32,
-        br: f32,
         nodes: &[SimNode],
+        repulsion_strength: f32,
+        min_node_spacing: f32,
     ) -> (f32, f32) {
+        let bx = nodes[body_idx].x;
+        let by = nodes[body_idx].y;
+        let br = nodes[body_idx].radius;
         let mut fx = 0.0_f32;
         let mut fy = 0.0_f32;
         let mut stack = Vec::with_capacity(32);
@@ -910,11 +1271,11 @@ impl QuadTree {
             let width = cell.half_size * 2.0;
 
             if cell.is_leaf() || (width / dist) < BARNES_HUT_THETA {
-                let mut force = (REPULSION_STRENGTH * cell.mass) / (dist_sq + SOFTENING_SQ);
+                let mut force = (repulsion_strength * cell.mass) / (dist_sq + SOFTENING_SQ);
                 if let Some(other) = cell.body
                     && other != body_idx
                 {
-                    let min_sep = MIN_NODE_SPACING + br + nodes[other].radius;
+                    let min_sep = min_node_spacing + br + nodes[other].radius;
                     if dist < min_sep {
                         force += (min_sep - dist) * COLLISION_STRENGTH;
                     }
@@ -952,8 +1313,10 @@ mod tests {
                     label: "A".into(),
                     title: Some("Note A".into()),
                     source_id: Some(a),
-                    relative_path: Some("A.md".into()),
+                    relative_path: Some("notes/A.md".into()),
                     degree: 2,
+                    tags: vec!["rust".into(), "graph".into()],
+                    attachments: vec!["assets/diagram.png".into()],
                 },
                 GraphNode {
                     id: b.to_string(),
@@ -963,6 +1326,8 @@ mod tests {
                     source_id: Some(b),
                     relative_path: Some("B.md".into()),
                     degree: 1,
+                    tags: vec![],
+                    attachments: vec![],
                 },
                 GraphNode {
                     id: c.to_string(),
@@ -972,6 +1337,8 @@ mod tests {
                     source_id: None,
                     relative_path: Some("Ghost.md".into()),
                     degree: 1,
+                    tags: vec![],
+                    attachments: vec![],
                 },
             ],
             edges: vec![
@@ -979,11 +1346,13 @@ mod tests {
                     source: a.to_string(),
                     target: b.to_string(),
                     weight: 1,
+                    bidirectional: false,
                 },
                 GraphEdge {
                     source: a.to_string(),
                     target: c.to_string(),
                     weight: 1,
+                    bidirectional: false,
                 },
             ],
             total_notes: 2,
@@ -1084,6 +1453,8 @@ mod tests {
                 source_id: Some(sid),
                 relative_path: Some(format!("note-{i}.md")),
                 degree: 1,
+                tags: vec![],
+                attachments: vec![],
             });
         }
         for i in 1..count {
@@ -1091,6 +1462,7 @@ mod tests {
                 source: nodes[i].id.clone(),
                 target: nodes[i / 3].id.clone(),
                 weight: 1,
+                bidirectional: false,
             });
         }
         let mut sim = GraphSimulation::default();
@@ -1107,6 +1479,98 @@ mod tests {
             false,
         );
         for _ in 0..20 {
+            sim.step();
+        }
+        assert!(sim.nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
+    }
+
+    #[test]
+    fn filter_options_control_unresolved_orphans_tags_attachments_and_query() {
+        let mut graph = sample_graph();
+        let orphan_id = SourceId::new();
+        graph.nodes.push(GraphNode {
+            id: orphan_id.to_string(),
+            kind: GraphNodeKind::Note,
+            label: "Orphan".into(),
+            title: Some("Lonely Note".into()),
+            source_id: Some(orphan_id),
+            relative_path: Some("archive/Orphan.md".into()),
+            degree: 0,
+            tags: vec!["solo".into()],
+            attachments: vec![],
+        });
+
+        let mut sim = GraphSimulation::default();
+
+        // 1. Existing-only hides Ghost.
+        sim.apply_graph_snapshot(
+            &graph,
+            &GraphFilterOptions {
+                existing_only: true,
+                show_orphans: true,
+                ..GraphFilterOptions::default()
+            },
+            false,
+        );
+        assert!(sim.nodes.iter().all(|n| n.kind != SimNodeKind::Unresolved));
+        assert_eq!(sim.nodes.len(), 3);
+
+        // 2. Hiding orphans drops the degree-0 node.
+        sim.apply_graph_snapshot(
+            &graph,
+            &GraphFilterOptions {
+                existing_only: true,
+                show_orphans: false,
+                ..GraphFilterOptions::default()
+            },
+            true,
+        );
+        assert_eq!(sim.nodes.len(), 2);
+        assert!(sim.nodes.iter().all(|n| n.label != "Orphan"));
+
+        // 3. Showing tags & attachments synthesizes tag and attachment nodes + incident edges.
+        sim.apply_graph_snapshot(
+            &graph,
+            &GraphFilterOptions {
+                show_tags: true,
+                show_attachments: true,
+                show_orphans: true,
+                ..GraphFilterOptions::default()
+            },
+            true,
+        );
+        assert!(
+            sim.nodes
+                .iter()
+                .any(|n| n.kind == SimNodeKind::Tag && n.label == "#rust")
+        );
+        assert!(
+            sim.nodes
+                .iter()
+                .any(|n| n.kind == SimNodeKind::Attachment && n.label == "diagram.png")
+        );
+
+        // 4. Query syntax matches path:, #tag, and plain text.
+        let note_a = sim.nodes.iter().find(|n| n.label == "A").unwrap();
+        assert!(matches_graph_query(note_a, "path:notes"));
+        assert!(matches_graph_query(note_a, "#rust"));
+        assert!(matches_graph_query(note_a, "tag:graph path:notes"));
+        assert!(!matches_graph_query(note_a, "path:archive"));
+    }
+
+    #[test]
+    fn animate_layout_reheats_to_full_alpha_and_remains_finite() {
+        let mut sim = GraphSimulation::default();
+        sim.load_graph(sample_graph(), false);
+        let settings = GraphSettings {
+            repel_force: 18.0,
+            link_distance: 250.0,
+            ..GraphSettings::default()
+        };
+        assert!(sim.apply_settings(&settings));
+        sim.animate_layout(1000.0, 700.0);
+        assert!((sim.alpha - 1.0).abs() < 1e-6);
+        for _ in 0..30 {
             sim.step();
         }
         assert!(sim.nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));

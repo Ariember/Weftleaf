@@ -26,6 +26,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "window_width",
     "window_height",
     "sidebar_open",
+    "graph",
 ];
 
 /// Loads TOML user configuration and explicitly surfaces unknown keys instead of silently ignoring them.
@@ -192,6 +193,24 @@ mod tests {
             window_width: Some(1360.0),
             window_height: Some(860.0),
             sidebar_open: false,
+            graph: weftleaf_core::GraphSettings {
+                show_tags: true,
+                show_attachments: true,
+                existing_only: true,
+                show_orphans: false,
+                color_groups: vec![weftleaf_core::GraphColorGroup {
+                    query: "path:notes".to_string(),
+                    color: "#3B82F6".to_string(),
+                }],
+                show_arrows: true,
+                text_opacity: 0.45,
+                node_size: 1.35,
+                link_thickness: 1.5,
+                center_force: 0.62,
+                repel_force: 12.5,
+                link_force: 0.85,
+                link_distance: 240.0,
+            },
             ..UserConfig::default()
         };
 

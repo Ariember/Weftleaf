@@ -328,6 +328,7 @@ impl WeftleafApp {
             }
         });
 
+        let graph = GraphViewState::new(&defaults.graph, window, cx);
         let open_settings_on_start = startup.open_settings;
         let mut app = Self {
             service_client,
@@ -342,7 +343,7 @@ impl WeftleafApp {
             sidebar_tab: SidebarTab::Files,
             view_mode: startup.mode.unwrap_or(ViewMode::Source),
             graph_open: startup.open_graph,
-            graph: GraphViewState::default(),
+            graph,
             inspector_open: startup.inspector_open,
             inspector_tab: InspectorTab::Outline,
             vault: None,
@@ -498,6 +499,7 @@ impl WeftleafApp {
                             vault_to_open = loaded.config.last_vault_path.clone();
                         }
                         view.user_config = loaded.config;
+                        view.sync_graph_controls_from_config(window, cx);
                     }
                     Err(err) => {
                         view.config_warnings
@@ -677,6 +679,7 @@ impl WeftleafApp {
         self.sidebar_open = self.user_config.sidebar_open;
         self.inspector_open = self.user_config.inspector_open;
         self.settings_reset_confirm = false;
+        self.sync_graph_controls_from_config(window, cx);
         self.apply_runtime_preferences(window, cx);
         self.refresh_daemon_status(cx);
         self.info_notice = Some("已恢复默认软件设置".to_string());
@@ -4189,6 +4192,10 @@ impl Render for WeftleafApp {
                 } else if view.new_note_open {
                     view.new_note_open = false;
                     cx.notify();
+                } else if view.graph_open && view.graph.settings_open {
+                    view.graph.settings_open = false;
+                    view.graph.active_color_picker = None;
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
@@ -4196,6 +4203,10 @@ impl Render for WeftleafApp {
                     view.close_active_overlay(window, cx);
                 } else if view.new_note_open {
                     view.new_note_open = false;
+                    cx.notify();
+                } else if view.graph_open && view.graph.settings_open {
+                    view.graph.settings_open = false;
+                    view.graph.active_color_picker = None;
                     cx.notify();
                 }
             }))
@@ -4217,9 +4228,9 @@ impl Render for WeftleafApp {
                             .min_w_0()
                             .h_full()
                             .bg(p.panel_bg)
-                            .px(px(18.0))
-                            .py(px(12.0))
-                            .gap(px(10.0))
+                            .when(!self.graph_open, |el| {
+                                el.px(px(18.0)).py(px(12.0)).gap(px(10.0))
+                            })
                             .child(self.render_banners(cx))
                             .when_some(graph_pane, |el, graph| el.child(graph))
                             .when(!self.graph_open, |el| {

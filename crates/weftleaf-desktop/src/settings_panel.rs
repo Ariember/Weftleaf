@@ -1,6 +1,10 @@
 //! Modal Management & Settings Panel (`管理面板`), opened from the bottom of the
 //! left sidebar rail, `Ctrl+,`, or the Command Palette.
 //!
+//! Organized as a two-tier hierarchy (`SettingsCategory` → `SettingsSection` →
+//! focused card groups) so settings, diagnostics, and shortcuts stay scannable
+//! instead of crowding into monolithic pages.
+//!
 //! Every control maps directly to real persisted `UserConfig` fields or live
 //! `weftleafd` IPC actions — no placeholder toggles or mocked metrics.
 
@@ -24,25 +28,55 @@ use crate::icons::{
 };
 use crate::theme::{ThemePreference, WeftleafPalette, radius};
 use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, motion};
-use crate::view_models::{SettingsSection, ViewMode};
+use crate::view_models::{SettingsCategory, SettingsSection, ViewMode};
 use crate::views::{WeftleafApp, app_logo, kbd_hint};
 
-const SHORTCUT_REFERENCE: &[(&str, &str)] = &[
-    ("Ctrl + ,", "打开 / 关闭管理面板"),
-    ("Ctrl + P", "快速打开笔记或标题"),
-    ("Ctrl + Shift + F", "全库全文搜索"),
-    ("Ctrl + Shift + P", "命令面板"),
-    ("Ctrl + N", "新建 Markdown 笔记"),
-    ("Ctrl + S", "保存当前笔记"),
-    ("Ctrl + O", "打开 / 切换笔记目录"),
-    ("Ctrl + B", "折叠 / 展开左侧栏"),
-    ("Ctrl + Shift + V", "切换 源码 / 分栏 / 预览 视图"),
-    ("Ctrl + Shift + O", "切换右侧大纲与反链栏"),
-    ("Ctrl + G", "打开 / 切换关系图谱"),
-    ("Alt + ← / →", "导航历史后退 / 前进"),
-    ("Ctrl + F", "当前文档内查找（编辑器原生）"),
-    ("Ctrl + Z / Y", "撤销 / 重做（编辑器原生）"),
-    ("Esc", "关闭当前浮层或面板"),
+struct ShortcutGroup {
+    title: &'static str,
+    subtitle: &'static str,
+    items: &'static [(&'static str, &'static str)],
+}
+
+const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    ShortcutGroup {
+        title: "全局与导航",
+        subtitle: "快速跳转、搜索与面板切换",
+        items: &[
+            ("Ctrl + ,", "打开 / 关闭管理面板"),
+            ("Ctrl + P", "快速打开笔记或标题"),
+            ("Ctrl + Shift + F", "全库全文搜索"),
+            ("Ctrl + Shift + P", "命令面板"),
+            ("Alt + ← / →", "导航历史后退 / 前进"),
+            ("Esc", "关闭当前浮层或面板"),
+        ],
+    },
+    ShortcutGroup {
+        title: "笔记与文件",
+        subtitle: "新建、保存与切换本地笔记目录",
+        items: &[
+            ("Ctrl + N", "新建 Markdown 笔记"),
+            ("Ctrl + S", "保存当前笔记"),
+            ("Ctrl + O", "打开 / 切换笔记目录"),
+        ],
+    },
+    ShortcutGroup {
+        title: "视图与布局",
+        subtitle: "切换工作区视图模式与辅助面板",
+        items: &[
+            ("Ctrl + B", "折叠 / 展开左侧栏"),
+            ("Ctrl + Shift + V", "切换 源码 / 分栏 / 预览 视图"),
+            ("Ctrl + Shift + O", "切换右侧大纲与反链栏"),
+            ("Ctrl + G", "打开 / 切换关系图谱"),
+        ],
+    },
+    ShortcutGroup {
+        title: "编辑器原生",
+        subtitle: "在源码编辑区获得焦点时生效",
+        items: &[
+            ("Ctrl + F", "当前文档内查找（编辑器原生）"),
+            ("Ctrl + Z / Y", "撤销 / 重做（编辑器原生）"),
+        ],
+    },
 ];
 
 impl WeftleafApp {
@@ -52,6 +86,7 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let section = self.settings_section;
+        let category = section.category();
         // GPUI's `overflow_hidden()` clips to a rectangular mask rather than a
         // rounded rect, so child panes sitting flush against the modal's 1px
         // outer border must carry the matching concentric inner corner radii.
@@ -60,10 +95,13 @@ impl WeftleafApp {
         let nav_column = self.render_settings_nav(section, inner_radius, p, cx);
         let content_body = match section {
             SettingsSection::Appearance => self.render_settings_appearance(p, cx),
+            SettingsSection::Workspace => self.render_settings_workspace(p, cx),
             SettingsSection::Editor => self.render_settings_editor(p, cx),
             SettingsSection::Preview => self.render_settings_preview(p, cx),
             SettingsSection::Files => self.render_settings_files(p, cx),
+            SettingsSection::Index => self.render_settings_index(p, cx),
             SettingsSection::Service => self.render_settings_service(p, cx),
+            SettingsSection::Shortcuts => self.render_settings_shortcuts(p),
             SettingsSection::About => self.render_settings_about(p, cx),
         };
 
@@ -75,7 +113,7 @@ impl WeftleafApp {
             .justify_between()
             .gap(px(12.0))
             .px(px(28.0))
-            .pt(px(20.0))
+            .pt(px(18.0))
             .pb(px(16.0))
             .rounded_tr(inner_radius)
             .bg(p.surface)
@@ -85,8 +123,34 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .child(category.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary.opacity(0.6))
+                                    .child("/"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(section.label()),
+                            ),
+                    )
                     .child(
                         div()
                             .text_size(px(16.0))
@@ -140,9 +204,9 @@ impl WeftleafApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(28.0))
-                    .pt(px(22.0))
+                    .pt(px(20.0))
                     .pb(px(28.0))
-                    .gap(px(20.0))
+                    .gap(px(18.0))
                     // Each section glides in when it replaces the previous one.
                     .child(div().relative().child(content_body).with_animation(
                         ("settings-section-enter", section as usize),
@@ -153,9 +217,9 @@ impl WeftleafApp {
 
         div()
             .id("settings-modal-card")
-            .w(px(860.0))
+            .w(px(880.0))
             .max_w_full()
-            .h(px(600.0))
+            .h(px(620.0))
             .max_h_full()
             .flex()
             .flex_row()
@@ -193,66 +257,119 @@ impl WeftleafApp {
             "后台服务运行中"
         };
 
-        let active_index = SettingsSection::ALL
-            .iter()
-            .position(|sec| *sec == active)
-            .unwrap_or(0);
-        let nav_items = SettingsSection::ALL.iter().copied().map(|sec| {
-            let selected = sec == active;
-            let icon = section_icon(sec);
-            let icon_color = if selected { p.accent } else { p.text_secondary };
-            let text_color = if selected {
-                p.text_primary
-            } else {
-                p.text_secondary
-            };
-            let clear = p.hover_bg.opacity(0.0);
+        let highlight_offset_y = nav_item_offset_y(active);
+        let mut nav_children: Vec<AnyElement> = Vec::new();
+        nav_children.push(
+            SpringHighlight::new(
+                "settings-nav-highlight",
+                highlight_offset_y,
+                NAV_ROW_HEIGHT,
+                p.selected_bg,
+            )
+            .into_any_element(),
+        );
 
-            let row = div()
-                .id(("settings-nav", sec as usize))
-                .relative()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .h(px(NAV_ROW_HEIGHT))
-                .px(px(10.0))
-                .rounded(radius::SM)
-                .cursor_pointer()
-                .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.settings_section = sec;
-                    view.settings_reset_confirm = false;
-                    if sec == SettingsSection::Service {
-                        if view.diagnostics_report.is_none() && !view.diagnostics_loading {
-                            view.refresh_diagnostics(cx);
-                        }
-                        if view.vault.is_some() {
-                            view.refresh_daemon_status(cx);
-                        }
-                    }
-                    let _ = window;
-                    cx.notify();
-                }))
-                .child(sized_icon(icon, icon_size::LIST).text_color(icon_color))
-                .child(
+        for (group_idx, &category) in SettingsCategory::ALL.iter().enumerate() {
+            if group_idx > 0 {
+                nav_children.push(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.0))
-                        .text_color(text_color)
-                        .child(sec.label()),
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(NAV_GROUP_TOP_GAP))
+                        .px(px(10.0))
+                        .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
+                        .into_any_element(),
                 );
-            // The selected row's fill is the sliding highlight underneath.
-            let hover = if selected { clear } else { p.hover_bg };
-            HoverFill::new(("settings-nav-fill", sec as usize), row, clear, hover)
-        });
+            }
+
+            nav_children.push(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(NAV_GROUP_HEADER_HEIGHT))
+                    .px(px(10.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary.opacity(0.82))
+                    .child(category.label())
+                    .into_any_element(),
+            );
+
+            for (row_idx, &sec) in category.sections().iter().enumerate() {
+                if row_idx > 0 {
+                    nav_children.push(div().flex_none().h(px(NAV_ROW_GAP)).into_any_element());
+                }
+
+                let selected = sec == active;
+                let icon = section_icon(sec);
+                let icon_color = if selected { p.accent } else { p.text_secondary };
+                let text_color = if selected {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                let clear = p.hover_bg.opacity(0.0);
+
+                let row = div()
+                    .id(("settings-nav", sec as usize))
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.0))
+                    .h(px(NAV_ROW_HEIGHT))
+                    .px(px(10.0))
+                    .rounded(radius::SM)
+                    .cursor_pointer()
+                    .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.settings_section = sec;
+                        view.settings_reset_confirm = false;
+                        match sec {
+                            SettingsSection::Index => {
+                                if view.vault.is_some() {
+                                    view.refresh_daemon_status(cx);
+                                }
+                            }
+                            SettingsSection::Service => {
+                                if view.diagnostics_report.is_none() && !view.diagnostics_loading {
+                                    view.refresh_diagnostics(cx);
+                                }
+                                if view.vault.is_some() {
+                                    view.refresh_daemon_status(cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                        let _ = window;
+                        cx.notify();
+                    }))
+                    .child(sized_icon(icon, icon_size::LIST).text_color(icon_color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(text_color)
+                            .child(sec.label()),
+                    );
+                // The selected row's fill is the sliding highlight underneath.
+                let hover = if selected { clear } else { p.hover_bg };
+                nav_children.push(
+                    HoverFill::new(("settings-nav-fill", sec as usize), row, clear, hover)
+                        .into_any_element(),
+                );
+            }
+        }
 
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(204.0))
+            .w(px(212.0))
             .h_full()
             .rounded_l(inner_radius)
             .bg(p.sidebar_bg)
@@ -262,10 +379,13 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .gap(px(3.0))
                     .px(px(18.0))
-                    .pt(px(20.0))
-                    .pb(px(16.0))
+                    .pt(px(18.0))
+                    .pb(px(14.0))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
                     .child(
                         div()
                             .flex()
@@ -293,33 +413,30 @@ impl WeftleafApp {
             )
             .child(
                 div()
+                    .id("settings-nav-scroll")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(10.0))
+                    .py(px(10.0))
                     .child(
                         div()
                             .relative()
                             .flex()
                             .flex_col()
-                            .gap(px(NAV_ROW_GAP))
-                            .child(SpringHighlight::new(
-                                "settings-nav-highlight",
-                                active_index as f32 * (NAV_ROW_HEIGHT + NAV_ROW_GAP),
-                                NAV_ROW_HEIGHT,
-                                p.selected_bg,
-                            ))
-                            .children(nav_items),
+                            .children(nav_children),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .gap(px(4.0))
                     .px(px(18.0))
-                    .py(px(14.0))
+                    .py(px(12.0))
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .child(
@@ -348,7 +465,6 @@ impl WeftleafApp {
     fn render_settings_appearance(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let cfg = &self.user_config;
         let current_theme = self.theme_pref;
-        let default_mode = ViewMode::from_config_str(&cfg.default_view_mode);
         let ui_font = cfg.ui_font_size;
 
         let theme_control = segmented(
@@ -382,6 +498,50 @@ impl WeftleafApp {
                 view.apply_runtime_preferences(window, cx);
             }),
         );
+
+        let theme_desc = if self.theme_override.is_some() {
+            "当前窗口通过启动参数临时覆盖了主题；点击选项将立即切换并保存至 config.toml"
+        } else {
+            "控制整体浅色、深色或跟随 Windows 系统外观"
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(settings_group(
+                "主题外观",
+                Some("色彩模式与系统外观联动"),
+                p,
+                vec![setting_row("主题模式", theme_desc, theme_control, p, false)],
+            ))
+            .child(settings_group(
+                "界面字体与语言",
+                Some("控件缩放比例与界面显示语言"),
+                p,
+                vec![
+                    setting_row(
+                        "界面字号",
+                        "控制控件与侧栏基础字号（12–16 px，默认 14 px）",
+                        ui_font_control,
+                        p,
+                        false,
+                    ),
+                    setting_row(
+                        "界面语言",
+                        "当前内置简体中文，配置架构已预留多语言扩展",
+                        pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
+                        p,
+                        true,
+                    ),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn render_settings_workspace(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+        let cfg = &self.user_config;
+        let default_mode = ViewMode::from_config_str(&cfg.default_view_mode);
 
         let view_mode_control = segmented(
             "set-default-vm",
@@ -423,54 +583,33 @@ impl WeftleafApp {
                 }
             }));
 
-        let theme_desc = if self.theme_override.is_some() {
-            "当前窗口通过启动参数临时覆盖了主题；点击选项将立即切换并保存至 config.toml"
-        } else {
-            "控制整体浅色、深色或跟随 Windows 系统外观"
-        };
-
         div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(settings_group(
-                "主题与视觉",
+                "默认视图",
+                Some("打开笔记时的主工作区呈现方式"),
                 p,
-                vec![
-                    setting_row("主题模式", theme_desc, theme_control, p, false),
-                    setting_row(
-                        "界面字号",
-                        "控制控件与侧栏基础字号（12–16 px，默认 14 px）",
-                        ui_font_control,
-                        p,
-                        true,
-                    ),
-                    setting_row(
-                        "界面语言",
-                        "当前内置简体中文，配置架构已预留多语言扩展",
-                        pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
-                        p,
-                        true,
-                    ),
-                ],
+                vec![setting_row(
+                    "默认工作区视图",
+                    "选择打开笔记时的默认视图模式并同步切换当前视图",
+                    view_mode_control,
+                    p,
+                    false,
+                )],
             ))
             .child(settings_group(
-                "工作区布局",
+                "侧栏与辅助面板",
+                Some("控制导航树与文档上下文栏的可见状态"),
                 p,
                 vec![
-                    setting_row(
-                        "默认工作区视图",
-                        "选择打开笔记时的默认视图模式并同步切换当前视图",
-                        view_mode_control,
-                        p,
-                        false,
-                    ),
                     setting_row(
                         "显示左侧文件栏",
                         "展开或折叠文件树与标签导航面板（快捷键 Ctrl+B）",
                         sidebar_switch,
                         p,
-                        true,
+                        false,
                     ),
                     setting_row(
                         "显示右侧大纲 / 反链栏",
@@ -570,9 +709,10 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(settings_group(
-                "源码排版",
+                "字体与行距",
+                Some("源码编辑区的基础排版密度"),
                 p,
                 vec![
                     setting_row(
@@ -592,7 +732,8 @@ impl WeftleafApp {
                 ],
             ))
             .child(settings_group(
-                "编辑行为",
+                "辅助显示",
+                Some("行号槽与视觉折行表现"),
                 p,
                 vec![
                     setting_row(
@@ -609,14 +750,19 @@ impl WeftleafApp {
                         p,
                         true,
                     ),
-                    setting_row(
-                        "Tab 缩进宽度",
-                        "按 Tab 键插入的空格数量，适用于列表与代码块缩进",
-                        tab_control,
-                        p,
-                        true,
-                    ),
                 ],
+            ))
+            .child(settings_group(
+                "缩进规则",
+                Some("列表与代码块的 Tab 缩进行为"),
+                p,
+                vec![setting_row(
+                    "Tab 缩进宽度",
+                    "按 Tab 键插入的空格数量，适用于列表与代码块缩进",
+                    tab_control,
+                    p,
+                    false,
+                )],
             ))
             .into_any_element()
     }
@@ -706,9 +852,10 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(settings_group(
-                "Markdown 原生预览排版",
+                "正文排版",
+                Some("Markdown 预览段落、标题与公式的缩放比例"),
                 p,
                 vec![
                     setting_row(
@@ -725,12 +872,19 @@ impl WeftleafApp {
                         p,
                         true,
                     ),
+                ],
+            ))
+            .child(settings_group(
+                "阅读版面与代码块",
+                Some("单栏阅读栏宽与代码高亮块装饰"),
+                p,
+                vec![
                     setting_row(
                         "最大阅读宽度",
                         "单栏预览模式下正文内容的最大排布宽度（默认 780px）",
                         width_control,
                         p,
-                        true,
+                        false,
                     ),
                     setting_row(
                         "代码块显示行号",
@@ -852,9 +1006,22 @@ impl WeftleafApp {
         let mut stack = div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(settings_group(
-                "保存与恢复保护",
+                "笔记库工作区",
+                Some("本地 Markdown 根目录与文件树同步"),
+                p,
+                vec![setting_row(
+                    "当前笔记目录",
+                    vault_desc,
+                    vault_actions,
+                    p,
+                    false,
+                )],
+            ))
+            .child(settings_group(
+                "自动保存",
+                Some("经安全写入路径防抖落盘，绝不中断输入法组合"),
                 p,
                 vec![
                     setting_row(
@@ -871,20 +1038,20 @@ impl WeftleafApp {
                         p,
                         true,
                     ),
+                ],
+            ))
+            .child(settings_group(
+                "崩溃恢复保护",
+                Some("独立恢复区与派生索引严格隔离"),
+                p,
+                vec![
                     setting_row(
                         "崩溃恢复草稿",
                         "未保存修改在 1.5 秒防抖后写入独立恢复区（输入法组合态绝不触发）",
                         recovery_switch,
                         p,
-                        true,
+                        false,
                     ),
-                ],
-            ))
-            .child(settings_group(
-                "笔记库工作区",
-                p,
-                vec![
-                    setting_row("当前笔记目录", vault_desc, vault_actions, p, false),
                     setting_row(
                         "恢复草稿状态",
                         "派生索引重建不会删除任何持久状态或恢复草稿",
@@ -925,37 +1092,18 @@ impl WeftleafApp {
                         .into_any_element()
                 })
                 .collect();
-            stack = stack.child(settings_group("配置文件提示", p, warn_items));
+            stack = stack.child(settings_group(
+                "配置文件提示",
+                Some("加载 config.toml 时检测到的非致命提醒"),
+                p,
+                warn_items,
+            ));
         }
 
         stack.into_any_element()
     }
 
-    fn render_settings_service(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
-        let idle_secs = self.user_config.idle_shutdown_secs;
-        let idle_options: &[(&str, u64)] = &[
-            ("30 秒", 30),
-            ("60 秒", 60),
-            ("5 分钟", 300),
-            ("不自动退出", 0),
-        ];
-        let idle_control = segmented(
-            "set-idle-timeout",
-            p,
-            idle_options.iter().map(|(label, secs)| {
-                let target = *secs;
-                (
-                    *label,
-                    idle_secs == target,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.idle_shutdown_secs = target;
-                        view.apply_runtime_preferences(window, cx);
-                        view.refresh_daemon_status(cx);
-                    })),
-                )
-            }),
-        );
-
+    fn render_settings_index(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let has_vault = self.vault.is_some();
         let (idx_label, idx_bg, idx_fg, idx_detail) = match self.index_status.as_ref() {
             Some(st) => {
@@ -1016,7 +1164,62 @@ impl WeftleafApp {
                 })),
             );
 
-        // Diagnostics card contents (fetched live via daemon IPC)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(settings_group(
+                "索引状态概览",
+                Some("全文搜索、标题、标签与反向链接均由独立派生库驱动"),
+                p,
+                vec![setting_row(
+                    "当前索引状态",
+                    idx_detail,
+                    pill_badge(idx_label, idx_bg, idx_fg),
+                    p,
+                    false,
+                )],
+            ))
+            .child(settings_group(
+                "维护与重建",
+                Some("安全刷新或全量重建 index.sqlite，不影响笔记原文与恢复草稿"),
+                p,
+                vec![setting_row(
+                    "扫描与重建操作",
+                    "重建派生索引（index.sqlite）不会删除或修改任何笔记原文与恢复草稿",
+                    index_actions,
+                    p,
+                    false,
+                )],
+            ))
+            .into_any_element()
+    }
+
+    fn render_settings_service(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+        let idle_secs = self.user_config.idle_shutdown_secs;
+        let idle_options: &[(&str, u64)] = &[
+            ("30 秒", 30),
+            ("60 秒", 60),
+            ("5 分钟", 300),
+            ("不自动退出", 0),
+        ];
+        let idle_control = segmented(
+            "set-idle-timeout",
+            p,
+            idle_options.iter().map(|(label, secs)| {
+                let target = *secs;
+                (
+                    *label,
+                    idle_secs == target,
+                    Some(cx.listener(move |view, _, window, cx| {
+                        view.user_config.idle_shutdown_secs = target;
+                        view.apply_runtime_preferences(window, cx);
+                        view.refresh_daemon_status(cx);
+                    })),
+                )
+            }),
+        );
+
         let diag_header_actions = div()
             .flex()
             .flex_row()
@@ -1039,7 +1242,6 @@ impl WeftleafApp {
                 })),
             );
 
-        let mut diag_rows: Vec<AnyElement> = Vec::new();
         let conn_status = if let Some(err) = &self.daemon_error {
             pill_badge(
                 format!("已断开 ({})", err.code),
@@ -1051,19 +1253,9 @@ impl WeftleafApp {
         } else {
             pill_badge("连接中…", p.status_warn_bg, p.status_warn)
         };
-        diag_rows.push(setting_row(
-            "后台服务状态",
-            "桌面端与命令行统一通过本地受保护 Named Pipe 与单实例 weftleafd 通信",
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(conn_status)
-                .child(diag_header_actions),
-            p,
-            false,
-        ));
+
+        let mut runtime_rows: Vec<AnyElement> = Vec::new();
+        let mut endpoint_rows: Vec<AnyElement> = Vec::new();
 
         if let Some(diag) = &self.diagnostics_report {
             let proc_summary = diag
@@ -1099,57 +1291,72 @@ impl WeftleafApp {
                 self.daemon_capabilities.len()
             );
 
-            diag_rows.push(kv_row("进程与会话", proc_summary, None, p, cx));
-            diag_rows.push(kv_row("版本与协议", version_summary, None, p, cx));
-            diag_rows.push(kv_row("数据库 Schema", schema_summary, None, p, cx));
-            diag_rows.push(kv_row(
-                "Profile 目录",
-                diag.profile_dir.clone(),
-                Some(("copy-profile-dir", diag.profile_dir.clone(), "Profile 目录")),
-                p,
-                cx,
-            ));
-            diag_rows.push(kv_row(
-                "IPC Named Pipe",
-                diag.pipe_name.clone(),
-                Some(("copy-pipe-name", diag.pipe_name.clone(), "Named Pipe 路径")),
-                p,
-                cx,
-            ));
-
             let warnings_text = if diag.recoverable_warnings.is_empty() {
                 "无告警".to_string()
             } else {
                 diag.recoverable_warnings.join("；")
             };
-            diag_rows.push(kv_row("可恢复告警", warnings_text, None, p, cx));
-        } else if let Some(err) = &self.diagnostics_error {
-            diag_rows.push(
-                div()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .text_size(px(12.0))
-                    .text_color(p.status_err)
-                    .child(format!("获取诊断信息失败：{} ({})", err.message, err.code))
-                    .into_any_element(),
-            );
+
+            runtime_rows.push(kv_row("进程与会话", proc_summary, None, p, false, cx));
+            runtime_rows.push(kv_row("版本与协议", version_summary, None, p, true, cx));
+            runtime_rows.push(kv_row("数据库 Schema", schema_summary, None, p, true, cx));
+            runtime_rows.push(kv_row("可恢复告警", warnings_text, None, p, true, cx));
+
+            endpoint_rows.push(kv_row(
+                "Profile 目录",
+                diag.profile_dir.clone(),
+                Some(("copy-profile-dir", diag.profile_dir.clone(), "Profile 目录")),
+                p,
+                false,
+                cx,
+            ));
+            endpoint_rows.push(kv_row(
+                "IPC Named Pipe",
+                diag.pipe_name.clone(),
+                Some(("copy-pipe-name", diag.pipe_name.clone(), "Named Pipe 路径")),
+                p,
+                true,
+                cx,
+            ));
         } else {
+            if let Some(err) = &self.diagnostics_error {
+                runtime_rows.push(
+                    div()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .text_size(px(12.0))
+                        .text_color(p.status_err)
+                        .child(format!("获取诊断信息失败：{} ({})", err.message, err.code))
+                        .into_any_element(),
+                );
+            } else {
+                runtime_rows.push(
+                    div()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .text_size(px(12.0))
+                        .text_color(p.text_secondary)
+                        .child("正在通过本地 IPC 获取实时运行诊断…")
+                        .into_any_element(),
+                );
+            }
+
             let profile_display = self.service_client.profile_display().to_string();
             let pipe_name = self.service_client.pipe_name().to_string();
-            diag_rows.push(kv_row(
+            endpoint_rows.push(kv_row(
                 "Profile 目录",
                 profile_display.clone(),
                 Some(("copy-profile-dir", profile_display, "Profile 目录")),
                 p,
+                false,
                 cx,
             ));
-            diag_rows.push(kv_row(
+            endpoint_rows.push(kv_row(
                 "IPC Named Pipe",
                 pipe_name.clone(),
                 Some(("copy-pipe-name", pipe_name, "Named Pipe 路径")),
                 p,
+                true,
                 cx,
             ));
         }
@@ -1157,67 +1364,85 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
+            .gap(px(18.0))
             .child(settings_group(
-                "后台进程策略",
-                p,
-                vec![setting_row(
-                    "无客户端空闲自动退出",
-                    "所有窗口与命令行断开后等待该时长自动退出 weftleafd（默认 60 秒）",
-                    idle_control,
-                    p,
-                    false,
-                )],
-            ))
-            .child(settings_group(
-                "派生索引维护",
+                "服务连接与策略",
+                Some("单实例 weftleafd 进程状态与空闲回收策略"),
                 p,
                 vec![
                     setting_row(
-                        "当前索引状态",
-                        idx_detail,
-                        pill_badge(idx_label, idx_bg, idx_fg),
+                        "后台服务状态",
+                        "桌面端与命令行统一通过本地受保护 Named Pipe 与单实例 weftleafd 通信",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(conn_status)
+                            .child(diag_header_actions),
                         p,
                         false,
                     ),
                     setting_row(
-                        "扫描与重建操作",
-                        "重建派生索引（index.sqlite）不会删除或修改任何笔记原文与恢复草稿",
-                        index_actions,
+                        "无客户端空闲自动退出",
+                        "所有窗口与命令行断开后等待该时长自动退出 weftleafd（默认 60 秒）",
+                        idle_control,
                         p,
                         true,
                     ),
                 ],
             ))
-            .child(settings_group("运行诊断（实时 IPC）", p, diag_rows))
+            .child(settings_group(
+                "运行时概况",
+                Some("经实时 IPC 返回的进程、协议与存储状态"),
+                p,
+                runtime_rows,
+            ))
+            .child(settings_group(
+                "本地通道与目录",
+                Some("配置文件、状态库与 Named Pipe 端点位置"),
+                p,
+                endpoint_rows,
+            ))
             .into_any_element()
     }
 
-    fn render_settings_about(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
-        let shortcut_rows: Vec<AnyElement> = SHORTCUT_REFERENCE
-            .iter()
-            .enumerate()
-            .map(|(idx, (keys, label))| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .px(px(16.0))
-                    .py(px(10.0))
-                    .when(idx > 0, |el| el.border_t_1().border_color(p.border_subtle))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(p.text_primary)
-                            .child(*label),
-                    )
-                    .child(kbd_hint(keys, p))
-                    .into_any_element()
-            })
-            .collect();
+    fn render_settings_shortcuts(&self, p: WeftleafPalette) -> AnyElement {
+        let mut stack = div().flex().flex_col().gap(px(18.0));
 
+        for group in SHORTCUT_GROUPS {
+            let rows: Vec<AnyElement> = group
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, (keys, label))| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .when(idx > 0, |el| el.border_t_1().border_color(p.border_subtle))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.text_primary)
+                                .child(*label),
+                        )
+                        .child(kbd_hint(keys, p))
+                        .into_any_element()
+                })
+                .collect();
+
+            stack = stack.child(settings_group(group.title, Some(group.subtitle), p, rows));
+        }
+
+        stack.into_any_element()
+    }
+
+    fn render_settings_about(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let about_card = div()
             .flex()
             .flex_row()
@@ -1309,10 +1534,16 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.0))
-            .child(settings_group("关于笺织", p, vec![about_card]))
+            .gap(px(18.0))
             .child(settings_group(
-                "重置配置",
+                "关于笺织",
+                Some("版本信息与核心设计原则"),
+                p,
+                vec![about_card],
+            ))
+            .child(settings_group(
+                "配置维护",
+                Some("重置外观、编辑与保存偏好，保留笔记目录与窗口尺寸"),
                 p,
                 vec![setting_row(
                     "恢复默认软件设置",
@@ -1322,7 +1553,6 @@ impl WeftleafApp {
                     false,
                 )],
             ))
-            .child(settings_group("全局快捷键速览", p, shortcut_rows))
             .into_any_element()
     }
 }
@@ -1330,33 +1560,83 @@ impl WeftleafApp {
 fn section_icon(sec: SettingsSection) -> WeftleafIcon {
     match sec {
         SettingsSection::Appearance => WeftleafIcon::Palette,
+        SettingsSection::Workspace => WeftleafIcon::PanelLeftOpen,
         SettingsSection::Editor => WeftleafIcon::SquarePen,
         SettingsSection::Preview => WeftleafIcon::BookOpen,
         SettingsSection::Files => WeftleafIcon::Folders,
-        SettingsSection::Service => WeftleafIcon::Database,
-        SettingsSection::About => WeftleafIcon::Keyboard,
+        SettingsSection::Index => WeftleafIcon::Database,
+        SettingsSection::Service => WeftleafIcon::SquareTerminal,
+        SettingsSection::Shortcuts => WeftleafIcon::Keyboard,
+        SettingsSection::About => WeftleafIcon::Settings,
     }
 }
 
-/// Height and spacing of the settings navigation rows; the sliding highlight
-/// derives its offset from the same numbers.
-const NAV_ROW_HEIGHT: f32 = 36.0;
-const NAV_ROW_GAP: f32 = 4.0;
+/// Geometry of the grouped settings navigation list; [`nav_item_offset_y`]
+/// derives the sliding highlight position from these exact constants.
+const NAV_GROUP_HEADER_HEIGHT: f32 = 24.0;
+const NAV_GROUP_TOP_GAP: f32 = 12.0;
+const NAV_ROW_HEIGHT: f32 = 34.0;
+const NAV_ROW_GAP: f32 = 2.0;
 
-/// A titled white card floating on the settings canvas.
-fn settings_group(title: &'static str, p: WeftleafPalette, rows: Vec<AnyElement>) -> Div {
+fn nav_item_offset_y(target: SettingsSection) -> f32 {
+    let mut y = 0.0_f32;
+    for (group_idx, &category) in SettingsCategory::ALL.iter().enumerate() {
+        if group_idx > 0 {
+            y += NAV_GROUP_TOP_GAP;
+        }
+        y += NAV_GROUP_HEADER_HEIGHT;
+        for (row_idx, &sec) in category.sections().iter().enumerate() {
+            if row_idx > 0 {
+                y += NAV_ROW_GAP;
+            }
+            if sec == target {
+                return y;
+            }
+            y += NAV_ROW_HEIGHT;
+        }
+    }
+    0.0
+}
+
+/// A titled white card floating on the settings canvas, with an optional
+/// secondary caption explaining the sub-zone's scope.
+fn settings_group(
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    p: WeftleafPalette,
+    rows: Vec<AnyElement>,
+) -> Div {
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_baseline()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(4.0))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary.opacity(0.82))
+                .child(title),
+        )
+        .when_some(subtitle, |el, caption| {
+            el.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(p.text_secondary)
+                    .child(caption),
+            )
+        });
+
     div()
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(
-            div()
-                .px(px(4.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .child(title),
-        )
+        .child(header)
         .child(
             div()
                 .flex()
@@ -1419,6 +1699,7 @@ fn kv_row(
     value: String,
     copy_spec: Option<(&'static str, String, &'static str)>,
     p: WeftleafPalette,
+    top_border: bool,
     cx: &Context<WeftleafApp>,
 ) -> AnyElement {
     div()
@@ -1429,8 +1710,9 @@ fn kv_row(
         .gap(px(12.0))
         .px(px(16.0))
         .py(px(10.0))
-        .border_t_1()
-        .border_color(p.border_subtle)
+        .when(top_border, |el| {
+            el.border_t_1().border_color(p.border_subtle)
+        })
         .child(
             div()
                 .flex_none()
@@ -1594,12 +1876,64 @@ mod tests {
     }
 
     #[test]
-    fn every_settings_section_has_non_empty_label_and_description() {
-        assert_eq!(SettingsSection::ALL.len(), 6);
-        for &sec in SettingsSection::ALL {
-            assert!(!sec.label().is_empty());
-            assert!(!sec.description().is_empty());
-            let _ = section_icon(sec);
+    fn settings_categories_partition_all_sections_consistently() {
+        let mut flattened = Vec::new();
+        for &cat in SettingsCategory::ALL {
+            assert!(!cat.label().is_empty());
+            assert!(!cat.sections().is_empty());
+            for &sec in cat.sections() {
+                assert_eq!(sec.category(), cat);
+                assert!(!sec.label().is_empty());
+                assert!(!sec.description().is_empty());
+                let _ = section_icon(sec);
+                flattened.push(sec);
+            }
+        }
+        assert_eq!(flattened.as_slice(), SettingsSection::ALL);
+    }
+
+    #[test]
+    fn nav_highlight_offsets_increase_monotonically_with_group_spacers() {
+        let offsets: Vec<f32> = SettingsSection::ALL
+            .iter()
+            .copied()
+            .map(nav_item_offset_y)
+            .collect();
+        assert_eq!(offsets[0], NAV_GROUP_HEADER_HEIGHT);
+        for pair in offsets.windows(2) {
+            assert!(
+                pair[1] > pair[0] + NAV_ROW_HEIGHT,
+                "expected {} > {} + {}",
+                pair[1],
+                pair[0],
+                NAV_ROW_HEIGHT
+            );
+        }
+        // Workspace is the second item in the first group.
+        assert_eq!(
+            nav_item_offset_y(SettingsSection::Workspace),
+            NAV_GROUP_HEADER_HEIGHT + NAV_ROW_HEIGHT + NAV_ROW_GAP
+        );
+        // Editor starts the second group after the inter-group divider + header.
+        assert_eq!(
+            nav_item_offset_y(SettingsSection::Editor),
+            NAV_GROUP_HEADER_HEIGHT
+                + 2.0 * NAV_ROW_HEIGHT
+                + NAV_ROW_GAP
+                + NAV_GROUP_TOP_GAP
+                + NAV_GROUP_HEADER_HEIGHT
+        );
+    }
+
+    #[test]
+    fn shortcut_groups_are_non_empty_and_cover_all_bindings() {
+        let total: usize = SHORTCUT_GROUPS.iter().map(|g| g.items.len()).sum();
+        assert_eq!(SHORTCUT_GROUPS.len(), 4);
+        assert_eq!(total, 15);
+        for group in SHORTCUT_GROUPS {
+            assert!(!group.title.is_empty());
+            assert!(!group.subtitle.is_empty());
+            assert!(!group.items.is_empty());
         }
     }
 }

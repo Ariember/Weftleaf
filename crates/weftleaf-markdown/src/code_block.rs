@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::icons::MdIcon;
 use crate::syntax::{Language, highlight_code};
-use crate::theme::MarkdownTheme;
+use crate::theme::{MarkdownTheme, radius};
 
 pub type CodeCopyCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 pub type CodeClickCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -97,7 +97,7 @@ impl IntoElement for CodeBlockView {
             .gap(px(5.0))
             .px(px(8.0))
             .py(px(3.0))
-            .rounded(px(5.0))
+            .rounded(radius::SM)
             .cursor_pointer()
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
@@ -134,7 +134,7 @@ impl IntoElement for CodeBlockView {
                         div()
                             .px(px(7.0))
                             .py(px(1.5))
-                            .rounded(px(4.5))
+                            .rounded(radius::XS)
                             .bg(t.code_lang_badge_bg)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -199,7 +199,7 @@ impl IntoElement for CodeBlockView {
             .flex_col()
             .w_full()
             .my(px(8.0))
-            .rounded(px(9.0))
+            .rounded(radius::LG)
             .bg(t.code_bg)
             .border_1()
             .border_color(t.code_border)

@@ -16,6 +16,7 @@ use weftleaf_core::{
 };
 use weftleaf_markdown::{Block, ImageRenderRequest, MarkdownDocument, MarkdownTheme, MarkdownView};
 
+use crate::theme::radius;
 use crate::view_models::ViewMode;
 use crate::views::WeftleafApp;
 
@@ -378,7 +379,7 @@ fn render_desktop_attachment(
             .px(px(14.0))
             .py(px(10.0))
             .my(px(4.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(theme.surface_subtle)
             .border_1()
             .border_color(theme.border)
@@ -431,7 +432,7 @@ fn render_desktop_attachment(
                 .gap(px(6.0))
                 .my(px(6.0))
                 .p(px(10.0))
-                .rounded(px(8.0))
+                .rounded(radius::LG)
                 .bg(theme.surface_subtle)
                 .border_1()
                 .border_color(theme.border)
@@ -448,7 +449,7 @@ fn render_desktop_attachment(
                         .id(("prev-local-img", img_id))
                         .max_w(px(640.0))
                         .max_h(px(400.0))
-                        .rounded(px(6.0)),
+                        .rounded(radius::SM),
                 )
                 .child(
                     div()
@@ -461,7 +462,7 @@ fn render_desktop_attachment(
         Some(CachedImageState::Loading) => div()
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(theme.surface_subtle)
             .border_1()
             .border_color(theme.border)
@@ -472,7 +473,7 @@ fn render_desktop_attachment(
         Some(CachedImageState::Failed(reason)) => div()
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(theme.surface_subtle)
             .border_1()
             .border_color(theme.border)
@@ -483,7 +484,7 @@ fn render_desktop_attachment(
         None => div()
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(theme.surface_subtle)
             .border_1()
             .border_color(theme.border)

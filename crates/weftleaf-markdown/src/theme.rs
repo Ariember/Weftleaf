@@ -7,6 +7,27 @@
 
 use gpui_kit::{Hsla, SharedString, rgb, rgba};
 
+/// Unified corner-radius scale shared by the Markdown kit and the Weftleaf
+/// desktop shell, so every rounded rectangle sits on the same soft geometry.
+///
+/// Nested surfaces follow the concentric rule `inner = outer - padding`:
+/// a [`MD`] track with 2px padding holds [`SM`] segments, an [`XL`] dialog
+/// holds [`LG`] cards, and so on.
+pub mod radius {
+    use gpui_kit::{Pixels, px};
+
+    /// Inline chips: keyboard hints, inline code, language badges, checkboxes.
+    pub const XS: Pixels = px(6.0);
+    /// Interactive controls: buttons, list/tree rows, segmented thumbs, chips.
+    pub const SM: Pixels = px(8.0);
+    /// Control containers: inputs, segmented tracks, steppers, notice bars.
+    pub const MD: Pixels = px(10.0);
+    /// Content surfaces: cards, settings groups, code/Mermaid blocks, tables.
+    pub const LG: Pixels = px(12.0);
+    /// Floating surfaces: dialogs, command palette, search and link popovers.
+    pub const XL: Pixels = px(16.0);
+}
+
 /// Semantic callout category matching Obsidian & GitHub admonition families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CalloutKind {

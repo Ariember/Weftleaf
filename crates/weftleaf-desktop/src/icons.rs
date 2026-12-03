@@ -243,6 +243,7 @@ define_weftleaf_icons! {
     // 3. Status, Theme, View & Inspector Controls
     Sun => "sun.svg",
     Moon => "moon.svg",
+    SunMoon => "sun-moon.svg",
     Check => "check.svg",
     TriangleAlert => "triangle-alert.svg",
     Eye => "eye.svg",

@@ -1,6 +1,10 @@
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, WindowAppearance, px, rgb};
 
+/// The one corner-radius scale used by every Weftleaf surface (shared with the
+/// Markdown kit so preview blocks and shell chrome stay on the same geometry).
+pub use weftleaf_markdown::theme::radius;
+
 /// User-facing theme mode preference (default: follow OS appearance per spec section 21.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreference {
@@ -29,11 +33,23 @@ impl ThemePreference {
         }
     }
 
-    pub fn cycle(self) -> Self {
+    /// Next preference for the one-click theme toggle in the ribbon.
+    ///
+    /// The order depends on what the OS is showing so the first click always
+    /// flips light/dark: `System → opposite → same as OS → System`. Only the
+    /// last step keeps the same colours, and it still changes the toggle's icon
+    /// (`sun-moon` for "follow system"), so every click gives visible feedback.
+    pub fn cycle_for(self, appearance: WindowAppearance) -> Self {
+        let os_dark = Self::System.is_dark(appearance);
+        let (opposite, same) = if os_dark {
+            (Self::Light, Self::Dark)
+        } else {
+            (Self::Dark, Self::Light)
+        };
         match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
+            Self::System => opposite,
+            p if p == opposite => same,
+            _ => Self::System,
         }
     }
 
@@ -76,6 +92,17 @@ pub struct WeftleafPalette {
     pub status_warn_bg: Hsla,
     pub status_err: Hsla,
     pub status_err_bg: Hsla,
+    /// Recessed backdrop behind floating white cards (settings content, popovers).
+    pub canvas: Hsla,
+    /// Raised card surface that floats above [`Self::canvas`].
+    pub surface: Hsla,
+    /// Hairline used inside cards and around raised surfaces; softer than `border`.
+    pub border_subtle: Hsla,
+    /// Selected thumb of segmented controls; lifted above the track in both themes.
+    pub segment_thumb: Hsla,
+    /// Softened outlines for warning / error notices (full-strength text stays legible).
+    pub status_warn_border: Hsla,
+    pub status_err_border: Hsla,
 }
 
 impl WeftleafPalette {
@@ -97,6 +124,12 @@ impl WeftleafPalette {
             status_warn_bg: rgb(0xFEF6E7).into(),
             status_err: rgb(0xC63838).into(),
             status_err_bg: rgb(0xFDECEC).into(),
+            canvas: rgb(0xF5F6F9).into(),
+            surface: rgb(0xFFFFFF).into(),
+            border_subtle: rgb(0xEAEDF2).into(),
+            segment_thumb: rgb(0xFFFFFF).into(),
+            status_warn_border: rgb(0xF2DDB4).into(),
+            status_err_border: rgb(0xF3CACA).into(),
         }
     }
 
@@ -118,6 +151,12 @@ impl WeftleafPalette {
             status_warn_bg: rgb(0x332A19).into(),
             status_err: rgb(0xF07178).into(),
             status_err_bg: rgb(0x361E22).into(),
+            canvas: rgb(0x161A20).into(),
+            surface: rgb(0x1F242C).into(),
+            border_subtle: rgb(0x29303A).into(),
+            segment_thumb: rgb(0x3A4352).into(),
+            status_warn_border: rgb(0x5A4724).into(),
+            status_err_border: rgb(0x5A2E34).into(),
         }
     }
 
@@ -149,8 +188,10 @@ pub fn apply_theme(
     let theme = Theme::global_mut(cx);
     theme.font_size = px(ui_font_size);
     theme.mono_font_size = px(editor_font_size);
-    theme.radius = px(6.0);
-    theme.radius_lg = px(8.0);
+    // gpui-component controls (buttons, inputs, switches, dialogs) follow the
+    // same scale as Weftleaf's own surfaces.
+    theme.radius = radius::SM;
+    theme.radius_lg = radius::LG;
     theme.colors.background = palette.panel_bg;
     theme.colors.foreground = palette.text_primary;
     theme.colors.muted_foreground = palette.text_secondary;
@@ -160,4 +201,49 @@ pub fn apply_theme(
     Theme::sync_base(cx);
 
     palette
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visible_dark(pref: ThemePreference, appearance: WindowAppearance) -> bool {
+        pref.is_dark(appearance)
+    }
+
+    #[test]
+    fn ribbon_theme_cycle_visits_every_preference_and_returns_home() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let mut pref = ThemePreference::System;
+            let mut seen = vec![pref];
+            for _ in 0..3 {
+                pref = pref.cycle_for(appearance);
+                seen.push(pref);
+            }
+            assert_eq!(pref, ThemePreference::System, "{appearance:?}");
+            seen.sort_by_key(|p| p.as_config_str());
+            seen.dedup();
+            assert_eq!(seen.len(), 3, "{appearance:?}");
+        }
+    }
+
+    #[test]
+    fn first_two_ribbon_clicks_from_system_always_flip_light_and_dark() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let start = ThemePreference::System;
+            let first = start.cycle_for(appearance);
+            let second = first.cycle_for(appearance);
+            assert_ne!(
+                visible_dark(start, appearance),
+                visible_dark(first, appearance)
+            );
+            assert_ne!(
+                visible_dark(first, appearance),
+                visible_dark(second, appearance)
+            );
+            // The only click without a colour change returns to "follow system",
+            // which the ribbon shows with its own sun-moon icon.
+            assert_eq!(second.cycle_for(appearance), ThemePreference::System);
+        }
+    }
 }

@@ -11,6 +11,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
+use weftleaf_markdown::theme::radius;
 use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView, MermaidDisplayMode};
 
 struct SampleDoc {
@@ -434,7 +435,7 @@ impl Render for ShowcaseApp {
                     .id(("tab", idx))
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::SM)
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .font_weight(if selected {
@@ -467,7 +468,7 @@ impl Render for ShowcaseApp {
                 div()
                     .px(px(9.0))
                     .py(px(3.5))
-                    .rounded(px(999.0))
+                    .rounded_full()
                     .bg(theme.tag_bg)
                     .text_size(px(11.5))
                     .text_color(theme.tag_text)
@@ -478,7 +479,7 @@ impl Render for ShowcaseApp {
                     .id("font-dec")
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded(px(5.0))
+                    .rounded(radius::SM)
                     .border_1()
                     .border_color(border)
                     .cursor_pointer()
@@ -496,7 +497,7 @@ impl Render for ShowcaseApp {
                     .id("font-inc")
                     .px(px(8.0))
                     .py(px(4.0))
-                    .rounded(px(5.0))
+                    .rounded(radius::SM)
                     .border_1()
                     .border_color(border)
                     .cursor_pointer()
@@ -514,7 +515,7 @@ impl Render for ShowcaseApp {
                     .id("toggle-mermaid-mode")
                     .px(px(10.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::SM)
                     .border_1()
                     .border_color(border)
                     .cursor_pointer()
@@ -537,7 +538,7 @@ impl Render for ShowcaseApp {
                     .id("toggle-theme")
                     .px(px(10.0))
                     .py(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::SM)
                     .border_1()
                     .border_color(border)
                     .cursor_pointer()

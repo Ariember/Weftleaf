@@ -1,0 +1,232 @@
+{
+  "script_version": "s2-bench-v1",
+  "measured_at_utc": "2026-12-03T03:27:56.2207549Z",
+  "git_commit": "1a05460",
+  "binary_sizes_mib": {
+    "weftleaf_exe": 29.18,
+    "weftleafd_exe": 7.57,
+    "weftleaf_cli_exe": 3.01
+  },
+  "datasets": {
+    "V1": {
+      "file_count": 2000,
+      "total_bytes": 16511892,
+      "total_mib": 15.75,
+      "max_file_bytes": 65173,
+      "manifest_sha256": "ee51c73e6ecaf82d842417013aa2eac2e38504d50e037c7b8440cb3dbfe122ee",
+      "seed": 20261203
+    },
+    "V2": {
+      "file_count": 10000,
+      "total_bytes": 82513984,
+      "total_mib": 78.69,
+      "max_file_bytes": 8659,
+      "manifest_sha256": "085bcb829841a0eb6b5e304026a0b92bd4dd889e0c18fbbe5541a88220ce0868",
+      "seed": 20261204
+    }
+  },
+  "benchmarks": {
+    "V1": {
+      "dataset": "V1",
+      "vault_id": "1b438680-c6d7-47e0-aa34-25648a3d699e",
+      "rebuild_elapsed_ms": 9016,
+      "indexed_files": 2000,
+      "total_chunks": 26056,
+      "total_links": 4000,
+      "total_tags": 10,
+      "index_sqlite_mib": 67.44,
+      "daemon_private_bytes_mib": 21.36,
+      "daemon_working_set_mib": 29.04,
+      "search_samples": 160,
+      "search_overall_p50_ms": 16.81,
+      "search_overall_p95_ms": 22.6,
+      "search_overall_max_ms": 24.24,
+      "per_query": {
+        "cjk_1char": {
+          "query": "笺",
+          "tag_filter": null,
+          "total_hits": 45,
+          "p50_ms": 19.75,
+          "p95_ms": 23.3,
+          "max_ms": 23.38
+        },
+        "cjk_2char": {
+          "query": "索引",
+          "tag_filter": null,
+          "total_hits": 21,
+          "p50_ms": 21.9,
+          "p95_ms": 24.22,
+          "max_ms": 24.24
+        },
+        "cjk_phrase": {
+          "query": "本地笔记架构",
+          "tag_filter": null,
+          "total_hits": 10,
+          "p50_ms": 16.69,
+          "p95_ms": 18.76,
+          "max_ms": 18.89
+        },
+        "english": {
+          "query": "Weftleaf",
+          "tag_filter": null,
+          "total_hits": 45,
+          "p50_ms": 18.87,
+          "p95_ms": 21.33,
+          "max_ms": 21.53
+        },
+        "snake_case": {
+          "query": "get_project_context",
+          "tag_filter": null,
+          "total_hits": 60,
+          "p50_ms": 2.49,
+          "p95_ms": 3.29,
+          "max_ms": 3.81
+        },
+        "pascal_case": {
+          "query": "SourceRevision",
+          "tag_filter": null,
+          "total_hits": 41,
+          "p50_ms": 2.1,
+          "p95_ms": 2.92,
+          "max_ms": 4.07
+        },
+        "symbol_cpp": {
+          "query": "C++",
+          "tag_filter": null,
+          "total_hits": 45,
+          "p50_ms": 1.76,
+          "p95_ms": 2.89,
+          "max_ms": 5.39
+        },
+        "tag_filtered": {
+          "query": "反链",
+          "tag_filter": "架构",
+          "total_hits": 45,
+          "p50_ms": 16.82,
+          "p95_ms": 18.89,
+          "max_ms": 19.3
+        }
+      }
+    },
+    "V2": {
+      "dataset": "V2",
+      "vault_id": "e402916e-95a4-45fd-8237-6e9e257019ca",
+      "rebuild_elapsed_ms": 53234,
+      "indexed_files": 10000,
+      "total_chunks": 130000,
+      "total_links": 20000,
+      "total_tags": 10,
+      "index_sqlite_mib": 325.19,
+      "daemon_private_bytes_mib": 26.43,
+      "daemon_working_set_mib": 34.59,
+      "search_samples": 160,
+      "search_overall_p50_ms": 27.46,
+      "search_overall_p95_ms": 86.87,
+      "search_overall_max_ms": 92.61,
+      "per_query": {
+        "cjk_1char": {
+          "query": "笺",
+          "tag_filter": null,
+          "total_hits": 45,
+          "p50_ms": 32.97,
+          "p95_ms": 36.25,
+          "max_ms": 37.29
+        },
+        "cjk_2char": {
+          "query": "索引",
+          "tag_filter": null,
+          "total_hits": 27,
+          "p50_ms": 86.47,
+          "p95_ms": 91.48,
+          "max_ms": 92.61
+        },
+        "cjk_phrase": {
+          "query": "本地笔记架构",
+          "tag_filter": null,
+          "total_hits": 14,
+          "p50_ms": 52.39,
+          "p95_ms": 57.71,
+          "max_ms": 59.15
+        },
+        "english": {
+          "query": "Weftleaf",
+          "tag_filter": null,
+          "total_hits": 45,
+          "p50_ms": 33.84,
+          "p95_ms": 37.61,
+          "max_ms": 37.77
+        },
+        "snake_case": {
+          "query": "get_project_context",
+          "tag_filter": null,
+          "total_hits": 180,
+          "p50_ms": 6.66,
+          "p95_ms": 10.12,
+          "max_ms": 10.33
+        },
+        "pascal_case": {
+          "query": "SourceRevision",
+          "tag_filter": null,
+          "total_hits": 180,
+          "p50_ms": 6.87,
+          "p95_ms": 8.88,
+          "max_ms": 9.78
+        },
+        "symbol_cpp": {
+          "query": "C++",
+          "tag_filter": null,
+          "total_hits": 180,
+          "p50_ms": 6.7,
+          "p95_ms": 7.95,
+          "max_ms": 9.47
+        },
+        "tag_filtered": {
+          "query": "反链",
+          "tag_filter": "架构",
+          "total_hits": 45,
+          "p50_ms": 23.25,
+          "p95_ms": 26.71,
+          "max_ms": 27.46
+        }
+      }
+    }
+  },
+  "v1_gui_plus_daemon": {
+    "first_visible_window_ms": 471,
+    "desktop": {
+      "private_bytes_mib": 77.59,
+      "working_set_mib": 75.96,
+      "idle_cpu_5s_ms": 171.9
+    },
+    "daemon": {
+      "private_bytes_mib": 9.23,
+      "working_set_mib": 18.16,
+      "idle_cpu_5s_ms": 0.0
+    },
+    "combined_private_bytes_mib": 86.82,
+    "gpu_memory": {
+      "gui_dedicated_mib": 37.67,
+      "gui_shared_mib": 2.56
+    },
+    "daemon_status": {
+      "daemon_instance_id": "1c3d2aa3-1107-4412-99d2-84ade7237e0d",
+      "version": "0.1.0",
+      "protocol_version": 1,
+      "pid": 22500,
+      "profile_dir": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\weftleaf-s2-bench-ea587d0a\\v1-profile",
+      "uptime_secs": 3,
+      "active_clients": 2,
+      "pending_operations": 0,
+      "idle_shutdown_secs": 60,
+      "index_state": "ready",
+      "index_generation": 33,
+      "indexed_sources": 2000,
+      "pending_index_jobs": 0
+    },
+    "gui_clean_exit": true,
+    "daemon_only_after_gui_close": {
+      "private_bytes_mib": 9.25,
+      "working_set_mib": 18.16
+    }
+  }
+}

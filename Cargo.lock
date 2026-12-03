@@ -7749,6 +7749,7 @@ name = "weftleaf-daemon"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

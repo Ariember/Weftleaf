@@ -32,9 +32,9 @@ error[E0658]: use of unstable library feature `trim_prefix_suffix`
 
 | Crate | 锁定版本 | 启用 Feature | 用途与边界 | 许可 |
 | --- | --- | --- | --- | --- |
-| `gpui-kit` | `=0.12.0` | `default` (`gpui-pre`, `component`, `assets`, `x11`, `web-threads`) | 仅限 `weftleaf-desktop`；配套 `gpui-pre 0.3.15`；未启用 `gpui-fast` | Apache-2.0 |
+| `gpui-kit` | `=0.12.0` | `default` (`gpui-pre`, `component`, `assets`, `x11`, `web-threads`) | 仅限 `weftleaf-desktop` 与独立 UI 组件库 `weftleaf-markdown`；配套 `gpui-pre 0.3.15`；未启用 `gpui-fast` | Apache-2.0 |
 | `rusqlite` | `0.43.0` | `default` + `bundled` (`libsqlite3-sys 0.40.0`，编译期开启 `-DSQLITE_ENABLE_FTS5`) | 仅限 `weftleaf-storage`；持久状态 `state.sqlite` 与派生索引 `index.sqlite`（FTS5） | MIT |
-| `pulldown-cmark` | `0.13.6` | `default-features = false`（关闭 `getopts` 与 `html` 渲染器） | `weftleaf-core` 可选 feature `markdown-parser`（仅 `weftleaf-storage` 与 `weftleaf-desktop` 启用）；只读事件与 `into_offset_iter()` 源位置映射 | MIT |
+| `pulldown-cmark` | `0.13.6` | `default-features = false`（关闭 `getopts` 与 `html` 渲染器） | `weftleaf-core` 可选 feature `markdown-parser`（`weftleaf-storage` 启用）与独立渲染组件 `weftleaf-markdown`；只读事件与 `into_offset_iter()` 源位置映射 | MIT |
 | `notify` | `9.0.0` | `default` | 仅限 `weftleaf-storage`；Windows 文件变化提示监听（配合启动扫描与协调修复） | CC0-1.0 |
 | `tokio` | `1.54.1` | `io-util`, `macros`, `net`, `rt`, `rt-multi-thread`, `signal`, `sync`, `time` | IPC、有界异步运行时、后台索引调度与定时取消 | MIT |
 | `blake3` | `1.8.9` | `default` (`std`) | 原始内容 `SourceRevision` 摘要、IPC 端点摘要、搜索 cursor 作用域绑定摘要 | CC0-1.0 / Apache-2.0 |
@@ -49,6 +49,7 @@ error[E0658]: use of unstable library feature `trim_prefix_suffix`
 
 ## 3. 依赖隔离核查结果
 
-- `cargo tree -p weftleaf-cli -e features --locked`：已验证 **不含** `gpui` / `gpui-kit` / `rusqlite` / `pulldown-cmark` / `notify` / `weftleaf-daemon` / `weftleaf-storage`。
+- `cargo tree -p weftleaf-cli -e features --locked`：已验证 **不含** `gpui` / `gpui-kit` / `rusqlite` / `pulldown-cmark` / `notify` / `weftleaf-daemon` / `weftleaf-storage` / `weftleaf-markdown`。
+- `cargo tree -p weftleaf-markdown --locked --depth 1`：已验证仅依赖 `gpui-kit 0.12.0` 与 `pulldown-cmark 0.13.6`，零 Weftleaf 内部业务依赖、零新增第三方 crate，可整体复制到任意 GPUI 项目独立复用。
 - `cargo tree -p weftleaf-core --locked`（默认 feature）：仅依赖纯领域 crate（`blake3`、`serde`、`thiserror`、`uuid`）；启用 `markdown-parser` 时仅额外增加纯 Rust 解析库 `pulldown-cmark 0.13.6`（`default-features = false`），依然不含任何 UI、SQLite、IPC 或平台 FFI 依赖。
 - `gpui-kit` 当前保持默认 feature（遵循规格第 3.3 节），未引入任何 WebView / Chromium / 词典分词库 / embedding 模型依赖。

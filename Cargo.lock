@@ -7770,7 +7770,16 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "weftleaf-core",
+ "weftleaf-markdown",
  "weftleaf-protocol",
+]
+
+[[package]]
+name = "weftleaf-markdown"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "pulldown-cmark",
 ]
 
 [[package]]

@@ -1,0 +1,1088 @@
+//! Complete native GPUI [`MarkdownView`] component.
+//!
+//! Renders a [`MarkdownDocument`] with an Obsidian-inspired scholarly aesthetic:
+//! - Crisp paper-white / warm-charcoal reading surface with centered reading measure
+//! - Optional top document title & borderless "笔记属性" properties section with soft lavender tag pills
+//! - Pastel tinted callout cards with embedded Line-Duotone SVG icons
+//! - Native GPU-rendered inline & display LaTeX mathematics
+//! - Multi-language syntax-highlighted code block cards with copy button
+//! - True CJK + Latin baseline-aligned inline text flow
+//! - Host-extensible callbacks for links, wikilinks, tags, images, block clicks, and code copy.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px, relative,
+};
+
+use crate::code_block::{CodeBlockView, CodeCopyCallback};
+use crate::icons::MdIcon;
+use crate::inline_flow::{FlowAlign, InlineAction, InlineClickHandler, InlineFlowElement};
+use crate::latex::MathView;
+use crate::parser::{
+    Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, TableAlign,
+};
+use crate::theme::{CalloutKind, MarkdownTheme};
+
+/// Request passed to a host application's custom image/embed renderer.
+#[derive(Debug, Clone)]
+pub struct ImageRenderRequest {
+    pub id_index: usize,
+    pub target: String,
+    pub alt: String,
+    pub is_remote: bool,
+    pub is_wiki_embed: bool,
+}
+
+pub type LinkCallback = Rc<dyn Fn(String, bool, &mut Window, &mut App) + 'static>;
+pub type WikiLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
+pub type TagCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
+pub type BlockClickCallback = Rc<dyn Fn(u32, &mut Window, &mut App) + 'static>;
+pub type ImageRenderer = Rc<dyn Fn(ImageRenderRequest, &MarkdownTheme) -> AnyElement + 'static>;
+
+/// Standalone reusable GPUI Markdown + LaTeX + Syntax-Highlighted Code viewer component.
+pub struct MarkdownView<'a> {
+    id: ElementId,
+    document: &'a MarkdownDocument,
+    theme: MarkdownTheme,
+    document_title: Option<String>,
+    show_frontmatter: bool,
+    compact_padding: bool,
+    on_link: Option<LinkCallback>,
+    on_wikilink: Option<WikiLinkCallback>,
+    on_tag: Option<TagCallback>,
+    on_block_click: Option<BlockClickCallback>,
+    on_copy_code: Option<CodeCopyCallback>,
+    image_renderer: Option<ImageRenderer>,
+}
+
+impl<'a> MarkdownView<'a> {
+    pub fn new(
+        id: impl Into<ElementId>,
+        document: &'a MarkdownDocument,
+        theme: &MarkdownTheme,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            document,
+            theme: theme.clone(),
+            document_title: None,
+            show_frontmatter: true,
+            compact_padding: false,
+            on_link: None,
+            on_wikilink: None,
+            on_tag: None,
+            on_block_click: None,
+            on_copy_code: None,
+            image_renderer: None,
+        }
+    }
+
+    /// Sets an optional top-level note title displayed above the properties section
+    /// (matching Obsidian's inline file title layout).
+    pub fn document_title(mut self, title: impl Into<String>) -> Self {
+        let t = title.into();
+        if !t.trim().is_empty() {
+            self.document_title = Some(t);
+        }
+        self
+    }
+
+    pub fn show_frontmatter(mut self, show: bool) -> Self {
+        self.show_frontmatter = show;
+        self
+    }
+
+    /// Reduces outer horizontal padding for narrow split panes.
+    pub fn compact_padding(mut self, compact: bool) -> Self {
+        self.compact_padding = compact;
+        self
+    }
+
+    pub fn on_link(mut self, f: impl Fn(String, bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_link = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_wikilink(mut self, f: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        self.on_wikilink = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_tag(mut self, f: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        self.on_tag = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_block_click(mut self, f: impl Fn(u32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_block_click = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_copy_code(mut self, f: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        self.on_copy_code = Some(Rc::new(f));
+        self
+    }
+
+    pub fn image_renderer(
+        mut self,
+        f: impl Fn(ImageRenderRequest, &MarkdownTheme) -> AnyElement + 'static,
+    ) -> Self {
+        self.image_renderer = Some(Rc::new(f));
+        self
+    }
+
+    fn inline_click_handler(&self) -> Option<InlineClickHandler> {
+        let on_link = self.on_link.clone();
+        let on_wikilink = self.on_wikilink.clone();
+        let on_tag = self.on_tag.clone();
+
+        if on_link.is_none() && on_wikilink.is_none() && on_tag.is_none() {
+            // Still handle external links via default browser in standalone mode!
+            return Some(Rc::new(|action, _window, cx| {
+                if let InlineAction::Link {
+                    url,
+                    is_external: true,
+                } = action
+                {
+                    cx.open_url(&url);
+                }
+            }));
+        }
+
+        Some(Rc::new(move |action, window, cx| match action {
+            InlineAction::Link { url, is_external } => {
+                if let Some(cb) = &on_link {
+                    cb(url, is_external, window, cx);
+                } else if is_external {
+                    cx.open_url(&url);
+                }
+            }
+            InlineAction::WikiLink { raw_target } => {
+                if let Some(cb) = &on_wikilink {
+                    cb(raw_target, window, cx);
+                }
+            }
+            InlineAction::Tag(tag) => {
+                if let Some(cb) = &on_tag {
+                    cb(tag, window, cx);
+                }
+            }
+        }))
+    }
+
+    fn render_frontmatter(&self, fm: &Frontmatter, id_counter: &mut usize) -> AnyElement {
+        let t = &self.theme;
+        let on_tag = self.on_tag.clone();
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(5.0))
+            .pb(px(12.0))
+            .mb(px(6.0))
+            .border_b_1()
+            .border_color(t.border_subtle)
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.property_label)
+                    .mb(px(3.0))
+                    .child("笔记属性"),
+            );
+
+        for prop in &fm.properties {
+            let key_lower = prop.key.to_ascii_lowercase();
+            // Skip repeating `title` inside properties if it is already shown as the top note title.
+            if key_lower == "title" && self.document_title.as_deref() == fm.title.as_deref() {
+                continue;
+            }
+
+            let icon = match key_lower.as_str() {
+                "aliases" | "alias" => MdIcon::Aliases,
+                "tags" | "tag" => MdIcon::Tag,
+                _ => match &prop.value {
+                    FrontmatterValue::List(_) => MdIcon::PropertyList,
+                    _ => MdIcon::PropertyText,
+                },
+            };
+
+            let mut values_wrap = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_x(px(8.0))
+                .gap_y(px(5.0));
+
+            match &prop.value {
+                FrontmatterValue::List(items) if matches!(key_lower.as_str(), "tags" | "tag") => {
+                    for tag in items {
+                        *id_counter += 1;
+                        let tag_id = *id_counter;
+                        let tag_val = tag.clone();
+                        let tag_cb = on_tag.clone();
+                        let hover_bg = t.tag_hover_bg;
+                        let mut pill = div()
+                            .id(("md-fm-tag", tag_id))
+                            .px(px(10.0))
+                            .py(px(2.5))
+                            .rounded(px(999.0))
+                            .bg(t.tag_bg)
+                            .border_1()
+                            .border_color(t.tag_border)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.tag_text)
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(tag.clone());
+                        if tag_cb.is_some() {
+                            pill = pill.cursor_pointer().on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(cb) = &tag_cb {
+                                    cb(tag_val.clone(), window, cx);
+                                }
+                            });
+                        }
+                        values_wrap = values_wrap.child(pill);
+                    }
+                }
+                FrontmatterValue::List(items) => {
+                    for item in items {
+                        let hover_bg = t.alias_chip_hover;
+                        values_wrap = values_wrap.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(t.alias_chip_bg)
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(px(13.5))
+                                .text_color(t.alias_chip_text)
+                                .child(item.clone()),
+                        );
+                    }
+                }
+                FrontmatterValue::Scalar(s) | FrontmatterValue::Nested(s) => {
+                    values_wrap = values_wrap.child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(t.alias_chip_text)
+                            .child(s.clone()),
+                    );
+                }
+            }
+
+            let row = div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(12.0))
+                .py(px(2.0))
+                .child(
+                    div()
+                        .w(px(128.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(2.5))
+                        .child(icon.render(14.5, t.property_icon))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(t.property_label)
+                                .truncate()
+                                .child(prop.key.clone()),
+                        ),
+                )
+                .child(values_wrap);
+
+            panel = panel.child(row);
+        }
+
+        panel.into_any_element()
+    }
+
+    fn render_block(
+        &self,
+        block: &Block,
+        list_depth: usize,
+        id_counter: &mut usize,
+        inline_handler: &Option<InlineClickHandler>,
+    ) -> AnyElement {
+        *id_counter += 1;
+        let block_id = *id_counter;
+        let t = &self.theme;
+
+        match block {
+            Block::Heading {
+                level,
+                inlines,
+                range,
+                ..
+            } => {
+                let h1_scale = if self.compact_padding { 1.46 } else { 1.56 };
+                let (font_px, mt_px, mb_px, weight) = match level {
+                    1 => (t.base_font_size * h1_scale, 18.0, 8.0, FontWeight::BOLD),
+                    2 => (t.base_font_size * 1.28, 18.0, 6.0, FontWeight::BOLD),
+                    3 => (t.base_font_size * 1.12, 14.0, 5.0, FontWeight::SEMIBOLD),
+                    4 => (t.base_font_size * 1.03, 12.0, 4.0, FontWeight::SEMIBOLD),
+                    5 => (t.base_font_size * 0.96, 10.0, 4.0, FontWeight::SEMIBOLD),
+                    _ => (t.base_font_size * 0.90, 8.0, 4.0, FontWeight::MEDIUM),
+                };
+                let heading_color = if *level <= 4 {
+                    t.text_heading
+                } else {
+                    t.text_secondary
+                };
+                let flow = InlineFlowElement::new(
+                    ("md-h-flow", block_id),
+                    inlines,
+                    t,
+                    font_px,
+                    heading_color,
+                    weight,
+                    inline_handler.clone(),
+                )
+                .with_line_height(1.38);
+
+                let mut el = div()
+                    .id(("md-h", block_id))
+                    .w_full()
+                    .mt(px(mt_px))
+                    .mb(px(mb_px))
+                    .child(flow);
+
+                if let Some(cb) = &self.on_block_click
+                    && range.start_line > 0
+                {
+                    let line = range.start_line;
+                    let cb = cb.clone();
+                    el = el.on_click(move |_, window, cx| cb(line, window, cx));
+                }
+                el.into_any_element()
+            }
+            Block::Paragraph { inlines, range } => {
+                let media_items = extract_media_inlines(inlines);
+                let has_non_media = has_visible_non_media(inlines);
+
+                let mut col = div()
+                    .id(("md-p", block_id))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(8.0))
+                    .my(px(4.0));
+
+                if has_non_media {
+                    let flow = InlineFlowElement::new(
+                        ("md-p-flow", block_id),
+                        inlines,
+                        t,
+                        t.base_font_size,
+                        t.text_primary,
+                        FontWeight::NORMAL,
+                        inline_handler.clone(),
+                    );
+                    col = col.child(flow);
+                }
+
+                for (target, alt, is_remote, is_wiki_embed) in media_items {
+                    *id_counter += 1;
+                    let media_id = *id_counter;
+                    col = col.child(self.render_media(ImageRenderRequest {
+                        id_index: media_id,
+                        target,
+                        alt,
+                        is_remote,
+                        is_wiki_embed,
+                    }));
+                }
+
+                if let Some(cb) = &self.on_block_click
+                    && range.start_line > 0
+                {
+                    let line = range.start_line;
+                    let cb = cb.clone();
+                    col = col.on_click(move |_, window, cx| cb(line, window, cx));
+                }
+                col.into_any_element()
+            }
+            Block::DisplayMath { latex, range } => {
+                let math_view = MathView::display(latex, t.math.clone());
+                let mut container = div()
+                    .id(("md-math", block_id))
+                    .w_full()
+                    .my(px(8.0))
+                    .py(px(4.0))
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_center()
+                            .min_w_full()
+                            .px(px(8.0))
+                            .child(math_view),
+                    );
+
+                if let Some(cb) = &self.on_block_click
+                    && range.start_line > 0
+                {
+                    let line = range.start_line;
+                    let cb = cb.clone();
+                    container = container.on_click(move |_, window, cx| cb(line, window, cx));
+                }
+                container.into_any_element()
+            }
+            Block::CodeBlock {
+                language,
+                code,
+                notice,
+                range,
+            } => {
+                let mut view =
+                    CodeBlockView::new(("md-code", block_id), language.clone(), code.clone(), t)
+                        .notice(notice.clone());
+
+                if let Some(cb) = &self.on_copy_code {
+                    view = view.on_copy(cb.clone());
+                }
+                if let Some(cb) = &self.on_block_click
+                    && range.start_line > 0
+                {
+                    let line = range.start_line;
+                    let cb = cb.clone();
+                    view = view.on_click(Rc::new(move |window, cx| cb(line, window, cx)));
+                }
+                view.into_element()
+            }
+            Block::Callout {
+                kind,
+                title,
+                blocks,
+                ..
+            } => {
+                let colors = t.callout_colors(*kind);
+                let icon = callout_icon(*kind);
+
+                let title_flow = InlineFlowElement::new(
+                    ("md-co-title", block_id),
+                    title,
+                    t,
+                    t.base_font_size * 0.96,
+                    colors.title,
+                    FontWeight::SEMIBOLD,
+                    inline_handler.clone(),
+                )
+                .with_line_height(1.4);
+
+                let header = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon.render(16.5, colors.icon))
+                    .child(div().flex_1().min_w_0().child(title_flow));
+
+                let mut card = div()
+                    .id(("md-callout", block_id))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .my(px(8.0))
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .gap(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(colors.bg)
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(header);
+
+                if !blocks.is_empty() {
+                    let mut body = div().flex().flex_col().w_full().gap(px(4.0)).pt(px(2.0));
+                    for child in blocks {
+                        body = body.child(self.render_block(
+                            child,
+                            list_depth,
+                            id_counter,
+                            inline_handler,
+                        ));
+                    }
+                    card = card.child(body);
+                }
+
+                card.into_any_element()
+            }
+            Block::BlockQuote { blocks, .. } => {
+                let mut inner = div().flex().flex_col().flex_1().min_w_0().gap(px(4.0));
+                for child in blocks {
+                    inner = inner.child(self.render_block_tinted(
+                        child,
+                        t.blockquote_text,
+                        list_depth,
+                        id_counter,
+                        inline_handler,
+                    ));
+                }
+
+                div()
+                    .id(("md-bq", block_id))
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .my(px(8.0))
+                    .py(px(10.0))
+                    .pl(px(14.0))
+                    .pr(px(14.0))
+                    .gap(px(12.0))
+                    .rounded_r(px(8.0))
+                    .bg(t.blockquote_bg)
+                    .border_l_4()
+                    .border_color(t.blockquote_bar)
+                    .child(inner)
+                    .into_any_element()
+            }
+            Block::List {
+                ordered_start,
+                items,
+                ..
+            } => {
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .my(px(4.0))
+                    .gap(px(5.0))
+                    .pl(px(if list_depth == 0 { 4.0 } else { 14.0 }));
+                for (idx, item) in items.iter().enumerate() {
+                    list = list.child(self.render_list_item(
+                        item,
+                        ordered_start.map(|s| s + idx as u64),
+                        list_depth,
+                        id_counter,
+                        inline_handler,
+                    ));
+                }
+                list.into_any_element()
+            }
+            Block::Table {
+                alignments,
+                headers,
+                rows,
+                ..
+            } => {
+                let mut table = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .my(px(10.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(t.table_border)
+                    .overflow_hidden();
+
+                if !headers.is_empty() {
+                    let mut hrow = div()
+                        .flex()
+                        .flex_row()
+                        .w_full()
+                        .bg(t.table_header_bg)
+                        .border_b_1()
+                        .border_color(t.table_border);
+                    for (c_idx, cell) in headers.iter().enumerate() {
+                        *id_counter += 1;
+                        let cell_id = *id_counter;
+                        let align =
+                            to_flow_align(alignments.get(c_idx).copied().unwrap_or_default());
+                        let flow = InlineFlowElement::new(
+                            ("md-th", cell_id),
+                            cell,
+                            t,
+                            t.base_font_size - 1.5,
+                            t.text_heading,
+                            FontWeight::SEMIBOLD,
+                            inline_handler.clone(),
+                        )
+                        .with_align(align)
+                        .with_line_height(1.45);
+                        let mut cdiv = div()
+                            .flex_1()
+                            .min_w(px(60.0))
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .child(flow);
+                        if c_idx > 0 {
+                            cdiv = cdiv.border_l_1().border_color(t.border_subtle);
+                        }
+                        hrow = hrow.child(cdiv);
+                    }
+                    table = table.child(hrow);
+                }
+
+                for (r_idx, row) in rows.iter().enumerate() {
+                    let mut rdiv = div().flex().flex_row().w_full();
+                    if r_idx % 2 == 1 {
+                        rdiv = rdiv.bg(t.table_row_alt_bg);
+                    }
+                    if r_idx + 1 < rows.len() {
+                        rdiv = rdiv.border_b_1().border_color(t.border_subtle);
+                    }
+                    for (c_idx, cell) in row.iter().enumerate() {
+                        *id_counter += 1;
+                        let cell_id = *id_counter;
+                        let align =
+                            to_flow_align(alignments.get(c_idx).copied().unwrap_or_default());
+                        let flow = InlineFlowElement::new(
+                            ("md-td", cell_id),
+                            cell,
+                            t,
+                            t.base_font_size - 1.5,
+                            t.text_primary,
+                            FontWeight::NORMAL,
+                            inline_handler.clone(),
+                        )
+                        .with_align(align)
+                        .with_line_height(1.5);
+                        let mut cdiv = div()
+                            .flex_1()
+                            .min_w(px(60.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .child(flow);
+                        if c_idx > 0 {
+                            cdiv = cdiv.border_l_1().border_color(t.border_subtle);
+                        }
+                        rdiv = rdiv.child(cdiv);
+                    }
+                    table = table.child(rdiv);
+                }
+
+                table.into_any_element()
+            }
+            Block::ThematicBreak { .. } => div()
+                .w_full()
+                .my(px(18.0))
+                .h(px(1.0))
+                .bg(t.border)
+                .into_any_element(),
+            Block::RawHtml { raw, .. } => div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .my(px(8.0))
+                .p(px(12.0))
+                .gap(px(4.0))
+                .rounded(px(8.0))
+                .bg(t.surface_subtle)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_muted)
+                        .child("HTML 原文（安全隔离，未执行）"),
+                )
+                .child(
+                    div()
+                        .font_family(t.mono_font_family.clone())
+                        .text_size(px(12.5))
+                        .line_height(relative(1.5))
+                        .text_color(t.text_secondary)
+                        .child(raw.trim_end().to_string()),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn render_block_tinted(
+        &self,
+        block: &Block,
+        tint: Hsla,
+        list_depth: usize,
+        id_counter: &mut usize,
+        inline_handler: &Option<InlineClickHandler>,
+    ) -> AnyElement {
+        if let Block::Paragraph { inlines, .. } = block {
+            *id_counter += 1;
+            let pid = *id_counter;
+            return InlineFlowElement::new(
+                ("md-bq-p", pid),
+                inlines,
+                &self.theme,
+                self.theme.base_font_size,
+                tint,
+                FontWeight::NORMAL,
+                inline_handler.clone(),
+            )
+            .into_any_element();
+        }
+        self.render_block(block, list_depth, id_counter, inline_handler)
+    }
+
+    fn render_list_item(
+        &self,
+        item: &ListItem,
+        ordered_num: Option<u64>,
+        list_depth: usize,
+        id_counter: &mut usize,
+        inline_handler: &Option<InlineClickHandler>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let marker: AnyElement = match item.task_checked {
+            Some(true) => div()
+                .mt(px(5.0))
+                .size(px(15.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .bg(t.checkbox_checked_bg)
+                .child(MdIcon::Check.render(11.0, t.checkbox_checked_fg))
+                .into_any_element(),
+            Some(false) => div()
+                .mt(px(5.0))
+                .size(px(15.5))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(t.checkbox_border)
+                .into_any_element(),
+            None => match ordered_num {
+                Some(n) => div()
+                    .min_w(px(22.0))
+                    .flex_shrink_0()
+                    .pt(px(2.5))
+                    .text_size(px(t.base_font_size - 1.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .child(format!("{n}."))
+                    .into_any_element(),
+                None => {
+                    let glyph = match list_depth % 3 {
+                        0 => "•",
+                        1 => "◦",
+                        _ => "▪",
+                    };
+                    div()
+                        .w(px(16.0))
+                        .flex_shrink_0()
+                        .pt(px(2.0))
+                        .text_size(px(t.base_font_size))
+                        .text_color(t.text_muted)
+                        .child(glyph)
+                        .into_any_element()
+                }
+            },
+        };
+
+        let mut content = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
+        for child in &item.blocks {
+            content =
+                content.child(self.render_block(child, list_depth + 1, id_counter, inline_handler));
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .w_full()
+            .gap(px(8.0))
+            .child(marker)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_media(&self, req: ImageRenderRequest) -> AnyElement {
+        if let Some(renderer) = &self.image_renderer {
+            return renderer(req, &self.theme);
+        }
+
+        let t = &self.theme;
+        if req.is_remote {
+            let url_for_click = req.target.clone();
+            let hover_bg = t.code_copy_hover_bg;
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .my(px(4.0))
+                .rounded(px(8.0))
+                .bg(t.surface_subtle)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(MdIcon::Image.render(15.0, t.text_muted))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(t.text_secondary)
+                                .truncate()
+                                .child(format!(
+                                    "远程图片未自动加载（隐私保护）：{}",
+                                    if req.alt.is_empty() {
+                                        req.target.as_str()
+                                    } else {
+                                        req.alt.as_str()
+                                    }
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("md-remote-img-open", req.id_index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .text_size(px(12.0))
+                        .text_color(t.text_primary)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url_for_click);
+                        })
+                        .child(MdIcon::ExternalLink.render(12.5, t.text_secondary))
+                        .child("在浏览器打开"),
+                )
+                .into_any_element();
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(t.surface_subtle)
+            .border_1()
+            .border_color(t.border)
+            .child(MdIcon::Image.render(15.0, t.text_muted))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(t.text_secondary)
+                    .child(format!("本地图片：{}", req.target)),
+            )
+            .into_any_element()
+    }
+}
+
+impl<'a> IntoElement for MarkdownView<'a> {
+    type Element = AnyElement;
+
+    fn into_element(self) -> Self::Element {
+        let t = &self.theme;
+        let inline_handler = self.inline_click_handler();
+        let mut id_counter = 0usize;
+
+        let (pad_x, pad_top, pad_bottom) = if self.compact_padding {
+            (20.0, 18.0, 36.0)
+        } else {
+            (40.0, 24.0, 56.0)
+        };
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(t.max_reading_width))
+            .mx_auto()
+            .gap(px(2.0));
+
+        // Optional top note title (matches Obsidian inline title above "笔记属性")
+        if let Some(title) = &self.document_title {
+            let title_scale = if self.compact_padding { 1.56 } else { 1.72 };
+            column = column.child(
+                div()
+                    .w_full()
+                    .mb(px(10.0))
+                    .font_family(t.body_font_family.clone())
+                    .text_size(px(t.base_font_size * title_scale))
+                    .line_height(relative(1.28))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.text_heading)
+                    .child(SharedString::from(title.clone())),
+            );
+        }
+
+        // Frontmatter "笔记属性" panel
+        if self.show_frontmatter
+            && let Some(fm) = &self.document.frontmatter
+            && !fm.properties.is_empty()
+        {
+            column = column.child(self.render_frontmatter(fm, &mut id_counter));
+        }
+
+        // Main document blocks
+        for block in &self.document.blocks {
+            column = column.child(self.render_block(block, 0, &mut id_counter, &inline_handler));
+        }
+
+        // Optional Footnotes footer
+        if !self.document.footnotes.is_empty() {
+            let mut fn_section = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .mt(px(24.0))
+                .pt(px(14.0))
+                .gap(px(6.0))
+                .border_t_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_muted)
+                        .mb(px(2.0))
+                        .child("脚注"),
+                );
+
+            for def in &self.document.footnotes {
+                let mut fn_body = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
+                for blk in &def.blocks {
+                    fn_body =
+                        fn_body.child(self.render_block(blk, 0, &mut id_counter, &inline_handler));
+                }
+                fn_section = fn_section.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .mt(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(t.tag_bg)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.tag_text)
+                                .child(def.label.clone()),
+                        )
+                        .child(fn_body),
+                );
+            }
+            column = column.child(fn_section);
+        }
+
+        div()
+            .id(self.id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .overflow_y_scroll()
+            .bg(t.bg)
+            .text_color(t.text_primary)
+            .font_family(t.body_font_family.clone())
+            .px(px(pad_x))
+            .pt(px(pad_top))
+            .pb(px(pad_bottom))
+            .child(column)
+            .into_any_element()
+    }
+}
+
+fn callout_icon(kind: CalloutKind) -> MdIcon {
+    match kind {
+        CalloutKind::Abstract => MdIcon::Abstract,
+        CalloutKind::Tip => MdIcon::Tip,
+        CalloutKind::Note => MdIcon::Note,
+        CalloutKind::Success => MdIcon::Success,
+        CalloutKind::Question => MdIcon::Question,
+        CalloutKind::Warning => MdIcon::Warning,
+        CalloutKind::Danger => MdIcon::Danger,
+        CalloutKind::Example => MdIcon::Example,
+        CalloutKind::Quote => MdIcon::Quote,
+    }
+}
+
+fn to_flow_align(a: TableAlign) -> FlowAlign {
+    match a {
+        TableAlign::Left => FlowAlign::Left,
+        TableAlign::Center => FlowAlign::Center,
+        TableAlign::Right => FlowAlign::Right,
+    }
+}
+
+fn extract_media_inlines(inlines: &[Inline]) -> Vec<(String, String, bool, bool)> {
+    let mut out = Vec::new();
+    for item in inlines {
+        match item {
+            Inline::Image {
+                url,
+                alt,
+                is_remote,
+            } => out.push((url.clone(), alt.clone(), *is_remote, false)),
+            Inline::WikiEmbed {
+                target_path, alt, ..
+            } => out.push((
+                target_path.clone(),
+                alt.clone().unwrap_or_else(|| target_path.clone()),
+                false,
+                true,
+            )),
+            Inline::Strong(c)
+            | Inline::Emphasis(c)
+            | Inline::Strikethrough(c)
+            | Inline::Highlight(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
+            | Inline::Link { inlines: c, .. } => out.extend(extract_media_inlines(c)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn has_visible_non_media(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|i| match i {
+        Inline::Image { .. } | Inline::WikiEmbed { .. } => false,
+        Inline::Text(s) => !s.trim().is_empty(),
+        Inline::SoftBreak | Inline::HardBreak => false,
+        Inline::Strong(c)
+        | Inline::Emphasis(c)
+        | Inline::Strikethrough(c)
+        | Inline::Highlight(c)
+        | Inline::Superscript(c)
+        | Inline::Subscript(c)
+        | Inline::Link { inlines: c, .. } => has_visible_non_media(c),
+        _ => true,
+    })
+}

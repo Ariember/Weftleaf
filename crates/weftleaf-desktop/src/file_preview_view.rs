@@ -13,12 +13,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _,
     IntoElement, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, img, px, relative, rgb,
+    Styled as _, StyledImage as _, StyledText, div, img, px, relative, rgb,
 };
 use weftleaf_core::{
     ArchiveEntrySummary, FilePreviewCategory, FilePreviewContent, ImageDimensions,
     LocalImageFormat, TablePreviewData, format_file_size,
 };
+use weftleaf_markdown::{MarkdownTheme, highlight_code};
 
 use crate::icons::WeftleafIcon;
 use crate::theme::WeftleafPalette;
@@ -850,6 +851,14 @@ fn render_code_preview_body(
     parse_warning: Option<&str>,
     p: WeftleafPalette,
 ) -> AnyElement {
+    let md_theme = MarkdownTheme::for_dark(p.is_dark);
+    let fence_hint = match language_label {
+        "INI / 配置" | "ENV" => Some("toml"),
+        other => Some(other),
+    };
+    let highlighted = highlight_code(fence_hint, text);
+    let is_diff = language_label.eq_ignore_ascii_case("diff");
+
     let mut lines_col = div()
         .id("fp-code-scroll")
         .flex()
@@ -858,64 +867,63 @@ fn render_code_preview_body(
         .min_h_0()
         .min_w_0()
         .overflow_scroll()
-        .py(px(8.0))
+        .py(px(10.0))
         .rounded(px(8.0))
-        .bg(p.sidebar_bg)
+        .bg(md_theme.code_bg)
         .border_1()
-        .border_color(p.border)
+        .border_color(md_theme.code_border)
+        .font_family(md_theme.mono_font_family.clone())
         .text_size(px(13.0))
-        .line_height(relative(1.55));
+        .line_height(relative(1.55))
+        .text_color(md_theme.syntax.plain);
 
-    let is_diff = language_label.eq_ignore_ascii_case("diff");
-    let is_kv = matches!(
-        language_label,
-        "JSON" | "TOML" | "YAML" | "INI / 配置" | "ENV"
-    );
-
-    for (idx, line) in text.split('\n').enumerate() {
+    for (idx, hl_line) in highlighted.iter().enumerate() {
         let line_no = idx + 1;
-        let (line_bg, line_color) = classify_preview_line_style(line, is_diff, is_kv, p);
+        let line_bg = if is_diff {
+            if hl_line.text.starts_with('+') && !hl_line.text.starts_with("+++") {
+                Some(p.accent_soft)
+            } else if hl_line.text.starts_with('-') && !hl_line.text.starts_with("---") {
+                Some(p.status_err_bg)
+            } else if hl_line.text.starts_with("@@") {
+                Some(p.hover_bg)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        let mut row = div()
+        let line_str = if hl_line.text.is_empty() {
+            SharedString::from(" ")
+        } else {
+            SharedString::from(hl_line.text.clone())
+        };
+        let runs = hl_line.to_gpui_highlights(&md_theme.syntax);
+        let styled = if runs.is_empty() {
+            StyledText::new(line_str)
+        } else {
+            StyledText::new(line_str).with_highlights(runs)
+        };
+
+        let row = div()
             .flex()
             .flex_row()
             .items_start()
             .min_w_full()
             .px(px(10.0))
+            .whitespace_nowrap()
             .when_some(line_bg, |d, bg| d.bg(bg))
             .child(
                 div()
                     .flex_none()
                     .w(px(44.0))
-                    .pr(px(10.0))
+                    .pr(px(12.0))
                     .text_right()
                     .text_size(px(11.5))
-                    .text_color(p.text_secondary)
+                    .text_color(md_theme.code_gutter)
                     .child(format!("{line_no}")),
-            );
-
-        if is_kv && let Some((key_part, sep, val_part)) = split_kv_preview_line(line) {
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .min_w_0()
-                    .child(div().flex_none().text_color(p.accent).child(key_part))
-                    .child(div().flex_none().text_color(p.text_secondary).child(sep))
-                    .child(div().text_color(p.text_primary).child(val_part)),
-            );
-        } else {
-            row = row.child(
-                div()
-                    .min_w_0()
-                    .text_color(line_color)
-                    .child(if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line.to_string()
-                    }),
-            );
-        }
+            )
+            .child(div().flex_shrink_0().child(styled));
 
         lines_col = lines_col.child(row);
     }
@@ -976,95 +984,6 @@ fn render_code_preview_body(
         })
         .child(lines_col)
         .into_any_element()
-}
-
-fn classify_preview_line_style(
-    line: &str,
-    is_diff: bool,
-    is_kv: bool,
-    p: WeftleafPalette,
-) -> (Option<Hsla>, Hsla) {
-    if is_diff {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            return (Some(p.accent_soft), p.status_ok);
-        }
-        if line.starts_with('-') && !line.starts_with("---") {
-            return (Some(p.status_err_bg), p.status_err);
-        }
-        if line.starts_with("@@") {
-            return (Some(p.hover_bg), p.accent);
-        }
-    }
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with("* ")
-        || trimmed.starts_with("-- ")
-        || (is_kv && trimmed.starts_with(';'))
-    {
-        return (None, p.text_secondary);
-    }
-    if is_kv && trimmed.starts_with('[') && trimmed.ends_with(']') {
-        return (None, p.accent);
-    }
-    (None, p.text_primary)
-}
-
-fn split_kv_preview_line(line: &str) -> Option<(String, String, String)> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty()
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("//")
-        || trimmed.starts_with(';')
-        || trimmed.starts_with('[')
-    {
-        return None;
-    }
-    // JSON `"key": value`
-    if trimmed.starts_with('"')
-        && let Some(colon) = line.find("\":")
-    {
-        let key_end = colon + 1;
-        return Some((
-            line[..key_end].to_string(),
-            ":".to_string(),
-            line[key_end + 1..].to_string(),
-        ));
-    }
-    // TOML / INI / ENV `key = value`
-    if let Some(eq) = line.find('=') {
-        let left = &line[..eq];
-        let left_trim = left.trim();
-        if !left_trim.is_empty()
-            && left_trim
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '"'))
-        {
-            return Some((
-                left.to_string(),
-                "=".to_string(),
-                line[eq + 1..].to_string(),
-            ));
-        }
-    }
-    // YAML `key: value`
-    if let Some(colon) = line.find(':') {
-        let left = &line[..colon];
-        let left_trim = left.trim();
-        if !left_trim.is_empty()
-            && !left_trim.starts_with('-')
-            && !left_trim.contains(' ')
-            && line[colon + 1..].starts_with([' ', '\t'])
-        {
-            return Some((
-                left.to_string(),
-                ":".to_string(),
-                line[colon + 1..].to_string(),
-            ));
-        }
-    }
-    None
 }
 
 fn render_archive_preview_body(

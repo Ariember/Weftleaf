@@ -15,5 +15,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-weftleaf-core = { workspace = true, features = ["markdown-parser"] }
+weftleaf-core.workspace = true
+weftleaf-markdown.workspace = true
 weftleaf-protocol.workspace = true

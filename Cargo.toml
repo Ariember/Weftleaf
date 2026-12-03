@@ -6,6 +6,7 @@ members = [
     "crates/weftleaf-protocol",
     "crates/weftleaf-daemon",
     "crates/weftleaf-cli",
+    "crates/weftleaf-markdown",
     "crates/weftleaf-desktop",
 ]
 
@@ -41,6 +42,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 weftleaf-core = { path = "crates/weftleaf-core" }
+weftleaf-markdown = { path = "crates/weftleaf-markdown" }
 weftleaf-protocol = { path = "crates/weftleaf-protocol" }
 weftleaf-storage = { path = "crates/weftleaf-storage" }
 

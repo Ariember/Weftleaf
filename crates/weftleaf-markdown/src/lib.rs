@@ -1,0 +1,46 @@
+//! # `weftleaf-markdown`
+//!
+//! Standalone, zero-WebView, native GPUI rendering kit for:
+//! - **Markdown** (Obsidian & GFM: YAML properties, callouts, tables, task lists, footnotes,
+//!   `[[wikilinks]]`, `#tags`, `==highlights==`, CJK-aware baseline-aligned inline flow)
+//! - **LaTeX Mathematics** (pure-Rust recursive-descent parser + TeX box-and-glue layout + GPU
+//!   painter for inline `$...$` and display `$$...$$`: fractions, roots, scripts, limits,
+//!   `\boxed{...}`, stretchy delimiters, matrices, cases, aligned equations, CJK text in math)
+//! - **Code Syntax Highlighting** (pure-Rust state-machine lexer for 20+ languages + bespoke
+//!   light/dark palettes + copyable [`CodeBlockView`] cards)
+//!
+//! ## Standalone Migration
+//!
+//! This crate depends ONLY on `gpui-kit` and `pulldown-cmark`, embeds all SVG icons internally,
+//! and has zero dependency on any Weftleaf daemon/storage/core crate. To reuse in another GPUI
+//! application, copy `crates/weftleaf-markdown`, depend on it, and render:
+//!
+//! ```ignore
+//! use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView};
+//!
+//! let doc = MarkdownDocument::parse(markdown_source);
+//! let theme = MarkdownTheme::light();
+//! MarkdownView::new("my-markdown", &doc, &theme)
+//!     .document_title("示例笔记")
+//! ```
+
+pub mod code_block;
+pub mod icons;
+pub mod inline_flow;
+pub mod latex;
+pub mod parser;
+pub mod render;
+pub mod syntax;
+pub mod theme;
+
+pub use code_block::CodeBlockView;
+pub use icons::MdIcon;
+pub use inline_flow::{FlowAlign, InlineAction, InlineFlowElement};
+pub use latex::{MathBox, MathNode, MathStyle, MathView, parse_latex};
+pub use parser::{
+    Block, FootnoteDef, Frontmatter, FrontmatterProperty, FrontmatterValue, Inline, LineRange,
+    ListItem, MarkdownDocument, OutlineHeading, TableAlign,
+};
+pub use render::{ImageRenderRequest, MarkdownView};
+pub use syntax::{HighlightedLine, Language, TokenKind, highlight_code};
+pub use theme::{CalloutColors, CalloutKind, MarkdownTheme, MathTheme, SyntaxTheme};

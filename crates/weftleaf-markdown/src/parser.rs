@@ -1,0 +1,1626 @@
+//! Pure-Rust Markdown document parser for `weftleaf-markdown`.
+//!
+//! Built on `pulldown-cmark` (`into_offset_iter`) with full support for:
+//! - YAML frontmatter (preserving key order, inline & block lists, aliases, tags)
+//! - Obsidian & GitHub Callouts (`> [!abstract] 题目`, `> [!tip]+`, `> [!warning]-`, ...)
+//! - Inline LaTeX (`$...$`) and Display LaTeX (`$$...$$`, ```` ```math ```` / `latex` / `katex`)
+//! - GFM tables with column alignment, task lists, nested lists, footnotes
+//! - `[[wikilink]]`, `![[embed]]`, `#tag`, `==highlight==`, `^sup^`, `~sub~`, `~~strike~~`
+//! - Strict read-only safety: raw HTML is preserved as literal text and never executed.
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::theme::CalloutKind;
+
+/// 1-based line span in the original Markdown source (for click-to-jump integrations).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LineRange {
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+/// Column text alignment for Markdown tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TableAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl From<Alignment> for TableAlign {
+    fn from(value: Alignment) -> Self {
+        match value {
+            Alignment::Center => Self::Center,
+            Alignment::Right => Self::Right,
+            Alignment::None | Alignment::Left => Self::Left,
+        }
+    }
+}
+
+/// Typed value of a YAML frontmatter property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontmatterValue {
+    Scalar(String),
+    List(Vec<String>),
+    Nested(String),
+}
+
+/// Single ordered property entry parsed from YAML frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmatterProperty {
+    pub key: String,
+    pub value: FrontmatterValue,
+}
+
+/// Parsed YAML frontmatter metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frontmatter {
+    pub title: Option<String>,
+    pub aliases: Vec<String>,
+    pub tags: Vec<String>,
+    pub properties: Vec<FrontmatterProperty>,
+    pub range: LineRange,
+}
+
+/// Inline content nodes inside paragraphs, headings, callout titles, and table cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inline {
+    Text(String),
+    Strong(Vec<Inline>),
+    Emphasis(Vec<Inline>),
+    Strikethrough(Vec<Inline>),
+    Highlight(Vec<Inline>),
+    Superscript(Vec<Inline>),
+    Subscript(Vec<Inline>),
+    InlineCode(String),
+    Math(String),
+    Link {
+        url: String,
+        title: String,
+        inlines: Vec<Inline>,
+        is_external: bool,
+    },
+    Image {
+        url: String,
+        alt: String,
+        is_remote: bool,
+    },
+    WikiLink {
+        raw_target: String,
+        target_path: String,
+        target_heading: Option<String>,
+        display: String,
+    },
+    WikiEmbed {
+        raw_target: String,
+        target_path: String,
+        alt: Option<String>,
+    },
+    Tag(String),
+    FootnoteRef(String),
+    SoftBreak,
+    HardBreak,
+    RawHtml(String),
+}
+
+/// List item inside an ordered, unordered, or task list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    pub task_checked: Option<bool>,
+    pub blocks: Vec<Block>,
+    pub range: LineRange,
+}
+
+/// Footnote definition collected for bottom-of-document rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FootnoteDef {
+    pub label: String,
+    pub blocks: Vec<Block>,
+    pub range: LineRange,
+}
+
+/// Block-level AST nodes of a parsed Markdown document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Heading {
+        level: u8,
+        plain_text: String,
+        inlines: Vec<Inline>,
+        range: LineRange,
+    },
+    Paragraph {
+        inlines: Vec<Inline>,
+        range: LineRange,
+    },
+    DisplayMath {
+        latex: String,
+        range: LineRange,
+    },
+    CodeBlock {
+        language: Option<String>,
+        code: String,
+        notice: Option<String>,
+        range: LineRange,
+    },
+    Callout {
+        kind: CalloutKind,
+        raw_type: String,
+        title: Vec<Inline>,
+        foldable: Option<bool>,
+        blocks: Vec<Block>,
+        range: LineRange,
+    },
+    BlockQuote {
+        blocks: Vec<Block>,
+        range: LineRange,
+    },
+    List {
+        ordered_start: Option<u64>,
+        items: Vec<ListItem>,
+        range: LineRange,
+    },
+    Table {
+        alignments: Vec<TableAlign>,
+        headers: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+        range: LineRange,
+    },
+    ThematicBreak {
+        range: LineRange,
+    },
+    RawHtml {
+        raw: String,
+        range: LineRange,
+    },
+}
+
+/// Extracted heading item for table-of-contents / outline panels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub text: String,
+    pub range: LineRange,
+}
+
+/// Complete parsed Markdown document ready for [`crate::MarkdownView`] rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownDocument {
+    pub frontmatter: Option<Frontmatter>,
+    pub headings: Vec<OutlineHeading>,
+    pub blocks: Vec<Block>,
+    pub footnotes: Vec<FootnoteDef>,
+}
+
+impl MarkdownDocument {
+    /// Parses a UTF-8 Markdown document (tolerating an optional leading UTF-8 BOM).
+    pub fn parse(input: &str) -> Self {
+        let text = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+        let line_index = LineIndex::new(text);
+        let (frontmatter, body_start) = extract_frontmatter(text, &line_index);
+        let body = &text[body_start..];
+
+        let mut opts = Options::empty();
+        opts.insert(Options::ENABLE_TABLES);
+        opts.insert(Options::ENABLE_TASKLISTS);
+        opts.insert(Options::ENABLE_STRIKETHROUGH);
+        opts.insert(Options::ENABLE_FOOTNOTES);
+        opts.insert(Options::ENABLE_MATH);
+        opts.insert(Options::ENABLE_SUPERSCRIPT);
+        opts.insert(Options::ENABLE_SUBSCRIPT);
+
+        let mut builder = DocBuilder::new(&line_index);
+        for (event, rel_range) in Parser::new_ext(body, opts).into_offset_iter() {
+            let abs_start = body_start + rel_range.start;
+            let abs_end = body_start + rel_range.end;
+            builder.handle_event(event, abs_start, abs_end);
+        }
+
+        let (blocks, footnotes) = builder.finish();
+        let mut headings = Vec::new();
+        collect_outline_headings(&blocks, &mut headings);
+        Self {
+            frontmatter,
+            headings,
+            blocks,
+            footnotes,
+        }
+    }
+
+    /// Collects all non-remote local image and embed paths referenced anywhere in the document.
+    pub fn collect_local_image_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_block_images(&self.blocks, &mut out);
+        for f in &self.footnotes {
+            collect_block_images(&f.blocks, &mut out);
+        }
+        out
+    }
+}
+
+fn collect_outline_headings(blocks: &[Block], out: &mut Vec<OutlineHeading>) {
+    for block in blocks {
+        match block {
+            Block::Heading {
+                level,
+                plain_text,
+                range,
+                ..
+            } => out.push(OutlineHeading {
+                level: *level,
+                text: plain_text.clone(),
+                range: *range,
+            }),
+            Block::Callout { blocks, .. } | Block::BlockQuote { blocks, .. } => {
+                collect_outline_headings(blocks, out);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_outline_headings(&item.blocks, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_block_images(blocks: &[Block], out: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            Block::Heading { inlines, .. } | Block::Paragraph { inlines, .. } => {
+                collect_inline_images(inlines, out);
+            }
+            Block::Callout { title, blocks, .. } => {
+                collect_inline_images(title, out);
+                collect_block_images(blocks, out);
+            }
+            Block::BlockQuote { blocks, .. } => collect_block_images(blocks, out),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_block_images(&item.blocks, out);
+                }
+            }
+            Block::Table { headers, rows, .. } => {
+                for cell in headers {
+                    collect_inline_images(cell, out);
+                }
+                for row in rows {
+                    for cell in row {
+                        collect_inline_images(cell, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_inline_images(inlines: &[Inline], out: &mut Vec<String>) {
+    for inline in inlines {
+        match inline {
+            Inline::Image {
+                url,
+                is_remote: false,
+                ..
+            } => {
+                if !out.contains(url) {
+                    out.push(url.clone());
+                }
+            }
+            Inline::WikiEmbed { target_path, .. } => {
+                if !out.contains(target_path) {
+                    out.push(target_path.clone());
+                }
+            }
+            Inline::Strong(c)
+            | Inline::Emphasis(c)
+            | Inline::Strikethrough(c)
+            | Inline::Highlight(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c)
+            | Inline::Link { inlines: c, .. } => collect_inline_images(c, out),
+            _ => {}
+        }
+    }
+}
+
+/// Checks whether a URL uses an external scheme (`http://`, `https://`, `mailto:`, etc.).
+pub fn is_external_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("tel:")
+}
+
+/// Parses `target#heading|alias` inside `[[...]]` or `![[...]]`.
+pub fn parse_wikilink_inner(inner: &str) -> (String, Option<String>, Option<String>) {
+    let (target_part, alias) = match inner.split_once('|') {
+        Some((t, a)) => {
+            let a = a.trim();
+            (t.trim(), (!a.is_empty()).then(|| a.to_string()))
+        }
+        None => (inner.trim(), None),
+    };
+
+    let (path, heading) = match target_part.split_once('#') {
+        Some((p, h)) => {
+            let h = h.trim();
+            (p.trim(), (!h.is_empty()).then(|| h.to_string()))
+        }
+        None => (target_part, None),
+    };
+
+    (path.to_string(), heading, alias)
+}
+
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn line_of_byte(&self, byte_offset: usize) -> u32 {
+        let idx = self
+            .line_starts
+            .partition_point(|&start| start <= byte_offset);
+        idx.max(1) as u32
+    }
+
+    fn range(&self, start: usize, end: usize) -> LineRange {
+        let clamped_end = if end > start {
+            end.saturating_sub(1)
+        } else {
+            start
+        };
+        LineRange {
+            start_line: self.line_of_byte(start),
+            end_line: self.line_of_byte(clamped_end),
+        }
+    }
+}
+
+fn extract_frontmatter(text: &str, line_index: &LineIndex) -> (Option<Frontmatter>, usize) {
+    let first_line_end = if text.starts_with("---\r\n") {
+        5
+    } else if text.starts_with("---\n") {
+        4
+    } else {
+        return (None, 0);
+    };
+
+    let mut pos = first_line_end;
+    let mut closing_start = None;
+    let mut closing_after = None;
+
+    while pos <= text.len() {
+        let rest = &text[pos..];
+        let line_len = rest.find('\n').map(|i| i + 1).unwrap_or(rest.len());
+        let line = rest[..line_len].trim_end_matches(['\r', '\n']);
+        if line == "---" || line == "..." {
+            closing_start = Some(pos);
+            closing_after = Some(pos + line_len);
+            break;
+        }
+        if line_len == 0 {
+            break;
+        }
+        pos += line_len;
+    }
+
+    let (Some(yaml_end), Some(body_start)) = (closing_start, closing_after) else {
+        return (None, 0);
+    };
+
+    let yaml_block = &text[first_line_end..yaml_end];
+    let mut title = None;
+    let mut aliases = Vec::new();
+    let mut tags = Vec::new();
+    let mut properties: Vec<FrontmatterProperty> = Vec::new();
+    let mut active_prop_idx: Option<usize> = None;
+
+    for raw_line in yaml_block.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Block sequence item (`- value`)
+        if let Some(item_raw) = trimmed.strip_prefix("- ") {
+            let val = unquote_yaml_scalar(item_raw.trim());
+            if !val.is_empty()
+                && let Some(idx) = active_prop_idx
+                && let Some(prop) = properties.get_mut(idx)
+            {
+                let key_lower = prop.key.to_ascii_lowercase();
+                let cleaned = if matches!(key_lower.as_str(), "tags" | "tag") {
+                    val.trim_start_matches('#').to_string()
+                } else {
+                    val
+                };
+                if !cleaned.is_empty() {
+                    if matches!(key_lower.as_str(), "tags" | "tag") {
+                        tags.push(cleaned.clone());
+                    } else if matches!(key_lower.as_str(), "aliases" | "alias") {
+                        aliases.push(cleaned.clone());
+                    }
+                    match &mut prop.value {
+                        FrontmatterValue::List(items) => items.push(cleaned),
+                        _ => prop.value = FrontmatterValue::List(vec![cleaned]),
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Top-level `key: value`
+        if !raw_line.starts_with([' ', '\t'])
+            && let Some((k_raw, v_raw)) = raw_line.split_once(':')
+        {
+            let key = k_raw.trim().to_string();
+            let val = v_raw.trim();
+            active_prop_idx = None;
+            let key_lower = key.to_ascii_lowercase();
+
+            if key_lower == "title" {
+                let v = unquote_yaml_scalar(val);
+                if !v.is_empty() {
+                    title = Some(v.clone());
+                    properties.push(FrontmatterProperty {
+                        key,
+                        value: FrontmatterValue::Scalar(v),
+                    });
+                }
+                continue;
+            }
+
+            if matches!(key_lower.as_str(), "tags" | "tag" | "aliases" | "alias") {
+                if val.is_empty() {
+                    properties.push(FrontmatterProperty {
+                        key,
+                        value: FrontmatterValue::List(Vec::new()),
+                    });
+                    active_prop_idx = Some(properties.len() - 1);
+                } else {
+                    let parsed_items: Vec<String> = parse_yaml_inline_list(val)
+                        .into_iter()
+                        .map(|item| {
+                            if matches!(key_lower.as_str(), "tags" | "tag") {
+                                item.trim_start_matches('#').to_string()
+                            } else {
+                                item
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if matches!(key_lower.as_str(), "tags" | "tag") {
+                        tags.extend(parsed_items.clone());
+                    } else {
+                        aliases.extend(parsed_items.clone());
+                    }
+                    if !parsed_items.is_empty() {
+                        properties.push(FrontmatterProperty {
+                            key,
+                            value: FrontmatterValue::List(parsed_items),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // Generic YAML key
+            if val.is_empty() {
+                properties.push(FrontmatterProperty {
+                    key,
+                    value: FrontmatterValue::List(Vec::new()),
+                });
+                active_prop_idx = Some(properties.len() - 1);
+            } else if val.starts_with('[') && val.ends_with(']') {
+                let items = parse_yaml_inline_list(val);
+                properties.push(FrontmatterProperty {
+                    key,
+                    value: FrontmatterValue::List(items),
+                });
+            } else {
+                properties.push(FrontmatterProperty {
+                    key,
+                    value: FrontmatterValue::Scalar(unquote_yaml_scalar(val)),
+                });
+            }
+        } else if let Some(idx) = active_prop_idx
+            && let Some(prop) = properties.get_mut(idx)
+            && matches!(&prop.value, FrontmatterValue::List(v) if v.is_empty())
+        {
+            prop.value = FrontmatterValue::Nested("(嵌套结构)".to_string());
+        }
+    }
+
+    // Filter out empty placeholder lists that were never populated.
+    properties.retain(|p| !matches!(&p.value, FrontmatterValue::List(v) if v.is_empty()));
+
+    let fm = Frontmatter {
+        title,
+        aliases,
+        tags,
+        properties,
+        range: line_index.range(0, body_start),
+    };
+    (Some(fm), body_start)
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_yaml_inline_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let is_bracketed = trimmed.starts_with('[') && trimmed.ends_with(']');
+    let inner = if is_bracketed {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+
+    if is_bracketed || inner.contains(',') {
+        // Respect quoted strings containing commas inside `[...]`.
+        let mut items = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        for ch in inner.chars() {
+            match quote {
+                Some(q) if ch == q => {
+                    quote = None;
+                    cur.push(ch);
+                }
+                Some(_) => cur.push(ch),
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                None if ch == ',' => {
+                    let val = unquote_yaml_scalar(&cur);
+                    if !val.is_empty() {
+                        items.push(val);
+                    }
+                    cur.clear();
+                }
+                None => cur.push(ch),
+            }
+        }
+        let tail = unquote_yaml_scalar(&cur);
+        if !tail.is_empty() {
+            items.push(tail);
+        }
+        items
+    } else {
+        inner
+            .split_whitespace()
+            .map(unquote_yaml_scalar)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+fn heading_level_to_u8(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+enum Container {
+    Root(Vec<Block>),
+    Heading {
+        level: u8,
+        start: usize,
+        inlines: Vec<Inline>,
+        plain_text: String,
+    },
+    Paragraph {
+        start: usize,
+        inlines: Vec<Inline>,
+    },
+    CodeBlock {
+        language: Option<String>,
+        start: usize,
+        code: String,
+    },
+    BlockQuote {
+        start: usize,
+        blocks: Vec<Block>,
+    },
+    List {
+        ordered_start: Option<u64>,
+        start: usize,
+        items: Vec<ListItem>,
+    },
+    ListItem {
+        start: usize,
+        task_checked: Option<bool>,
+        blocks: Vec<Block>,
+        inline_buf: Vec<Inline>,
+    },
+    Table {
+        start: usize,
+        alignments: Vec<TableAlign>,
+        headers: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+        in_head: bool,
+        current_row: Vec<Vec<Inline>>,
+    },
+    TableCell {
+        inlines: Vec<Inline>,
+    },
+    FootnoteDefinition {
+        label: String,
+        start: usize,
+        blocks: Vec<Block>,
+    },
+    HtmlBlock {
+        start: usize,
+        raw: String,
+    },
+    Strong(Vec<Inline>),
+    Emphasis(Vec<Inline>),
+    Strikethrough(Vec<Inline>),
+    Superscript(Vec<Inline>),
+    Subscript(Vec<Inline>),
+    Link {
+        url: String,
+        title: String,
+        inlines: Vec<Inline>,
+    },
+    Image {
+        url: String,
+        alt: String,
+    },
+}
+
+struct DocBuilder<'a> {
+    line_index: &'a LineIndex,
+    stack: Vec<Container>,
+    footnotes: Vec<FootnoteDef>,
+    pending_text: String,
+}
+
+impl<'a> DocBuilder<'a> {
+    fn new(line_index: &'a LineIndex) -> Self {
+        Self {
+            line_index,
+            stack: vec![Container::Root(Vec::new())],
+            footnotes: Vec::new(),
+            pending_text: String::new(),
+        }
+    }
+
+    fn flush_pending_text(&mut self) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        self.append_heading_plain(&text);
+        let inside_link = self
+            .stack
+            .iter()
+            .any(|c| matches!(c, Container::Link { .. }));
+        let inlines = scan_inline_extensions(&text, inside_link);
+        for inline in inlines {
+            self.push_inline(inline);
+        }
+    }
+
+    fn is_inside_code_or_html(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some(
+                Container::CodeBlock { .. } | Container::HtmlBlock { .. } | Container::Image { .. }
+            )
+        )
+    }
+
+    fn handle_event(&mut self, event: Event<'_>, start: usize, end: usize) {
+        if !matches!(event, Event::Text(_)) {
+            self.flush_pending_text();
+        }
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => {
+                    self.stack.push(Container::Heading {
+                        level: heading_level_to_u8(level),
+                        start,
+                        inlines: Vec::new(),
+                        plain_text: String::new(),
+                    });
+                }
+                Tag::Paragraph => {
+                    self.stack.push(Container::Paragraph {
+                        start,
+                        inlines: Vec::new(),
+                    });
+                }
+                Tag::CodeBlock(kind) => {
+                    let language = match kind {
+                        CodeBlockKind::Fenced(info) => {
+                            let lang = info.split_whitespace().next().unwrap_or("").trim();
+                            (!lang.is_empty()).then(|| lang.to_string())
+                        }
+                        CodeBlockKind::Indented => None,
+                    };
+                    self.stack.push(Container::CodeBlock {
+                        language,
+                        start,
+                        code: String::new(),
+                    });
+                }
+                Tag::BlockQuote(_) => {
+                    self.stack.push(Container::BlockQuote {
+                        start,
+                        blocks: Vec::new(),
+                    });
+                }
+                Tag::List(ordered_start) => {
+                    self.stack.push(Container::List {
+                        ordered_start,
+                        start,
+                        items: Vec::new(),
+                    });
+                }
+                Tag::Item => {
+                    self.stack.push(Container::ListItem {
+                        start,
+                        task_checked: None,
+                        blocks: Vec::new(),
+                        inline_buf: Vec::new(),
+                    });
+                }
+                Tag::Table(aligns) => {
+                    self.stack.push(Container::Table {
+                        start,
+                        alignments: aligns.into_iter().map(TableAlign::from).collect(),
+                        headers: Vec::new(),
+                        rows: Vec::new(),
+                        in_head: false,
+                        current_row: Vec::new(),
+                    });
+                }
+                Tag::TableHead => {
+                    if let Some(Container::Table {
+                        in_head,
+                        current_row,
+                        ..
+                    }) = self.stack.last_mut()
+                    {
+                        *in_head = true;
+                        current_row.clear();
+                    }
+                }
+                Tag::TableRow => {
+                    if let Some(Container::Table { current_row, .. }) = self.stack.last_mut() {
+                        current_row.clear();
+                    }
+                }
+                Tag::TableCell => {
+                    self.stack.push(Container::TableCell {
+                        inlines: Vec::new(),
+                    });
+                }
+                Tag::FootnoteDefinition(label) => {
+                    self.stack.push(Container::FootnoteDefinition {
+                        label: label.to_string(),
+                        start,
+                        blocks: Vec::new(),
+                    });
+                }
+                Tag::HtmlBlock => {
+                    self.stack.push(Container::HtmlBlock {
+                        start,
+                        raw: String::new(),
+                    });
+                }
+                Tag::Strong => self.stack.push(Container::Strong(Vec::new())),
+                Tag::Emphasis => self.stack.push(Container::Emphasis(Vec::new())),
+                Tag::Strikethrough => self.stack.push(Container::Strikethrough(Vec::new())),
+                Tag::Superscript => self.stack.push(Container::Superscript(Vec::new())),
+                Tag::Subscript => self.stack.push(Container::Subscript(Vec::new())),
+                Tag::Link {
+                    dest_url, title, ..
+                } => {
+                    self.stack.push(Container::Link {
+                        url: dest_url.to_string(),
+                        title: title.to_string(),
+                        inlines: Vec::new(),
+                    });
+                }
+                Tag::Image { dest_url, .. } => {
+                    self.stack.push(Container::Image {
+                        url: dest_url.to_string(),
+                        alt: String::new(),
+                    });
+                }
+                _ => {}
+            },
+            Event::End(tag_end) => match tag_end {
+                TagEnd::Heading(_) => {
+                    if let Some(Container::Heading {
+                        level,
+                        start: h_start,
+                        inlines,
+                        plain_text,
+                    }) = self.stack.pop()
+                    {
+                        self.push_block(Block::Heading {
+                            level,
+                            plain_text: plain_text.trim().to_string(),
+                            inlines,
+                            range: self.line_index.range(h_start, end),
+                        });
+                    }
+                }
+                TagEnd::Paragraph => {
+                    if let Some(Container::Paragraph {
+                        start: p_start,
+                        inlines,
+                    }) = self.stack.pop()
+                    {
+                        let trimmed = trim_edge_breaks(inlines);
+                        if !trimmed.is_empty() {
+                            self.push_block(Block::Paragraph {
+                                inlines: trimmed,
+                                range: self.line_index.range(p_start, end),
+                            });
+                        }
+                    }
+                }
+                TagEnd::CodeBlock => {
+                    if let Some(Container::CodeBlock {
+                        language,
+                        start: c_start,
+                        code,
+                    }) = self.stack.pop()
+                    {
+                        let range = self.line_index.range(c_start, end);
+                        let lower_lang = language.as_deref().map(str::to_ascii_lowercase);
+                        if matches!(
+                            lower_lang.as_deref(),
+                            Some("math") | Some("latex") | Some("katex")
+                        ) {
+                            self.push_block(Block::DisplayMath {
+                                latex: code.trim().to_string(),
+                                range,
+                            });
+                        } else {
+                            let notice = if lower_lang.as_deref() == Some("mermaid") {
+                                Some("Mermaid 图表当前保留源码展示".to_string())
+                            } else {
+                                None
+                            };
+                            self.push_block(Block::CodeBlock {
+                                language,
+                                code,
+                                notice,
+                                range,
+                            });
+                        }
+                    }
+                }
+                TagEnd::BlockQuote(_) => {
+                    if let Some(Container::BlockQuote {
+                        start: q_start,
+                        blocks,
+                    }) = self.stack.pop()
+                    {
+                        let range = self.line_index.range(q_start, end);
+                        let block = try_upgrade_callout(blocks, range);
+                        self.push_block(block);
+                    }
+                }
+                TagEnd::List(_) => {
+                    if let Some(Container::List {
+                        ordered_start,
+                        start: l_start,
+                        items,
+                    }) = self.stack.pop()
+                    {
+                        self.push_block(Block::List {
+                            ordered_start,
+                            items,
+                            range: self.line_index.range(l_start, end),
+                        });
+                    }
+                }
+                TagEnd::Item => {
+                    if let Some(Container::ListItem {
+                        start: i_start,
+                        task_checked,
+                        mut blocks,
+                        inline_buf,
+                    }) = self.stack.pop()
+                    {
+                        let range = self.line_index.range(i_start, end);
+                        let trimmed = trim_edge_breaks(inline_buf);
+                        if !trimmed.is_empty() {
+                            blocks.insert(
+                                0,
+                                Block::Paragraph {
+                                    inlines: trimmed,
+                                    range,
+                                },
+                            );
+                        }
+                        if let Some(Container::List { items, .. }) = self.stack.last_mut() {
+                            items.push(ListItem {
+                                task_checked,
+                                blocks,
+                                range,
+                            });
+                        }
+                    }
+                }
+                TagEnd::TableHead => {
+                    if let Some(Container::Table {
+                        in_head,
+                        headers,
+                        current_row,
+                        ..
+                    }) = self.stack.last_mut()
+                    {
+                        *headers = std::mem::take(current_row);
+                        *in_head = false;
+                    }
+                }
+                TagEnd::TableRow => {
+                    if let Some(Container::Table {
+                        in_head,
+                        rows,
+                        current_row,
+                        ..
+                    }) = self.stack.last_mut()
+                        && !*in_head
+                        && !current_row.is_empty()
+                    {
+                        rows.push(std::mem::take(current_row));
+                    }
+                }
+                TagEnd::TableCell => {
+                    if let Some(Container::TableCell { inlines }) = self.stack.pop()
+                        && let Some(Container::Table { current_row, .. }) = self.stack.last_mut()
+                    {
+                        current_row.push(inlines);
+                    }
+                }
+                TagEnd::Table => {
+                    if let Some(Container::Table {
+                        start: t_start,
+                        alignments,
+                        headers,
+                        rows,
+                        ..
+                    }) = self.stack.pop()
+                    {
+                        self.push_block(Block::Table {
+                            alignments,
+                            headers,
+                            rows,
+                            range: self.line_index.range(t_start, end),
+                        });
+                    }
+                }
+                TagEnd::FootnoteDefinition => {
+                    if let Some(Container::FootnoteDefinition {
+                        label,
+                        start: f_start,
+                        blocks,
+                    }) = self.stack.pop()
+                    {
+                        self.footnotes.push(FootnoteDef {
+                            label,
+                            blocks,
+                            range: self.line_index.range(f_start, end),
+                        });
+                    }
+                }
+                TagEnd::HtmlBlock => {
+                    if let Some(Container::HtmlBlock {
+                        start: h_start,
+                        raw,
+                    }) = self.stack.pop()
+                    {
+                        self.push_block(Block::RawHtml {
+                            raw,
+                            range: self.line_index.range(h_start, end),
+                        });
+                    }
+                }
+                TagEnd::Strong => {
+                    if let Some(Container::Strong(c)) = self.stack.pop() {
+                        self.push_inline(Inline::Strong(c));
+                    }
+                }
+                TagEnd::Emphasis => {
+                    if let Some(Container::Emphasis(c)) = self.stack.pop() {
+                        self.push_inline(Inline::Emphasis(c));
+                    }
+                }
+                TagEnd::Strikethrough => {
+                    if let Some(Container::Strikethrough(c)) = self.stack.pop() {
+                        self.push_inline(Inline::Strikethrough(c));
+                    }
+                }
+                TagEnd::Superscript => {
+                    if let Some(Container::Superscript(c)) = self.stack.pop() {
+                        self.push_inline(Inline::Superscript(c));
+                    }
+                }
+                TagEnd::Subscript => {
+                    if let Some(Container::Subscript(c)) = self.stack.pop() {
+                        self.push_inline(Inline::Subscript(c));
+                    }
+                }
+                TagEnd::Link => {
+                    if let Some(Container::Link {
+                        url,
+                        title,
+                        inlines,
+                    }) = self.stack.pop()
+                    {
+                        let external = is_external_url(&url);
+                        self.push_inline(Inline::Link {
+                            url,
+                            title,
+                            inlines,
+                            is_external: external,
+                        });
+                    }
+                }
+                TagEnd::Image => {
+                    if let Some(Container::Image { url, alt }) = self.stack.pop() {
+                        let remote = is_external_url(&url);
+                        self.push_inline(Inline::Image {
+                            url,
+                            alt,
+                            is_remote: remote,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(txt) => {
+                if let Some(Container::CodeBlock { code, .. }) = self.stack.last_mut() {
+                    code.push_str(&txt);
+                    return;
+                }
+                if let Some(Container::Image { alt, .. }) = self.stack.last_mut() {
+                    alt.push_str(&txt);
+                    return;
+                }
+                if let Some(Container::HtmlBlock { raw, .. }) = self.stack.last_mut() {
+                    raw.push_str(&txt);
+                    return;
+                }
+                self.pending_text.push_str(&txt);
+            }
+            Event::Code(code) => {
+                if let Some(Container::Image { alt, .. }) = self.stack.last_mut() {
+                    alt.push_str(&code);
+                    return;
+                }
+                self.append_heading_plain(&code);
+                self.push_inline(Inline::InlineCode(code.to_string()));
+            }
+            Event::InlineMath(math) => {
+                self.append_heading_plain(&math);
+                self.push_inline(Inline::Math(math.trim().to_string()));
+            }
+            Event::DisplayMath(math) => {
+                let range = self.line_index.range(start, end);
+                let latex = math.trim().to_string();
+                // pulldown-cmark frequently emits `DisplayMath` inside an open `Paragraph`.
+                // Split the paragraph around the centered DisplayMath block cleanly.
+                if matches!(self.stack.last(), Some(Container::Paragraph { .. })) {
+                    if let Some(Container::Paragraph {
+                        start: p_start,
+                        inlines,
+                    }) = self.stack.pop()
+                    {
+                        let before = trim_edge_breaks(inlines);
+                        if !before.is_empty() {
+                            self.push_block(Block::Paragraph {
+                                inlines: before,
+                                range: self.line_index.range(p_start, start),
+                            });
+                        }
+                        self.push_block(Block::DisplayMath { latex, range });
+                        self.stack.push(Container::Paragraph {
+                            start: end,
+                            inlines: Vec::new(),
+                        });
+                    }
+                } else {
+                    self.push_block(Block::DisplayMath { latex, range });
+                }
+            }
+            Event::Html(html) => {
+                if let Some(Container::HtmlBlock { raw, .. }) = self.stack.last_mut() {
+                    raw.push_str(&html);
+                } else {
+                    self.push_block(Block::RawHtml {
+                        raw: html.to_string(),
+                        range: self.line_index.range(start, end),
+                    });
+                }
+            }
+            Event::InlineHtml(html) => {
+                self.push_inline(Inline::RawHtml(html.to_string()));
+            }
+            Event::SoftBreak => {
+                if !self.is_inside_code_or_html() {
+                    self.append_heading_plain(" ");
+                    self.push_inline(Inline::SoftBreak);
+                }
+            }
+            Event::HardBreak => {
+                if !self.is_inside_code_or_html() {
+                    self.append_heading_plain(" ");
+                    self.push_inline(Inline::HardBreak);
+                }
+            }
+            Event::Rule => {
+                self.push_block(Block::ThematicBreak {
+                    range: self.line_index.range(start, end),
+                });
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some(Container::ListItem { task_checked, .. }) = self.stack.last_mut() {
+                    *task_checked = Some(checked);
+                }
+            }
+            Event::FootnoteReference(label) => {
+                self.push_inline(Inline::FootnoteRef(label.to_string()));
+            }
+        }
+    }
+
+    fn append_heading_plain(&mut self, text: &str) {
+        for container in self.stack.iter_mut().rev() {
+            if let Container::Heading { plain_text, .. } = container {
+                plain_text.push_str(text);
+                break;
+            }
+        }
+    }
+
+    fn push_inline(&mut self, inline: Inline) {
+        match self.stack.last_mut() {
+            Some(Container::Heading { inlines, .. })
+            | Some(Container::Paragraph { inlines, .. })
+            | Some(Container::TableCell { inlines })
+            | Some(Container::Strong(inlines))
+            | Some(Container::Emphasis(inlines))
+            | Some(Container::Strikethrough(inlines))
+            | Some(Container::Superscript(inlines))
+            | Some(Container::Subscript(inlines))
+            | Some(Container::Link { inlines, .. }) => inlines.push(inline),
+            Some(Container::ListItem { inline_buf, .. }) => inline_buf.push(inline),
+            _ => {}
+        }
+    }
+
+    fn push_block(&mut self, block: Block) {
+        match self.stack.last_mut() {
+            Some(Container::Root(blocks))
+            | Some(Container::BlockQuote { blocks, .. })
+            | Some(Container::FootnoteDefinition { blocks, .. }) => blocks.push(block),
+            Some(Container::ListItem {
+                blocks, inline_buf, ..
+            }) => {
+                let flushed = trim_edge_breaks(std::mem::take(inline_buf));
+                if !flushed.is_empty() {
+                    blocks.push(Block::Paragraph {
+                        inlines: flushed,
+                        range: LineRange::default(),
+                    });
+                }
+                blocks.push(block);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Block>, Vec<FootnoteDef>) {
+        self.flush_pending_text();
+        let blocks = match self.stack.drain(..).next() {
+            Some(Container::Root(blocks)) => blocks,
+            _ => Vec::new(),
+        };
+        (blocks, self.footnotes)
+    }
+}
+
+fn trim_edge_breaks(mut inlines: Vec<Inline>) -> Vec<Inline> {
+    while matches!(inlines.first(), Some(Inline::SoftBreak | Inline::HardBreak)) {
+        inlines.remove(0);
+    }
+    while matches!(inlines.last(), Some(Inline::SoftBreak | Inline::HardBreak)) {
+        inlines.pop();
+    }
+    inlines
+}
+
+/// Detects Obsidian / GitHub callout syntax (`> [!type][+-]? Optional Title`) on a blockquote.
+fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange) -> Block {
+    let Some(Block::Paragraph {
+        inlines: first_inlines,
+        range: first_range,
+    }) = blocks.first()
+    else {
+        return Block::BlockQuote { blocks, range };
+    };
+
+    let Some(Inline::Text(first_text)) = first_inlines.first() else {
+        return Block::BlockQuote { blocks, range };
+    };
+
+    let trimmed = first_text.trim_start();
+    let Some(after_open) = trimmed.strip_prefix("[!") else {
+        return Block::BlockQuote { blocks, range };
+    };
+    let Some(close_idx) = after_open.find(']') else {
+        return Block::BlockQuote { blocks, range };
+    };
+
+    let raw_type = after_open[..close_idx].trim();
+    if raw_type.is_empty() || raw_type.contains('\n') {
+        return Block::BlockQuote { blocks, range };
+    }
+
+    let raw_type_owned = raw_type.to_string();
+    let kind = CalloutKind::from_keyword(&raw_type_owned);
+    let mut after_bracket = &after_open[close_idx + 1..];
+
+    let foldable = if let Some(rest) = after_bracket.strip_prefix('+') {
+        after_bracket = rest;
+        Some(false) // foldable, expanded by default
+    } else if let Some(rest) = after_bracket.strip_prefix('-') {
+        after_bracket = rest;
+        Some(true) // foldable, collapsed by default
+    } else {
+        None
+    };
+
+    // Only accept valid marker boundary: end-of-text, whitespace, or newline.
+    if !after_bracket.is_empty() && !after_bracket.starts_with(char::is_whitespace) {
+        return Block::BlockQuote { blocks, range };
+    }
+
+    let first_line_rest = after_bracket.trim_start_matches([' ', '\t']);
+    let mut title_inlines = Vec::new();
+    let mut body_first_inlines = Vec::new();
+    let mut in_title = true;
+
+    if !first_line_rest.is_empty() {
+        title_inlines.push(Inline::Text(first_line_rest.to_string()));
+    }
+
+    let first_range = *first_range;
+    let orig_first_inlines = match blocks.remove(0) {
+        Block::Paragraph { inlines, .. } => inlines,
+        _ => Vec::new(),
+    };
+
+    for inline in orig_first_inlines.into_iter().skip(1) {
+        if in_title {
+            match inline {
+                Inline::SoftBreak | Inline::HardBreak => {
+                    in_title = false;
+                }
+                other => title_inlines.push(other),
+            }
+        } else {
+            body_first_inlines.push(inline);
+        }
+    }
+
+    if title_inlines.is_empty() {
+        title_inlines.push(Inline::Text(kind.default_title().to_string()));
+    }
+
+    let body_first_inlines = trim_edge_breaks(body_first_inlines);
+    if !body_first_inlines.is_empty() {
+        blocks.insert(
+            0,
+            Block::Paragraph {
+                inlines: body_first_inlines,
+                range: first_range,
+            },
+        );
+    }
+
+    Block::Callout {
+        kind,
+        raw_type: raw_type_owned,
+        title: title_inlines,
+        foldable,
+        blocks,
+        range,
+    }
+}
+
+/// Scans plain text for `![[embed]]`, `[[wikilink]]`, `==highlight==`, and `#tag`.
+fn scan_inline_extensions(text: &str, inside_link: bool) -> Vec<Inline> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut plain_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // 1. `![[embed]]`
+        if !inside_link
+            && text[i..].starts_with("![[")
+            && let Some(close_rel) = text[i + 3..].find("]]")
+        {
+            let inner = &text[i + 3..i + 3 + close_rel];
+            if !inner.is_empty() && !inner.contains('\n') {
+                if plain_start < i {
+                    out.push(Inline::Text(text[plain_start..i].to_string()));
+                }
+                let (target_path, _, alt) = parse_wikilink_inner(inner);
+                out.push(Inline::WikiEmbed {
+                    raw_target: inner.to_string(),
+                    target_path,
+                    alt,
+                });
+                i += 3 + close_rel + 2;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 2. `[[wikilink]]`
+        if !inside_link
+            && text[i..].starts_with("[[")
+            && let Some(close_rel) = text[i + 2..].find("]]")
+        {
+            let inner = &text[i + 2..i + 2 + close_rel];
+            if !inner.is_empty() && !inner.contains('\n') {
+                if plain_start < i {
+                    out.push(Inline::Text(text[plain_start..i].to_string()));
+                }
+                let (target_path, target_heading, alias) = parse_wikilink_inner(inner);
+                let display = alias.unwrap_or_else(|| {
+                    if let Some(h) = &target_heading {
+                        if target_path.is_empty() {
+                            format!("#{h}")
+                        } else {
+                            format!("{target_path} > {h}")
+                        }
+                    } else {
+                        target_path.clone()
+                    }
+                });
+                out.push(Inline::WikiLink {
+                    raw_target: inner.to_string(),
+                    target_path,
+                    target_heading,
+                    display,
+                });
+                i += 2 + close_rel + 2;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 3. `==highlight==`
+        if text[i..].starts_with("==")
+            && let Some(close_rel) = text[i + 2..].find("==")
+        {
+            let inner = &text[i + 2..i + 2 + close_rel];
+            if !inner.is_empty() && !inner.contains('\n') {
+                if plain_start < i {
+                    out.push(Inline::Text(text[plain_start..i].to_string()));
+                }
+                out.push(Inline::Highlight(vec![Inline::Text(inner.to_string())]));
+                i += 2 + close_rel + 2;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 4. Intraword `^sup^` (skipping `[^footnote]`)
+        if bytes[i] == b'^'
+            && (i == 0 || bytes[i - 1] != b'[')
+            && let Some(close_rel) = text[i + 1..].find('^')
+        {
+            let inner = &text[i + 1..i + 1 + close_rel];
+            if !inner.is_empty() && !inner.contains(char::is_whitespace) && inner.len() <= 24 {
+                if plain_start < i {
+                    out.push(Inline::Text(text[plain_start..i].to_string()));
+                }
+                out.push(Inline::Superscript(vec![Inline::Text(inner.to_string())]));
+                i += 1 + close_rel + 1;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 5. Intraword `~sub~` (skipping `~~strike~~`)
+        if bytes[i] == b'~'
+            && !text[i..].starts_with("~~")
+            && let Some(close_rel) = text[i + 1..].find('~')
+        {
+            let inner = &text[i + 1..i + 1 + close_rel];
+            if !inner.is_empty() && !inner.contains(char::is_whitespace) && inner.len() <= 24 {
+                if plain_start < i {
+                    out.push(Inline::Text(text[plain_start..i].to_string()));
+                }
+                out.push(Inline::Subscript(vec![Inline::Text(inner.to_string())]));
+                i += 1 + close_rel + 1;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        // 6. Inline `#tag`
+        if bytes[i] == b'#' && !inside_link {
+            let prev_char = text[..i].chars().next_back();
+            let valid_boundary = prev_char.is_none_or(|c| {
+                c.is_whitespace() || matches!(c, '（' | '(' | '，' | ',' | '、' | '；' | ';')
+            });
+            if valid_boundary && let Some((tag_str, tag_end)) = parse_inline_tag(text, i) {
+                if plain_start < i {
+                    out.push(Inline::Text(text[plain_start..i].to_string()));
+                }
+                out.push(Inline::Tag(tag_str));
+                i = tag_end;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        let step = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += step;
+    }
+
+    if plain_start < text.len() {
+        out.push(Inline::Text(text[plain_start..].to_string()));
+    }
+
+    out
+}
+
+fn parse_inline_tag(text: &str, hash_idx: usize) -> Option<(String, usize)> {
+    let after = &text[hash_idx + 1..];
+    let mut end_rel = 0usize;
+    let mut has_non_digit = false;
+
+    for (idx, ch) in after.char_indices() {
+        let allowed = ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/');
+        if !allowed {
+            break;
+        }
+        if !ch.is_ascii_digit() {
+            has_non_digit = true;
+        }
+        end_rel = idx + ch.len_utf8();
+    }
+
+    if end_rel == 0 || !has_non_digit {
+        return None;
+    }
+
+    let raw_tag = &after[..end_rel];
+    if matches!(raw_tag.len(), 3 | 6 | 8) && raw_tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let trimmed = raw_tag.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((trimmed.to_string(), hash_idx + 1 + trimmed.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_reference_style_note_with_frontmatter_callouts_math_and_wikilinks() {
+        let md = r#"---
+aliases:
+  - 000与111的后验概率
+  - 收到0 01 010的后验概率
+tags: [信息论, BSC, 贝叶斯公式, 例题]
+---
+
+# 二元对称信道：重复码后验概率例题
+
+> [!abstract] 题目
+> 信源只会以相同的先验概率发送两个码字 $x_1 = 000$、$x_2 = 111$；接收端逐步收到 `0`、`01`、`010`。
+
+## 1. 原始条件
+
+$$
+q(x_1) = q(x_2) = \frac{1}{2}, \quad x_1 = 000, \quad x_2 = 111.
+$$
+
+解题所用的[[贝叶斯公式]]：
+
+$$
+\boxed{p(x_i \mid y) = \frac{p(y \mid x_i) q(x_i)}{\sum_{k=1}^{2} p(y \mid x_k) q(x_k)}}.
+$$
+"#;
+        let doc = MarkdownDocument::parse(md);
+        let fm = doc.frontmatter.expect("frontmatter should parse");
+        assert_eq!(
+            fm.aliases,
+            vec!["000与111的后验概率", "收到0 01 010的后验概率"]
+        );
+        assert_eq!(fm.tags, vec!["信息论", "BSC", "贝叶斯公式", "例题"]);
+        assert_eq!(fm.properties[0].key, "aliases");
+        assert_eq!(fm.properties[1].key, "tags");
+
+        assert!(matches!(
+            &doc.blocks[0],
+            Block::Heading { level: 1, plain_text, .. } if plain_text.contains("二元对称信道")
+        ));
+
+        match &doc.blocks[1] {
+            Block::Callout {
+                kind,
+                title,
+                blocks,
+                ..
+            } => {
+                assert_eq!(*kind, CalloutKind::Abstract);
+                assert_eq!(title, &vec![Inline::Text("题目".to_string())]);
+                assert_eq!(blocks.len(), 1);
+            }
+            other => panic!("expected Callout, got {other:?}"),
+        }
+
+        let display_math_count = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::DisplayMath { .. }))
+            .count();
+        assert_eq!(display_math_count, 2);
+    }
+
+    #[test]
+    fn parses_math_fence_and_highlight_and_table_alignment() {
+        let md = "重要 ==结论== 如下：\n\n```math\nE = mc^2\n```\n\n| 左 | 中 | 右 |\n| :--- | :---: | ---: |\n| a | b | 1 |\n";
+        let doc = MarkdownDocument::parse(md);
+        assert!(matches!(&doc.blocks[1], Block::DisplayMath { latex, .. } if latex == "E = mc^2"));
+        match &doc.blocks[2] {
+            Block::Table { alignments, .. } => {
+                assert_eq!(
+                    alignments,
+                    &vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
+                );
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+}

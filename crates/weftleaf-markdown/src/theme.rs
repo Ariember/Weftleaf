@@ -1,0 +1,542 @@
+//! Complete visual design system for `weftleaf-markdown`.
+//!
+//! Designed around an editorial, scholarly aesthetic ("笺织 · Paper & Ink"):
+//! crisp paper-white / warm-charcoal surfaces, harmonious typographic scale,
+//! soft lavender metadata pills, pastel tinted callout families, authentic TeX
+//! math styling, and custom-crafted code syntax highlight palettes.
+
+use gpui_kit::{Hsla, SharedString, rgb, rgba};
+
+/// Semantic callout category matching Obsidian & GitHub admonition families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CalloutKind {
+    Abstract,
+    Tip,
+    Note,
+    Success,
+    Question,
+    Warning,
+    Danger,
+    Example,
+    Quote,
+}
+
+impl CalloutKind {
+    /// Resolves an Obsidian/GFM callout keyword (case-insensitive) to a semantic kind.
+    pub fn from_keyword(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "abstract" | "summary" | "tldr" | "problem" | "题目" | "摘要" => Self::Abstract,
+            "tip" | "hint" | "important" | "核心" | "核心操作" | "技巧" | "提示" => {
+                Self::Tip
+            }
+            "note" | "info" | "todo" | "备注" | "说明" | "信息" => Self::Note,
+            "success" | "check" | "done" | "结论" | "答案" | "完成" => Self::Success,
+            "question" | "help" | "faq" | "问题" | "思考" => Self::Question,
+            "warning" | "caution" | "attention" | "注意" | "警告" => Self::Warning,
+            "failure" | "fail" | "missing" | "danger" | "error" | "bug" | "危险" | "错误" => {
+                Self::Danger
+            }
+            "example" | "例题" | "示例" => Self::Example,
+            "quote" | "cite" | "引用" => Self::Quote,
+            _ => Self::Note,
+        }
+    }
+
+    pub const fn default_title(self) -> &'static str {
+        match self {
+            Self::Abstract => "摘要",
+            Self::Tip => "提示",
+            Self::Note => "笔记",
+            Self::Success => "结论",
+            Self::Question => "思考",
+            Self::Warning => "注意",
+            Self::Danger => "警示",
+            Self::Example => "示例",
+            Self::Quote => "引用",
+        }
+    }
+}
+
+/// Colors for a single callout family.
+#[derive(Debug, Clone, Copy)]
+pub struct CalloutColors {
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub title: Hsla,
+    pub icon: Hsla,
+}
+
+/// Syntax highlighting color tokens ("Weftleaf Ink" / "Weftleaf Night").
+#[derive(Debug, Clone, Copy)]
+pub struct SyntaxTheme {
+    pub plain: Hsla,
+    pub keyword: Hsla,
+    pub ty: Hsla,
+    pub function: Hsla,
+    pub string: Hsla,
+    pub number: Hsla,
+    pub comment: Hsla,
+    pub macro_attr: Hsla,
+    pub operator: Hsla,
+    pub punctuation: Hsla,
+    pub property: Hsla,
+    pub tag: Hsla,
+    pub lifetime: Hsla,
+    pub diff_add: Hsla,
+    pub diff_del: Hsla,
+    pub diff_hunk: Hsla,
+}
+
+impl SyntaxTheme {
+    pub fn light() -> Self {
+        Self {
+            plain: rgb(0x24292F).into(),
+            keyword: rgb(0x7C3AED).into(),
+            ty: rgb(0x0E7490).into(),
+            function: rgb(0x2563EB).into(),
+            string: rgb(0x0F766E).into(),
+            number: rgb(0xC2410C).into(),
+            comment: rgb(0x768290).into(),
+            macro_attr: rgb(0xB45309).into(),
+            operator: rgb(0x525F70).into(),
+            punctuation: rgb(0x667385).into(),
+            property: rgb(0x0369A1).into(),
+            tag: rgb(0x15803D).into(),
+            lifetime: rgb(0xBE123C).into(),
+            diff_add: rgb(0x15803D).into(),
+            diff_del: rgb(0xBE123C).into(),
+            diff_hunk: rgb(0x6D28D9).into(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            plain: rgb(0xD8DEE9).into(),
+            keyword: rgb(0xC099FF).into(),
+            ty: rgb(0x56D4DD).into(),
+            function: rgb(0x7AA2F7).into(),
+            string: rgb(0x8BD5A0).into(),
+            number: rgb(0xFF9E64).into(),
+            comment: rgb(0x6B7894).into(),
+            macro_attr: rgb(0xE0AF68).into(),
+            operator: rgb(0x94A3B8).into(),
+            punctuation: rgb(0x7E8BA3).into(),
+            property: rgb(0x7DCFFF).into(),
+            tag: rgb(0xF7768E).into(),
+            lifetime: rgb(0xF7768E).into(),
+            diff_add: rgb(0x73DACA).into(),
+            diff_del: rgb(0xF7768E).into(),
+            diff_hunk: rgb(0xBB9AF7).into(),
+        }
+    }
+}
+
+/// Math typesetting styling tokens.
+#[derive(Debug, Clone)]
+pub struct MathTheme {
+    /// Serif/OpenType Math font family for Latin variables, operators & numerals.
+    pub math_font_family: SharedString,
+    /// Upright font family for CJK text and `\text{...}` fragments inside formulas.
+    pub text_font_family: SharedString,
+    /// Monospace font family for `\mathtt{...}`.
+    pub mono_font_family: SharedString,
+    /// Ink color for formulas.
+    pub color: Hsla,
+    /// Muted color for fallback/unknown commands.
+    pub error_color: Hsla,
+    /// Border color for `\boxed{...}` frames.
+    pub box_border: Hsla,
+    /// Base display-mode font size (px).
+    pub display_font_size: f32,
+    /// Inline-mode font size multiplier relative to surrounding text.
+    pub inline_scale: f32,
+}
+
+/// Complete configurable theme for [`crate::MarkdownView`], [`crate::MathView`],
+/// and [`crate::CodeBlockView`].
+#[derive(Debug, Clone)]
+pub struct MarkdownTheme {
+    pub is_dark: bool,
+
+    // Typography & layout measure
+    pub body_font_family: SharedString,
+    pub mono_font_family: SharedString,
+    pub base_font_size: f32,
+    pub line_height_ratio: f32,
+    pub max_reading_width: f32,
+    pub show_code_line_numbers: bool,
+
+    // Core surfaces & ink
+    pub bg: Hsla,
+    pub surface_subtle: Hsla,
+    pub text_primary: Hsla,
+    pub text_heading: Hsla,
+    pub text_secondary: Hsla,
+    pub text_muted: Hsla,
+    pub border: Hsla,
+    pub border_subtle: Hsla,
+
+    // Links & wikilinks
+    pub link: Hsla,
+    pub link_hover: Hsla,
+    pub link_underline: Hsla,
+    pub wikilink_hover_bg: Hsla,
+
+    // Inline code & highlight
+    pub inline_code_bg: Hsla,
+    pub inline_code_border: Hsla,
+    pub inline_code_text: Hsla,
+    pub mark_highlight_bg: Hsla,
+
+    // Frontmatter properties & tag pills
+    pub property_label: Hsla,
+    pub property_icon: Hsla,
+    pub alias_chip_bg: Hsla,
+    pub alias_chip_hover: Hsla,
+    pub alias_chip_text: Hsla,
+    pub tag_bg: Hsla,
+    pub tag_hover_bg: Hsla,
+    pub tag_border: Hsla,
+    pub tag_text: Hsla,
+
+    // Blockquote
+    pub blockquote_bg: Hsla,
+    pub blockquote_bar: Hsla,
+    pub blockquote_text: Hsla,
+
+    // Code block card
+    pub code_bg: Hsla,
+    pub code_header_bg: Hsla,
+    pub code_border: Hsla,
+    pub code_gutter: Hsla,
+    pub code_lang_badge_bg: Hsla,
+    pub code_lang_badge_text: Hsla,
+    pub code_copy_hover_bg: Hsla,
+    pub code_copied_text: Hsla,
+
+    // Table
+    pub table_header_bg: Hsla,
+    pub table_row_alt_bg: Hsla,
+    pub table_border: Hsla,
+
+    // Task checkbox
+    pub checkbox_checked_bg: Hsla,
+    pub checkbox_checked_fg: Hsla,
+    pub checkbox_border: Hsla,
+
+    // Status / notices
+    pub warn_bg: Hsla,
+    pub warn_border: Hsla,
+    pub warn_text: Hsla,
+
+    // Sub-themes
+    pub syntax: SyntaxTheme,
+    pub math: MathTheme,
+}
+
+impl MarkdownTheme {
+    /// Refined Paper-White scholarly light theme (inspired by the reference design).
+    pub fn light() -> Self {
+        Self {
+            is_dark: false,
+            body_font_family: SharedString::from("Microsoft YaHei UI"),
+            mono_font_family: SharedString::from("Cascadia Mono"),
+            base_font_size: 15.5,
+            line_height_ratio: 1.72,
+            max_reading_width: 780.0,
+            show_code_line_numbers: true,
+
+            bg: rgb(0xFFFFFF).into(),
+            surface_subtle: rgb(0xF8F9FB).into(),
+            text_primary: rgb(0x222732).into(),
+            text_heading: rgb(0x141821).into(),
+            text_secondary: rgb(0x5F6B7C).into(),
+            text_muted: rgb(0x8D97A6).into(),
+            border: rgb(0xE5E8EE).into(),
+            border_subtle: rgb(0xEFF1F5).into(),
+
+            link: rgb(0x6D5CE7).into(),
+            link_hover: rgb(0x5240D6).into(),
+            link_underline: rgba(0x6D5CE778).into(),
+            wikilink_hover_bg: rgba(0x6D5CE714).into(),
+
+            inline_code_bg: rgba(0x0F172A0E).into(),
+            inline_code_border: rgba(0x0F172A18).into(),
+            inline_code_text: rgb(0x1E2430).into(),
+            mark_highlight_bg: rgba(0xFEF08AB8).into(),
+
+            property_label: rgb(0x6B7280).into(),
+            property_icon: rgb(0x7A8494).into(),
+            alias_chip_bg: rgba(0x00000000).into(),
+            alias_chip_hover: rgb(0xF3F4F6).into(),
+            alias_chip_text: rgb(0x2E3543).into(),
+            tag_bg: rgb(0xF0EEFF).into(),
+            tag_hover_bg: rgb(0xE4E0FF).into(),
+            tag_border: rgba(0x6355E024).into(),
+            tag_text: rgb(0x6355E0).into(),
+
+            blockquote_bg: rgb(0xF8FAFC).into(),
+            blockquote_bar: rgb(0x7C74E8).into(),
+            blockquote_text: rgb(0x475569).into(),
+
+            code_bg: rgb(0xF8F9FB).into(),
+            code_header_bg: rgb(0xF1F3F7).into(),
+            code_border: rgb(0xE4E7EE).into(),
+            code_gutter: rgb(0x9CA6B5).into(),
+            code_lang_badge_bg: rgb(0xE7EBF2).into(),
+            code_lang_badge_text: rgb(0x475569).into(),
+            code_copy_hover_bg: rgb(0xE5E8F0).into(),
+            code_copied_text: rgb(0x0F766E).into(),
+
+            table_header_bg: rgb(0xF6F7FA).into(),
+            table_row_alt_bg: rgb(0xFBFCFE).into(),
+            table_border: rgb(0xE5E8EE).into(),
+
+            checkbox_checked_bg: rgb(0x6355E0).into(),
+            checkbox_checked_fg: rgb(0xFFFFFF).into(),
+            checkbox_border: rgb(0xCBD2DC).into(),
+
+            warn_bg: rgb(0xFFFBEB).into(),
+            warn_border: rgb(0xFDE68A).into(),
+            warn_text: rgb(0xB45309).into(),
+
+            syntax: SyntaxTheme::light(),
+            math: MathTheme {
+                math_font_family: SharedString::from("Cambria Math"),
+                text_font_family: SharedString::from("Microsoft YaHei UI"),
+                mono_font_family: SharedString::from("Cascadia Mono"),
+                color: rgb(0x181C24).into(),
+                error_color: rgb(0xC2410C).into(),
+                box_border: rgb(0x2B313D).into(),
+                display_font_size: 17.5,
+                inline_scale: 1.04,
+            },
+        }
+    }
+
+    /// Deep Charcoal & Luminous Indigo dark theme, matching Weftleaf's dark surface.
+    pub fn dark() -> Self {
+        Self {
+            is_dark: true,
+            body_font_family: SharedString::from("Microsoft YaHei UI"),
+            mono_font_family: SharedString::from("Cascadia Mono"),
+            base_font_size: 15.5,
+            line_height_ratio: 1.72,
+            max_reading_width: 780.0,
+            show_code_line_numbers: true,
+
+            bg: rgb(0x1B1F26).into(),
+            surface_subtle: rgb(0x20252E).into(),
+            text_primary: rgb(0xE2E7F0).into(),
+            text_heading: rgb(0xF3F6FB).into(),
+            text_secondary: rgb(0x9BA6B8).into(),
+            text_muted: rgb(0x6B768A).into(),
+            border: rgb(0x2C3340).into(),
+            border_subtle: rgb(0x252B36).into(),
+
+            link: rgb(0xA198FF).into(),
+            link_hover: rgb(0xC2BCFF).into(),
+            link_underline: rgba(0xA198FF78).into(),
+            wikilink_hover_bg: rgba(0xA198FF1C).into(),
+
+            inline_code_bg: rgba(0xFFFFFF14).into(),
+            inline_code_border: rgba(0xFFFFFF1C).into(),
+            inline_code_text: rgb(0xE8EDF5).into(),
+            mark_highlight_bg: rgba(0xFACC1542).into(),
+
+            property_label: rgb(0x8E9AAB).into(),
+            property_icon: rgb(0x7E8A9E).into(),
+            alias_chip_bg: rgba(0x00000000).into(),
+            alias_chip_hover: rgb(0x262C37).into(),
+            alias_chip_text: rgb(0xD3DAE6).into(),
+            tag_bg: rgba(0x8B80F93A).into(),
+            tag_hover_bg: rgba(0x8B80F952).into(),
+            tag_border: rgba(0xA69DFF4A).into(),
+            tag_text: rgb(0xC6BFFF).into(),
+
+            blockquote_bg: rgb(0x1F242D).into(),
+            blockquote_bar: rgb(0x8B80F9).into(),
+            blockquote_text: rgb(0xA8B3C6).into(),
+
+            code_bg: rgb(0x151920).into(),
+            code_header_bg: rgb(0x1C212B).into(),
+            code_border: rgb(0x29303D).into(),
+            code_gutter: rgb(0x556075).into(),
+            code_lang_badge_bg: rgb(0x262D3B).into(),
+            code_lang_badge_text: rgb(0xA5B1C4).into(),
+            code_copy_hover_bg: rgb(0x2A3242).into(),
+            code_copied_text: rgb(0x34D399).into(),
+
+            table_header_bg: rgb(0x202630).into(),
+            table_row_alt_bg: rgb(0x1E232B).into(),
+            table_border: rgb(0x2C3340).into(),
+
+            checkbox_checked_bg: rgb(0x7C71F2).into(),
+            checkbox_checked_fg: rgb(0xFFFFFF).into(),
+            checkbox_border: rgb(0x454E61).into(),
+
+            warn_bg: rgb(0x2E2414).into(),
+            warn_border: rgb(0x5A431E).into(),
+            warn_text: rgb(0xF5B959).into(),
+
+            syntax: SyntaxTheme::dark(),
+            math: MathTheme {
+                math_font_family: SharedString::from("Cambria Math"),
+                text_font_family: SharedString::from("Microsoft YaHei UI"),
+                mono_font_family: SharedString::from("Cascadia Mono"),
+                color: rgb(0xECF0F7).into(),
+                error_color: rgb(0xFB923C).into(),
+                box_border: rgb(0xA8B3C6).into(),
+                display_font_size: 17.5,
+                inline_scale: 1.04,
+            },
+        }
+    }
+
+    /// Convenience selector matching host dark/light mode.
+    pub fn for_dark(is_dark: bool) -> Self {
+        if is_dark { Self::dark() } else { Self::light() }
+    }
+
+    pub fn with_bg(mut self, bg: Hsla) -> Self {
+        self.bg = bg;
+        self
+    }
+
+    pub fn with_max_reading_width(mut self, width: f32) -> Self {
+        self.max_reading_width = width;
+        self
+    }
+
+    pub fn with_base_font_size(mut self, size: f32) -> Self {
+        self.base_font_size = size;
+        self.math.display_font_size = size * 1.13;
+        self
+    }
+
+    pub fn with_code_line_numbers(mut self, show: bool) -> Self {
+        self.show_code_line_numbers = show;
+        self
+    }
+
+    /// Resolves palette tokens for any [`CalloutKind`] in light or dark mode.
+    pub fn callout_colors(&self, kind: CalloutKind) -> CalloutColors {
+        if self.is_dark {
+            match kind {
+                CalloutKind::Abstract => CalloutColors {
+                    bg: rgb(0x122A2B).into(),
+                    border: rgba(0x2DD4BF36).into(),
+                    title: rgb(0x2DD4BF).into(),
+                    icon: rgb(0x2DD4BF).into(),
+                },
+                CalloutKind::Tip => CalloutColors {
+                    bg: rgb(0x112932).into(),
+                    border: rgba(0x22D3EE36).into(),
+                    title: rgb(0x22D3EE).into(),
+                    icon: rgb(0x22D3EE).into(),
+                },
+                CalloutKind::Note => CalloutColors {
+                    bg: rgb(0x152338).into(),
+                    border: rgba(0x60A5FA38).into(),
+                    title: rgb(0x60A5FA).into(),
+                    icon: rgb(0x60A5FA).into(),
+                },
+                CalloutKind::Success => CalloutColors {
+                    bg: rgb(0x112921).into(),
+                    border: rgba(0x34D39938).into(),
+                    title: rgb(0x34D399).into(),
+                    icon: rgb(0x34D399).into(),
+                },
+                CalloutKind::Question => CalloutColors {
+                    bg: rgb(0x2C2212).into(),
+                    border: rgba(0xFBBF243A).into(),
+                    title: rgb(0xFBBF24).into(),
+                    icon: rgb(0xFBBF24).into(),
+                },
+                CalloutKind::Warning => CalloutColors {
+                    bg: rgb(0x2E1D13).into(),
+                    border: rgba(0xFB923C3A).into(),
+                    title: rgb(0xFB923C).into(),
+                    icon: rgb(0xFB923C).into(),
+                },
+                CalloutKind::Danger => CalloutColors {
+                    bg: rgb(0x30161D).into(),
+                    border: rgba(0xFB71853A).into(),
+                    title: rgb(0xFB7185).into(),
+                    icon: rgb(0xFB7185).into(),
+                },
+                CalloutKind::Example => CalloutColors {
+                    bg: rgb(0x201936).into(),
+                    border: rgba(0xA78BFA38).into(),
+                    title: rgb(0xA78BFA).into(),
+                    icon: rgb(0xA78BFA).into(),
+                },
+                CalloutKind::Quote => CalloutColors {
+                    bg: rgb(0x1F2530).into(),
+                    border: rgba(0x94A3B834).into(),
+                    title: rgb(0x94A3B8).into(),
+                    icon: rgb(0x94A3B8).into(),
+                },
+            }
+        } else {
+            match kind {
+                // Soft mint-teal card matching the reference screenshot's "题目" callout
+                CalloutKind::Abstract => CalloutColors {
+                    bg: rgb(0xE8F8F6).into(),
+                    border: rgba(0x0D94881F).into(),
+                    title: rgb(0x0C9488).into(),
+                    icon: rgb(0x0C9488).into(),
+                },
+                // Crisp aqua-teal card matching the reference screenshot's "核心操作" callout
+                CalloutKind::Tip => CalloutColors {
+                    bg: rgb(0xE7F7FA).into(),
+                    border: rgba(0x0891B21F).into(),
+                    title: rgb(0x0891B2).into(),
+                    icon: rgb(0x0891B2).into(),
+                },
+                CalloutKind::Note => CalloutColors {
+                    bg: rgb(0xEEF5FF).into(),
+                    border: rgba(0x2563EB1F).into(),
+                    title: rgb(0x2563EB).into(),
+                    icon: rgb(0x2563EB).into(),
+                },
+                CalloutKind::Success => CalloutColors {
+                    bg: rgb(0xECFDF5).into(),
+                    border: rgba(0x0596691F).into(),
+                    title: rgb(0x059669).into(),
+                    icon: rgb(0x059669).into(),
+                },
+                CalloutKind::Question => CalloutColors {
+                    bg: rgb(0xFFFBEB).into(),
+                    border: rgba(0xD9770624).into(),
+                    title: rgb(0xC27803).into(),
+                    icon: rgb(0xC27803).into(),
+                },
+                CalloutKind::Warning => CalloutColors {
+                    bg: rgb(0xFFF7ED).into(),
+                    border: rgba(0xEA580C24).into(),
+                    title: rgb(0xD9580A).into(),
+                    icon: rgb(0xD9580A).into(),
+                },
+                CalloutKind::Danger => CalloutColors {
+                    bg: rgb(0xFFF1F2).into(),
+                    border: rgba(0xE11D4822).into(),
+                    title: rgb(0xDC264A).into(),
+                    icon: rgb(0xDC264A).into(),
+                },
+                CalloutKind::Example => CalloutColors {
+                    bg: rgb(0xF5F3FF).into(),
+                    border: rgba(0x7C3AED20).into(),
+                    title: rgb(0x6D28D9).into(),
+                    icon: rgb(0x6D28D9).into(),
+                },
+                CalloutKind::Quote => CalloutColors {
+                    bg: rgb(0xF6F8FA).into(),
+                    border: rgba(0x64748B24).into(),
+                    title: rgb(0x475569).into(),
+                    icon: rgb(0x475569).into(),
+                },
+            }
+        }
+    }
+}

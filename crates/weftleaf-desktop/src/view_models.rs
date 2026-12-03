@@ -373,12 +373,12 @@ impl FileSortOrder {
 }
 
 fn sort_display_name(entry: &DirectoryEntry) -> &str {
-    if entry.kind == DirectoryEntryKind::MarkdownFile {
-        if let Some(dot) = entry.name.rfind('.') {
-            let ext = &entry.name[dot..];
-            if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
-                return &entry.name[..dot];
-            }
+    if entry.kind == DirectoryEntryKind::MarkdownFile
+        && let Some(dot) = entry.name.rfind('.')
+    {
+        let ext = &entry.name[dot..];
+        if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
+            return &entry.name[..dot];
         }
     }
     &entry.name
@@ -655,7 +655,7 @@ impl SettingsSection {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Appearance => "主题模式、界面基础字号与语言设置",
+            Self::Appearance => "主题配色、颜色模式与界面字号。改动立即生效。",
             Self::Workspace => "默认打开视图与左右辅助栏显示状态",
             Self::Editor => "源码编辑器的字号、行高、行号、折行与缩进规则",
             Self::Preview => "Markdown 预览正文字号、行距、阅读栏宽与代码块样式",

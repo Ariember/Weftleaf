@@ -252,6 +252,11 @@ impl WeftleafApp {
             .with_max_reading_width(self.user_config.preview_max_width)
             .with_code_line_numbers(self.user_config.preview_code_line_numbers);
         md_theme.line_height_ratio = self.user_config.preview_line_height;
+        md_theme.link = p.accent;
+        md_theme.link_hover = p.accent;
+        md_theme.link_underline = p.accent.opacity(0.45);
+        md_theme.wikilink_hover_bg = p.accent_soft;
+        md_theme.blockquote_bar = p.accent.opacity(0.65);
         let note_title = compute_display_title(&from_rel, &parsed);
         let compact = self.view_mode == ViewMode::Split;
 

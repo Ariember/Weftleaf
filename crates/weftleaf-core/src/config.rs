@@ -159,6 +159,7 @@ fn is_valid_hex_color(raw: &str) -> bool {
 pub struct UserConfig {
     pub language: String,
     pub theme: String,
+    pub theme_preset: String,
     pub ui_font_size: f32,
     pub default_view_mode: String,
     pub inspector_open: bool,
@@ -192,6 +193,7 @@ impl Default for UserConfig {
         Self {
             language: "zh-CN".to_string(),
             theme: "system".to_string(),
+            theme_preset: "weftleaf".to_string(),
             ui_font_size: 14.0,
             default_view_mode: "source".to_string(),
             inspector_open: false,
@@ -232,6 +234,13 @@ impl UserConfig {
             "light" => "light".to_string(),
             "dark" => "dark".to_string(),
             _ => "system".to_string(),
+        };
+
+        self.theme_preset = match self.theme_preset.trim().to_ascii_lowercase().as_str() {
+            "paper" => "paper".to_string(),
+            "pine" => "pine".to_string(),
+            "graphite" => "graphite".to_string(),
+            _ => "weftleaf".to_string(),
         };
 
         self.default_view_mode = match self.default_view_mode.trim().to_ascii_lowercase().as_str() {
@@ -339,6 +348,7 @@ mod tests {
         let mut cfg = UserConfig {
             language: "   ".to_string(),
             theme: "DARK".to_string(),
+            theme_preset: "PINE".to_string(),
             ui_font_size: 99.0,
             default_view_mode: "SPLIT".to_string(),
             editor_font_size: f32::NAN,
@@ -357,6 +367,7 @@ mod tests {
 
         assert_eq!(cfg.language, "zh-CN");
         assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.theme_preset, "pine");
         assert_eq!(cfg.ui_font_size, UI_FONT_SIZE_MAX);
         assert_eq!(cfg.default_view_mode, "split");
         assert_eq!(cfg.editor_font_size, 16.0);
@@ -375,6 +386,7 @@ mod tests {
     fn reset_preferences_preserves_vault_and_window_geometry() {
         let mut cfg = UserConfig {
             theme: "dark".to_string(),
+            theme_preset: "paper".to_string(),
             auto_save_file: false,
             auto_save_delay_ms: 3000,
             editor_font_size: 20.0,
@@ -386,6 +398,7 @@ mod tests {
         cfg.reset_preferences();
 
         assert_eq!(cfg.theme, "system");
+        assert_eq!(cfg.theme_preset, "weftleaf");
         assert!(cfg.auto_save_file);
         assert_eq!(cfg.auto_save_delay_ms, 200);
         assert_eq!(cfg.editor_font_size, 16.0);

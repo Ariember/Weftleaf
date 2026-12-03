@@ -6,6 +6,7 @@ use weftleaf_core::{ConfigLoadOutcome, CoreError, ErrorCode, UserConfig};
 const KNOWN_CONFIG_KEYS: &[&str] = &[
     "language",
     "theme",
+    "theme_preset",
     "ui_font_size",
     "default_view_mode",
     "inspector_open",
@@ -174,6 +175,7 @@ mod tests {
         let cfg_path = dir.path().join("config.toml");
         let original = UserConfig {
             theme: "dark".to_string(),
+            theme_preset: "pine".to_string(),
             ui_font_size: 15.0,
             default_view_mode: "split".to_string(),
             inspector_open: true,

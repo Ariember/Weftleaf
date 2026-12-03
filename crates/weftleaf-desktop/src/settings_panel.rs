@@ -21,13 +21,14 @@ use weftleaf_core::{
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, IndexState, PREVIEW_FONT_SIZE_MAX,
     PREVIEW_FONT_SIZE_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN,
 };
+use weftleaf_markdown::MarkdownTheme;
 
 use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
     status_bar_icon_button,
 };
-use crate::theme::{ThemePreference, WeftleafPalette, radius};
-use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, motion};
+use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, radius};
+use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, mix, motion};
 use crate::view_models::{SettingsCategory, SettingsSection, ViewMode};
 use crate::views::{WeftleafApp, app_logo, kbd_hint};
 
@@ -109,21 +110,21 @@ impl WeftleafApp {
             .flex()
             .flex_row()
             .flex_none()
-            .items_center()
+            .items_start()
             .justify_between()
             .gap(px(12.0))
-            .px(px(28.0))
-            .pt(px(18.0))
+            .px(px(32.0))
+            .pt(px(22.0))
             .pb(px(16.0))
             .rounded_tr(inner_radius)
-            .bg(p.surface)
+            .bg(p.canvas)
             .border_b_1()
-            .border_color(p.border_subtle)
+            .border_color(p.border_subtle.opacity(0.65))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(4.0))
                     .min_w_0()
                     .child(
                         div()
@@ -141,7 +142,7 @@ impl WeftleafApp {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(p.text_secondary.opacity(0.6))
+                                    .text_color(p.text_secondary.opacity(0.55))
                                     .child("/"),
                             )
                             .child(
@@ -153,14 +154,14 @@ impl WeftleafApp {
                     )
                     .child(
                         div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
                             .child(section.label()),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(12.5))
                             .text_color(p.text_secondary)
                             .child(section.description()),
                     ),
@@ -172,6 +173,7 @@ impl WeftleafApp {
                     .flex_none()
                     .items_center()
                     .gap(px(8.0))
+                    .pt(px(2.0))
                     .child(kbd_hint("Esc", p))
                     .child(
                         compact_icon_button(
@@ -203,10 +205,10 @@ impl WeftleafApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(28.0))
+                    .px(px(32.0))
                     .pt(px(20.0))
-                    .pb(px(28.0))
-                    .gap(px(18.0))
+                    .pb(px(32.0))
+                    .gap(px(22.0))
                     // Each section glides in when it replaces the previous one.
                     .child(div().relative().child(content_body).with_animation(
                         ("settings-section-enter", section as usize),
@@ -217,9 +219,9 @@ impl WeftleafApp {
 
         div()
             .id("settings-modal-card")
-            .w(px(880.0))
+            .w(px(900.0))
             .max_w_full()
-            .h(px(620.0))
+            .h(px(640.0))
             .max_h_full()
             .flex()
             .flex_row()
@@ -459,9 +461,12 @@ impl WeftleafApp {
     fn render_settings_appearance(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let cfg = &self.user_config;
         let current_theme = self.theme_pref;
+        let current_preset = self.theme_preset;
         let ui_font = cfg.ui_font_size;
+        let default_ui_font = 14.0_f32;
+        let is_default_font = (ui_font - default_ui_font).abs() < 0.05;
 
-        let theme_control = segmented(
+        let theme_mode_control = segmented(
             "set-theme",
             p,
             ThemePreference::ALL.iter().copied().map(|pref| {
@@ -475,61 +480,261 @@ impl WeftleafApp {
             }),
         );
 
-        let ui_font_control = stepper_control(
-            "ui-font",
-            format!("{ui_font:.0} px"),
-            ui_font <= UI_FONT_SIZE_MIN,
-            ui_font >= UI_FONT_SIZE_MAX,
+        let theme_grid =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .children(ThemePreset::ALL.chunks(2).map(|pair| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .children(pair.iter().copied().map(|preset| {
+                            render_theme_preset_card(preset, preset == current_preset, p, cx)
+                        }))
+                }));
+
+        let theme_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("主题"),
+                    )
+                    .child(theme_mode_control),
+            )
+            .when(self.theme_override.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(radius::MD)
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent.opacity(0.28))
+                        .text_size(px(11.5))
+                        .text_color(p.text_primary)
+                        .child("当前窗口通过启动参数临时覆盖了颜色模式；点击任意模式将立即切换并保存至 config.toml。"),
+                )
+            })
+            .child(theme_grid);
+
+        let ui_font_stepper = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(stepper_control(
+                "ui-font",
+                format!("{ui_font:.0} px"),
+                ui_font <= UI_FONT_SIZE_MIN,
+                ui_font >= UI_FONT_SIZE_MAX,
+                p,
+                cx.listener(|view, _, window, cx| {
+                    view.user_config.ui_font_size =
+                        (view.user_config.ui_font_size - 1.0).max(UI_FONT_SIZE_MIN);
+                    view.apply_runtime_preferences(window, cx);
+                }),
+                cx.listener(|view, _, window, cx| {
+                    view.user_config.ui_font_size =
+                        (view.user_config.ui_font_size + 1.0).min(UI_FONT_SIZE_MAX);
+                    view.apply_runtime_preferences(window, cx);
+                }),
+            ))
+            .child(
+                Button::new("ui-font-reset")
+                    .small()
+                    .ghost()
+                    .label("重置")
+                    .disabled(is_default_font)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.user_config.ui_font_size = default_ui_font;
+                        view.apply_runtime_preferences(window, cx);
+                    })),
+            );
+
+        let font_presets: &[(&str, f32)] = &[("小", 12.0), ("默认", 14.0), ("大", 16.0)];
+        let ui_font_preset_control = segmented(
+            "set-ui-font-preset",
             p,
-            cx.listener(|view, _, window, cx| {
-                view.user_config.ui_font_size =
-                    (view.user_config.ui_font_size - 1.0).max(UI_FONT_SIZE_MIN);
-                view.apply_runtime_preferences(window, cx);
-            }),
-            cx.listener(|view, _, window, cx| {
-                view.user_config.ui_font_size =
-                    (view.user_config.ui_font_size + 1.0).min(UI_FONT_SIZE_MAX);
-                view.apply_runtime_preferences(window, cx);
+            font_presets.iter().map(|&(label, size)| {
+                (
+                    label,
+                    (ui_font - size).abs() < 0.05,
+                    Some(cx.listener(move |view, _, window, cx| {
+                        view.user_config.ui_font_size = size;
+                        view.apply_runtime_preferences(window, cx);
+                    })),
+                )
             }),
         );
 
-        let theme_desc = if self.theme_override.is_some() {
-            "当前窗口通过启动参数临时覆盖了主题；点击选项将立即切换并保存至 config.toml"
-        } else {
-            "控制整体浅色、深色或跟随 Windows 系统外观"
-        };
+        let md_theme = MarkdownTheme::for_dark(p.is_dark);
+        let code_chip_size = (ui_font - 1.0).max(11.0);
+        let link_chip_size = (ui_font - 0.5).max(11.0);
+
+        let preview_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(16.0))
+            .pt(px(2.0))
+            .pb(px(16.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child("预览"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .rounded(radius::MD)
+                    .bg(p.canvas)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(4.0))
+                            .gap_y(px(6.0))
+                            .text_size(px(ui_font))
+                            .text_color(p.text_primary)
+                            .child("界面文字与提示在这个字号下就是这样。行内代码，比如")
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(radius::XS)
+                                    .bg(md_theme.inline_code_bg)
+                                    .border_1()
+                                    .border_color(md_theme.inline_code_border)
+                                    .font_family(md_theme.mono_font_family)
+                                    .text_size(px(code_chip_size))
+                                    .text_color(md_theme.inline_code_text)
+                                    .child("config.toml"),
+                            )
+                            .child("，以及双链")
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(radius::XS)
+                                    .bg(p.accent_soft)
+                                    .text_size(px(link_chip_size))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .child("[[笺织指南]]"),
+                            )
+                            .child("是这样显示的。"),
+                    ),
+            )
+            .into_any_element();
+
+        let typography_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("缩放与文字"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(radius::LG)
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .shadow(elevation::raised(&p))
+                    .overflow_hidden()
+                    .child(setting_row(
+                        "界面字号",
+                        "控制侧栏、按钮与菜单的基础字号（12–16 px，默认 14 px）。",
+                        ui_font_stepper,
+                        p,
+                        false,
+                    ))
+                    .child(setting_row(
+                        "文字大小",
+                        "快捷档位：12、14 或 16 px，编辑器与阅读预览可独立细调。",
+                        ui_font_preset_control,
+                        p,
+                        true,
+                    ))
+                    .child(preview_box),
+            );
+
+        let language_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("语言"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(radius::LG)
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .shadow(elevation::raised(&p))
+                    .overflow_hidden()
+                    .child(setting_row(
+                        "界面语言",
+                        "当前内置简体中文，配置结构已预留多语言扩展。",
+                        pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
+                        p,
+                        false,
+                    )),
+            );
 
         div()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "主题外观",
-                Some("色彩模式与系统外观联动"),
-                p,
-                vec![setting_row("主题模式", theme_desc, theme_control, p, false)],
-            ))
-            .child(settings_group(
-                "界面字体与语言",
-                Some("控件缩放比例与界面显示语言"),
-                p,
-                vec![
-                    setting_row(
-                        "界面字号",
-                        "控制控件与侧栏基础字号（12–16 px，默认 14 px）",
-                        ui_font_control,
-                        p,
-                        false,
-                    ),
-                    setting_row(
-                        "界面语言",
-                        "当前内置简体中文，配置架构已预留多语言扩展",
-                        pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
-                        p,
-                        true,
-                    ),
-                ],
-            ))
+            .gap(px(24.0))
+            .child(theme_section)
+            .child(typography_section)
+            .child(language_section)
             .into_any_element()
     }
 
@@ -1572,6 +1777,245 @@ impl WeftleafApp {
     }
 }
 
+fn render_theme_preset_card(
+    preset: ThemePreset,
+    selected: bool,
+    p: WeftleafPalette,
+    cx: &mut Context<WeftleafApp>,
+) -> AnyElement {
+    let preview = WeftleafPalette::for_preset(preset, p.is_dark);
+    let selected_bg = mix(
+        p.surface,
+        p.accent_soft,
+        if p.is_dark { 0.34 } else { 0.24 },
+    );
+    let hover_bg = mix(p.surface, p.hover_bg, 0.48);
+
+    let mini_sidebar = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(68.0))
+        .h_full()
+        .p(px(6.0))
+        .gap(px(5.0))
+        .rounded(px(5.0))
+        .bg(preview.sidebar_bg)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .h(px(11.0))
+                .px(px(4.5))
+                .rounded(px(3.5))
+                .bg(preview.selected_bg)
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .h(px(3.5))
+                        .rounded_full()
+                        .bg(preview.accent),
+                ),
+        )
+        .child(
+            div()
+                .w(px(42.0))
+                .h(px(3.5))
+                .ml(px(4.0))
+                .rounded_full()
+                .bg(preview.text_secondary.opacity(0.34)),
+        )
+        .child(
+            div()
+                .w(px(30.0))
+                .h(px(3.5))
+                .ml(px(4.0))
+                .rounded_full()
+                .bg(preview.text_secondary.opacity(0.24)),
+        )
+        .child(
+            div()
+                .w(px(38.0))
+                .h(px(3.5))
+                .ml(px(4.0))
+                .rounded_full()
+                .bg(preview.text_secondary.opacity(0.18)),
+        );
+
+    let mini_editor = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .justify_between()
+        .p(px(8.0))
+        .rounded(px(5.0))
+        .bg(preview.panel_bg)
+        .border_1()
+        .border_color(preview.border_subtle)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w(px(66.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(preview.text_primary.opacity(0.62)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(118.0))
+                        .h(px(3.5))
+                        .rounded_full()
+                        .bg(preview.text_secondary.opacity(0.32)),
+                )
+                .child(
+                    div()
+                        .w(px(82.0))
+                        .h(px(3.5))
+                        .rounded_full()
+                        .bg(preview.text_secondary.opacity(0.22)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .w(px(26.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(preview.accent_soft),
+                )
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .h(px(9.0))
+                        .rounded_full()
+                        .bg(preview.accent),
+                ),
+        );
+
+    let mini_window = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(px(78.0))
+        .p(px(6.0))
+        .gap(px(6.0))
+        .rounded(radius::SM)
+        .bg(preview.window_bg)
+        .border_1()
+        .border_color(preview.border)
+        .overflow_hidden()
+        .child(mini_sidebar)
+        .child(mini_editor);
+
+    let swatches = div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .size(px(9.0))
+                .rounded_full()
+                .bg(preview.panel_bg)
+                .border_1()
+                .border_color(p.border),
+        )
+        .child(
+            div()
+                .size(px(9.0))
+                .rounded_full()
+                .bg(preview.sidebar_bg)
+                .border_1()
+                .border_color(p.border),
+        )
+        .child(div().size(px(9.0)).rounded_full().bg(preview.accent));
+
+    let footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .pt(px(10.0))
+        .px(px(2.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when(selected, |el| {
+                            el.child(sized_icon(WeftleafIcon::Check, 13.0).text_color(p.accent))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(preset.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(p.text_secondary)
+                        .child(preset.tagline()),
+                ),
+        )
+        .child(swatches);
+
+    div()
+        .id(("theme-preset-card", preset as usize))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .rounded(radius::LG)
+        .cursor_pointer()
+        .shadow(elevation::raised(&p))
+        .when(selected, |el| {
+            el.p(px(9.0))
+                .bg(selected_bg)
+                .border_2()
+                .border_color(p.accent)
+        })
+        .when(!selected, |el| {
+            el.p(px(10.0))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .hover(move |s| s.border_color(p.border).bg(hover_bg))
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.set_theme_preset(preset, window, cx);
+        }))
+        .child(mini_window)
+        .child(footer)
+        .into_any_element()
+}
+
 fn section_icon(sec: SettingsSection) -> WeftleafIcon {
     match sec {
         SettingsSection::Appearance => WeftleafIcon::Palette,
@@ -1803,7 +2247,7 @@ fn stepper_control(
         .gap(px(4.0))
         .p(px(2.0))
         .rounded(radius::MD)
-        .bg(p.surface)
+        .bg(p.canvas)
         .border_1()
         .border_color(p.border_subtle)
         .child(

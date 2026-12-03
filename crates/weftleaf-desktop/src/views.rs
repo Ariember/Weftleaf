@@ -38,7 +38,7 @@ use crate::icons::{
 use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
-use crate::theme::{ThemePreference, WeftleafPalette, apply_theme, radius};
+use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius};
 use crate::ui::{HoverFill, Segmented};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
@@ -69,6 +69,7 @@ pub struct WeftleafApp {
     pub(crate) user_config: UserConfig,
     pub(crate) config_warnings: Vec<String>,
     pub(crate) theme_pref: ThemePreference,
+    pub(crate) theme_preset: ThemePreset,
     pub(crate) theme_override: Option<ThemePreference>,
     startup_mode_override: bool,
     startup_inspector_override: bool,
@@ -191,8 +192,10 @@ impl WeftleafApp {
     ) -> Self {
         let defaults = UserConfig::default();
         let theme_pref = startup.theme_override.unwrap_or(ThemePreference::System);
+        let theme_preset = ThemePreset::from_config_str(&defaults.theme_preset);
         let palette = apply_theme(
             theme_pref,
+            theme_preset,
             window.appearance(),
             defaults.ui_font_size,
             defaults.editor_font_size,
@@ -294,6 +297,7 @@ impl WeftleafApp {
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             view.palette = apply_theme(
                 view.theme_pref,
+                view.theme_preset,
                 window.appearance(),
                 view.user_config.ui_font_size,
                 view.user_config.editor_font_size,
@@ -336,6 +340,7 @@ impl WeftleafApp {
             user_config: defaults,
             config_warnings: Vec::new(),
             theme_pref,
+            theme_preset,
             theme_override: startup.theme_override,
             startup_mode_override: startup.mode.is_some() || startup.open_graph,
             startup_inspector_override: startup.inspector_open,
@@ -465,8 +470,11 @@ impl WeftleafApp {
                         view.theme_pref = view.theme_override.unwrap_or_else(|| {
                             ThemePreference::from_config_str(&loaded.config.theme)
                         });
+                        view.theme_preset =
+                            ThemePreset::from_config_str(&loaded.config.theme_preset);
                         view.palette = apply_theme(
                             view.theme_pref,
+                            view.theme_preset,
                             window.appearance(),
                             loaded.config.ui_font_size,
                             loaded.config.editor_font_size,
@@ -629,6 +637,27 @@ impl WeftleafApp {
         self.user_config.theme = pref.as_config_str().to_string();
         self.palette = apply_theme(
             self.theme_pref,
+            self.theme_preset,
+            window.appearance(),
+            self.user_config.ui_font_size,
+            self.user_config.editor_font_size,
+            cx,
+        );
+        self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme_preset(
+        &mut self,
+        preset: ThemePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_preset = preset;
+        self.user_config.theme_preset = preset.as_config_str().to_string();
+        self.palette = apply_theme(
+            self.theme_pref,
+            self.theme_preset,
             window.appearance(),
             self.user_config.ui_font_size,
             self.user_config.editor_font_size,
@@ -644,8 +673,10 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         self.user_config.sanitize();
+        self.theme_preset = ThemePreset::from_config_str(&self.user_config.theme_preset);
         self.palette = apply_theme(
             self.theme_pref,
+            self.theme_preset,
             window.appearance(),
             self.user_config.ui_font_size,
             self.user_config.editor_font_size,
@@ -673,6 +704,7 @@ impl WeftleafApp {
         self.user_config.reset_preferences();
         self.theme_override = None;
         self.theme_pref = ThemePreference::from_config_str(&self.user_config.theme);
+        self.theme_preset = ThemePreset::from_config_str(&self.user_config.theme_preset);
         self.sidebar_open = self.user_config.sidebar_open;
         self.inspector_open = self.user_config.inspector_open;
         self.settings_reset_confirm = false;

@@ -3,10 +3,10 @@ use weftleaf_core::{
     BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonInstanceId,
     DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState, HealthInfo,
     IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    NoteMetadata, OpenedDocument, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
-    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
-    SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
-    TagSummary, UserConfig, VaultId, VaultSummary,
+    NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink,
+    SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
+    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -99,6 +99,10 @@ pub enum ServiceRequest {
         from_relative_path: String,
         raw_target: String,
     },
+    OpenFilePreview {
+        vault_id: VaultId,
+        relative_path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +133,7 @@ pub enum ServiceResponse {
     LinkResolved(ResolvedLink),
     SourceLocated(LocateSourceResponse),
     LocalImageLoaded(LocalImageAsset),
+    FilePreviewOpened(Box<OpenedFilePreview>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

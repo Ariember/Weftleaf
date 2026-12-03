@@ -97,6 +97,8 @@ impl LocalImageCache {
             LocalImageFormat::Webp => ImageFormat::Webp,
             LocalImageFormat::Bmp => ImageFormat::Bmp,
             LocalImageFormat::Svg => ImageFormat::Svg,
+            LocalImageFormat::Ico => ImageFormat::Ico,
+            LocalImageFormat::Tiff => ImageFormat::Tiff,
         };
         let byte_len = asset.bytes.len();
         let gpui_img = Arc::new(Image::from_bytes(fmt, asset.bytes));
@@ -802,7 +804,7 @@ impl WeftleafApp {
                         .into_any_element();
                 }
 
-                self.render_local_attachment_box(vault_id, from_rel, url, alt, inline_id, p)
+                self.render_local_attachment_box(vault_id, from_rel, url, alt, inline_id, cx)
             }
             PreviewInline::WikiEmbed {
                 target_path, alt, ..
@@ -814,7 +816,7 @@ impl WeftleafApp {
                     target_path,
                     caption,
                     inline_id,
-                    p,
+                    cx,
                 )
             }
             PreviewInline::SoftBreak => div().child(" ").into_any_element(),
@@ -844,38 +846,51 @@ impl WeftleafApp {
         from_rel: &str,
         raw_target: &str,
         caption: &str,
-        _inline_id: usize,
-        p: WeftleafPalette,
+        inline_id: usize,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = self.palette;
         let cache_key = format!("{from_rel}::{raw_target}");
         match self.image_cache.get(vault_id, &cache_key) {
             Some(CachedImageState::Loaded {
                 image,
                 relative_path,
                 ..
-            }) => div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .my(px(4.0))
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(p.sidebar_bg)
-                .border_1()
-                .border_color(p.border)
-                .child(
-                    img(ImageSource::Image(Arc::clone(image)))
-                        .max_w(px(560.0))
-                        .max_h(px(360.0))
-                        .rounded(px(4.0)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child(format!("{caption} ({relative_path})")),
-                )
-                .into_any_element(),
+            }) => {
+                let rel_for_click = relative_path.clone();
+                let img_id = image.id();
+                div()
+                    .id(("prev-local-img-card", inline_id))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .my(px(4.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(p.sidebar_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(p.accent))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.request_open_path(rel_for_click.clone(), None, true, window, cx);
+                    }))
+                    .child(
+                        img(ImageSource::Image(Arc::clone(image)))
+                            .id(("prev-local-img", img_id))
+                            .max_w(px(560.0))
+                            .max_h(px(360.0))
+                            .rounded(px(4.0)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child(format!("{caption} ({relative_path}) · 点击查看大图")),
+                    )
+                    .into_any_element()
+            }
             Some(CachedImageState::Loading) => div()
                 .px(px(8.0))
                 .py(px(4.0))
@@ -963,12 +978,5 @@ fn collect_inline_image_targets(inlines: &[PreviewInline], out: &mut Vec<String>
 }
 
 fn is_previewable_image_ext(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".bmp")
-        || lower.ends_with(".svg")
+    weftleaf_core::is_image_path(path)
 }

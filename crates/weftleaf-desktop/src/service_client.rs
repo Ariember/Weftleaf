@@ -6,10 +6,10 @@ use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DirectoryListing,
     DocumentExternalState, ErrorCode, IndexRebuildReport, IndexStatus, LocalImageAsset,
-    LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument, QuickOpenItem,
-    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
-    SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
+    LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
+    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
     ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
@@ -398,6 +398,23 @@ impl ServiceClientHandle {
         {
             ServiceResponse::LocalImageLoaded(asset) => Ok(asset),
             other => Err(protocol_mismatch("LocalImageLoaded", other)),
+        }
+    }
+
+    pub async fn open_file_preview(
+        &self,
+        vault_id: VaultId,
+        relative_path: String,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        match self
+            .await_call(ServiceRequest::OpenFilePreview {
+                vault_id,
+                relative_path,
+            })
+            .await?
+        {
+            ServiceResponse::FilePreviewOpened(preview) => Ok(*preview),
+            other => Err(protocol_mismatch("FilePreviewOpened", other)),
         }
     }
 

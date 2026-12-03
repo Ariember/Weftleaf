@@ -131,6 +131,30 @@
 4. **单窗口 / 单活动笔记**：仍保持 S1/S2 单活动编辑页设计；多标签页/多窗口留待 S5。
 5. **非 Windows 平台**：`weftleaf-core` 与 `weftleaf-storage` 保持平台中立，IPC 命名管道与文件原子替换目前仅支持 Windows。
 
+## 增量验证补充：原生图片查看器与常见文件预览（2026-12-03）
+
+### 变更范围与真实能力
+
+1. **统一后端预览服务（`weftleaf-core` + `weftleaf-storage` + `weftleaf-protocol` + `weftleaf-daemon`）**：
+   - 新增 [crates/weftleaf-core/src/file_preview.rs](../../crates/weftleaf-core/src/file_preview.rs) 与 `VaultStoragePort::open_file_preview` / `ServiceRequest::OpenFilePreview`（daemon 握手能力新增 `file_preview`），所有路径安全、越界防护、文件大小与像素炸弹限制均在服务端执行；保留 `open_document` 对非 UTF-8 文件返回 `UnsupportedEncoding` 的既有严格契约，不破坏有损改写保护。
+   - 新增零依赖 base64 序列化适配（`serde_base64`），图片 IPC 传输上限提升至 **10 MiB**（base64 约 13.33 MiB，低于 16 MiB 单帧上限），支持 `PNG`、`JPEG`、`GIF`、`WebP`、`BMP`、`SVG`、`ICO`、`TIFF` 魔数探测与头部尺寸解析，并设置最大边 `16,384 px` / 总像素 `64 MP` 解码保护。
+   - 支持常见文件只读预览：SVG（图像 / 源码切换）、CSV/TSV（RFC-4180 原生表格 / 原文切换，上限 200 行 × 64 列）、JSON（`serde_json` 格式化与顶层结构摘要 / 原文切换）、TOML（语法校验摘要）、YAML/HTML/CSS/XML/常见代码与纯文本（含 Windows UTF-16 LE/BE BOM 只读预览、超 1 MiB 头部切片与 800 行有界展示）、标准 ZIP 归档中央目录列表（无需解压、有界 seek），以及 PDF/办公文档/音视频/数据库/程序与未知二进制的元信息概览卡；可执行脚本与二进制自动禁用「用系统默认应用打开」，仅保留「在资源管理器中显示」。
+2. **原生 GPUI 桌面端视图（`weftleaf-desktop`）**：
+   - 新增 [crates/weftleaf-desktop/src/file_preview_view.rs](../../crates/weftleaf-desktop/src/file_preview_view.rs)，集成图片缩放（适应 / 100% / 25%–400%）、浅/深/默认底色切换、SVG/CSV/JSON 分段切换、复制内容、合法 UTF-8 文本可选转入源码编辑、资源管理器定位与安全系统打开；点击侧栏非 Markdown 文件、Markdown 预览内嵌本地图片或非 Markdown 本地链接均直接进入预览视图，未保存笔记切换前仍触发保护确认横幅，支持 `Alt+←` / `Alt+→` 历史往返。
+   - 通过 `gpui_kit::assets::icon_assets!` 按需组合 13 枚 Lucide 文件与缩放图标，零新增第三方依赖（`Cargo.lock` 保持不变）。
+
+### 执行的验证命令与实测结果
+
+| 命令 / 检查项 | 结果 | 摘要 |
+| --- | --- | --- |
+| `cargo fmt --all -- --check` | 通过 | 零格式差异 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 | 全工作区 6 crate 与全部测试目标零 warning / 零 error |
+| `cargo build --workspace --locked` | 通过 | `weftleaf` / `weftleafd` / `weftleaf-cli` Debug 目标全部构建通过 |
+| `cargo test --workspace --locked` | 通过 | **58/58 通过**（本改动新增 10 项：`weftleaf-core` 22 项、`weftleaf-storage` 15 项、`weftleaf-daemon` `s0_s1` 6 项 + `s2` 6 项、`weftleaf-desktop` 5 项、`weftleaf-protocol` 4 项） |
+| `cargo tree -p weftleaf-cli --locked --depth 2` & `cargo tree -p weftleaf-core --locked --depth 1` | 通过 | 持续零依赖回流，`weftleaf-core` 默认特性仅 4 个纯领域依赖，`Cargo.lock` 未变动 |
+| Windows 11 真机窗口渲染实测（`weftleaf.exe --vault ... --file ...` + Per-Monitor DPI 感知 `PrintWindow` 截图 `1543×1022`） | 已验证（静态渲染） | 实测打开 PNG（浅色）、SVG（深色）、CSV（深色）、JSON（浅色）、PDF（浅色）均正常渲染、零缺失图标、状态栏/缩放工具栏/元信息栏完整对齐且 `WM_CLOSE` 均干净退出（`exit_code = 0`）；同时通过截图复核发现并修复了 CSV 末尾空行多计 1 行的问题 |
+| 键鼠缩放按钮点击、底色切换、SVG/CSV/JSON 视图切换、`Alt+←/→`、系统默认应用打开及 100%/150%/200% 多档 DPI 交互 | **未验证** | 需人工在 Windows 真机前台窗口交互操作复核 |
+
 ## 下一阶段入口（S3）
 
 1. 先由人工在 Windows 真机打开 `fixtures/demo-vault` 复核 S0–S2 交互清单（中文 IME、100%/150%/200% 缩放、编辑/分栏/预览切换、本地图片 `weftleaf-mark.png` 展示、歧义链接 `[[架构]]` 弹窗、`Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+P`）。

@@ -542,6 +542,7 @@ async fn handle_connection(
                         "search".to_string(),
                         "links".to_string(),
                         "watcher".to_string(),
+                        "file_preview".to_string(),
                     ],
                 }),
             );
@@ -870,6 +871,13 @@ fn dispatch_storage_request(
         } => {
             let asset = storage.read_local_image(vault_id, &from_relative_path, &raw_target)?;
             Ok(ServiceResponse::LocalImageLoaded(asset))
+        }
+        ServiceRequest::OpenFilePreview {
+            vault_id,
+            relative_path,
+        } => {
+            let preview = storage.open_file_preview(vault_id, &relative_path)?;
+            Ok(ServiceResponse::FilePreviewOpened(Box::new(preview)))
         }
         ServiceRequest::Health
         | ServiceRequest::GetStatus

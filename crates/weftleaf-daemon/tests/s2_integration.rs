@@ -5,10 +5,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use weftleaf_core::{
-    BufferRevision, CreateDocumentRequest, DocumentWriteOptions, ErrorCode, LinkKind,
-    LinkResolutionStatus, LocalImageFormat, LocateSourceRequest, LocateSourceResponse, OperationId,
-    QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
-    SaveDocumentRequest, SearchNotesRequest, SourceRange,
+    BufferRevision, CreateDocumentRequest, DocumentWriteOptions, ErrorCode, FilePreviewCategory,
+    FilePreviewContent, ImageDimensions, LinkKind, LinkResolutionStatus, LocalImageFormat,
+    LocateSourceRequest, LocateSourceResponse, OperationId, QuickOpenRequest, RecoveryDraftRequest,
+    ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SourceRange,
 };
 use weftleaf_protocol::{ClientKind, ProfilePaths, try_connect_existing};
 
@@ -676,4 +676,150 @@ async fn s2_background_rebuild_does_not_block_interactive_open_and_save() {
             .map(|r| r.hits.len() == 1 && r.hits[0].revision == expected_rev)
             .unwrap_or(false)
     });
+}
+
+#[tokio::test]
+async fn s2_open_file_preview_images_common_files_and_security_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ProfilePaths::resolve(Some(&tmp.path().join("profile"))).unwrap();
+    let vault_dir = tmp.path().join("vault_preview");
+    std::fs::create_dir_all(vault_dir.join("assets")).unwrap();
+
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(vault_dir.join("assets/photo.png"), tiny_png).unwrap();
+    std::fs::write(
+        vault_dir.join("assets/diagram.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><circle cx="40" cy="40" r="20"/></svg>"#,
+    )
+    .unwrap();
+    std::fs::write(vault_dir.join("table.csv"), "k,v\n中文,123\n").unwrap();
+    std::fs::write(vault_dir.join("config.json"), r#"{"ok":true}"#).unwrap();
+    std::fs::write(vault_dir.join("doc.pdf"), b"%PDF-2.0\n%\xE2\xE3\xCF\xD3\n").unwrap();
+    std::fs::write(vault_dir.join("helper.ps1"), "Get-Date\n").unwrap();
+
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    assert!(
+        conn.handshake
+            .capabilities
+            .contains(&"file_preview".to_string())
+    );
+
+    let vault = conn
+        .client
+        .open_vault(vault_dir.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    // 1. Strict open_document on PNG still refuses lossy UTF-8 decoding
+    let err = conn
+        .client
+        .open_document(vault.vault_id, "assets/photo.png".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnsupportedEncoding);
+
+    // 2. open_file_preview returns PNG image payload over base64-encoded IPC frame
+    let img = conn
+        .client
+        .open_file_preview(vault.vault_id, "assets/photo.png".into())
+        .await
+        .unwrap();
+    assert_eq!(img.category, FilePreviewCategory::Image);
+    assert!(img.allow_system_open);
+    match img.content {
+        FilePreviewContent::Image {
+            format,
+            bytes,
+            dimensions,
+            ..
+        } => {
+            assert_eq!(format, LocalImageFormat::Png);
+            assert_eq!(bytes, tiny_png);
+            assert_eq!(
+                dimensions,
+                Some(ImageDimensions {
+                    width: 1,
+                    height: 1
+                })
+            );
+        }
+        other => panic!("expected Image content, got {other:?}"),
+    }
+
+    // 3. SVG preview provides both vector image and source
+    let svg = conn
+        .client
+        .open_file_preview(vault.vault_id, "assets/diagram.svg".into())
+        .await
+        .unwrap();
+    assert_eq!(svg.category, FilePreviewCategory::Svg);
+    assert!(matches!(
+        svg.content,
+        FilePreviewContent::Image {
+            format: LocalImageFormat::Svg,
+            svg_source: Some(_),
+            ..
+        }
+    ));
+
+    // 4. CSV table & formatted JSON & PDF overview & script safety
+    let csv = conn
+        .client
+        .open_file_preview(vault.vault_id, "table.csv".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        csv.content,
+        FilePreviewContent::Text { table: Some(_), .. }
+    ));
+
+    let json = conn
+        .client
+        .open_file_preview(vault.vault_id, "config.json".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        json.content,
+        FilePreviewContent::Text {
+            formatted_text: Some(_),
+            ..
+        }
+    ));
+
+    let pdf = conn
+        .client
+        .open_file_preview(vault.vault_id, "doc.pdf".into())
+        .await
+        .unwrap();
+    assert_eq!(pdf.category, FilePreviewCategory::Pdf);
+    assert!(pdf.allow_system_open);
+    assert!(matches!(
+        pdf.content,
+        FilePreviewContent::Unsupported {
+            detail: Some(ref d),
+            ..
+        } if d == "PDF 2.0"
+    ));
+
+    let ps1 = conn
+        .client
+        .open_file_preview(vault.vault_id, "helper.ps1".into())
+        .await
+        .unwrap();
+    assert!(!ps1.allow_system_open);
+
+    // 5. Vault boundary / traversal refused by daemon
+    let escape_err = conn
+        .client
+        .open_file_preview(vault.vault_id, "../outside.png".into())
+        .await
+        .unwrap_err();
+    assert_eq!(escape_err.code, ErrorCode::InvalidPath);
 }

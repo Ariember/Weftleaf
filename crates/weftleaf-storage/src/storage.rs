@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -8,11 +8,17 @@ use std::time::UNIX_EPOCH;
 use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, DirectoryEntry, DirectoryEntryKind,
-    DirectoryListing, DocumentExternalState, ErrorCode, IndexState, LineEnding, LocalImageAsset,
-    LocalImageFormat, OpenedDocument, OperationId, RecoveryDraftRequest, RecoveryDraftSummary,
-    RecoveryKind, SaveDocumentOutcome, SaveDocumentRequest, SourceId, SourceRevision,
-    TextEncodingInfo, UserConfig, VaultId, VaultStoragePort, VaultSummary, decode_utf8_document,
-    encode_utf8_document,
+    DirectoryListing, DocumentExternalState, ErrorCode, FULL_INTERACTIVE_MAX_BYTES,
+    FilePreviewCategory, FilePreviewContent, IndexState, LineEnding, LocalImageAsset,
+    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
+    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, OpenedDocument,
+    OpenedFilePreview, OperationId, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
+    SaveDocumentOutcome, SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo,
+    UserConfig, VaultId, VaultStoragePort, VaultSummary, can_open_with_system,
+    decode_preview_text_bytes, decode_utf8_document, detect_image_format_from_bytes_and_path,
+    encode_utf8_document, extension_lower, format_file_size, inspect_image_dimensions,
+    inspect_pdf_version, language_label_for_path, mime_hint_for_path, parse_delimited_table,
+    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
 };
 
 use crate::config_store;
@@ -839,7 +845,6 @@ impl VaultStoragePort for LocalVaultStorage {
         from_relative_path: &str,
         raw_target: &str,
     ) -> Result<LocalImageAsset, CoreError> {
-        const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
         let trimmed = raw_target.trim();
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://")
@@ -877,26 +882,19 @@ impl VaultStoragePort for LocalVaultStorage {
             }
         };
 
-        let format = detect_image_format(&abs_path).ok_or_else(|| {
-            CoreError::new(
-                ErrorCode::UnsupportedEncoding,
-                "attachment is not a supported preview image format",
-            )
-        })?;
-
         let meta = std::fs::metadata(&abs_path).map_err(|err| {
             CoreError::new(
                 ErrorCode::SourceUnreadable,
                 format!("cannot inspect local image: {err}"),
             )
         })?;
-        if meta.len() > MAX_IMAGE_BYTES {
+        if meta.len() > MAX_PREVIEW_IMAGE_BYTES {
             return Err(CoreError::new(
                 ErrorCode::TooLarge,
                 format!(
                     "image size ({} bytes) exceeds {} byte preview cap",
                     meta.len(),
-                    MAX_IMAGE_BYTES
+                    MAX_PREVIEW_IMAGE_BYTES
                 ),
             ));
         }
@@ -907,17 +905,411 @@ impl VaultStoragePort for LocalVaultStorage {
                 format!("failed to read local image: {err}"),
             )
         })?;
-        let revision = SourceRevision::from_bytes(&bytes);
         let rel_display = abs_path
             .strip_prefix(&vault.root_path)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| candidate_rel);
+        let format =
+            detect_image_format_from_bytes_and_path(&bytes, &rel_display).ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::UnsupportedEncoding,
+                    "attachment is not a supported preview image format",
+                )
+            })?;
+        let dims = inspect_image_dimensions(format, &bytes);
+        if let Err(reason) = validate_image_dimensions(dims) {
+            return Err(CoreError::new(ErrorCode::TooLarge, reason));
+        }
+        let revision = SourceRevision::from_bytes(&bytes);
 
         Ok(LocalImageAsset {
             relative_path: rel_display,
             revision,
             format,
             bytes,
+        })
+    }
+
+    fn open_file_preview(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        let vault = self.state_db.get_vault(vault_id)?;
+        let normalized = validate_relative_path(relative_path, false)?;
+        let abs_path = resolve_within_vault(&vault.root_path, &normalized, true)?;
+
+        let meta = std::fs::metadata(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("failed to read file metadata: {err}"),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "target path is not a regular file",
+            ));
+        }
+
+        let size_bytes = meta.len();
+        let modified_unix_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+        let canonical_path = abs_path.to_string_lossy().into_owned();
+        let allow_system_open = can_open_with_system(&normalized);
+        let mut category = FilePreviewCategory::from_path(&normalized);
+        let mut mime_hint = mime_hint_for_path(&normalized);
+
+        let header = read_file_prefix(&abs_path, 64 * 1024)?;
+        let sniffed_image = detect_image_format_from_bytes_and_path(&header, &normalized);
+
+        // 1. Images (including SVG and magic-byte detected raster images)
+        if let Some(img_fmt) = sniffed_image
+            && matches!(
+                category,
+                FilePreviewCategory::Image | FilePreviewCategory::Svg | FilePreviewCategory::Binary
+            )
+        {
+            if img_fmt == LocalImageFormat::Svg {
+                category = FilePreviewCategory::Svg;
+                mime_hint = "image/svg+xml".to_string();
+            } else {
+                category = FilePreviewCategory::Image;
+                mime_hint = image_format_mime(img_fmt).to_string();
+            }
+
+            if size_bytes > MAX_PREVIEW_IMAGE_BYTES {
+                let dims = inspect_image_dimensions(img_fmt, &header);
+                let revision = compute_optional_revision(&abs_path, size_bytes)?;
+                return Ok(OpenedFilePreview {
+                    vault_id,
+                    relative_path: normalized,
+                    canonical_path,
+                    revision,
+                    size_bytes,
+                    modified_unix_ms,
+                    category,
+                    mime_hint,
+                    allow_system_open,
+                    content: FilePreviewContent::Unsupported {
+                        format_label: format!("{} 图片", img_fmt.label()),
+                        reason: format!(
+                            "图片体积 {} 超过内置预览上限（{}），可使用系统默认应用打开查看",
+                            format_file_size(size_bytes),
+                            format_file_size(MAX_PREVIEW_IMAGE_BYTES)
+                        ),
+                        detail: None,
+                        dimensions: dims,
+                    },
+                });
+            }
+
+            let bytes = std::fs::read(&abs_path).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::SourceUnreadable,
+                    format!("failed to read image bytes: {err}"),
+                )
+            })?;
+            let revision = Some(SourceRevision::from_bytes(&bytes));
+            let actual_fmt =
+                detect_image_format_from_bytes_and_path(&bytes, &normalized).unwrap_or(img_fmt);
+            let dims = inspect_image_dimensions(actual_fmt, &bytes);
+            if let Err(reason) = validate_image_dimensions(dims) {
+                return Ok(OpenedFilePreview {
+                    vault_id,
+                    relative_path: normalized,
+                    canonical_path,
+                    revision,
+                    size_bytes,
+                    modified_unix_ms,
+                    category,
+                    mime_hint,
+                    allow_system_open,
+                    content: FilePreviewContent::Unsupported {
+                        format_label: format!("{} 图片", actual_fmt.label()),
+                        reason,
+                        detail: None,
+                        dimensions: dims,
+                    },
+                });
+            }
+
+            let (svg_source, svg_truncated) = if actual_fmt == LocalImageFormat::Svg {
+                let slice_len = bytes.len().min(MAX_PREVIEW_TEXT_SLICE_BYTES);
+                let tail_cut = slice_len < bytes.len();
+                match decode_preview_text_bytes(&bytes[..slice_len], tail_cut) {
+                    Some((text, _, _)) => {
+                        let (shown, _, _, lines_cut) =
+                            truncate_preview_text(&text, MAX_PREVIEW_TEXT_LINES);
+                        (Some(shown), tail_cut || lines_cut)
+                    }
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+
+            return Ok(OpenedFilePreview {
+                vault_id,
+                relative_path: normalized,
+                canonical_path,
+                revision,
+                size_bytes,
+                modified_unix_ms,
+                category,
+                mime_hint,
+                allow_system_open,
+                content: FilePreviewContent::Image {
+                    format: actual_fmt,
+                    bytes,
+                    dimensions: dims,
+                    svg_source,
+                    svg_truncated,
+                },
+            });
+        }
+
+        // 2. ZIP archive entry listing via bounded central directory seek (no decompression)
+        if category == FilePreviewCategory::Archive
+            && extension_lower(&normalized).as_deref() == Some("zip")
+        {
+            let revision = compute_optional_revision(&abs_path, size_bytes)?;
+            let content = match read_zip_preview_content(&abs_path, size_bytes) {
+                Ok(Some(archive)) => archive,
+                Ok(None) | Err(_) => FilePreviewContent::Unsupported {
+                    format_label: "ZIP 压缩归档".to_string(),
+                    reason: "暂无法解析该压缩包目录（可能是分卷、加密目录或 ZIP64 格式），可使用系统默认应用打开"
+                        .to_string(),
+                    detail: None,
+                    dimensions: None,
+                },
+            };
+            return Ok(OpenedFilePreview {
+                vault_id,
+                relative_path: normalized,
+                canonical_path,
+                revision,
+                size_bytes,
+                modified_unix_ms,
+                category,
+                mime_hint,
+                allow_system_open,
+                content,
+            });
+        }
+
+        // 3. Known binary / document / media / executable files: return clean metadata overview
+        if matches!(
+            category,
+            FilePreviewCategory::Pdf
+                | FilePreviewCategory::Office
+                | FilePreviewCategory::Archive
+                | FilePreviewCategory::Audio
+                | FilePreviewCategory::Video
+                | FilePreviewCategory::Database
+                | FilePreviewCategory::Executable
+        ) {
+            let revision = compute_optional_revision(&abs_path, size_bytes)?;
+            let (format_label, reason, detail) = match category {
+                FilePreviewCategory::Pdf => (
+                    "PDF 文档".to_string(),
+                    "当前版本暂不内置渲染 PDF 页面，可使用系统默认应用查看".to_string(),
+                    inspect_pdf_version(&header),
+                ),
+                FilePreviewCategory::Office => (
+                    office_format_label(&normalized).to_string(),
+                    "当前版本暂不内置渲染办公文档，可使用系统默认应用打开".to_string(),
+                    None,
+                ),
+                FilePreviewCategory::Archive => (
+                    "压缩归档".to_string(),
+                    "当前内置归档目录预览仅支持标准 ZIP 格式，其余格式可使用系统默认应用打开"
+                        .to_string(),
+                    None,
+                ),
+                FilePreviewCategory::Audio => (
+                    "音频文件".to_string(),
+                    "当前版本暂不内置音频播放，可使用系统默认播放器打开".to_string(),
+                    None,
+                ),
+                FilePreviewCategory::Video => (
+                    "视频文件".to_string(),
+                    "当前版本暂不内置视频播放，可使用系统默认播放器打开".to_string(),
+                    None,
+                ),
+                FilePreviewCategory::Database => (
+                    "SQLite 数据库".to_string(),
+                    "二进制数据库文件不支持文本预览，可在文件资源管理器中定位查看".to_string(),
+                    header
+                        .starts_with(b"SQLite format 3\0")
+                        .then(|| "SQLite 3 数据库头校验通过".to_string()),
+                ),
+                FilePreviewCategory::Executable => (
+                    "程序 / 脚本 / 库文件".to_string(),
+                    "出于安全考虑，Weftleaf 不直接运行库内可执行程序或脚本；可在文件资源管理器中查看"
+                        .to_string(),
+                    None,
+                ),
+                _ => (
+                    category.label().to_string(),
+                    "该文件暂不支持内置预览".to_string(),
+                    None,
+                ),
+            };
+            return Ok(OpenedFilePreview {
+                vault_id,
+                relative_path: normalized,
+                canonical_path,
+                revision,
+                size_bytes,
+                modified_unix_ms,
+                category,
+                mime_hint,
+                allow_system_open,
+                content: FilePreviewContent::Unsupported {
+                    format_label,
+                    reason,
+                    detail,
+                    dimensions: None,
+                },
+            });
+        }
+
+        // 4. Text / CSV / JSON / TOML / YAML / Markup / Code / unknown-extension text sniffing
+        let truncated_by_size = size_bytes > MAX_PREVIEW_TEXT_BYTES;
+        let bytes = if truncated_by_size {
+            read_file_prefix(&abs_path, MAX_PREVIEW_TEXT_SLICE_BYTES)?
+        } else {
+            std::fs::read(&abs_path).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::SourceUnreadable,
+                    format!("failed to read preview file bytes: {err}"),
+                )
+            })?
+        };
+        let revision = if truncated_by_size {
+            compute_optional_revision(&abs_path, size_bytes)?
+        } else {
+            Some(SourceRevision::from_bytes(&bytes))
+        };
+
+        if let Some((full_text, encoding_label, is_utf8)) =
+            decode_preview_text_bytes(&bytes, truncated_by_size)
+        {
+            if category == FilePreviewCategory::Binary {
+                category = FilePreviewCategory::PlainText;
+                mime_hint = "text/plain".to_string();
+            }
+
+            let ext = extension_lower(&normalized);
+            let mut formatted_text = None;
+            let mut structured_summary = None;
+            let mut parse_warning = None;
+            let mut table = None;
+
+            if category == FilePreviewCategory::Table {
+                let delim = if ext.as_deref() == Some("tsv") {
+                    '\t'
+                } else {
+                    ','
+                };
+                let parsed_table = parse_delimited_table(&full_text, delim);
+                structured_summary = Some(format!(
+                    "{} 表格 · {} 列 × {} 行{}",
+                    if delim == '\t' { "TSV" } else { "CSV" },
+                    parsed_table.column_count,
+                    parsed_table.total_rows,
+                    if parsed_table.truncated || truncated_by_size {
+                        "（已截断展示）"
+                    } else {
+                        ""
+                    }
+                ));
+                table = Some(parsed_table);
+            } else if !truncated_by_size && size_bytes <= 512 * 1024 {
+                if matches!(ext.as_deref(), Some("json" | "geojson")) {
+                    match serde_json::from_str::<serde_json::Value>(&full_text) {
+                        Ok(val) => {
+                            structured_summary = Some(summarize_json_value(&val));
+                            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                                let (shown_pretty, _, _, _) =
+                                    truncate_preview_text(&pretty, MAX_PREVIEW_TEXT_LINES);
+                                formatted_text = Some(shown_pretty);
+                            }
+                        }
+                        Err(err) => {
+                            parse_warning = Some(format!("JSON 格式校验未通过：{err}"));
+                        }
+                    }
+                } else if ext.as_deref() == Some("toml") {
+                    match toml::from_str::<toml::Value>(&full_text) {
+                        Ok(val) => {
+                            structured_summary = Some(summarize_toml_value(&val));
+                        }
+                        Err(err) => {
+                            parse_warning = Some(format!("TOML 格式校验未通过：{}", err.message()));
+                        }
+                    }
+                }
+            }
+
+            let (shown_text, line_count, total_lines, lines_truncated) =
+                truncate_preview_text(&full_text, MAX_PREVIEW_TEXT_LINES);
+            let truncated = truncated_by_size || lines_truncated;
+            let can_open_in_editor =
+                is_utf8 && !truncated_by_size && size_bytes <= FULL_INTERACTIVE_MAX_BYTES;
+
+            return Ok(OpenedFilePreview {
+                vault_id,
+                relative_path: normalized.clone(),
+                canonical_path,
+                revision,
+                size_bytes,
+                modified_unix_ms,
+                category,
+                mime_hint,
+                allow_system_open,
+                content: FilePreviewContent::Text {
+                    language_label: language_label_for_path(&normalized),
+                    text: shown_text,
+                    encoding_label: encoding_label.to_string(),
+                    line_count,
+                    total_lines,
+                    truncated,
+                    can_open_in_editor,
+                    formatted_text,
+                    structured_summary,
+                    parse_warning,
+                    table,
+                },
+            });
+        }
+
+        // Fallback: binary / non-UTF-8 file (never errors with scary red banner!)
+        Ok(OpenedFilePreview {
+            vault_id,
+            relative_path: normalized,
+            canonical_path,
+            revision,
+            size_bytes,
+            modified_unix_ms,
+            category: if category == FilePreviewCategory::Image {
+                FilePreviewCategory::Binary
+            } else {
+                category
+            },
+            mime_hint,
+            allow_system_open,
+            content: FilePreviewContent::Unsupported {
+                format_label: category.label().to_string(),
+                reason: "该文件为非 UTF-8 编码或二进制内容，当前仅提供只读元信息展示，绝不有损改写原文件"
+                    .to_string(),
+                detail: None,
+                dimensions: None,
+            },
         })
     }
 
@@ -961,16 +1353,150 @@ fn is_markdown_filename(name: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-fn detect_image_format(path: &Path) -> Option<LocalImageFormat> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some(LocalImageFormat::Png),
-        "jpg" | "jpeg" => Some(LocalImageFormat::Jpeg),
-        "gif" => Some(LocalImageFormat::Gif),
-        "webp" => Some(LocalImageFormat::Webp),
-        "bmp" => Some(LocalImageFormat::Bmp),
-        "svg" => Some(LocalImageFormat::Svg),
-        _ => None,
+fn read_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+    let mut file = File::open(path).map_err(|err| {
+        CoreError::new(
+            ErrorCode::SourceUnreadable,
+            format!("failed to open file for preview: {err}"),
+        )
+    })?;
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    Read::by_ref(&mut file)
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("failed to read file prefix: {err}"),
+            )
+        })?;
+    Ok(buf)
+}
+
+fn compute_optional_revision(
+    path: &Path,
+    size_bytes: u64,
+) -> Result<Option<SourceRevision>, CoreError> {
+    if size_bytes > MAX_PREVIEW_HASH_BYTES {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|err| {
+        CoreError::new(
+            ErrorCode::SourceUnreadable,
+            format!("failed to hash file for preview: {err}"),
+        )
+    })?;
+    Ok(Some(SourceRevision::from_bytes(&bytes)))
+}
+
+fn read_zip_preview_content(
+    path: &Path,
+    size_bytes: u64,
+) -> Result<Option<FilePreviewContent>, CoreError> {
+    const MAX_EOCD_SCAN: u64 = 65_557;
+    const MAX_CD_BYTES: u64 = 4 * 1024 * 1024;
+    if size_bytes < 22 {
+        return Ok(None);
+    }
+    let mut file = File::open(path).map_err(|err| {
+        CoreError::new(
+            ErrorCode::SourceUnreadable,
+            format!("failed to open archive: {err}"),
+        )
+    })?;
+    let scan_len = size_bytes.min(MAX_EOCD_SCAN);
+    file.seek(SeekFrom::Start(size_bytes - scan_len))
+        .map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("failed to seek archive tail: {err}"),
+            )
+        })?;
+    let mut tail = vec![0u8; scan_len as usize];
+    file.read_exact(&mut tail).map_err(|err| {
+        CoreError::new(
+            ErrorCode::SourceUnreadable,
+            format!("failed to read archive tail: {err}"),
+        )
+    })?;
+    let Some(eocd) = parse_zip_eocd(&tail) else {
+        return Ok(None);
+    };
+    if eocd.cd_size > MAX_CD_BYTES || eocd.cd_offset.saturating_add(eocd.cd_size) > size_bytes {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(eocd.cd_offset)).map_err(|err| {
+        CoreError::new(
+            ErrorCode::SourceUnreadable,
+            format!("failed to seek archive central directory: {err}"),
+        )
+    })?;
+    let mut cd = vec![0u8; eocd.cd_size as usize];
+    file.read_exact(&mut cd).map_err(|err| {
+        CoreError::new(
+            ErrorCode::SourceUnreadable,
+            format!("failed to read archive central directory: {err}"),
+        )
+    })?;
+    let (entries, parsed_total, truncated) =
+        parse_zip_central_directory(&cd, MAX_ARCHIVE_PREVIEW_ENTRIES);
+    let total_entries = parsed_total.max(eocd.total_entries);
+    Ok(Some(FilePreviewContent::Archive {
+        format_label: "ZIP 压缩归档".to_string(),
+        entries,
+        total_entries,
+        truncated: truncated || total_entries > MAX_ARCHIVE_PREVIEW_ENTRIES,
+        note: None,
+    }))
+}
+
+fn image_format_mime(format: LocalImageFormat) -> &'static str {
+    match format {
+        LocalImageFormat::Png => "image/png",
+        LocalImageFormat::Jpeg => "image/jpeg",
+        LocalImageFormat::Gif => "image/gif",
+        LocalImageFormat::Webp => "image/webp",
+        LocalImageFormat::Bmp => "image/bmp",
+        LocalImageFormat::Svg => "image/svg+xml",
+        LocalImageFormat::Ico => "image/x-icon",
+        LocalImageFormat::Tiff => "image/tiff",
+    }
+}
+
+fn office_format_label(path: &str) -> &'static str {
+    match extension_lower(path).as_deref() {
+        Some("doc" | "docx" | "odt" | "rtf" | "pages") => "Word / 富文本文档",
+        Some("xls" | "xlsx" | "xlsm" | "ods" | "numbers") => "Excel 电子表格",
+        Some("ppt" | "pptx" | "odp" | "key") => "演示文稿",
+        _ => "办公文档",
+    }
+}
+
+fn summarize_json_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => format!("JSON 对象 · {} 个顶层键", map.len()),
+        serde_json::Value::Array(arr) => format!("JSON 数组 · {} 项", arr.len()),
+        serde_json::Value::String(_) => "JSON 字符串".to_string(),
+        serde_json::Value::Number(_) => "JSON 数值".to_string(),
+        serde_json::Value::Bool(b) => format!("JSON 布尔值（{b}）"),
+        serde_json::Value::Null => "JSON null".to_string(),
+    }
+}
+
+fn summarize_toml_value(value: &toml::Value) -> String {
+    match value {
+        toml::Value::Table(map) => {
+            let section_count = map
+                .values()
+                .filter(|v| matches!(v, toml::Value::Table(_) | toml::Value::Array(_)))
+                .count();
+            format!(
+                "TOML 配置 · {} 个顶层项（{} 个区块/数组）",
+                map.len(),
+                section_count
+            )
+        }
+        _ => "TOML 文档".to_string(),
     }
 }
 
@@ -1332,5 +1858,188 @@ mod tests {
         let recoveries = reopened.list_recoveries(vault.vault_id).unwrap();
         assert_eq!(recoveries.len(), 1);
         assert_eq!(recoveries[0].kind, RecoveryKind::UnfinishedOperation);
+    }
+
+    #[test]
+    fn open_file_preview_supports_images_structured_text_archives_and_binary_safety() {
+        let (_tmp, storage, vault) = make_storage();
+        let root = PathBuf::from(&vault.root_path);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+
+        // 1. Valid PNG image (1x1)
+        let tiny_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(root.join("assets/logo.png"), tiny_png).unwrap();
+        // open_document MUST still refuse non-UTF-8 PNGs to prevent lossy overwrite
+        let doc_err = storage
+            .open_document(vault.vault_id, "assets/logo.png")
+            .unwrap_err();
+        assert_eq!(doc_err.code, ErrorCode::UnsupportedEncoding);
+
+        let png_prev = storage
+            .open_file_preview(vault.vault_id, "assets/logo.png")
+            .unwrap();
+        assert_eq!(png_prev.category, FilePreviewCategory::Image);
+        assert!(png_prev.allow_system_open);
+        match png_prev.content {
+            FilePreviewContent::Image {
+                format,
+                bytes,
+                dimensions,
+                ..
+            } => {
+                assert_eq!(format, LocalImageFormat::Png);
+                assert_eq!(bytes, tiny_png);
+                assert_eq!(
+                    dimensions,
+                    Some(weftleaf_core::ImageDimensions {
+                        width: 1,
+                        height: 1
+                    })
+                );
+            }
+            other => panic!("expected Image preview, got {other:?}"),
+        }
+
+        // 2. SVG includes both image bytes and UTF-8 source
+        let svg_src = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32"/></svg>"#;
+        std::fs::write(root.join("assets/icon.svg"), svg_src).unwrap();
+        let svg_prev = storage
+            .open_file_preview(vault.vault_id, "assets/icon.svg")
+            .unwrap();
+        assert_eq!(svg_prev.category, FilePreviewCategory::Svg);
+        match svg_prev.content {
+            FilePreviewContent::Image {
+                format,
+                dimensions,
+                svg_source,
+                ..
+            } => {
+                assert_eq!(format, LocalImageFormat::Svg);
+                assert_eq!(
+                    dimensions,
+                    Some(weftleaf_core::ImageDimensions {
+                        width: 64,
+                        height: 32
+                    })
+                );
+                assert!(svg_source.unwrap().contains("<svg"));
+            }
+            other => panic!("expected SVG image preview, got {other:?}"),
+        }
+
+        // 3. Decompression bomb PNG header (20000 x 20000) is safely refused without decoding
+        let bomb_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x4E, 0x20, 0x00, 0x00, 0x4E, 0x20, 0x08, 0x06,
+        ];
+        std::fs::write(root.join("assets/bomb.png"), bomb_png).unwrap();
+        let bomb_prev = storage
+            .open_file_preview(vault.vault_id, "assets/bomb.png")
+            .unwrap();
+        assert!(matches!(
+            bomb_prev.content,
+            FilePreviewContent::Unsupported { .. }
+        ));
+
+        // 4. CSV table + JSON formatted + TOML summary + UTF-16 LE read-only text
+        std::fs::write(root.join("metrics.csv"), "item,score\nalpha,98\nbeta,87\n").unwrap();
+        let csv_prev = storage
+            .open_file_preview(vault.vault_id, "metrics.csv")
+            .unwrap();
+        match csv_prev.content {
+            FilePreviewContent::Text {
+                table: Some(tbl),
+                can_open_in_editor,
+                ..
+            } => {
+                assert!(can_open_in_editor);
+                assert_eq!(tbl.headers, vec!["item", "score"]);
+                assert_eq!(tbl.total_rows, 2);
+            }
+            other => panic!("expected CSV table preview, got {other:?}"),
+        }
+
+        std::fs::write(root.join("data.json"), r#"{"name":"weftleaf","v":1}"#).unwrap();
+        let json_prev = storage
+            .open_file_preview(vault.vault_id, "data.json")
+            .unwrap();
+        match json_prev.content {
+            FilePreviewContent::Text {
+                formatted_text: Some(pretty),
+                structured_summary: Some(summary),
+                parse_warning: None,
+                ..
+            } => {
+                assert!(pretty.contains('\n'));
+                assert!(summary.contains("2 个顶层键"));
+            }
+            other => panic!("expected formatted JSON preview, got {other:?}"),
+        }
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let toml_prev = storage
+            .open_file_preview(vault.vault_id, "Cargo.toml")
+            .unwrap();
+        match toml_prev.content {
+            FilePreviewContent::Text {
+                structured_summary: Some(summary),
+                parse_warning: None,
+                ..
+            } => assert!(summary.contains("TOML")),
+            other => panic!("expected TOML preview, got {other:?}"),
+        }
+
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for u in "Windows UTF16 预览".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(root.join("utf16.txt"), &utf16).unwrap();
+        let u16_prev = storage
+            .open_file_preview(vault.vault_id, "utf16.txt")
+            .unwrap();
+        match u16_prev.content {
+            FilePreviewContent::Text {
+                text,
+                can_open_in_editor,
+                encoding_label,
+                ..
+            } => {
+                assert_eq!(text, "Windows UTF16 预览");
+                assert!(!can_open_in_editor);
+                assert!(encoding_label.contains("UTF-16 LE"));
+            }
+            other => panic!("expected UTF-16 preview, got {other:?}"),
+        }
+
+        // 5. PDF, PowerShell script, and path traversal safety
+        std::fs::write(root.join("spec.pdf"), b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n").unwrap();
+        let pdf_prev = storage
+            .open_file_preview(vault.vault_id, "spec.pdf")
+            .unwrap();
+        assert!(pdf_prev.allow_system_open);
+        match pdf_prev.content {
+            FilePreviewContent::Unsupported { detail, .. } => {
+                assert_eq!(detail.as_deref(), Some("PDF 1.7"));
+            }
+            other => panic!("expected PDF overview, got {other:?}"),
+        }
+
+        std::fs::write(root.join("run.ps1"), "Write-Host 'hi'\n").unwrap();
+        let ps_prev = storage
+            .open_file_preview(vault.vault_id, "run.ps1")
+            .unwrap();
+        assert!(!ps_prev.allow_system_open);
+        assert!(matches!(ps_prev.content, FilePreviewContent::Text { .. }));
+
+        let traversal_err = storage
+            .open_file_preview(vault.vault_id, "../secret.png")
+            .unwrap_err();
+        assert_eq!(traversal_err.code, ErrorCode::InvalidPath);
     }
 }

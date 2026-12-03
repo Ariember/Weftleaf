@@ -7,10 +7,10 @@ use weftleaf_core::{
     BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus,
     DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, HealthInfo,
     IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    NoteMetadata, OpenedDocument, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
-    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
-    SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
-    TagSummary, UserConfig, VaultId, VaultSummary,
+    NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink,
+    SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
+    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -482,6 +482,26 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected LocalImageLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn open_file_preview(
+        &mut self,
+        vault_id: VaultId,
+        relative_path: String,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        match self
+            .send_request(ServiceRequest::OpenFilePreview {
+                vault_id,
+                relative_path,
+            })
+            .await?
+        {
+            ServiceResponse::FilePreviewOpened(preview) => Ok(*preview),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected FilePreviewOpened response, got {other:?}"),
             )),
         }
     }

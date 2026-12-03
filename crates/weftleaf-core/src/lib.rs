@@ -1,6 +1,7 @@
 pub mod config;
 pub mod document;
 pub mod error;
+pub mod file_preview;
 pub mod index;
 #[cfg(feature = "markdown-parser")]
 pub mod markdown;
@@ -18,6 +19,17 @@ pub use document::{
     SaveDocumentRequest,
 };
 pub use error::{CoreError, ErrorCode};
+pub use file_preview::{
+    ArchiveEntrySummary, FilePreviewCategory, FilePreviewContent, ImageDimensions,
+    MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, MAX_PREVIEW_HASH_BYTES,
+    MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
+    MAX_PREVIEW_TEXT_SLICE_BYTES, MAX_TABLE_PREVIEW_COLS, MAX_TABLE_PREVIEW_ROWS,
+    OpenedFilePreview, TablePreviewData, ZipEocdInfo, can_open_with_system,
+    decode_preview_text_bytes, detect_image_format_from_bytes_and_path, extension_lower,
+    format_file_size, inspect_image_dimensions, inspect_pdf_version, is_image_path,
+    is_markdown_path, language_label_for_path, mime_hint_for_path, parse_delimited_table,
+    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
+};
 pub use index::{
     BacklinkEntry, DEFAULT_QUICK_OPEN_LIMIT, DEFAULT_SEARCH_LIMIT, ExtractedLink, HeadingEntry,
     IndexGeneration, IndexRebuildReport, IndexStatus, LinkKind, LinkResolutionStatus,

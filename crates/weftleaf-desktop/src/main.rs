@@ -2,6 +2,7 @@
 
 mod commands;
 mod editor_adapter;
+mod file_preview_view;
 mod overlays;
 mod preview;
 mod service_client;
@@ -9,6 +10,7 @@ mod theme;
 mod view_models;
 mod views;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
@@ -16,7 +18,6 @@ use gpui_kit::{
     AppContext as _, AssetSource, Bounds, SharedString, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
 };
-use std::borrow::Cow;
 use tracing::error;
 use weftleaf_protocol::ProfilePaths;
 
@@ -102,7 +103,20 @@ gpui_kit::assets::icon_assets!(
         LocateFixed,
         Tag,
         ArrowUpNarrowWide,
-        ArrowDownWideNarrow
+        ArrowDownWideNarrow,
+        Database,
+        FileArchive,
+        FileBraces,
+        FileCode,
+        FileImage,
+        FileMusic,
+        FileSpreadsheet,
+        FileVideoCamera,
+        FolderSearch,
+        Image,
+        Table,
+        ZoomIn,
+        ZoomOut,
     ]
 );
 

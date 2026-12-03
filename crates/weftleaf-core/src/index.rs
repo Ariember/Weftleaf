@@ -328,6 +328,23 @@ pub enum LocalImageFormat {
     Webp,
     Bmp,
     Svg,
+    Ico,
+    Tiff,
+}
+
+impl LocalImageFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Gif => "GIF",
+            Self::Webp => "WebP",
+            Self::Bmp => "BMP",
+            Self::Svg => "SVG",
+            Self::Ico => "ICO",
+            Self::Tiff => "TIFF",
+        }
+    }
 }
 
 /// Authorized local image asset served by daemon for read-only native preview (spec section 10.3).
@@ -336,6 +353,7 @@ pub struct LocalImageAsset {
     pub relative_path: String,
     pub revision: SourceRevision,
     pub format: LocalImageFormat,
+    #[serde(with = "crate::file_preview::serde_base64")]
     pub bytes: Vec<u8>,
 }
 

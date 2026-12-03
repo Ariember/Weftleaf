@@ -7,6 +7,7 @@ use crate::document::{
     RecoveryDraftSummary, SaveDocumentOutcome, SaveDocumentRequest,
 };
 use crate::error::CoreError;
+use crate::file_preview::OpenedFilePreview;
 use crate::index::{
     BacklinkEntry, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
     LocateSourceResponse, NoteMetadata, QuickOpenItem, QuickOpenRequest, ResolveLinkRequest,
@@ -54,6 +55,11 @@ pub trait VaultStoragePort: Send + Sync {
         from_relative_path: &str,
         raw_target: &str,
     ) -> Result<LocalImageAsset, CoreError>;
+    fn open_file_preview(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<OpenedFilePreview, CoreError>;
 
     fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError>;
     fn save_user_config(&self, config: &UserConfig) -> Result<(), CoreError>;

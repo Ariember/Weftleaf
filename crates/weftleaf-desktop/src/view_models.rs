@@ -1,10 +1,13 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use gpui_kit::{Image, ImageFormat};
 use weftleaf_core::{
-    BufferRevision, DirectoryEntry, DirectoryEntryKind, DocumentReadMode, ErrorCode, LineEnding,
-    OpenedDocument, OperationId, RecoveryDraftSummary, ResolvedLinkTarget, SourceId,
-    SourceRevision, TextEncodingInfo, VaultId,
+    BufferRevision, DirectoryEntry, DirectoryEntryKind, DocumentReadMode, ErrorCode,
+    FilePreviewContent, LineEnding, LocalImageFormat, OpenedDocument, OpenedFilePreview,
+    OperationId, RecoveryDraftSummary, ResolvedLinkTarget, SourceId, SourceRevision,
+    TextEncodingInfo, VaultId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,13 +115,144 @@ impl EditorSession {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
 pub enum PendingNavigation {
     OpenDocument {
         relative_path: String,
         target_line: Option<u32>,
         record_history: bool,
     },
+    OpenFilePreview {
+        relative_path: String,
+        record_history: bool,
+    },
     OpenVault(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ImageZoomMode {
+    #[default]
+    Fit,
+    Scale(f32),
+}
+
+impl ImageZoomMode {
+    const STEPS: &'static [f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+
+    pub fn is_fit(self) -> bool {
+        matches!(self, Self::Fit)
+    }
+
+    pub fn toggle_fit_actual(self) -> Self {
+        match self {
+            Self::Fit => Self::Scale(1.0),
+            Self::Scale(_) => Self::Fit,
+        }
+    }
+
+    pub fn zoom_in(self) -> Self {
+        let cur = match self {
+            Self::Fit => 1.0,
+            Self::Scale(s) => s,
+        };
+        let next = Self::STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > cur + 0.01)
+            .unwrap_or(*Self::STEPS.last().unwrap_or(&4.0));
+        Self::Scale(next)
+    }
+
+    pub fn zoom_out(self) -> Self {
+        let cur = match self {
+            Self::Fit => 1.0,
+            Self::Scale(s) => s,
+        };
+        let prev = Self::STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < cur - 0.01)
+            .unwrap_or(Self::STEPS[0]);
+        Self::Scale(prev)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "适应".to_string(),
+            Self::Scale(s) => format!("{}%", (s * 100.0).round() as i32),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageBackdrop {
+    #[default]
+    Neutral,
+    Light,
+    Dark,
+}
+
+impl ImageBackdrop {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Neutral => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Neutral,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neutral => "默认底",
+            Self::Light => "浅色底",
+            Self::Dark => "深色底",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewSubMode {
+    #[default]
+    Visual,
+    Raw,
+}
+
+#[derive(Clone)]
+pub struct FilePreviewSession {
+    pub preview: OpenedFilePreview,
+    pub gpui_image: Option<Arc<Image>>,
+    pub image_zoom: ImageZoomMode,
+    pub image_backdrop: ImageBackdrop,
+    pub sub_mode: PreviewSubMode,
+}
+
+impl FilePreviewSession {
+    pub fn from_opened(preview: OpenedFilePreview) -> Self {
+        let gpui_image = match &preview.content {
+            FilePreviewContent::Image { format, bytes, .. } => {
+                let fmt = match format {
+                    LocalImageFormat::Png => ImageFormat::Png,
+                    LocalImageFormat::Jpeg => ImageFormat::Jpeg,
+                    LocalImageFormat::Gif => ImageFormat::Gif,
+                    LocalImageFormat::Webp => ImageFormat::Webp,
+                    LocalImageFormat::Bmp => ImageFormat::Bmp,
+                    LocalImageFormat::Svg => ImageFormat::Svg,
+                    LocalImageFormat::Ico => ImageFormat::Ico,
+                    LocalImageFormat::Tiff => ImageFormat::Tiff,
+                };
+                Some(Arc::new(Image::from_bytes(fmt, bytes.clone())))
+            }
+            _ => None,
+        };
+        Self {
+            preview,
+            gpui_image,
+            image_zoom: ImageZoomMode::Fit,
+            image_backdrop: ImageBackdrop::Neutral,
+            sub_mode: PreviewSubMode::Visual,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

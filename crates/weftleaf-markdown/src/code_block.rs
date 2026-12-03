@@ -110,7 +110,7 @@ impl IntoElement for CodeBlockView {
                     cb(copy_payload.clone(), window, cx);
                 }
             })
-            .child(MdIcon::Copy.render(13.0, t.text_secondary))
+            .child(MdIcon::Copy.render(16.0, t.text_secondary))
             .child("复制");
 
         let header = div()
@@ -129,7 +129,7 @@ impl IntoElement for CodeBlockView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(MdIcon::Code.render(13.5, t.code_lang_badge_text))
+                    .child(MdIcon::Code.render(16.5, t.code_lang_badge_text))
                     .child(
                         div()
                             .px(px(7.0))

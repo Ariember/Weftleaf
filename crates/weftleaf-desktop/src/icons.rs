@@ -8,8 +8,160 @@
 
 use std::borrow::Cow;
 
-use gpui_kit::component::IconNamed;
-use gpui_kit::{AssetSource, SharedString};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, IconNamed, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{AssetSource, ElementId, ParentElement as _, SharedString, Styled as _, div, px};
+
+/// Explicit pixel sizing scale for Weftleaf UI icons and icon buttons.
+///
+/// Weftleaf sets `theme.font_size = 14px`, which scales `gpui-component`'s
+/// `rem`-based `Size::XSmall` / `Size::Small` / `Size::Medium` down by 14/16
+/// (making `Small` icons only `12.25px`). Using explicit `px(...)` sizes keeps
+/// every icon crisp, legible, and well-proportioned regardless of `rem` scaling.
+pub mod icon_size {
+    /// Leftmost navigation ribbon & top-left sidebar toggle icons.
+    pub const RIBBON: f32 = 22.0;
+    pub const RIBBON_BUTTON: f32 = 36.0;
+
+    /// Standard toolbar icon buttons (top bar, sidebar actions, graph & preview toolbars).
+    pub const TOOLBAR: f32 = 20.0;
+    pub const TOOLBAR_BUTTON: f32 = 32.0;
+
+    /// Compact icon buttons for secondary headers/footers (inspector close, vault refresh).
+    pub const COMPACT: f32 = 18.0;
+    pub const COMPACT_BUTTON: f32 = 28.0;
+
+    /// Tight icon buttons inside the bottom status bar.
+    pub const STATUS_BAR: f32 = 16.0;
+    pub const STATUS_BAR_BUTTON: f32 = 24.0;
+
+    /// Inline header, breadcrumb, input-prefix, and vault-footer icons.
+    pub const INLINE: f32 = 18.0;
+
+    /// Leading icons inside list/tree rows (folder chevrons, file-type & archive icons).
+    pub const LIST: f32 = 17.0;
+
+    /// Small inline alert/status icons (recovery notice, compact reconnect button).
+    pub const BADGE: f32 = 16.0;
+
+    /// Leading icons inside labeled action buttons.
+    pub const BUTTON_LABEL: f32 = 17.0;
+    /// Leading icons inside prominent hero CTA buttons (welcome empty state).
+    pub const BUTTON_HERO: f32 = 19.0;
+
+    /// Large hero icons in file-preview overview cards and graph empty/error states.
+    pub const HERO_CARD: f32 = 36.0;
+    pub const HERO_EMPTY: f32 = 40.0;
+}
+
+/// Construct a [`WeftleafIcon`] with an explicit pixel size (immune to `rem` scaling).
+pub fn sized_icon(icon: WeftleafIcon, size_px: f32) -> Icon {
+    Icon::new(icon).with_size(px(size_px))
+}
+
+/// Square ghost icon button with explicit pixel icon & hit-box sizes.
+///
+/// `gpui-component`'s `Button::with_size(Size::Size(v))` derives `icon_size = v * 0.75`
+/// and defaults the outer hit box to `v`; chaining `.size(px(box_px))` refines the
+/// outer box cleanly across normal, hover, selected, and disabled states.
+pub fn sized_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+    icon_px: f32,
+    box_px: f32,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .with_size(px(icon_px / 0.75))
+        .size(px(box_px))
+        .icon(icon)
+        .tooltip(tooltip)
+}
+
+/// Primary ribbon icon button (22px icon in a 36×36 hit box).
+pub fn ribbon_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    sized_icon_button(
+        id,
+        icon,
+        tooltip,
+        icon_size::RIBBON,
+        icon_size::RIBBON_BUTTON,
+    )
+}
+
+/// Standard toolbar icon button (20px icon in a 32×32 hit box).
+pub fn toolbar_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    sized_icon_button(
+        id,
+        icon,
+        tooltip,
+        icon_size::TOOLBAR,
+        icon_size::TOOLBAR_BUTTON,
+    )
+}
+
+/// Compact icon button for secondary headers/footers (18px icon in a 28×28 hit box).
+pub fn compact_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    sized_icon_button(
+        id,
+        icon,
+        tooltip,
+        icon_size::COMPACT,
+        icon_size::COMPACT_BUTTON,
+    )
+}
+
+/// Tight icon button for the bottom status bar (16px icon in a 24×24 hit box).
+pub fn status_bar_icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    sized_icon_button(
+        id,
+        icon,
+        tooltip,
+        icon_size::STATUS_BAR,
+        icon_size::STATUS_BAR_BUTTON,
+    )
+}
+
+/// Labeled button whose leading icon uses an explicit pixel size (immune to `rem` scaling),
+/// yielding cleanly to the button's built-in loading spinner when `loading` is true.
+pub fn labeled_icon_button(
+    id: impl Into<ElementId>,
+    icon: WeftleafIcon,
+    label: impl Into<SharedString>,
+    icon_px: f32,
+    loading: bool,
+) -> Button {
+    let label: SharedString = label.into();
+    Button::new(id)
+        .accessibility_label(label.clone())
+        .loading(loading)
+        .when(!loading, |b| b.child(sized_icon(icon, icon_px)))
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(label),
+        )
+}
 
 macro_rules! define_weftleaf_icons {
     ($( $variant:ident => $file:literal ),* $(,)?) => {
@@ -221,6 +373,25 @@ mod tests {
                 expected.svg_bytes(),
                 "expected {component_path} to resolve to custom WeftleafIcon::{expected:?}"
             );
+        }
+    }
+
+    #[test]
+    fn icon_size_scale_is_monotonic_and_fits_button_boxes() {
+        const {
+            assert!(icon_size::STATUS_BAR >= 16.0);
+            assert!(icon_size::STATUS_BAR <= icon_size::BADGE);
+            assert!(icon_size::BADGE < icon_size::LIST);
+            assert!(icon_size::LIST < icon_size::INLINE);
+            assert!(icon_size::INLINE < icon_size::TOOLBAR);
+            assert!(icon_size::TOOLBAR < icon_size::RIBBON);
+            assert!(icon_size::RIBBON < icon_size::HERO_CARD);
+            assert!(icon_size::HERO_CARD < icon_size::HERO_EMPTY);
+
+            assert!(icon_size::RIBBON_BUTTON >= icon_size::RIBBON + 10.0);
+            assert!(icon_size::TOOLBAR_BUTTON >= icon_size::TOOLBAR + 10.0);
+            assert!(icon_size::COMPACT_BUTTON >= icon_size::COMPACT + 8.0);
+            assert!(icon_size::STATUS_BAR_BUTTON >= icon_size::STATUS_BAR + 6.0);
         }
     }
 }

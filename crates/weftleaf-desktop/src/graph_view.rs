@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
+use gpui_kit::component::Selectable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, Edges, Font, FontWeight,
@@ -18,7 +18,9 @@ use gpui_kit::{
 use weftleaf_core::{CoreError, GraphNodeKind, IndexState, SourceId, VaultGraphRequest};
 
 use crate::graph_sim::{GraphCamera, GraphInteraction, GraphSimulation, PointerAction};
-use crate::icons::WeftleafIcon;
+use crate::icons::{
+    WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button,
+};
 use crate::theme::WeftleafPalette;
 use crate::view_models::{ActiveOverlay, NavTarget};
 use crate::views::WeftleafApp;
@@ -421,7 +423,7 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .child(Icon::new(WeftleafIcon::Network).small().text_color(p.accent))
+                    .child(sized_icon(WeftleafIcon::Network, icon_size::INLINE).text_color(p.accent))
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -463,32 +465,28 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(4.0))
                     .child(
-                        Button::new("graph-toggle-ghosts")
-                            .ghost()
-                            .small()
-                            .selected(show_ghosts)
-                            .icon(if show_ghosts {
+                        toolbar_icon_button(
+                            "graph-toggle-ghosts",
+                            if show_ghosts {
                                 WeftleafIcon::Eye
                             } else {
                                 WeftleafIcon::EyeOff
-                            })
-                            .tooltip(if show_ghosts {
+                            },
+                            if show_ghosts {
                                 "隐藏未创建的链接节点"
                             } else {
                                 "显示未创建的链接节点"
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.graph.include_unresolved = !view.graph.include_unresolved;
-                                view.refresh_vault_graph(true, window, cx);
-                            })),
+                            },
+                        )
+                        .selected(show_ghosts)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.graph.include_unresolved = !view.graph.include_unresolved;
+                            view.refresh_vault_graph(true, window, cx);
+                        })),
                     )
-                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(p.border))
+                    .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(p.border))
                     .child(
-                        Button::new("graph-zoom-out")
-                            .ghost()
-                            .small()
-                            .icon(WeftleafIcon::Minus)
-                            .tooltip("缩小图谱")
+                        toolbar_icon_button("graph-zoom-out", WeftleafIcon::Minus, "缩小图谱")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let (vw, vh) = view.graph.viewport_size();
                                 view.graph.sim.camera.zoom_at_screen_point(
@@ -504,7 +502,6 @@ impl WeftleafApp {
                     .child(
                         Button::new("graph-zoom-reset")
                             .ghost()
-                            .small()
                             .label(format!("{zoom_pct}%"))
                             .tooltip("适配全部节点到画布")
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -517,11 +514,7 @@ impl WeftleafApp {
                             })),
                     )
                     .child(
-                        Button::new("graph-zoom-in")
-                            .ghost()
-                            .small()
-                            .icon(WeftleafIcon::Plus)
-                            .tooltip("放大图谱")
+                        toolbar_icon_button("graph-zoom-in", WeftleafIcon::Plus, "放大图谱")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let (vw, vh) = view.graph.viewport_size();
                                 view.graph.sim.camera.zoom_at_screen_point(
@@ -535,45 +528,48 @@ impl WeftleafApp {
                             })),
                     )
                     .child(
-                        Button::new("graph-fit-view")
-                            .ghost()
-                            .small()
-                            .icon(WeftleafIcon::Maximize)
-                            .tooltip("居中适配视图")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let (vw, vh) = view.graph.viewport_size();
-                                view.graph
-                                    .sim
-                                    .camera
-                                    .fit_nodes(&view.graph.sim.nodes, vw, vh);
-                                cx.notify();
-                            })),
+                        toolbar_icon_button(
+                            "graph-fit-view",
+                            WeftleafIcon::Maximize,
+                            "居中适配视图",
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let (vw, vh) = view.graph.viewport_size();
+                            view.graph
+                                .sim
+                                .camera
+                                .fit_nodes(&view.graph.sim.nodes, vw, vh);
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        Button::new("graph-relayout")
-                            .ghost()
-                            .small()
-                            .icon(WeftleafIcon::RefreshCw)
-                            .tooltip("重新布局并刷新图谱")
-                            .loading(self.graph.loading)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                let (vw, vh) = view.graph.viewport_size();
-                                view.graph.sim.relayout(vw, vh);
-                                view.refresh_vault_graph(false, window, cx);
-                            })),
+                        toolbar_icon_button(
+                            "graph-relayout",
+                            WeftleafIcon::RefreshCw,
+                            "重新布局并刷新图谱",
+                        )
+                        .loading(self.graph.loading)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            let (vw, vh) = view.graph.viewport_size();
+                            view.graph.sim.relayout(vw, vh);
+                            view.refresh_vault_graph(false, window, cx);
+                        })),
                     )
                     .when(has_session, |el| {
-                        el.child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(p.border))
+                        el.child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(p.border))
                             .child(
-                                Button::new("graph-back-to-note")
-                                    .ghost()
-                                    .small()
-                                    .icon(WeftleafIcon::FileText)
-                                    .label("返回笔记")
-                                    .tooltip("返回当前打开的笔记 (Ctrl+G)")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.toggle_graph_view(window, cx);
-                                    })),
+                                labeled_icon_button(
+                                    "graph-back-to-note",
+                                    WeftleafIcon::FileText,
+                                    "返回笔记",
+                                    icon_size::BUTTON_LABEL,
+                                    false,
+                                )
+                                .ghost()
+                                .tooltip("返回当前打开的笔记 (Ctrl+G)")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.toggle_graph_view(window, cx);
+                                })),
                             )
                     }),
             );
@@ -627,8 +623,7 @@ impl WeftleafApp {
                 .justify_center()
                 .gap(px(10.0))
                 .child(
-                    Icon::new(WeftleafIcon::TriangleAlert)
-                        .large()
+                    sized_icon(WeftleafIcon::TriangleAlert, icon_size::HERO_EMPTY)
                         .text_color(p.status_err),
                 )
                 .child(
@@ -647,14 +642,17 @@ impl WeftleafApp {
                         .child(err.message.clone()),
                 )
                 .child(
-                    Button::new("graph-retry-btn")
-                        .primary()
-                        .small()
-                        .icon(WeftleafIcon::RefreshCw)
-                        .label("重试")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.refresh_vault_graph(false, window, cx);
-                        })),
+                    labeled_icon_button(
+                        "graph-retry-btn",
+                        WeftleafIcon::RefreshCw,
+                        "重试",
+                        icon_size::BUTTON_LABEL,
+                        false,
+                    )
+                    .primary()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.refresh_vault_graph(false, window, cx);
+                    })),
                 )
                 .into_any_element()
         } else if self.graph.sim.nodes.is_empty() {
@@ -666,8 +664,7 @@ impl WeftleafApp {
                 .justify_center()
                 .gap(px(10.0))
                 .child(
-                    Icon::new(WeftleafIcon::Network)
-                        .large()
+                    sized_icon(WeftleafIcon::Network, icon_size::HERO_EMPTY)
                         .text_color(p.text_secondary),
                 )
                 .child(
@@ -689,15 +686,18 @@ impl WeftleafApp {
                 )
                 .when(!self.graph.loading, |el| {
                     el.child(
-                        Button::new("graph-empty-scan")
-                            .ghost()
-                            .small()
-                            .icon(WeftleafIcon::RefreshCw)
-                            .label("立即扫描并刷新")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.trigger_active_vault_scan(window, cx);
-                                view.refresh_vault_graph(false, window, cx);
-                            })),
+                        labeled_icon_button(
+                            "graph-empty-scan",
+                            WeftleafIcon::RefreshCw,
+                            "立即扫描并刷新",
+                            icon_size::BUTTON_LABEL,
+                            false,
+                        )
+                        .ghost()
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.trigger_active_vault_scan(window, cx);
+                            view.refresh_vault_graph(false, window, cx);
+                        })),
                     )
                 })
                 .into_any_element()

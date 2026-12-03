@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use weftleaf_core::{LinkResolutionStatus, ResolvedLinkTarget, SearchHit};
 
-use crate::icons::WeftleafIcon;
+use crate::icons::{WeftleafIcon, compact_icon_button};
 use crate::theme::WeftleafPalette;
 use crate::view_models::{ActiveOverlay, InspectorTab, ViewMode};
 use crate::views::WeftleafApp;
@@ -239,15 +239,12 @@ impl WeftleafApp {
                     ),
             )
             .child(
-                Button::new("insp-close")
-                    .ghost()
-                    .xsmall()
-                    .icon(WeftleafIcon::Close)
-                    .tooltip("关闭面板")
-                    .on_click(cx.listener(|view, _, _, cx| {
+                compact_icon_button("insp-close", WeftleafIcon::Close, "关闭面板").on_click(
+                    cx.listener(|view, _, _, cx| {
                         view.inspector_open = false;
                         cx.notify();
-                    })),
+                    }),
+                ),
             );
 
         let mut content = div()

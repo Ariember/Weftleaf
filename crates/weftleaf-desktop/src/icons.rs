@@ -78,6 +78,7 @@ define_weftleaf_icons! {
     Minus => "minus.svg",
     SquarePen => "square-pen.svg",
     Folder => "folder.svg",
+    Folders => "folders.svg",
     FolderOpen => "folder-open.svg",
     FolderPlus => "folder-plus.svg",
     FolderSearch => "folder-search.svg",
@@ -104,12 +105,16 @@ define_weftleaf_icons! {
 
     // 4. Domain & Knowledge Concepts
     Network => "network.svg",
+    GitFork => "git-fork.svg",
     BookOpen => "book-open.svg",
     Tag => "tag.svg",
+    Tags => "tags.svg",
     SquareTerminal => "square-terminal.svg",
 
     // 5. Stationery File Type Family
     File => "file.svg",
+    FilePlus => "file-plus.svg",
+    FileSearch => "file-search.svg",
     FileText => "file-text.svg",
     FileImage => "file-image.svg",
     FileSpreadsheet => "file-spreadsheet.svg",

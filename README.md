@@ -64,6 +64,9 @@ $WeftleafDemoVault  = Join-Path (Get-Location) "fixtures\demo-vault"
 cargo install cargo-watch --locked
 cargo build -p weftleaf-daemon --locked
 
+# 若修改或拉取了 core/storage/protocol/daemon 代码，请先结束旧的 weftleafd.exe 并重新构建 daemon：
+# Stop-Process -Name weftleafd -ErrorAction SilentlyContinue; cargo build -p weftleaf-daemon --locked
+
 # 监听桌面端源码，保存 .rs 后自动增量重编译并重启窗口（默认打开 S2 演示文档分栏模式）
 cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked -- --profile-dir $env:TEMP\weftleaf-ui-dev --vault fixtures\demo-vault --file S2-本地知识库演示.md --mode split --inspector"
 ```

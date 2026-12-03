@@ -13,9 +13,30 @@ use weftleaf_core::{
     VaultGraphRequest, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
-    ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
-    ensure_daemon,
+    CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_INDEX,
+    CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT, ClientKind, ConnectedClient,
+    HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon,
 };
+
+/// Core daemon capabilities required by all features of the current desktop UI build.
+pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
+    CAPABILITY_VAULT,
+    CAPABILITY_DOCUMENTS,
+    CAPABILITY_INDEX,
+    CAPABILITY_SEARCH,
+    CAPABILITY_LINKS,
+    CAPABILITY_FILE_PREVIEW,
+    CAPABILITY_GRAPH,
+];
+
+/// Returns which desktop-required capabilities are absent from the daemon's handshake list.
+pub fn missing_desktop_capabilities(advertised: &[String]) -> Vec<&'static str> {
+    DESKTOP_REQUIRED_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|cap| !advertised.iter().any(|item| item == cap))
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonSnapshot {
@@ -448,6 +469,15 @@ fn protocol_mismatch(expected: &str, got: ServiceResponse) -> CoreError {
     )
 }
 
+fn missing_capability_error(daemon_version: &str, required_cap: &str) -> CoreError {
+    CoreError::new(
+        ErrorCode::ProtocolMismatch,
+        format!(
+            "当前连接的后台服务 weftleafd (v{daemon_version}) 版本过旧，缺少 `{required_cap}` 能力。请先结束旧的 weftleafd.exe，执行 `cargo build --workspace --locked`（或 `cargo build -p weftleaf-daemon --locked`）更新后台服务后重试。"
+        ),
+    )
+}
+
 async fn ensure_connected<'a>(
     profile: &ProfilePaths,
     conn: &'a mut Option<ConnectedClient>,
@@ -465,6 +495,30 @@ async fn ensure_connected<'a>(
     Ok(conn.as_mut().expect("connection initialized above"))
 }
 
+async fn ensure_connected_with_capability<'a>(
+    profile: &ProfilePaths,
+    conn: &'a mut Option<ConnectedClient>,
+    required_cap: &str,
+) -> Result<&'a mut ConnectedClient, CoreError> {
+    let needs_refresh = {
+        let active = ensure_connected(profile, conn).await?;
+        !active.handshake.has_capability(required_cap)
+    };
+    if needs_refresh {
+        warn!(
+            required_cap,
+            "connected weftleafd lacks required capability; reconnecting once"
+        );
+        *conn = None;
+        let reconnected = ensure_connected(profile, conn).await?;
+        if !reconnected.handshake.has_capability(required_cap) {
+            let err = missing_capability_error(&reconnected.handshake.daemon_version, required_cap);
+            return Err(err);
+        }
+    }
+    Ok(conn.as_mut().expect("connection initialized above"))
+}
+
 async fn send_request_with_reconnect(
     profile: &ProfilePaths,
     conn: &mut Option<ConnectedClient>,
@@ -474,7 +528,8 @@ async fn send_request_with_reconnect(
         ServiceRequest::RebuildIndex { .. } => Duration::from_secs(300),
         _ => Duration::from_secs(10),
     };
-    let active = ensure_connected(profile, conn).await?;
+    let required_cap = request.required_capability();
+    let active = ensure_connected_with_capability(profile, conn, required_cap).await?;
     match active
         .client
         .send_request_with_timeout(request.clone(), req_timeout)
@@ -485,10 +540,21 @@ async fn send_request_with_reconnect(
             warn!(error = %err, "IPC disconnected; reconnecting and retrying request");
             *conn = None;
             let reconnected = ensure_connected(profile, conn).await?;
+            if !reconnected.handshake.has_capability(required_cap) {
+                return Err(missing_capability_error(
+                    &reconnected.handshake.daemon_version,
+                    required_cap,
+                ));
+            }
             reconnected
                 .client
                 .send_request_with_timeout(request, req_timeout)
                 .await
+        }
+        Err(err) if err.code == ErrorCode::ProtocolMismatch => {
+            warn!(error = %err, "IPC protocol mismatch; resetting connection");
+            *conn = None;
+            Err(err)
         }
         Err(err) => Err(err),
     }
@@ -499,6 +565,15 @@ async fn fetch_status_with_reconnect(
     conn: &mut Option<ConnectedClient>,
     request_seq: u64,
 ) -> DaemonSnapshot {
+    if conn.as_ref().is_some_and(|c| {
+        !c.handshake
+            .missing_capabilities(DESKTOP_REQUIRED_CAPABILITIES)
+            .is_empty()
+    }) {
+        // Force a fresh handshake when the user retries after upgrading/restarting weftleafd.
+        *conn = None;
+    }
+
     match send_request_with_reconnect(profile, conn, ServiceRequest::GetStatus).await {
         Ok(ServiceResponse::Status(status)) => DaemonSnapshot {
             request_seq,
@@ -518,5 +593,42 @@ async fn fetch_status_with_reconnect(
             status: None,
             error: Some(err),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weftleaf_protocol::DAEMON_CAPABILITIES;
+
+    #[test]
+    fn missing_desktop_capabilities_flags_stale_daemon_and_passes_current() {
+        let stale = vec![
+            "health".to_string(),
+            "status".to_string(),
+            "vault".to_string(),
+            "documents".to_string(),
+            "index".to_string(),
+            "search".to_string(),
+            "links".to_string(),
+        ];
+        assert_eq!(
+            missing_desktop_capabilities(&stale),
+            vec![CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH]
+        );
+
+        let current: Vec<String> = DAEMON_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(missing_desktop_capabilities(&current).is_empty());
+    }
+
+    #[test]
+    fn missing_capability_error_uses_protocol_mismatch_and_guidance() {
+        let err = missing_capability_error("0.1.0", CAPABILITY_GRAPH);
+        assert_eq!(err.code, ErrorCode::ProtocolMismatch);
+        assert!(err.message.contains("graph"));
+        assert!(err.message.contains("weftleaf-daemon"));
     }
 }

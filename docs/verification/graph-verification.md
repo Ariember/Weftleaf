@@ -45,3 +45,19 @@
 | 跨进程 Named Pipe IPC 图谱实时更新与跨库隔离 | **已验证** | `s2_vault_graph_ipc_live_update_and_vault_boundary` 实测通过（新建先前未创建的笔记后自动由 `Unresolved` 转为 `Note`，非法 `vault_id` 返回 `NotFound`） |
 | 真机鼠标拖拽节点手感、悬停紫亮切换、滚轮缩放、画布平移与单击跳转笔记人工交互 | **未验证** | 点击/拖拽阈值与缩放投影逻辑已由单元测试覆盖，真实键鼠交互体验需人工在真机窗口操作复核 |
 | 100% / 150% / 200% 多档 DPI 缩放与千篇级图谱交互帧率/多进程 GPU 资源实测 | **未验证** | 本轮未运行千篇级图谱真机 GPU/内存采样，未宣称未测量的性能数据 |
+
+## 补充修复验证（旧版 `weftleafd` 导致图谱与文件预览报 `ProtocolMismatch`）
+
+- **根因**：使用 `cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop ..."` 仅会增量重编译桌面端 `weftleaf.exe`，不会重新构建同目录的 `weftleafd.exe`；旧版 `weftleafd.exe`（尚未包含 `open_file_preview` 与 `get_vault_graph`）继续驻留后台，而客户端握手后未校验 `HandshakeResponse.capabilities`，导致点击关系图谱或图片文件时触发服务端反序列化错误（`unknown variant`），且桌面端错误横幅未设置 `min_w_0` / `flex_1`，长错误文本溢出边框并挤出「关闭」按钮。
+- **修复内容**：
+  1. `weftleaf-protocol` 定义统一能力常量 `DAEMON_CAPABILITIES`、`HandshakeResponse::has_capability` / `missing_capabilities` 与穷举式 `ServiceRequest::required_capability()`；`weftleaf-daemon` 握手直接复用 `DAEMON_CAPABILITIES`。
+  2. `weftleaf-desktop` 在发送 IPC 请求前先核对握手能力，若缺失则尝试重新握手一次，仍不满足时返回明确中文修复指引而非原始 serde 报文；若服务端返回 `ProtocolMismatch` 则主动重置失效连接；工作区顶部与状态栏对缺少必要能力的旧后台给出可点击「重新连接」的告警横幅。
+  3. 修复 `views.rs` 中错误/提示/混合换行横幅的 `min_w_0` / `flex_1` 换行布局（防止长文本溢出右边界与挤掉按钮），并为 `graph_view.rs` 错误文本增加宽度与内边距约束；在 `README.md` 的 `cargo watch` 指引中补充重编译 `weftleaf-daemon` 说明。
+  4. 停止旧版 `weftleafd.exe` 并重新构建最新 `target/debug/weftleafd.exe` 与 `weftleaf-cli.exe`，`cargo watch` 已自动重编译并拉起新版 `weftleaf.exe` 与 `weftleafd.exe`。
+- **实测结果**：
+  - `cargo fmt --all -- --check`：通过
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过（零警告）
+  - `cargo test --workspace --locked`：**68/68 通过**（`weftleaf-core` 22、`weftleaf-storage` 16、`weftleaf-protocol` 6、`weftleaf-daemon` `s0_s1_integration` 6 + `s2_integration` 7、`weftleaf-desktop` 11）
+  - `cargo tree -p weftleaf-cli --locked --depth 1`：通过（仍仅依赖 `clap` / `serde_json` / `tokio` / `weftleaf-core` / `weftleaf-protocol`，零 GPUI/SQLite）
+  - 独立临时 profile 实机冒烟启动 `weftleaf.exe --mode graph` 与 `weftleaf.exe --file assets/weftleaf-mark.png`（连接最新 `weftleafd.exe`）：均正常展示并干净退出，后台日志零 IPC 错误；实时检查运行中的 `weftleaf-ui-dev` 后台（`weftleaf-cli status/diagnostics --json`）确认 `index_state = ready`、`indexed_sources = 7`、`recoverable_warnings = []`。
+  - 人工在当前窗口内点击关系图谱与图片文件的视觉交互与多档 DPI 缩放表现仍需用户真机确认。

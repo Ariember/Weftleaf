@@ -12,6 +12,9 @@ pub use client::{ConnectedClient, IpcClient, ensure_daemon, try_connect_existing
 pub use endpoint::ProfilePaths;
 pub use framing::{read_frame, write_frame};
 pub use messages::{
-    ClientKind, Envelope, HandshakeRequest, HandshakeResponse, MessagePayload, ServiceRequest,
-    ServiceResponse,
+    CAPABILITY_CONFIG, CAPABILITY_DIAGNOSTICS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW,
+    CAPABILITY_GRAPH, CAPABILITY_HEALTH, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_RECOVERY,
+    CAPABILITY_SEARCH, CAPABILITY_STATUS, CAPABILITY_VAULT, CAPABILITY_WATCHER, ClientKind,
+    DAEMON_CAPABILITIES, Envelope, HandshakeRequest, HandshakeResponse, MessagePayload,
+    ServiceRequest, ServiceResponse,
 };

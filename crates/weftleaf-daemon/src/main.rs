@@ -15,8 +15,8 @@ use weftleaf_core::{
     IndexState, SaveDocumentOutcome, VaultIndexPort, VaultStoragePort,
 };
 use weftleaf_protocol::{
-    Envelope, HandshakeResponse, MessagePayload, PROTOCOL_MAJOR_VERSION, ProfilePaths,
-    ServiceRequest, ServiceResponse, read_frame, write_frame,
+    DAEMON_CAPABILITIES, Envelope, HandshakeResponse, MessagePayload, PROTOCOL_MAJOR_VERSION,
+    ProfilePaths, ServiceRequest, ServiceResponse, read_frame, write_frame,
 };
 use weftleaf_storage::{LocalVaultIndex, LocalVaultStorage};
 
@@ -530,21 +530,10 @@ async fn handle_connection(
                     daemon_instance_id: state.instance_id,
                     daemon_version: env!("CARGO_PKG_VERSION").to_string(),
                     protocol_version: PROTOCOL_MAJOR_VERSION,
-                    capabilities: vec![
-                        "health".to_string(),
-                        "status".to_string(),
-                        "diagnostics".to_string(),
-                        "vault".to_string(),
-                        "documents".to_string(),
-                        "recovery".to_string(),
-                        "config".to_string(),
-                        "index".to_string(),
-                        "search".to_string(),
-                        "links".to_string(),
-                        "graph".to_string(),
-                        "watcher".to_string(),
-                        "file_preview".to_string(),
-                    ],
+                    capabilities: DAEMON_CAPABILITIES
+                        .iter()
+                        .map(|cap| (*cap).to_string())
+                        .collect(),
                 }),
             );
             if let Err(err) = write_frame(&mut pipe, &reply).await {

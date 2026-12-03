@@ -11,7 +11,10 @@ use weftleaf_core::{
     RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest,
     SearchNotesRequest, SourceRange, VaultGraphRequest,
 };
-use weftleaf_protocol::{ClientKind, ProfilePaths, try_connect_existing};
+use weftleaf_protocol::{
+    CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, ClientKind, DAEMON_CAPABILITIES, ProfilePaths,
+    try_connect_existing,
+};
 
 struct DaemonProcessGuard(Option<Child>);
 
@@ -920,4 +923,15 @@ async fn s2_vault_graph_ipc_live_update_and_vault_boundary() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
+
+    // Handshake must advertise every canonical daemon capability including file_preview & graph.
+    assert!(conn.handshake.has_capability(CAPABILITY_FILE_PREVIEW));
+    assert!(conn.handshake.has_capability(CAPABILITY_GRAPH));
+    assert!(
+        conn.handshake
+            .missing_capabilities(DAEMON_CAPABILITIES)
+            .is_empty(),
+        "daemon handshake missing capabilities: {:?}",
+        conn.handshake.missing_capabilities(DAEMON_CAPABILITIES)
+    );
 }

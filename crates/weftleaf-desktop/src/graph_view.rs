@@ -639,6 +639,8 @@ impl WeftleafApp {
                 )
                 .child(
                     div()
+                        .max_w(px(620.0))
+                        .px(px(24.0))
                         .text_size(px(12.0))
                         .text_color(p.text_secondary)
                         .child(err.message.clone()),

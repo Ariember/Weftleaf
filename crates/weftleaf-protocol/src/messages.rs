@@ -11,6 +11,37 @@ use weftleaf_core::{
 
 use crate::PROTOCOL_MAJOR_VERSION;
 
+pub const CAPABILITY_HEALTH: &str = "health";
+pub const CAPABILITY_STATUS: &str = "status";
+pub const CAPABILITY_DIAGNOSTICS: &str = "diagnostics";
+pub const CAPABILITY_VAULT: &str = "vault";
+pub const CAPABILITY_DOCUMENTS: &str = "documents";
+pub const CAPABILITY_RECOVERY: &str = "recovery";
+pub const CAPABILITY_CONFIG: &str = "config";
+pub const CAPABILITY_INDEX: &str = "index";
+pub const CAPABILITY_SEARCH: &str = "search";
+pub const CAPABILITY_LINKS: &str = "links";
+pub const CAPABILITY_GRAPH: &str = "graph";
+pub const CAPABILITY_WATCHER: &str = "watcher";
+pub const CAPABILITY_FILE_PREVIEW: &str = "file_preview";
+
+/// Complete capability set advertised by a current `weftleafd` build.
+pub const DAEMON_CAPABILITIES: &[&str] = &[
+    CAPABILITY_HEALTH,
+    CAPABILITY_STATUS,
+    CAPABILITY_DIAGNOSTICS,
+    CAPABILITY_VAULT,
+    CAPABILITY_DOCUMENTS,
+    CAPABILITY_RECOVERY,
+    CAPABILITY_CONFIG,
+    CAPABILITY_INDEX,
+    CAPABILITY_SEARCH,
+    CAPABILITY_LINKS,
+    CAPABILITY_GRAPH,
+    CAPABILITY_WATCHER,
+    CAPABILITY_FILE_PREVIEW,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
@@ -31,6 +62,20 @@ pub struct HandshakeResponse {
     pub daemon_version: String,
     pub protocol_version: u32,
     pub capabilities: Vec<String>,
+}
+
+impl HandshakeResponse {
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|cap| cap == capability)
+    }
+
+    pub fn missing_capabilities<'a>(&self, required: &[&'a str]) -> Vec<&'a str> {
+        required
+            .iter()
+            .copied()
+            .filter(|cap| !self.has_capability(cap))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +151,37 @@ pub enum ServiceRequest {
     GetVaultGraph(VaultGraphRequest),
 }
 
+impl ServiceRequest {
+    /// Returns the daemon handshake capability required to serve this request.
+    pub fn required_capability(&self) -> &'static str {
+        match self {
+            Self::Health => CAPABILITY_HEALTH,
+            Self::GetStatus => CAPABILITY_STATUS,
+            Self::GetDiagnostics => CAPABILITY_DIAGNOSTICS,
+            Self::OpenVault { .. } | Self::ListVaults | Self::ListDirectory { .. } => {
+                CAPABILITY_VAULT
+            }
+            Self::OpenDocument { .. }
+            | Self::CreateDocument(_)
+            | Self::SaveDocument(_)
+            | Self::CheckDocumentState { .. }
+            | Self::ReadLocalImage { .. } => CAPABILITY_DOCUMENTS,
+            Self::SaveRecoveryDraft(_) | Self::ListRecoveries { .. } => CAPABILITY_RECOVERY,
+            Self::LoadUserConfig | Self::SaveUserConfig(_) => CAPABILITY_CONFIG,
+            Self::GetIndexStatus { .. }
+            | Self::TriggerIndexScan { .. }
+            | Self::RebuildIndex { .. }
+            | Self::ListTags { .. }
+            | Self::GetNoteMetadata { .. }
+            | Self::LocateSource(_) => CAPABILITY_INDEX,
+            Self::SearchNotes(_) | Self::QuickOpen(_) => CAPABILITY_SEARCH,
+            Self::GetBacklinks { .. } | Self::ResolveLink(_) => CAPABILITY_LINKS,
+            Self::OpenFilePreview { .. } => CAPABILITY_FILE_PREVIEW,
+            Self::GetVaultGraph(_) => CAPABILITY_GRAPH,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", rename_all = "snake_case")]
 pub enum ServiceResponse {
@@ -161,6 +237,89 @@ impl Envelope {
             protocol_version: PROTOCOL_MAJOR_VERSION,
             request_id,
             payload,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_detects_missing_capabilities_on_older_daemon() {
+        let older = HandshakeResponse {
+            daemon_instance_id: DaemonInstanceId::new(),
+            daemon_version: "0.1.0".to_string(),
+            protocol_version: PROTOCOL_MAJOR_VERSION,
+            capabilities: vec![
+                CAPABILITY_HEALTH.to_string(),
+                CAPABILITY_STATUS.to_string(),
+                CAPABILITY_VAULT.to_string(),
+                CAPABILITY_DOCUMENTS.to_string(),
+                CAPABILITY_INDEX.to_string(),
+                CAPABILITY_SEARCH.to_string(),
+                CAPABILITY_LINKS.to_string(),
+            ],
+        };
+
+        assert!(older.has_capability(CAPABILITY_DOCUMENTS));
+        assert!(!older.has_capability(CAPABILITY_FILE_PREVIEW));
+        assert!(!older.has_capability(CAPABILITY_GRAPH));
+        assert_eq!(
+            older.missing_capabilities(&[
+                CAPABILITY_VAULT,
+                CAPABILITY_FILE_PREVIEW,
+                CAPABILITY_GRAPH,
+            ]),
+            vec![CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH]
+        );
+    }
+
+    #[test]
+    fn required_capabilities_are_advertised_by_current_daemon() {
+        let requests = [
+            ServiceRequest::Health,
+            ServiceRequest::GetStatus,
+            ServiceRequest::GetDiagnostics,
+            ServiceRequest::ListVaults,
+            ServiceRequest::OpenDocument {
+                vault_id: VaultId::new(),
+                relative_path: "a.md".to_string(),
+            },
+            ServiceRequest::ListRecoveries {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::LoadUserConfig,
+            ServiceRequest::GetIndexStatus { vault_id: None },
+            ServiceRequest::QuickOpen(QuickOpenRequest {
+                vault_id: VaultId::new(),
+                query: String::new(),
+                tag_filter: None,
+                limit: Some(10),
+            }),
+            ServiceRequest::GetBacklinks {
+                vault_id: VaultId::new(),
+                source_id: SourceId::new(),
+            },
+            ServiceRequest::OpenFilePreview {
+                vault_id: VaultId::new(),
+                relative_path: "assets/mark.png".to_string(),
+            },
+            ServiceRequest::GetVaultGraph(VaultGraphRequest {
+                vault_id: VaultId::new(),
+                include_unresolved: true,
+                max_nodes: None,
+            }),
+        ];
+
+        assert_eq!(requests[10].required_capability(), CAPABILITY_FILE_PREVIEW);
+        assert_eq!(requests[11].required_capability(), CAPABILITY_GRAPH);
+        for req in &requests {
+            let cap = req.required_capability();
+            assert!(
+                DAEMON_CAPABILITIES.contains(&cap),
+                "capability `{cap}` missing from DAEMON_CAPABILITIES"
+            );
         }
     }
 }

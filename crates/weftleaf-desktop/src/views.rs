@@ -33,7 +33,7 @@ use crate::file_preview_view::{category_icon, file_preview_status_summary};
 use crate::graph_view::GraphViewState;
 use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
-use crate::service_client::{DaemonSnapshot, ServiceClientHandle};
+use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::theme::{ThemePreference, WeftleafPalette, apply_theme};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
@@ -2928,9 +2928,59 @@ impl WeftleafApp {
         level
     }
 
+    fn missing_daemon_capabilities(&self) -> Vec<&'static str> {
+        if self.daemon_status.is_none() {
+            return Vec::new();
+        }
+        missing_desktop_capabilities(&self.daemon_capabilities)
+    }
+
     fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let mut stack = div().flex().flex_col().gap(px(6.0));
+        let mut stack = div().flex().flex_col().w_full().min_w_0().gap(px(6.0));
+
+        let missing_caps = self.missing_daemon_capabilities();
+        if !missing_caps.is_empty() {
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(p.status_warn_bg)
+                    .border_1()
+                    .border_color(p.status_warn)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(p.text_primary)
+                            .child(format!(
+                                "后台服务 weftleafd 版本过旧，缺少能力：{}（关系图谱或文件预览将不可用）。请结束旧 weftleafd.exe 并重新构建 weftleaf-daemon 后点击重新连接。",
+                                missing_caps.join("、")
+                            )),
+                    )
+                    .child(
+                        div().flex_none().child(
+                            Button::new("reconnect-outdated-daemon")
+                                .outline()
+                                .compact()
+                                .label("重新连接")
+                                .loading(self.daemon_loading)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.refresh_daemon_status(cx);
+                                })),
+                        ),
+                    ),
+            );
+        }
 
         if let Some(stale) = self.stale_locate_notice.clone() {
             let rel_for_open = stale.relative_path.clone();
@@ -3252,6 +3302,9 @@ impl WeftleafApp {
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.0))
                         .px(px(12.0))
                         .py(px(7.0))
                         .rounded(px(6.0))
@@ -3260,6 +3313,8 @@ impl WeftleafApp {
                         .border_color(p.status_warn)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(12.0))
                                 .text_color(p.text_primary)
                                 .child(reason.clone()),
@@ -3268,6 +3323,7 @@ impl WeftleafApp {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_none()
                                 .gap(px(6.0))
                                 .child(
                                     Button::new("eol-to-lf")
@@ -3337,6 +3393,9 @@ impl WeftleafApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(7.0))
                     .rounded(px(6.0))
@@ -3345,19 +3404,23 @@ impl WeftleafApp {
                     .border_color(p.status_err)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(12.0))
                             .text_color(p.status_err)
                             .child(format!("[{}] {}{op_suffix}", err.code, err.message)),
                     )
                     .child(
-                        Button::new("dismiss-err")
-                            .ghost()
-                            .compact()
-                            .label("关闭")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.banner_error = None;
-                                cx.notify();
-                            })),
+                        div().flex_none().child(
+                            Button::new("dismiss-err")
+                                .ghost()
+                                .compact()
+                                .label("关闭")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.banner_error = None;
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             );
         }
@@ -3369,25 +3432,32 @@ impl WeftleafApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .bg(p.accent_soft)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(12.0))
                             .text_color(p.accent)
                             .child(info.clone()),
                     )
                     .child(
-                        Button::new("dismiss-info")
-                            .ghost()
-                            .compact()
-                            .label("知道了")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.info_notice = None;
-                                cx.notify();
-                            })),
+                        div().flex_none().child(
+                            Button::new("dismiss-info")
+                                .ghost()
+                                .compact()
+                                .label("知道了")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.info_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             );
         }
@@ -3442,12 +3512,20 @@ impl WeftleafApp {
             }
         };
 
+        let missing_caps = self.missing_daemon_capabilities();
+
         // Diagnostics stay reachable on hover instead of cluttering the chrome.
         let mut diag = Vec::new();
         if let Some(status) = &self.daemon_status {
             diag.push(format!(
                 "weftleafd PID {} · {} 个客户端",
                 status.pid, status.active_clients
+            ));
+        }
+        if !missing_caps.is_empty() {
+            diag.push(format!(
+                "后台版本过旧，缺少能力: {}",
+                missing_caps.join(", ")
             ));
         }
         if let Some(err) = &self.daemon_error {
@@ -3465,7 +3543,8 @@ impl WeftleafApp {
 
         let dot_color = if self.daemon_error.is_some() {
             p.status_err
-        } else if self.daemon_status.is_none() || self.index_rebuilding {
+        } else if self.daemon_status.is_none() || self.index_rebuilding || !missing_caps.is_empty()
+        {
             p.status_warn
         } else {
             p.status_ok

@@ -19,10 +19,11 @@ use weftleaf_core::tokenizer::{
     build_verified_snippet, extract_symbol_tokens, normalize_query, tokenize_for_index,
 };
 use weftleaf_core::{
-    BacklinkEntry, CoreError, ErrorCode, ExtractedLink, HeadingEntry, IndexGeneration, IndexState,
-    IndexStatus, LinkKind, LinkResolutionStatus, NoteMetadata, QuickOpenItem, QuickOpenRequest,
-    ResolveLinkRequest, ResolvedLink, ResolvedLinkTarget, SearchHit, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRange, SourceRevision, TagSummary, VaultId,
+    BacklinkEntry, CoreError, ErrorCode, ExtractedLink, GraphEdge, GraphNode, GraphNodeKind,
+    HeadingEntry, IndexGeneration, IndexState, IndexStatus, LinkKind, LinkResolutionStatus,
+    NoteMetadata, QuickOpenItem, QuickOpenRequest, ResolveLinkRequest, ResolvedLink,
+    ResolvedLinkTarget, SearchHit, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRange,
+    SourceRevision, TagSummary, VaultGraph, VaultGraphRequest, VaultId,
 };
 
 use crate::path_security::{resolve_within_vault, validate_relative_path};
@@ -1258,6 +1259,369 @@ impl IndexDb {
             backlinks,
         })
     }
+
+    /// Builds a bounded read-only relationship graph for a single authorized vault in two SQL passes.
+    pub fn get_vault_graph(
+        &self,
+        req: &VaultGraphRequest,
+        index_state: IndexState,
+    ) -> Result<VaultGraph, CoreError> {
+        struct NoteRow {
+            source_id: SourceId,
+            source_id_str: String,
+            relative_path: String,
+            stem: String,
+            stem_lower: String,
+            title: String,
+        }
+
+        struct GhostEntry {
+            id: String,
+            label: String,
+            suggested_path: String,
+        }
+
+        let conn = self.lock_reader()?;
+        let generation = read_generation(&conn)?;
+        let vid = req.vault_id.to_string();
+
+        let mut notes = Vec::new();
+        let mut by_source_id: HashMap<String, usize> = HashMap::new();
+        let mut by_path_lower: HashMap<String, usize> = HashMap::new();
+        let mut by_bare_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut stem_counts: HashMap<String, usize> = HashMap::new();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source_id, relative_path, filename_lower, stem_lower, title
+                     FROM sources
+                     WHERE vault_id = ?1
+                     ORDER BY relative_path ASC",
+                )
+                .map_err(map_index_sql_err)?;
+            let rows = stmt
+                .query_map(params![&vid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(map_index_sql_err)?;
+
+            for row in rows {
+                let (sid_str, relative_path, filename_lower, stem_lower, title) =
+                    row.map_err(map_index_sql_err)?;
+                let source_id = SourceId::from_str(&sid_str)?;
+                let filename = relative_path.rsplit('/').next().unwrap_or(&relative_path);
+                let stem = strip_markdown_extension(filename).to_string();
+                let idx = notes.len();
+                by_source_id.insert(sid_str.clone(), idx);
+                by_path_lower.insert(relative_path.to_lowercase(), idx);
+                *stem_counts.entry(stem_lower.clone()).or_insert(0) += 1;
+                by_bare_name
+                    .entry(stem_lower.clone())
+                    .or_default()
+                    .push(idx);
+                if filename_lower != stem_lower {
+                    by_bare_name.entry(filename_lower).or_default().push(idx);
+                }
+                notes.push(NoteRow {
+                    source_id,
+                    source_id_str: sid_str,
+                    relative_path,
+                    stem,
+                    stem_lower,
+                    title,
+                });
+            }
+        }
+
+        let total_notes = notes.len() as u64;
+        let mut ghosts: HashMap<String, GhostEntry> = HashMap::new();
+        let mut edge_weights: HashMap<(String, String), u32> = HashMap::new();
+
+        let mut add_edge = |a: &str, b: &str| {
+            if a == b {
+                return;
+            }
+            let key = if a < b {
+                (a.to_string(), b.to_string())
+            } else {
+                (b.to_string(), a.to_string())
+            };
+            *edge_weights.entry(key).or_insert(0) += 1;
+        };
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source_id, kind, raw_target, target_path
+                     FROM links
+                     WHERE vault_id = ?1",
+                )
+                .map_err(map_index_sql_err)?;
+            let rows = stmt
+                .query_map(params![&vid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_index_sql_err)?;
+
+            for row in rows {
+                let (src_sid, kind_str, raw_target, target_path) =
+                    row.map_err(map_index_sql_err)?;
+                let Some(&src_idx) = by_source_id.get(&src_sid) else {
+                    continue;
+                };
+                let kind = str_to_link_kind(&kind_str);
+                if matches!(kind, LinkKind::MarkdownImage) {
+                    continue;
+                }
+                if is_external_url(&raw_target) || is_external_url(&target_path) {
+                    continue;
+                }
+                let trimmed_path = target_path.trim();
+                if trimmed_path.is_empty() {
+                    continue;
+                }
+
+                let src_rel = &notes[src_idx].relative_path;
+                let src_id = &notes[src_idx].source_id_str;
+
+                match kind {
+                    LinkKind::MarkdownLink => {
+                        let Ok(candidate_rel) = resolve_relative_path_from(src_rel, trimmed_path)
+                        else {
+                            continue;
+                        };
+                        if let Some(dst_idx) =
+                            lookup_in_memory_path_with_md(&by_path_lower, &candidate_rel)
+                        {
+                            add_edge(src_id, &notes[dst_idx].source_id_str);
+                        } else if req.include_unresolved && looks_like_note_target(&candidate_rel) {
+                            let ghost_key = strip_markdown_extension(&candidate_rel).to_lowercase();
+                            let ghost_id = format!("unresolved:{ghost_key}");
+                            let suggested = ensure_markdown_extension(&candidate_rel);
+                            if validate_relative_path(&suggested, false).is_ok() {
+                                let label_stem = strip_markdown_extension(
+                                    candidate_rel.rsplit('/').next().unwrap_or(&candidate_rel),
+                                )
+                                .to_string();
+                                ghosts.entry(ghost_key).or_insert(GhostEntry {
+                                    id: ghost_id.clone(),
+                                    label: if label_stem.is_empty() {
+                                        candidate_rel
+                                    } else {
+                                        label_stem
+                                    },
+                                    suggested_path: suggested,
+                                });
+                                add_edge(src_id, &ghost_id);
+                            }
+                        }
+                    }
+                    LinkKind::WikiLink => {
+                        let cleaned = trimmed_path.replace('\\', "/");
+                        let trimmed = cleaned.trim_start_matches('/');
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed.contains('/') {
+                            let Ok(validated) = validate_relative_path(trimmed, false) else {
+                                continue;
+                            };
+                            if let Some(dst_idx) =
+                                lookup_in_memory_path_with_md(&by_path_lower, &validated)
+                            {
+                                add_edge(src_id, &notes[dst_idx].source_id_str);
+                            } else if req.include_unresolved && looks_like_note_target(&validated) {
+                                let ghost_key = strip_markdown_extension(&validated).to_lowercase();
+                                let ghost_id = format!("unresolved:{ghost_key}");
+                                let suggested = ensure_markdown_extension(&validated);
+                                if validate_relative_path(&suggested, false).is_ok() {
+                                    let label_stem = strip_markdown_extension(
+                                        validated.rsplit('/').next().unwrap_or(&validated),
+                                    )
+                                    .to_string();
+                                    ghosts.entry(ghost_key).or_insert(GhostEntry {
+                                        id: ghost_id.clone(),
+                                        label: if label_stem.is_empty() {
+                                            validated
+                                        } else {
+                                            label_stem
+                                        },
+                                        suggested_path: suggested,
+                                    });
+                                    add_edge(src_id, &ghost_id);
+                                }
+                            }
+                        } else {
+                            let key_lower = trimmed.to_lowercase();
+                            match by_bare_name.get(&key_lower) {
+                                Some(cands) if cands.len() == 1 => {
+                                    add_edge(src_id, &notes[cands[0]].source_id_str);
+                                }
+                                Some(cands) if cands.len() > 1 => {
+                                    // Ambiguous wikilink: never pick a random target.
+                                }
+                                _ => {
+                                    if req.include_unresolved && looks_like_note_target(trimmed) {
+                                        let label_stem =
+                                            strip_markdown_extension(trimmed).to_string();
+                                        let ghost_key = label_stem.to_lowercase();
+                                        let ghost_id = format!("unresolved:{ghost_key}");
+                                        let suggested = ensure_markdown_extension(trimmed);
+                                        if validate_relative_path(&suggested, false).is_ok() {
+                                            ghosts.entry(ghost_key).or_insert(GhostEntry {
+                                                id: ghost_id.clone(),
+                                                label: if label_stem.is_empty() {
+                                                    trimmed.to_string()
+                                                } else {
+                                                    label_stem
+                                                },
+                                                suggested_path: suggested,
+                                            });
+                                            add_edge(src_id, &ghost_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LinkKind::WikiEmbed => {
+                        let cleaned = trimmed_path.replace('\\', "/");
+                        let trimmed = cleaned.trim_start_matches('/');
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(validated) = validate_relative_path(trimmed, false) {
+                            if let Some(dst_idx) =
+                                lookup_in_memory_path_with_md(&by_path_lower, &validated)
+                            {
+                                add_edge(src_id, &notes[dst_idx].source_id_str);
+                            } else if !validated.contains('/')
+                                && let Some(cands) = by_bare_name.get(&validated.to_lowercase())
+                                && cands.len() == 1
+                            {
+                                add_edge(src_id, &notes[cands[0]].source_id_str);
+                            }
+                        }
+                    }
+                    LinkKind::MarkdownImage => {}
+                }
+            }
+        }
+
+        let mut degrees: HashMap<String, u32> = HashMap::new();
+        for (a, b) in edge_weights.keys() {
+            *degrees.entry(a.clone()).or_insert(0) += 1;
+            *degrees.entry(b.clone()).or_insert(0) += 1;
+        }
+
+        let mut nodes: Vec<GraphNode> = Vec::with_capacity(notes.len() + ghosts.len());
+        for note in notes {
+            let duplicate_stem = stem_counts.get(&note.stem_lower).copied().unwrap_or(0) > 1;
+            let label = if duplicate_stem {
+                strip_markdown_extension(&note.relative_path).to_string()
+            } else {
+                note.stem
+            };
+            let degree = degrees.get(&note.source_id_str).copied().unwrap_or(0);
+            nodes.push(GraphNode {
+                id: note.source_id_str,
+                kind: GraphNodeKind::Note,
+                label,
+                title: Some(note.title),
+                source_id: Some(note.source_id),
+                relative_path: Some(note.relative_path),
+                degree,
+            });
+        }
+        for ghost in ghosts.into_values() {
+            let degree = degrees.get(&ghost.id).copied().unwrap_or(0);
+            if degree == 0 {
+                continue;
+            }
+            nodes.push(GraphNode {
+                id: ghost.id,
+                kind: GraphNodeKind::Unresolved,
+                label: ghost.label,
+                title: None,
+                source_id: None,
+                relative_path: Some(ghost.suggested_path),
+                degree,
+            });
+        }
+
+        let max_nodes = req.effective_max_nodes();
+        let truncated = nodes.len() > max_nodes;
+        if truncated {
+            nodes.sort_by(|a, b| {
+                let a_is_note = a.kind == GraphNodeKind::Note;
+                let b_is_note = b.kind == GraphNodeKind::Note;
+                b_is_note
+                    .cmp(&a_is_note)
+                    .then_with(|| b.degree.cmp(&a.degree))
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            nodes.truncate(max_nodes);
+        } else {
+            nodes.sort_by(|a, b| {
+                let a_is_ghost = a.kind == GraphNodeKind::Unresolved;
+                let b_is_ghost = b.kind == GraphNodeKind::Unresolved;
+                a_is_ghost
+                    .cmp(&b_is_ghost)
+                    .then_with(|| a.label.cmp(&b.label))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+
+        let kept_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut edges: Vec<GraphEdge> = edge_weights
+            .into_iter()
+            .filter(|((a, b), _)| kept_ids.contains(a.as_str()) && kept_ids.contains(b.as_str()))
+            .map(|((source, target), weight)| GraphEdge {
+                source,
+                target,
+                weight,
+            })
+            .collect();
+        edges.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| a.target.cmp(&b.target))
+        });
+
+        if truncated {
+            let mut filtered_degrees: HashMap<&str, u32> = HashMap::new();
+            for e in &edges {
+                *filtered_degrees.entry(e.source.as_str()).or_insert(0) += 1;
+                *filtered_degrees.entry(e.target.as_str()).or_insert(0) += 1;
+            }
+            for node in &mut nodes {
+                node.degree = filtered_degrees.get(node.id.as_str()).copied().unwrap_or(0);
+            }
+        }
+
+        Ok(VaultGraph {
+            vault_id: req.vault_id,
+            index_generation: generation,
+            index_state,
+            nodes,
+            edges,
+            total_notes,
+            truncated,
+        })
+    }
 }
 
 struct FtsCandidate {
@@ -2132,6 +2496,90 @@ fn resolve_heading_anchor(
         }
     }
     Ok((Some(false), None))
+}
+
+fn lookup_in_memory_path_with_md(
+    by_path_lower: &HashMap<String, usize>,
+    rel_path: &str,
+) -> Option<usize> {
+    let lower = rel_path.to_lowercase();
+    if let Some(&idx) = by_path_lower.get(&lower) {
+        return Some(idx);
+    }
+    if !lower.ends_with(".md") && !lower.ends_with(".markdown") {
+        if let Some(&idx) = by_path_lower.get(&format!("{lower}.md")) {
+            return Some(idx);
+        }
+        if let Some(&idx) = by_path_lower.get(&format!("{lower}.markdown")) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn strip_markdown_extension(name: &str) -> &str {
+    name.strip_suffix(".md")
+        .or_else(|| name.strip_suffix(".MD"))
+        .or_else(|| name.strip_suffix(".markdown"))
+        .or_else(|| name.strip_suffix(".MARKDOWN"))
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(name)
+}
+
+fn ensure_markdown_extension(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        path.to_string()
+    } else {
+        format!("{path}.md")
+    }
+}
+
+fn looks_like_note_target(target: &str) -> bool {
+    let filename = target.rsplit('/').next().unwrap_or(target);
+    let Some((_, ext)) = filename.rsplit_once('.') else {
+        return true;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    if ext_lower == "md" || ext_lower == "markdown" {
+        return true;
+    }
+    !matches!(
+        ext_lower.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "svg"
+            | "ico"
+            | "pdf"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "webm"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "exe"
+            | "dll"
+            | "csv"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "css"
+            | "js"
+            | "ts"
+            | "rs"
+            | "py"
+            | "txt"
+    )
 }
 
 fn resolve_relative_path_from(from_relative_path: &str, target: &str) -> Result<String, CoreError> {

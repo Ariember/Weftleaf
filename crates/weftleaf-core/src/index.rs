@@ -8,6 +8,8 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 pub const MAX_SEARCH_LIMIT: usize = 50;
 pub const DEFAULT_QUICK_OPEN_LIMIT: usize = 30;
 pub const MAX_QUICK_OPEN_LIMIT: usize = 100;
+pub const DEFAULT_GRAPH_MAX_NODES: usize = 2_000;
+pub const MAX_GRAPH_MAX_NODES: usize = 5_000;
 
 /// Monotonically increasing committed generation of the derived index (`index.sqlite`).
 /// Strictly separate from file `SourceRevision` (spec section 6.3).
@@ -368,4 +370,71 @@ pub struct IndexRebuildReport {
     pub total_links: u64,
     pub total_tags: u64,
     pub elapsed_ms: u64,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphNodeKind {
+    /// Existing indexed Markdown note inside the vault.
+    Note,
+    /// Unresolved / not-yet-created note target referenced by a wikilink or relative link.
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphNode {
+    /// Stable node identifier (`source_id` for indexed notes, `unresolved:<key>` for ghost nodes).
+    pub id: String,
+    pub kind: GraphNodeKind,
+    /// Primary display label rendered beneath the node.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    /// Vault-relative path for existing notes, or suggested relative path for unresolved nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    /// Number of unique incident edges in the returned graph.
+    pub degree: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGraphRequest {
+    pub vault_id: VaultId,
+    #[serde(default = "default_true")]
+    pub include_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+}
+
+impl VaultGraphRequest {
+    pub fn effective_max_nodes(&self) -> usize {
+        self.max_nodes
+            .unwrap_or(DEFAULT_GRAPH_MAX_NODES)
+            .clamp(1, MAX_GRAPH_MAX_NODES)
+    }
+}
+
+/// Read-only derived relationship graph snapshot for an authorized vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGraph {
+    pub vault_id: VaultId,
+    pub index_generation: IndexGeneration,
+    pub index_state: IndexState,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub total_notes: u64,
+    pub truncated: bool,
 }

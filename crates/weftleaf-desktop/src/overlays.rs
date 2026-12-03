@@ -25,6 +25,7 @@ pub enum PaletteCommandId {
     OpenVault,
     ToggleSidebar,
     ToggleInspector,
+    ToggleGraph,
     ModeSource,
     ModeSplit,
     ModePreview,
@@ -83,6 +84,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         label: "切换大纲 / 反链面板",
         shortcut: "Ctrl+Shift+O",
         keywords: "inspector outline backlinks 大纲 反链 右侧",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::ToggleGraph,
+        label: "打开 / 切换关系图谱",
+        shortcut: "Ctrl+G",
+        keywords: "graph network relation links 关系 图谱 网络 链接",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModeSource,
@@ -159,6 +166,7 @@ impl WeftleafApp {
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommandId::ToggleInspector => self.toggle_inspector(cx),
+            PaletteCommandId::ToggleGraph => self.toggle_graph_view(window, cx),
             PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, cx),
             PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, cx),

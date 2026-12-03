@@ -6,7 +6,7 @@ use weftleaf_core::{
     NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest,
     RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink,
     SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
+    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -103,6 +103,7 @@ pub enum ServiceRequest {
         vault_id: VaultId,
         relative_path: String,
     },
+    GetVaultGraph(VaultGraphRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +135,7 @@ pub enum ServiceResponse {
     SourceLocated(LocateSourceResponse),
     LocalImageLoaded(LocalImageAsset),
     FilePreviewOpened(Box<OpenedFilePreview>),
+    VaultGraphLoaded(Box<VaultGraph>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

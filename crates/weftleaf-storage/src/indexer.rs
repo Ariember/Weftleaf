@@ -13,7 +13,8 @@ use weftleaf_core::{
     BacklinkEntry, CoreError, ErrorCode, IndexRebuildReport, IndexState, IndexStatus,
     LocateSourceRequest, LocateSourceResponse, NoteMetadata, QuickOpenItem, QuickOpenRequest,
     READ_ONLY_HARD_MAX_BYTES, ResolveLinkRequest, ResolvedLink, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, VaultId, VaultIndexPort,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, VaultGraph, VaultGraphRequest,
+    VaultId, VaultIndexPort,
 };
 
 use crate::index_db::{IndexDb, PreparedSourceIndex, prepare_source_index};
@@ -520,6 +521,12 @@ impl VaultIndexPort for LocalVaultIndex {
     fn resolve_link(&self, req: &ResolveLinkRequest) -> Result<ResolvedLink, CoreError> {
         let vault = self.state_db.get_vault(req.vault_id)?;
         self.index_db.resolve_link(&vault.root_path, req)
+    }
+
+    fn get_vault_graph(&self, req: &VaultGraphRequest) -> Result<VaultGraph, CoreError> {
+        let _ = self.state_db.get_vault(req.vault_id)?;
+        let (state, _, _) = self.current_vault_state(Some(req.vault_id));
+        self.index_db.get_vault_graph(req, state)
     }
 
     fn locate_source(&self, req: &LocateSourceRequest) -> Result<LocateSourceResponse, CoreError> {
@@ -1177,5 +1184,125 @@ mod tests {
         // Persistent state & unresolved conflict/recovery records MUST be 100% preserved!
         let recoveries_after = storage.list_recoveries(vault.vault_id).unwrap();
         assert_eq!(recoveries_after.len(), recoveries_before.len());
+    }
+
+    #[test]
+    fn vault_graph_resolves_links_ghosts_ambiguity_and_enforces_vault_isolation() {
+        let (_tmp, storage, index, vault_root, _index_path) = setup_storage_and_index();
+        let other_tmp = tempfile::tempdir().unwrap();
+        let other_root = other_tmp.path().join("other-vault");
+        std::fs::create_dir_all(&other_root).unwrap();
+        std::fs::write(other_root.join("机密笔记.md"), "# 机密笔记\n").unwrap();
+
+        std::fs::create_dir_all(vault_root.join("notes")).unwrap();
+        std::fs::create_dir_all(vault_root.join("archive")).unwrap();
+        std::fs::write(
+            vault_root.join("中心导航.md"),
+            concat!(
+                "# 中心导航\n\n",
+                "- 明确路径：[[notes/架构#索引]]\n",
+                "- 同名歧义（不应随机连线）：[[架构]]\n",
+                "- 相对链接：[概念笔记](概念笔记.md)\n",
+                "- 未创建目标：[[联合自信息量]]\n",
+                "- 外部链接：[Rust](https://www.rust-lang.org)\n",
+                "- 图片嵌入（不进入笔记图谱）：![[assets/logo.png]]\n",
+                "- 越界相对链接：[逃逸](../outside.md)\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            vault_root.join("概念笔记.md"),
+            "# 概念笔记\n\n反向引用 [[中心导航]]，也引用 [[联合自信息量]]。\n",
+        )
+        .unwrap();
+        std::fs::write(vault_root.join("notes/架构.md"), "# 现代架构\n\n## 索引\n").unwrap();
+        std::fs::write(vault_root.join("archive/架构.md"), "# 历史架构\n").unwrap();
+        std::fs::write(vault_root.join("孤立笔记.md"), "# 孤立笔记\n").unwrap();
+
+        let vault = storage.open_vault(&vault_root).unwrap();
+        let other_vault = storage.open_vault(&other_root).unwrap();
+        let cancel = AtomicBool::new(false);
+        index.rebuild_vault_index(vault.vault_id, &cancel).unwrap();
+        index
+            .rebuild_vault_index(other_vault.vault_id, &cancel)
+            .unwrap();
+
+        let graph = index
+            .get_vault_graph(&VaultGraphRequest {
+                vault_id: vault.vault_id,
+                include_unresolved: true,
+                max_nodes: None,
+            })
+            .unwrap();
+
+        assert_eq!(graph.total_notes, 5);
+        assert!(!graph.truncated);
+        // 5 real notes + 1 ghost ("联合自信息量"); no external URL, image, escaped path, or other vault note.
+        assert_eq!(graph.nodes.len(), 6);
+        assert!(graph.nodes.iter().all(|n| n.label != "机密笔记"));
+        assert!(graph.nodes.iter().all(|n| !n.label.contains("logo")));
+        assert!(graph.nodes.iter().all(|n| !n.label.contains("outside")));
+
+        // Duplicate stems ("notes/架构" and "archive/架构") get disambiguated labels.
+        assert!(graph.nodes.iter().any(|n| n.label == "notes/架构"));
+        assert!(graph.nodes.iter().any(|n| n.label == "archive/架构"));
+
+        let ghost = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == weftleaf_core::GraphNodeKind::Unresolved)
+            .expect("expected unresolved ghost node");
+        assert_eq!(ghost.label, "联合自信息量");
+        assert_eq!(ghost.relative_path.as_deref(), Some("联合自信息量.md"));
+        assert_eq!(ghost.degree, 2);
+
+        // Mutual link between 中心导航 and 概念笔记 is deduplicated into one edge with weight 2.
+        let hub = graph.nodes.iter().find(|n| n.label == "中心导航").unwrap();
+        let concept = graph.nodes.iter().find(|n| n.label == "概念笔记").unwrap();
+        let mutual_edge = graph
+            .edges
+            .iter()
+            .find(|e| {
+                (e.source == hub.id && e.target == concept.id)
+                    || (e.source == concept.id && e.target == hub.id)
+            })
+            .expect("expected deduplicated mutual edge");
+        assert_eq!(mutual_edge.weight, 2);
+
+        // archive/架构 has degree 0 because ambiguous [[架构]] must NOT guess a random target.
+        let archive_arch = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "archive/架构")
+            .unwrap();
+        assert_eq!(archive_arch.degree, 0);
+
+        // Excluding unresolved removes ghost nodes and updates degrees.
+        let without_ghosts = index
+            .get_vault_graph(&VaultGraphRequest {
+                vault_id: vault.vault_id,
+                include_unresolved: false,
+                max_nodes: None,
+            })
+            .unwrap();
+        assert_eq!(without_ghosts.nodes.len(), 5);
+        assert!(
+            without_ghosts
+                .nodes
+                .iter()
+                .all(|n| n.kind == weftleaf_core::GraphNodeKind::Note)
+        );
+
+        // max_nodes truncation keeps highest-degree notes and recomputes edge degrees consistently.
+        let truncated = index
+            .get_vault_graph(&VaultGraphRequest {
+                vault_id: vault.vault_id,
+                include_unresolved: true,
+                max_nodes: Some(2),
+            })
+            .unwrap();
+        assert!(truncated.truncated);
+        assert_eq!(truncated.nodes.len(), 2);
+        assert_eq!(truncated.total_notes, 5);
     }
 }

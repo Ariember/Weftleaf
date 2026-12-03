@@ -9,7 +9,8 @@ use weftleaf_core::{
     LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
     QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
     ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
     ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
@@ -415,6 +416,13 @@ impl ServiceClientHandle {
         {
             ServiceResponse::FilePreviewOpened(preview) => Ok(*preview),
             other => Err(protocol_mismatch("FilePreviewOpened", other)),
+        }
+    }
+
+    pub async fn get_vault_graph(&self, req: VaultGraphRequest) -> Result<VaultGraph, CoreError> {
+        match self.await_call(ServiceRequest::GetVaultGraph(req)).await? {
+            ServiceResponse::VaultGraphLoaded(graph) => Ok(*graph),
+            other => Err(protocol_mismatch("VaultGraphLoaded", other)),
         }
     }
 

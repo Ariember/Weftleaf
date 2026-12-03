@@ -11,7 +11,8 @@ use crate::file_preview::OpenedFilePreview;
 use crate::index::{
     BacklinkEntry, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
     LocateSourceResponse, NoteMetadata, QuickOpenItem, QuickOpenRequest, ResolveLinkRequest,
-    ResolvedLink, SearchNotesRequest, SearchNotesResponse, TagSummary,
+    ResolvedLink, SearchNotesRequest, SearchNotesResponse, TagSummary, VaultGraph,
+    VaultGraphRequest,
 };
 use crate::model::{SourceId, SourceRevision, VaultId};
 use crate::vault::{DirectoryListing, VaultSummary};
@@ -97,4 +98,5 @@ pub trait VaultIndexPort: Send + Sync {
     ) -> Result<Vec<BacklinkEntry>, CoreError>;
     fn resolve_link(&self, req: &ResolveLinkRequest) -> Result<ResolvedLink, CoreError>;
     fn locate_source(&self, req: &LocateSourceRequest) -> Result<LocateSourceResponse, CoreError>;
+    fn get_vault_graph(&self, req: &VaultGraphRequest) -> Result<VaultGraph, CoreError>;
 }

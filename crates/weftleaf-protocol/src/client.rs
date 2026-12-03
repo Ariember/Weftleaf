@@ -10,7 +10,7 @@ use weftleaf_core::{
     NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest,
     RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink,
     SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
+    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -502,6 +502,22 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected FilePreviewOpened response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_vault_graph(
+        &mut self,
+        req: VaultGraphRequest,
+    ) -> Result<VaultGraph, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetVaultGraph(req))
+            .await?
+        {
+            ServiceResponse::VaultGraphLoaded(graph) => Ok(*graph),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultGraphLoaded response, got {other:?}"),
             )),
         }
     }

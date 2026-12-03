@@ -31,12 +31,13 @@ pub use file_preview::{
     parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
 };
 pub use index::{
-    BacklinkEntry, DEFAULT_QUICK_OPEN_LIMIT, DEFAULT_SEARCH_LIMIT, ExtractedLink, HeadingEntry,
-    IndexGeneration, IndexRebuildReport, IndexStatus, LinkKind, LinkResolutionStatus,
-    LocalImageAsset, LocalImageFormat, LocateSourceRequest, LocateSourceResponse,
+    BacklinkEntry, DEFAULT_GRAPH_MAX_NODES, DEFAULT_QUICK_OPEN_LIMIT, DEFAULT_SEARCH_LIMIT,
+    ExtractedLink, GraphEdge, GraphNode, GraphNodeKind, HeadingEntry, IndexGeneration,
+    IndexRebuildReport, IndexStatus, LinkKind, LinkResolutionStatus, LocalImageAsset,
+    LocalImageFormat, LocateSourceRequest, LocateSourceResponse, MAX_GRAPH_MAX_NODES,
     MAX_QUICK_OPEN_LIMIT, MAX_SEARCH_LIMIT, NoteMetadata, QuickOpenItem, QuickOpenRequest,
     ResolveLinkRequest, ResolvedLink, ResolvedLinkTarget, SearchHit, SearchNotesRequest,
-    SearchNotesResponse, SourceRange, TagSummary,
+    SearchNotesResponse, SourceRange, TagSummary, VaultGraph, VaultGraphRequest,
 };
 pub use model::{
     BufferRevision, DaemonInstanceId, IndexState, LineEnding, OperationId, RequestId, SourceId,

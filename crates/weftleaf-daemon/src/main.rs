@@ -541,6 +541,7 @@ async fn handle_connection(
                         "index".to_string(),
                         "search".to_string(),
                         "links".to_string(),
+                        "graph".to_string(),
                         "watcher".to_string(),
                         "file_preview".to_string(),
                     ],
@@ -878,6 +879,11 @@ fn dispatch_storage_request(
         } => {
             let preview = storage.open_file_preview(vault_id, &relative_path)?;
             Ok(ServiceResponse::FilePreviewOpened(Box::new(preview)))
+        }
+        ServiceRequest::GetVaultGraph(graph_req) => {
+            let coord = state.require_indexer()?;
+            let graph = coord.index().get_vault_graph(&graph_req)?;
+            Ok(ServiceResponse::VaultGraphLoaded(Box::new(graph)))
         }
         ServiceRequest::Health
         | ServiceRequest::GetStatus

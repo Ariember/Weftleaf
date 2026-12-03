@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use weftleaf_core::{
     BufferRevision, CreateDocumentRequest, DocumentWriteOptions, ErrorCode, FilePreviewCategory,
-    FilePreviewContent, ImageDimensions, LinkKind, LinkResolutionStatus, LocalImageFormat,
-    LocateSourceRequest, LocateSourceResponse, OperationId, QuickOpenRequest, RecoveryDraftRequest,
-    ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SourceRange,
+    FilePreviewContent, GraphNodeKind, ImageDimensions, LinkKind, LinkResolutionStatus,
+    LocalImageFormat, LocateSourceRequest, LocateSourceResponse, OperationId, QuickOpenRequest,
+    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest,
+    SearchNotesRequest, SourceRange, VaultGraphRequest,
 };
 use weftleaf_protocol::{ClientKind, ProfilePaths, try_connect_existing};
 
@@ -822,4 +823,101 @@ async fn s2_open_file_preview_images_common_files_and_security_boundaries() {
         .await
         .unwrap_err();
     assert_eq!(escape_err.code, ErrorCode::InvalidPath);
+}
+
+#[tokio::test]
+async fn s2_vault_graph_ipc_live_update_and_vault_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ProfilePaths::resolve(Some(&tmp.path().join("profile"))).unwrap();
+    let vault_dir = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    std::fs::write(
+        vault_dir.join("导图中心.md"),
+        "# 导图中心\n\n连接 [[节点一]] 和 [[尚未创建的节点]]。\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault_dir.join("节点一.md"),
+        "# 节点一\n\n回到 [[导图中心]]。\n",
+    )
+    .unwrap();
+
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    assert!(conn.handshake.capabilities.contains(&"graph".to_string()));
+
+    let vault = conn
+        .client
+        .open_vault(vault_dir.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    wait_until!(Duration::from_secs(5), {
+        conn.client
+            .get_vault_graph(VaultGraphRequest {
+                vault_id: vault.vault_id,
+                include_unresolved: true,
+                max_nodes: None,
+            })
+            .await
+            .map(|g| g.nodes.len() == 3 && g.edges.len() == 2)
+            .unwrap_or(false)
+    });
+
+    let graph = conn
+        .client
+        .get_vault_graph(VaultGraphRequest {
+            vault_id: vault.vault_id,
+            include_unresolved: true,
+            max_nodes: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(graph.total_notes, 2);
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == GraphNodeKind::Unresolved && n.label == "尚未创建的节点")
+    );
+
+    // Creating the previously unresolved note promotes it from Unresolved -> Note live via daemon index!
+    let _created = conn
+        .client
+        .create_document(CreateDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "尚未创建的节点.md".into(),
+            content: "# 尚未创建的节点\n\n现在已创建！\n".into(),
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+
+    wait_until!(Duration::from_secs(5), {
+        conn.client
+            .get_vault_graph(VaultGraphRequest {
+                vault_id: vault.vault_id,
+                include_unresolved: true,
+                max_nodes: None,
+            })
+            .await
+            .map(|g| {
+                g.total_notes == 3
+                    && g.nodes.len() == 3
+                    && g.nodes.iter().all(|n| n.kind == GraphNodeKind::Note)
+            })
+            .unwrap_or(false)
+    });
+
+    // Requesting a graph for an unauthorized/non-existent vault fails cleanly.
+    let err = conn
+        .client
+        .get_vault_graph(VaultGraphRequest {
+            vault_id: weftleaf_core::VaultId::new(),
+            include_unresolved: true,
+            max_nodes: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
 }

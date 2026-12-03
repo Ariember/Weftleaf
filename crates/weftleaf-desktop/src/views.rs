@@ -25,17 +25,19 @@ use weftleaf_core::{
 
 use crate::commands::{
     CloseOverlay, CommandPalette, GlobalSearch, NavigateBack, NavigateForward, NewDocument,
-    OpenVaultDialog, QuickOpen, SaveDocument, ToggleInspector, TogglePreviewMode, ToggleSidebar,
+    OpenVaultDialog, QuickOpen, SaveDocument, ToggleGraph, ToggleInspector, TogglePreviewMode,
+    ToggleSidebar,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
+use crate::graph_view::GraphViewState;
 use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle};
 use crate::theme::{ThemePreference, WeftleafPalette, apply_theme};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
-    FileTree, InspectorTab, NavigationHistory, PendingNavigation, SaveState, SidebarTab,
+    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState, SidebarTab,
     StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
 };
 
@@ -50,6 +52,7 @@ pub struct StartupOptions {
     pub vault: Option<String>,
     pub file: Option<String>,
     pub mode: Option<ViewMode>,
+    pub open_graph: bool,
     pub theme_override: Option<ThemePreference>,
     pub inspector_open: bool,
 }
@@ -64,6 +67,8 @@ pub struct WeftleafApp {
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
     pub(crate) view_mode: ViewMode,
+    pub(crate) graph_open: bool,
+    pub(crate) graph: GraphViewState,
     pub(crate) inspector_open: bool,
     pub(crate) inspector_tab: InspectorTab,
 
@@ -78,7 +83,7 @@ pub struct WeftleafApp {
     vault_tags: Vec<TagSummary>,
     unresolved_recoveries: usize,
     nav_loading: bool,
-    history: NavigationHistory,
+    pub(crate) history: NavigationHistory,
 
     // Inline new-note prompt state
     new_note_open: bool,
@@ -123,7 +128,7 @@ pub struct WeftleafApp {
     daemon_capabilities: Vec<String>,
     daemon_status: Option<DaemonStatus>,
     daemon_error: Option<CoreError>,
-    index_status: Option<IndexStatus>,
+    pub(crate) index_status: Option<IndexStatus>,
     index_rebuilding: bool,
 
     // Async request sequence guards (drop stale responses)
@@ -135,6 +140,7 @@ pub struct WeftleafApp {
     latest_metadata_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
+    pub(crate) _graph_task: Option<Task<()>>,
     _status_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
@@ -300,6 +306,8 @@ impl WeftleafApp {
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
             view_mode: startup.mode.unwrap_or(ViewMode::Source),
+            graph_open: startup.open_graph,
+            graph: GraphViewState::default(),
             inspector_open: startup.inspector_open,
             inspector_tab: InspectorTab::Outline,
             vault: None,
@@ -353,6 +361,7 @@ impl WeftleafApp {
             latest_quick_open_seq: 0,
             latest_search_seq: 0,
             latest_metadata_seq: 0,
+            _graph_task: None,
             _status_task: None,
             _startup_task: None,
             _vault_task: None,
@@ -448,6 +457,9 @@ impl WeftleafApp {
                             }
                             let needs_index_poll = view.index_status.as_ref().is_none_or(|st| {
                                 matches!(st.state, IndexState::Indexing | IndexState::Stale)
+                                    || (view.graph_open
+                                        && view.graph.sim.nodes.is_empty()
+                                        && !view.graph.loading)
                             });
                             if view.vault.is_some() && needs_index_poll {
                                 view.refresh_index_status(window, cx);
@@ -527,6 +539,13 @@ impl WeftleafApp {
                         }
                         view.refresh_active_note_metadata(window, cx);
                     }
+                    if view.graph_open
+                        && (prev_gen != Some(st.generation)
+                            || view.graph.sim.index_generation != Some(st.generation)
+                            || (view.graph.sim.nodes.is_empty() && st.indexed_sources > 0))
+                    {
+                        view.refresh_vault_graph(true, window, cx);
+                    }
                     cx.notify();
                 });
             }
@@ -596,6 +615,9 @@ impl WeftleafApp {
                         view.refresh_index_status(window, cx);
                         view.load_vault_tags(vault_id, window, cx);
                         view.refresh_active_note_metadata(window, cx);
+                        if view.graph_open {
+                            view.refresh_vault_graph(true, window, cx);
+                        }
                     }
                     Err(err) => {
                         view.banner_error = Some(err);
@@ -669,6 +691,7 @@ impl WeftleafApp {
                         view.note_metadata = None;
                         view.vault_tags.clear();
                         view.history.clear();
+                        view.graph.reset_for_vault_switch();
                         view.preview_cache.clear();
                         view.image_cache.clear();
                         view.index_status = None;
@@ -677,6 +700,9 @@ impl WeftleafApp {
                         view.load_directory_listing(vault_id, String::new(), window, cx);
                         view.load_vault_tags(vault_id, window, cx);
                         view.refresh_index_status(window, cx);
+                        if view.graph_open {
+                            view.refresh_vault_graph(false, window, cx);
+                        }
                     }
                     Err(err) => {
                         view.banner_error = Some(err);
@@ -726,11 +752,15 @@ impl WeftleafApp {
                             && relative_dir.is_empty()
                         {
                             view.pending_startup_file.take().or_else(|| {
-                                listing
-                                    .entries
-                                    .iter()
-                                    .find(|e| e.kind == DirectoryEntryKind::MarkdownFile)
-                                    .map(|e| e.relative_path.clone())
+                                if view.graph_open {
+                                    None
+                                } else {
+                                    listing
+                                        .entries
+                                        .iter()
+                                        .find(|e| e.kind == DirectoryEntryKind::MarkdownFile)
+                                        .map(|e| e.relative_path.clone())
+                                }
                             })
                         } else {
                             None
@@ -965,9 +995,18 @@ impl WeftleafApp {
                 .relative_path
                 .eq_ignore_ascii_case(&relative_path)
         }) {
+            if self.graph_open {
+                if record_history {
+                    self.history.push_visit(NavTarget::Graph);
+                }
+                self.graph_open = false;
+                self.graph.interaction.reset();
+                cx.notify();
+            }
             return;
         }
         if self.session.as_ref().is_some_and(|s| s.dirty) {
+            self.graph_open = false;
             self.pending_navigation = Some(PendingNavigation::OpenFilePreview {
                 relative_path,
                 record_history,
@@ -1003,12 +1042,21 @@ impl WeftleafApp {
     ) {
         if let Some(session) = &self.session {
             if session.relative_path.eq_ignore_ascii_case(&relative_path) {
+                if self.graph_open {
+                    if record_history {
+                        self.history.push_visit(NavTarget::Graph);
+                    }
+                    self.graph_open = false;
+                    self.graph.interaction.reset();
+                }
                 if let Some(line) = target_line {
                     self.jump_editor_to_line(line, window, cx);
                 }
+                cx.notify();
                 return;
             }
             if session.dirty {
+                self.graph_open = false;
                 self.pending_navigation = Some(PendingNavigation::OpenDocument {
                     relative_path,
                     target_line,
@@ -1032,12 +1080,17 @@ impl WeftleafApp {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
-        if record_history
-            && let Some(prev) = self.active_path().map(str::to_string)
-            && !prev.eq_ignore_ascii_case(&relative_path)
-        {
-            self.history.push_visit(prev);
+        if record_history {
+            if self.graph_open {
+                self.history.push_visit(NavTarget::Graph);
+            } else if let Some(prev) = self.active_path().map(str::to_string)
+                && !prev.eq_ignore_ascii_case(&relative_path)
+            {
+                self.history.push_visit(NavTarget::Note(prev));
+            }
         }
+        self.graph_open = false;
+        self.graph.interaction.reset();
 
         self.latest_open_seq = self.latest_open_seq.saturating_add(1);
         let seq = self.latest_open_seq;
@@ -1087,12 +1140,17 @@ impl WeftleafApp {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
-        if record_history
-            && let Some(prev) = self.active_path().map(str::to_string)
-            && !prev.eq_ignore_ascii_case(&relative_path)
-        {
-            self.history.push_visit(prev);
+        if record_history {
+            if self.graph_open {
+                self.history.push_visit(NavTarget::Graph);
+            } else if let Some(prev) = self.active_path().map(str::to_string)
+                && !prev.eq_ignore_ascii_case(&relative_path)
+            {
+                self.history.push_visit(NavTarget::Note(prev));
+            }
         }
+        self.graph_open = false;
+        self.graph.interaction.reset();
 
         self.latest_open_seq = self.latest_open_seq.saturating_add(1);
         let seq = self.latest_open_seq;
@@ -1141,27 +1199,60 @@ impl WeftleafApp {
         cx.notify();
     }
 
+    fn current_nav_target(&self) -> Option<NavTarget> {
+        if self.graph_open {
+            Some(NavTarget::Graph)
+        } else {
+            self.active_path().map(|p| NavTarget::Note(p.to_string()))
+        }
+    }
+
+    fn navigate_to_history_target(
+        &mut self,
+        target: NavTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            NavTarget::Graph => {
+                self.open_graph_view(false, window, cx);
+            }
+            NavTarget::Note(path) => {
+                let already_open = self
+                    .active_path()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&path));
+                if already_open {
+                    self.graph_open = false;
+                    self.graph.interaction.reset();
+                    cx.notify();
+                } else {
+                    self.open_path_now(path, None, false, window, cx);
+                }
+            }
+        }
+    }
+
     fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.as_ref().is_some_and(|s| s.dirty) {
+        if !self.graph_open && self.session.as_ref().is_some_and(|s| s.dirty) {
             self.info_notice = Some("当前文档有未保存修改，请先保存或放弃后再使用历史导航".into());
             cx.notify();
             return;
         }
-        let cur = self.active_path().map(str::to_string);
+        let cur = self.current_nav_target();
         if let Some(target) = self.history.go_back(cur) {
-            self.open_path_now(target, None, false, window, cx);
+            self.navigate_to_history_target(target, window, cx);
         }
     }
 
     fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.as_ref().is_some_and(|s| s.dirty) {
+        if !self.graph_open && self.session.as_ref().is_some_and(|s| s.dirty) {
             self.info_notice = Some("当前文档有未保存修改，请先保存或放弃后再使用历史导航".into());
             cx.notify();
             return;
         }
-        let cur = self.active_path().map(str::to_string);
+        let cur = self.current_nav_target();
         if let Some(target) = self.history.go_forward(cur) {
-            self.open_path_now(target, None, false, window, cx);
+            self.navigate_to_history_target(target, window, cx);
         }
     }
 
@@ -1524,8 +1615,12 @@ impl WeftleafApp {
                     Ok(doc) => {
                         let text = doc.content.clone();
                         let created_path = doc.relative_path.clone();
-                        if let Some(prev) = view.active_path().map(str::to_string) {
-                            view.history.push_visit(prev);
+                        if view.graph_open {
+                            view.history.push_visit(NavTarget::Graph);
+                            view.graph_open = false;
+                            view.graph.interaction.reset();
+                        } else if let Some(prev) = view.active_path().map(str::to_string) {
+                            view.history.push_visit(NavTarget::Note(prev));
                         }
                         view.file_preview = None;
                         view.preview_loading = false;
@@ -2033,6 +2128,11 @@ impl WeftleafApp {
     }
 
     pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.graph_open {
+            self.history.push_visit(NavTarget::Graph);
+            self.graph_open = false;
+            self.graph.interaction.reset();
+        }
         self.view_mode = mode;
         cx.notify();
     }
@@ -2122,6 +2222,14 @@ impl WeftleafApp {
                         view.toggle_new_note_panel(window, cx);
                     },
                 )),
+            )
+            .child(
+                icon_button("toggle-graph", IconName::Network, "关系图谱 (Ctrl+G)")
+                    .disabled(!has_vault)
+                    .selected(self.graph_open)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.toggle_graph_view(window, cx);
+                    })),
             );
 
         let center = div()
@@ -2220,7 +2328,7 @@ impl WeftleafApp {
                             ]
                             .into_iter()
                             .map(|(id, m)| {
-                                let selected = mode == m;
+                                let selected = !self.graph_open && mode == m;
                                 div()
                                     .id(id)
                                     .px(px(10.0))
@@ -3555,12 +3663,19 @@ impl Render for WeftleafApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
-        let show_preview =
-            self.session.is_some() && matches!(self.view_mode, ViewMode::Split | ViewMode::Preview);
-        let show_editor =
-            self.session.is_some() && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
-        let show_inspector = self.inspector_open && self.session.is_some();
+        let show_preview = !self.graph_open
+            && self.session.is_some()
+            && matches!(self.view_mode, ViewMode::Split | ViewMode::Preview);
+        let show_editor = !self.graph_open
+            && self.session.is_some()
+            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
+        let show_inspector = !self.graph_open && self.inspector_open && self.session.is_some();
 
+        let graph_pane = if self.graph_open {
+            Some(self.render_graph_workspace(window, cx))
+        } else {
+            None
+        };
         let preview_pane = if show_preview {
             Some(self.render_preview_pane(window, cx))
         } else {
@@ -3571,11 +3686,12 @@ impl Render for WeftleafApp {
         } else {
             None
         };
-        let file_preview_pane = if self.session.is_none() && self.file_preview.is_some() {
-            Some(self.render_file_preview_panel(cx))
-        } else {
-            None
-        };
+        let file_preview_pane =
+            if !self.graph_open && self.session.is_none() && self.file_preview.is_some() {
+                Some(self.render_file_preview_panel(cx))
+            } else {
+                None
+            };
         let overlay = self.render_active_overlay(cx);
 
         div()
@@ -3612,6 +3728,9 @@ impl Render for WeftleafApp {
             }))
             .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| {
                 view.toggle_inspector(cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleGraph, window, cx| {
+                view.toggle_graph_view(window, cx);
             }))
             .on_action(cx.listener(|view, _: &NavigateBack, window, cx| {
                 view.navigate_back(window, cx);
@@ -3658,205 +3777,224 @@ impl Render for WeftleafApp {
                             .py(px(12.0))
                             .gap(px(10.0))
                             .child(self.render_banners(cx))
-                            .when_some(self.session.as_ref(), |el, session| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .pb(px(8.0))
-                                        .border_b_1()
-                                        .border_color(p.border)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .min_w_0()
-                                                .child(
-                                                    Icon::new(IconName::FileText)
-                                                        .small()
-                                                        .text_color(p.text_secondary),
-                                                )
-                                                .when_some(
-                                                    session
-                                                        .relative_path
-                                                        .rsplit_once('/')
-                                                        .map(|(dir, _)| dir.replace('/', " / ")),
-                                                    |el, dir| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(12.5))
-                                                                .text_color(p.text_secondary)
-                                                                .child(format!("{dir} /")),
-                                                        )
-                                                    },
-                                                )
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(p.text_primary)
-                                                        .child(
-                                                            display_note_name(
-                                                                session
-                                                                    .relative_path
-                                                                    .rsplit('/')
-                                                                    .next()
-                                                                    .unwrap_or(
-                                                                        &session.relative_path,
-                                                                    ),
-                                                            )
-                                                            .to_string(),
-                                                        ),
-                                                )
-                                                .when(session.dirty, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .size(px(7.0))
-                                                            .rounded_full()
-                                                            .bg(p.status_warn),
-                                                    )
-                                                }),
-                                        )
-                                        .when(session.is_readonly(), |el| {
-                                            el.child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(p.status_warn_bg)
-                                                    .text_size(px(11.0))
-                                                    .text_color(p.status_warn)
-                                                    .child("只读"),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .gap(px(12.0))
-                                        .when(show_editor, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .min_h_0()
-                                                    .h_full()
-                                                    .child(self.editor.render_editor(&p, readonly)),
-                                            )
-                                        })
-                                        .when_some(preview_pane, |row, prev| {
-                                            row.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .min_h_0()
-                                                    .h_full()
-                                                    .when(show_editor, |d| {
-                                                        d.border_l_1().border_color(p.border)
-                                                    })
-                                                    .child(prev),
-                                            )
-                                        }),
-                                )
-                            })
-                            .when_some(file_preview_pane, |el, fp_view| el.child(fp_view))
-                            .when(
-                                self.session.is_none()
-                                    && self.file_preview.is_none()
-                                    && self.preview_loading,
-                                |el| {
+                            .when_some(graph_pane, |el, graph| el.child(graph))
+                            .when(!self.graph_open, |el| {
+                                el.when_some(self.session.as_ref(), |el, session| {
                                     el.child(
                                         div()
                                             .flex()
-                                            .flex_1()
+                                            .flex_row()
                                             .items_center()
-                                            .justify_center()
-                                            .text_size(px(13.0))
-                                            .text_color(p.text_secondary)
-                                            .child("正在加载文件预览…"),
-                                    )
-                                },
-                            )
-                            .when(
-                                self.session.is_none()
-                                    && self.file_preview.is_none()
-                                    && !self.preview_loading,
-                                |el| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(14.0))
-                                            .child(app_logo(72.0))
-                                            .child(
-                                                div()
-                                                    .mt(px(4.0))
-                                                    .text_size(px(20.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text_primary)
-                                                    .child("笺织 Weftleaf"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .text_color(p.text_secondary)
-                                                    .child(if self.vault.is_some() {
-                                                        "从左侧选择一篇笔记，或新建一篇开始写作"
-                                                    } else {
-                                                        "本地 Markdown 笔记，安静、可靠、属于你"
-                                                    }),
-                                            )
-                                            .when(self.vault.is_none(), |el| {
-                                                el.child(
-                                                    Button::new("empty-open-vault")
-                                                        .primary()
-                                                        .mt(px(6.0))
-                                                        .icon(IconName::FolderOpen)
-                                                        .label("打开笔记目录")
-                                                        .on_click(cx.listener(
-                                                            |view, _, window, cx| {
-                                                                view.prompt_open_vault(window, cx);
-                                                            },
-                                                        )),
-                                                )
-                                            })
+                                            .justify_between()
+                                            .pb(px(8.0))
+                                            .border_b_1()
+                                            .border_color(p.border)
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
-                                                    .gap(px(18.0))
-                                                    .mt(px(10.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(p.text_secondary)
-                                                    .child(shortcut_hint("Ctrl P", "快速打开", p))
-                                                    .child(shortcut_hint(
-                                                        "Ctrl Shift F",
-                                                        "全库搜索",
-                                                        p,
-                                                    ))
-                                                    .child(shortcut_hint("Ctrl N", "新建笔记", p))
-                                                    .child(shortcut_hint(
-                                                        "Ctrl Shift P",
-                                                        "命令面板",
-                                                        p,
-                                                    )),
-                                            ),
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .min_w_0()
+                                                    .child(
+                                                        Icon::new(IconName::FileText)
+                                                            .small()
+                                                            .text_color(p.text_secondary),
+                                                    )
+                                                    .when_some(
+                                                        session.relative_path.rsplit_once('/').map(
+                                                            |(dir, _)| dir.replace('/', " / "),
+                                                        ),
+                                                        |el, dir| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(p.text_secondary)
+                                                                    .child(format!("{dir} /")),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_primary)
+                                                            .child(
+                                                                display_note_name(
+                                                                    session
+                                                                        .relative_path
+                                                                        .rsplit('/')
+                                                                        .next()
+                                                                        .unwrap_or(
+                                                                            &session.relative_path,
+                                                                        ),
+                                                                )
+                                                                .to_string(),
+                                                            ),
+                                                    )
+                                                    .when(session.dirty, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .size(px(7.0))
+                                                                .rounded_full()
+                                                                .bg(p.status_warn),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(session.is_readonly(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(p.status_warn_bg)
+                                                        .text_size(px(11.0))
+                                                        .text_color(p.status_warn)
+                                                        .child("只读"),
+                                                )
+                                            }),
                                     )
-                                },
-                            ),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .gap(px(12.0))
+                                            .when(show_editor, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .min_h_0()
+                                                        .h_full()
+                                                        .child(
+                                                            self.editor.render_editor(&p, readonly),
+                                                        ),
+                                                )
+                                            })
+                                            .when_some(preview_pane, |row, prev| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .min_h_0()
+                                                        .h_full()
+                                                        .when(show_editor, |d| {
+                                                            d.border_l_1().border_color(p.border)
+                                                        })
+                                                        .child(prev),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when_some(file_preview_pane, |el, fp_view| el.child(fp_view))
+                                .when(
+                                    self.session.is_none()
+                                        && self.file_preview.is_none()
+                                        && self.preview_loading,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_1()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(13.0))
+                                                .text_color(p.text_secondary)
+                                                .child("正在加载文件预览…"),
+                                        )
+                                    },
+                                )
+                                .when(
+                                    self.session.is_none()
+                                        && self.file_preview.is_none()
+                                        && !self.preview_loading,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(14.0))
+                                                .child(app_logo(72.0))
+                                                .child(
+                                                    div()
+                                                        .mt(px(4.0))
+                                                        .text_size(px(20.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child("笺织 Weftleaf"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .text_color(p.text_secondary)
+                                                        .child(if self.vault.is_some() {
+                                                            "从左侧选择一篇笔记，或新建一篇开始写作"
+                                                        } else {
+                                                            "本地 Markdown 笔记，安静、可靠、属于你"
+                                                        }),
+                                                )
+                                                .when(self.vault.is_none(), |el| {
+                                                    el.child(
+                                                        Button::new("empty-open-vault")
+                                                            .primary()
+                                                            .mt(px(6.0))
+                                                            .icon(IconName::FolderOpen)
+                                                            .label("打开笔记目录")
+                                                            .on_click(cx.listener(
+                                                                |view, _, window, cx| {
+                                                                    view.prompt_open_vault(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .gap(px(18.0))
+                                                        .mt(px(10.0))
+                                                        .text_size(px(12.0))
+                                                        .text_color(p.text_secondary)
+                                                        .child(shortcut_hint(
+                                                            "Ctrl P",
+                                                            "快速打开",
+                                                            p,
+                                                        ))
+                                                        .child(shortcut_hint(
+                                                            "Ctrl G",
+                                                            "关系图谱",
+                                                            p,
+                                                        ))
+                                                        .child(shortcut_hint(
+                                                            "Ctrl Shift F",
+                                                            "全库搜索",
+                                                            p,
+                                                        ))
+                                                        .child(shortcut_hint(
+                                                            "Ctrl N",
+                                                            "新建笔记",
+                                                            p,
+                                                        ))
+                                                        .child(shortcut_hint(
+                                                            "Ctrl Shift P",
+                                                            "命令面板",
+                                                            p,
+                                                        )),
+                                                ),
+                                        )
+                                    },
+                                )
+                            }),
                     )
                     .when_some(inspector_pane, |el, insp| el.child(insp)),
             )

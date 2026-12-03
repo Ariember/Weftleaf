@@ -504,21 +504,27 @@ pub struct StaleLocateNotice {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavTarget {
+    Note(String),
+    Graph,
+}
+
 /// Bounded in-session navigation history for Back (`Alt+Left`) / Forward (`Alt+Right`).
 #[derive(Debug, Default)]
 pub struct NavigationHistory {
-    back: Vec<String>,
-    forward: Vec<String>,
+    back: Vec<NavTarget>,
+    forward: Vec<NavTarget>,
 }
 
 impl NavigationHistory {
     const MAX_LEN: usize = 64;
 
-    pub fn push_visit(&mut self, previous_path: String) {
-        if self.back.last().is_some_and(|p| p == &previous_path) {
+    pub fn push_visit(&mut self, previous: NavTarget) {
+        if self.back.last().is_some_and(|p| p == &previous) {
             return;
         }
-        self.back.push(previous_path);
+        self.back.push(previous);
         if self.back.len() > Self::MAX_LEN {
             self.back.remove(0);
         }
@@ -533,9 +539,9 @@ impl NavigationHistory {
         !self.forward.is_empty()
     }
 
-    pub fn go_back(&mut self, current_path: Option<String>) -> Option<String> {
+    pub fn go_back(&mut self, current: Option<NavTarget>) -> Option<NavTarget> {
         let target = self.back.pop()?;
-        if let Some(cur) = current_path {
+        if let Some(cur) = current {
             self.forward.push(cur);
             if self.forward.len() > Self::MAX_LEN {
                 self.forward.remove(0);
@@ -544,9 +550,9 @@ impl NavigationHistory {
         Some(target)
     }
 
-    pub fn go_forward(&mut self, current_path: Option<String>) -> Option<String> {
+    pub fn go_forward(&mut self, current: Option<NavTarget>) -> Option<NavTarget> {
         let target = self.forward.pop()?;
-        if let Some(cur) = current_path {
+        if let Some(cur) = current {
             self.back.push(cur);
             if self.back.len() > Self::MAX_LEN {
                 self.back.remove(0);

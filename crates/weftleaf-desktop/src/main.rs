@@ -3,6 +3,8 @@
 mod commands;
 mod editor_adapter;
 mod file_preview_view;
+mod graph_sim;
+mod graph_view;
 mod overlays;
 mod preview;
 mod service_client;
@@ -26,11 +28,12 @@ use crate::theme::ThemePreference;
 use crate::view_models::ViewMode;
 use crate::views::{StartupOptions, WeftleafApp};
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliViewMode {
     Source,
     Split,
     Preview,
+    Graph,
 }
 
 impl From<CliViewMode> for ViewMode {
@@ -39,6 +42,7 @@ impl From<CliViewMode> for ViewMode {
             CliViewMode::Source => Self::Source,
             CliViewMode::Split => Self::Split,
             CliViewMode::Preview => Self::Preview,
+            CliViewMode::Graph => Self::Source,
         }
     }
 }
@@ -79,7 +83,7 @@ struct Args {
     #[arg(long)]
     file: Option<String>,
 
-    /// Optional initial workspace view mode (source, split, preview).
+    /// Optional initial workspace view mode (source, split, preview, graph).
     #[arg(long, value_enum)]
     mode: Option<CliViewMode>,
 
@@ -166,13 +170,18 @@ fn main() {
         }
     };
 
+    let open_graph = matches!(args.mode, Some(CliViewMode::Graph));
     let startup_options = StartupOptions {
         vault: args.vault.map(|p| p.to_string_lossy().into_owned()),
         file: args
             .file
             .map(|f| f.trim().replace('\\', "/"))
             .filter(|f| !f.is_empty()),
-        mode: args.mode.map(Into::into),
+        mode: args
+            .mode
+            .filter(|m| !matches!(m, CliViewMode::Graph))
+            .map(Into::into),
+        open_graph,
         theme_override: args.theme.map(Into::into),
         inspector_open: args.inspector,
     };

@@ -301,6 +301,23 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn resolve_recoveries(
+        &self,
+        vault_id: VaultId,
+        recovery_id: Option<String>,
+    ) -> Result<usize, CoreError> {
+        match self
+            .await_call(ServiceRequest::ResolveRecoveries {
+                vault_id,
+                recovery_id,
+            })
+            .await?
+        {
+            ServiceResponse::RecoveriesResolved { resolved_count } => Ok(resolved_count),
+            other => Err(protocol_mismatch("RecoveriesResolved", other)),
+        }
+    }
+
     pub async fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError> {
         match self.await_call(ServiceRequest::LoadUserConfig).await? {
             ServiceResponse::UserConfigLoaded(outcome) => Ok(outcome),

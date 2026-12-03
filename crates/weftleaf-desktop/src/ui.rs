@@ -248,6 +248,7 @@ impl Segmented {
     }
 
     /// Dims the whole control (e.g. while the setting it drives is inactive).
+    #[allow(dead_code)]
     pub fn dimmed(mut self, dimmed: bool) -> Self {
         self.dimmed = dimmed;
         self

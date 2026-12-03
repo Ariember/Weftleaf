@@ -50,6 +50,11 @@ pub trait VaultStoragePort: Send + Sync {
         known_revision: &SourceRevision,
     ) -> Result<DocumentExternalState, CoreError>;
     fn list_recoveries(&self, vault_id: VaultId) -> Result<Vec<RecoveryDraftSummary>, CoreError>;
+    fn resolve_recoveries(
+        &self,
+        vault_id: VaultId,
+        recovery_id: Option<&str>,
+    ) -> Result<usize, CoreError>;
     fn read_local_image(
         &self,
         vault_id: VaultId,

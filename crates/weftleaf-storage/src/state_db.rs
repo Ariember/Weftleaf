@@ -506,6 +506,33 @@ impl StateDb {
         Ok(())
     }
 
+    /// Explicitly marks one recovery record (by `recovery_id`) or all unresolved recovery records
+    /// for `vault_id` as resolved when the user dismisses them in the UI.
+    pub fn resolve_recoveries(
+        &self,
+        vault_id: VaultId,
+        recovery_id: Option<&str>,
+    ) -> Result<usize, CoreError> {
+        let conn = self.lock_conn()?;
+        let changed = match recovery_id {
+            Some(id) => conn
+                .execute(
+                    "UPDATE recovery_records SET resolved = 1
+                     WHERE vault_id = ?1 AND recovery_id = ?2 AND resolved = 0",
+                    params![vault_id.to_string(), id],
+                )
+                .map_err(map_sql_err)?,
+            None => conn
+                .execute(
+                    "UPDATE recovery_records SET resolved = 1
+                     WHERE vault_id = ?1 AND resolved = 0",
+                    params![vault_id.to_string()],
+                )
+                .map_err(map_sql_err)?,
+        };
+        Ok(changed)
+    }
+
     pub fn latest_unresolved_recovery_for_source(
         &self,
         source_id: SourceId,

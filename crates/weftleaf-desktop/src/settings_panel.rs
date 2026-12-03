@@ -421,13 +421,7 @@ impl WeftleafApp {
                     .overflow_y_scroll()
                     .px(px(10.0))
                     .py(px(10.0))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .children(nav_children),
-                    ),
+                    .child(div().relative().flex().flex_col().children(nav_children)),
             )
             .child(
                 div()
@@ -900,25 +894,16 @@ impl WeftleafApp {
 
     fn render_settings_files(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let cfg = &self.user_config;
-        let auto_save = cfg.auto_save_file;
         let auto_save_delay = cfg.auto_save_delay_ms;
         let recovery_enabled = cfg.recovery_drafts_enabled;
 
-        let auto_save_switch = Switch::new("set-auto-save")
-            .small()
-            .checked(auto_save)
-            .color(p.accent)
-            .accessibility_label("开启自动保存文件")
-            .on_change(cx.listener(|view, checked: &bool, window, cx| {
-                view.user_config.auto_save_file = *checked;
-                view.apply_runtime_preferences(window, cx);
-            }));
+        let auto_save_badge = pill_badge("实时自动保存已开启", p.accent_soft, p.accent);
 
         let delays: &[(&str, u64)] = &[
+            ("200 ms", 200),
+            ("500 ms", 500),
             ("1 秒", 1000),
-            ("1.5 秒", 1500),
             ("3 秒", 3000),
-            ("5 秒", 5000),
         ];
         let delay_control = segmented(
             "set-auto-save-delay",
@@ -928,16 +913,13 @@ impl WeftleafApp {
                 (
                     *label,
                     auto_save_delay == target,
-                    auto_save.then(|| {
-                        cx.listener(move |view, _, window, cx| {
-                            view.user_config.auto_save_delay_ms = target;
-                            view.apply_runtime_preferences(window, cx);
-                        })
-                    }),
+                    Some(cx.listener(move |view, _, window, cx| {
+                        view.user_config.auto_save_delay_ms = target;
+                        view.apply_runtime_preferences(window, cx);
+                    })),
                 )
             }),
-        )
-        .dimmed(!auto_save);
+        );
 
         let recovery_switch = Switch::new("set-recovery-drafts")
             .small()
@@ -994,11 +976,26 @@ impl WeftleafApp {
             );
 
         let recovery_badge = if self.unresolved_recoveries > 0 {
-            pill_badge(
-                format!("{} 个待处理草稿", self.unresolved_recoveries),
-                p.status_warn_bg,
-                p.status_warn,
-            )
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .child(pill_badge(
+                    format!("{} 个待处理草稿", self.unresolved_recoveries),
+                    p.status_warn_bg,
+                    p.status_warn,
+                ))
+                .child(
+                    Button::new("set-dismiss-recoveries")
+                        .ghost()
+                        .compact()
+                        .label("清除")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.dismiss_recoveries(None, window, cx);
+                        })),
+                )
         } else {
             pill_badge("无未处理草稿", p.hover_bg, p.text_secondary)
         };
@@ -1020,20 +1017,20 @@ impl WeftleafApp {
                 )],
             ))
             .child(settings_group(
-                "自动保存",
-                Some("经安全写入路径防抖落盘，绝不中断输入法组合"),
+                "实时保存",
+                Some("修改即经安全写入路径自动落盘；未退出前仍可随时 Ctrl+Z / Ctrl+Y 回退与重做"),
                 p,
                 vec![
                     setting_row(
-                        "自动保存文件",
-                        "编辑停顿后经安全写入路径自动落盘；输入法组合中、只读模式或存在外部冲突时绝不自动覆盖",
-                        auto_save_switch,
+                        "实时自动保存",
+                        "内容改动、切换笔记、失去焦点或关闭窗口时自动保存，防止意外退出丢失；输入法组合中、只读模式或外部冲突时绝不静默覆盖",
+                        auto_save_badge,
                         p,
                         false,
                     ),
                     setting_row(
-                        "自动保存防抖延迟",
-                        "停止输入后等待指定时长再执行自动保存（需先开启自动保存）",
+                        "实时保存防抖延迟",
+                        "连续键入时合并短时写盘；停止输入后立即落盘",
                         delay_control,
                         p,
                         true,
@@ -1632,23 +1629,18 @@ fn settings_group(
             )
         });
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(header)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .rounded(radius::LG)
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border_subtle)
-                .shadow(elevation::raised(&p))
-                .overflow_hidden()
-                .children(rows),
-        )
+    div().flex().flex_col().gap(px(8.0)).child(header).child(
+        div()
+            .flex()
+            .flex_col()
+            .rounded(radius::LG)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::raised(&p))
+            .overflow_hidden()
+            .children(rows),
+    )
 }
 
 fn setting_row(

@@ -12,7 +12,7 @@ pub const PREVIEW_LINE_HEIGHT_MIN: f32 = 1.3;
 pub const PREVIEW_LINE_HEIGHT_MAX: f32 = 2.2;
 pub const PREVIEW_MAX_WIDTH_MIN: f32 = 560.0;
 pub const PREVIEW_MAX_WIDTH_MAX: f32 = 1400.0;
-pub const AUTO_SAVE_DELAY_MS_MIN: u64 = 500;
+pub const AUTO_SAVE_DELAY_MS_MIN: u64 = 100;
 pub const AUTO_SAVE_DELAY_MS_MAX: u64 = 30_000;
 
 pub const GRAPH_TEXT_OPACITY_MIN: f32 = 0.0;
@@ -203,8 +203,8 @@ impl Default for UserConfig {
             preview_line_height: 1.72,
             preview_max_width: 780.0,
             preview_code_line_numbers: true,
-            auto_save_file: false,
-            auto_save_delay_ms: 1500,
+            auto_save_file: true,
+            auto_save_delay_ms: 200,
             recovery_drafts_enabled: true,
             idle_shutdown_secs: 60,
             last_vault_path: None,
@@ -275,6 +275,7 @@ impl UserConfig {
             PREVIEW_MAX_WIDTH_MAX,
             defaults.preview_max_width,
         );
+        self.auto_save_file = true;
         self.auto_save_delay_ms = self
             .auto_save_delay_ms
             .clamp(AUTO_SAVE_DELAY_MS_MIN, AUTO_SAVE_DELAY_MS_MAX);
@@ -344,6 +345,7 @@ mod tests {
             preview_font_size: 4.0,
             preview_line_height: 9.0,
             preview_max_width: 200.0,
+            auto_save_file: false,
             auto_save_delay_ms: 10,
             window_width: Some(100.0),
             window_height: Some(f32::INFINITY),
@@ -361,6 +363,7 @@ mod tests {
         assert_eq!(cfg.preview_font_size, PREVIEW_FONT_SIZE_MIN);
         assert_eq!(cfg.preview_line_height, PREVIEW_LINE_HEIGHT_MAX);
         assert_eq!(cfg.preview_max_width, PREVIEW_MAX_WIDTH_MIN);
+        assert!(cfg.auto_save_file);
         assert_eq!(cfg.auto_save_delay_ms, AUTO_SAVE_DELAY_MS_MIN);
         assert_eq!(cfg.window_width, None);
         assert_eq!(cfg.window_height, None);
@@ -370,7 +373,8 @@ mod tests {
     fn reset_preferences_preserves_vault_and_window_geometry() {
         let mut cfg = UserConfig {
             theme: "dark".to_string(),
-            auto_save_file: true,
+            auto_save_file: false,
+            auto_save_delay_ms: 3000,
             editor_font_size: 20.0,
             last_vault_path: Some("C:/notes".to_string()),
             window_width: Some(1440.0),
@@ -380,7 +384,8 @@ mod tests {
         cfg.reset_preferences();
 
         assert_eq!(cfg.theme, "system");
-        assert!(!cfg.auto_save_file);
+        assert!(cfg.auto_save_file);
+        assert_eq!(cfg.auto_save_delay_ms, 200);
         assert_eq!(cfg.editor_font_size, 16.0);
         assert_eq!(cfg.last_vault_path.as_deref(), Some("C:/notes"));
         assert_eq!(cfg.window_width, Some(1440.0));

@@ -839,6 +839,15 @@ impl VaultStoragePort for LocalVaultStorage {
         self.state_db.list_unresolved_recoveries(vault_id)
     }
 
+    fn resolve_recoveries(
+        &self,
+        vault_id: VaultId,
+        recovery_id: Option<&str>,
+    ) -> Result<usize, CoreError> {
+        let _ = self.state_db.get_vault(vault_id)?;
+        self.state_db.resolve_recoveries(vault_id, recovery_id)
+    }
+
     fn read_local_image(
         &self,
         vault_id: VaultId,
@@ -1806,6 +1815,49 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(saved, SaveDocumentOutcome::Saved { .. }));
+        assert_eq!(storage.list_recoveries(vault.vault_id).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn explicit_resolve_recoveries_clears_single_and_all_records() {
+        let (_tmp, storage, vault) = make_storage();
+        let vault_dir = PathBuf::from(&vault.root_path);
+        std::fs::write(vault_dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(vault_dir.join("b.md"), "b\n").unwrap();
+
+        let doc_a = storage.open_document(vault.vault_id, "a.md").unwrap();
+        let doc_b = storage.open_document(vault.vault_id, "b.md").unwrap();
+
+        let draft_a = storage
+            .save_recovery_draft(RecoveryDraftRequest {
+                vault_id: vault.vault_id,
+                source_id: doc_a.source_id,
+                relative_path: doc_a.relative_path.clone(),
+                base_revision: doc_a.revision.clone(),
+                buffer_revision: BufferRevision::new(2),
+                content: "draft a\n".to_string(),
+            })
+            .unwrap();
+        let _draft_b = storage
+            .save_recovery_draft(RecoveryDraftRequest {
+                vault_id: vault.vault_id,
+                source_id: doc_b.source_id,
+                relative_path: doc_b.relative_path.clone(),
+                base_revision: doc_b.revision.clone(),
+                buffer_revision: BufferRevision::new(2),
+                content: "draft b\n".to_string(),
+            })
+            .unwrap();
+        assert_eq!(storage.list_recoveries(vault.vault_id).unwrap().len(), 2);
+
+        let single = storage
+            .resolve_recoveries(vault.vault_id, Some(&draft_a.recovery_id))
+            .unwrap();
+        assert_eq!(single, 1);
+        assert_eq!(storage.list_recoveries(vault.vault_id).unwrap().len(), 1);
+
+        let remaining = storage.resolve_recoveries(vault.vault_id, None).unwrap();
+        assert_eq!(remaining, 1);
         assert_eq!(storage.list_recoveries(vault.vault_id).unwrap().len(), 0);
     }
 

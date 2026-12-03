@@ -26,6 +26,7 @@
 | 唯一安全写入路径、`state.sqlite` `operation_journal`、`ReplaceFileW` 与冲突处理 | 已验证 | 覆盖并发旧 revision 拒绝、外部修改/删除冲突、提交窗口竞争（`CommittedWithConflict`）、只读失败与崩溃重启协调 |
 | 检测当前打开文件的外部修改与删除，保留未保存缓冲区 | 已验证 | 后端 `check_document_state` 经跨进程测试验证；桌面端窗口激活与轻量检查已接入 |
 | 输入法组合态安全的防抖恢复草稿策略 | 已实现待验证 | 已基于 `EditorState::is_composing()` 门控 1500ms 防抖恢复草稿（组合态绝不落盘）；真实中文 IME 组合交互待真机人工验证 |
+| 实时自动保存、关闭/切页/失焦自动落盘与会话内跨文件撤销/重做保留 | 已实现待验证 | 默认并强制开启实时保存（默认 200ms 防抖，范围 100ms–30s），在编辑停顿、编辑器/窗口失焦、切换笔记/目录/历史导航及关闭窗口（`on_window_should_close`）时自动串行落盘，杜绝并发保存导致的 `RevisionConflict` 与外部检测误报；`EditorAdapter` 维护有上限（32 篇）的每 `SourceId` `EditorState` 会话缓存，保存与切页不清空撤销栈，退出前随时 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` 回退并同步实时落盘（见 [realtime-save-verification.md](verification/realtime-save-verification.md)） |
 | 用户配置（`config.toml`）与窗口基本状态持久化 | 已验证 | 主题、侧栏、最近 vault 与窗口尺寸持久化通过真机验证；未知配置键显式告警 |
 | 路径安全与 Windows NTFS junction 越界防护 | 已验证 | 拒绝 `..`/盘符/UNC/ADS/保留设备名/末尾空格点及越界 NTFS junction（真机 `mklink /J` 集成测试通过） |
 | 文件安全自动化测试与首轮交付报告 | 已验证 | 见 [s0-s1-verification.md](verification/s0-s1-verification.md) |

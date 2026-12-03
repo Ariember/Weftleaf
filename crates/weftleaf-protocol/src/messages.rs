@@ -111,6 +111,10 @@ pub enum ServiceRequest {
     ListRecoveries {
         vault_id: VaultId,
     },
+    ResolveRecoveries {
+        vault_id: VaultId,
+        recovery_id: Option<String>,
+    },
     LoadUserConfig,
     SaveUserConfig(UserConfig),
     // S2 derived index, search, links, and local preview assets
@@ -166,7 +170,9 @@ impl ServiceRequest {
             | Self::SaveDocument(_)
             | Self::CheckDocumentState { .. }
             | Self::ReadLocalImage { .. } => CAPABILITY_DOCUMENTS,
-            Self::SaveRecoveryDraft(_) | Self::ListRecoveries { .. } => CAPABILITY_RECOVERY,
+            Self::SaveRecoveryDraft(_)
+            | Self::ListRecoveries { .. }
+            | Self::ResolveRecoveries { .. } => CAPABILITY_RECOVERY,
             Self::LoadUserConfig | Self::SaveUserConfig(_) => CAPABILITY_CONFIG,
             Self::GetIndexStatus { .. }
             | Self::TriggerIndexScan { .. }
@@ -197,6 +203,7 @@ pub enum ServiceResponse {
     RecoveryDraftSaved(RecoveryDraftSummary),
     DocumentStateChecked(DocumentExternalState),
     RecoveriesListed(Vec<RecoveryDraftSummary>),
+    RecoveriesResolved { resolved_count: usize },
     UserConfigLoaded(ConfigLoadOutcome),
     UserConfigSaved,
     IndexStatus(Box<IndexStatus>),
@@ -289,6 +296,10 @@ mod tests {
             ServiceRequest::ListRecoveries {
                 vault_id: VaultId::new(),
             },
+            ServiceRequest::ResolveRecoveries {
+                vault_id: VaultId::new(),
+                recovery_id: None,
+            },
             ServiceRequest::LoadUserConfig,
             ServiceRequest::GetIndexStatus { vault_id: None },
             ServiceRequest::QuickOpen(QuickOpenRequest {
@@ -312,8 +323,8 @@ mod tests {
             }),
         ];
 
-        assert_eq!(requests[10].required_capability(), CAPABILITY_FILE_PREVIEW);
-        assert_eq!(requests[11].required_capability(), CAPABILITY_GRAPH);
+        assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
+        assert_eq!(requests[12].required_capability(), CAPABILITY_GRAPH);
         for req in &requests {
             let cap = req.required_capability();
             assert!(

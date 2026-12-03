@@ -1,3 +1,4 @@
+use gpui_kit::component::input::Redo;
 use gpui_kit::{App, KeyBinding, actions};
 
 actions!(
@@ -40,5 +41,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("alt-right", NavigateForward, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("escape", CloseOverlay, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo, None),
     ]);
 }

@@ -832,6 +832,13 @@ fn dispatch_storage_request(
             let list = storage.list_recoveries(vault_id)?;
             Ok(ServiceResponse::RecoveriesListed(list))
         }
+        ServiceRequest::ResolveRecoveries {
+            vault_id,
+            recovery_id,
+        } => {
+            let resolved_count = storage.resolve_recoveries(vault_id, recovery_id.as_deref())?;
+            Ok(ServiceResponse::RecoveriesResolved { resolved_count })
+        }
         ServiceRequest::LoadUserConfig => {
             let loaded = storage.load_user_config()?;
             Ok(ServiceResponse::UserConfigLoaded(loaded))

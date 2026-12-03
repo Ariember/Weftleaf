@@ -127,6 +127,8 @@ pub enum PendingNavigation {
         record_history: bool,
     },
     OpenVault(String),
+    HistoryBack,
+    HistoryForward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

@@ -278,6 +278,26 @@ impl IpcClient {
         }
     }
 
+    pub async fn resolve_recoveries(
+        &mut self,
+        vault_id: VaultId,
+        recovery_id: Option<String>,
+    ) -> Result<usize, CoreError> {
+        match self
+            .send_request(ServiceRequest::ResolveRecoveries {
+                vault_id,
+                recovery_id,
+            })
+            .await?
+        {
+            ServiceResponse::RecoveriesResolved { resolved_count } => Ok(resolved_count),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected RecoveriesResolved response, got {other:?}"),
+            )),
+        }
+    }
+
     pub async fn load_user_config(&mut self) -> Result<ConfigLoadOutcome, CoreError> {
         match self.send_request(ServiceRequest::LoadUserConfig).await? {
             ServiceResponse::UserConfigLoaded(outcome) => Ok(outcome),

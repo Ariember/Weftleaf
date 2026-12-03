@@ -294,7 +294,7 @@ impl<'a> MarkdownView<'a> {
                         .items_center()
                         .gap(px(8.0))
                         .pt(px(2.5))
-                        .child(icon.render(14.5, t.property_icon))
+                        .child(icon.render(17.5, t.property_icon))
                         .child(
                             div()
                                 .text_size(px(13.5))
@@ -490,7 +490,7 @@ impl<'a> MarkdownView<'a> {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon.render(16.5, colors.icon))
+                    .child(icon.render(20.0, colors.icon))
                     .child(div().flex_1().min_w_0().child(title_flow));
 
                 let mut card = div()
@@ -741,19 +741,19 @@ impl<'a> MarkdownView<'a> {
         let t = &self.theme;
         let marker: AnyElement = match item.task_checked {
             Some(true) => div()
-                .mt(px(5.0))
-                .size(px(15.5))
+                .mt(px(4.0))
+                .size(px(17.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .rounded(px(4.0))
                 .bg(t.checkbox_checked_bg)
-                .child(MdIcon::Check.render(11.0, t.checkbox_checked_fg))
+                .child(MdIcon::Check.render(13.0, t.checkbox_checked_fg))
                 .into_any_element(),
             Some(false) => div()
-                .mt(px(5.0))
-                .size(px(15.5))
+                .mt(px(4.0))
+                .size(px(17.0))
                 .flex_shrink_0()
                 .rounded(px(4.0))
                 .border_1()
@@ -834,7 +834,7 @@ impl<'a> MarkdownView<'a> {
                         .gap(px(8.0))
                         .flex_1()
                         .min_w_0()
-                        .child(MdIcon::Image.render(15.0, t.text_muted))
+                        .child(MdIcon::Image.render(18.5, t.text_muted))
                         .child(
                             div()
                                 .text_size(px(12.5))
@@ -870,7 +870,7 @@ impl<'a> MarkdownView<'a> {
                             cx.stop_propagation();
                             cx.open_url(&url_for_click);
                         })
-                        .child(MdIcon::ExternalLink.render(12.5, t.text_secondary))
+                        .child(MdIcon::ExternalLink.render(15.5, t.text_secondary))
                         .child("在浏览器打开"),
                 )
                 .into_any_element();
@@ -887,7 +887,7 @@ impl<'a> MarkdownView<'a> {
             .bg(t.surface_subtle)
             .border_1()
             .border_color(t.border)
-            .child(MdIcon::Image.render(15.0, t.text_muted))
+            .child(MdIcon::Image.render(18.5, t.text_muted))
             .child(
                 div()
                     .text_size(px(12.5))

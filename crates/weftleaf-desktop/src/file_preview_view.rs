@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _,
@@ -21,7 +21,9 @@ use weftleaf_core::{
 };
 use weftleaf_markdown::{MarkdownTheme, highlight_code};
 
-use crate::icons::WeftleafIcon;
+use crate::icons::{
+    WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button,
+};
 use crate::theme::WeftleafPalette;
 use crate::view_models::{FilePreviewSession, ImageBackdrop, ImageZoomMode, PreviewSubMode};
 use crate::views::WeftleafApp;
@@ -122,11 +124,7 @@ impl WeftleafApp {
                         format!("背景底色：{}（点击切换）", fp.image_backdrop.label());
                     header_actions = header_actions
                         .child(
-                            Button::new("fp-zoom-out")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(WeftleafIcon::ZoomOut))
-                                .tooltip("缩小")
+                            toolbar_icon_button("fp-zoom-out", WeftleafIcon::ZoomOut, "缩小")
                                 .disabled(!has_dims)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(fp) = view.file_preview.as_mut() {
@@ -138,7 +136,6 @@ impl WeftleafApp {
                         .child(
                             Button::new("fp-zoom-reset")
                                 .ghost()
-                                .small()
                                 .label(zoom_label)
                                 .tooltip("在「适应窗口」与「100% 原始尺寸」之间切换")
                                 .disabled(!has_dims)
@@ -150,11 +147,7 @@ impl WeftleafApp {
                                 })),
                         )
                         .child(
-                            Button::new("fp-zoom-in")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(WeftleafIcon::ZoomIn))
-                                .tooltip("放大")
+                            toolbar_icon_button("fp-zoom-in", WeftleafIcon::ZoomIn, "放大")
                                 .disabled(!has_dims)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(fp) = view.file_preview.as_mut() {
@@ -164,26 +157,22 @@ impl WeftleafApp {
                                 })),
                         )
                         .child(
-                            Button::new("fp-backdrop")
-                                .ghost()
-                                .small()
-                                .icon(WeftleafIcon::Palette)
-                                .tooltip(backdrop_tip)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    if let Some(fp) = view.file_preview.as_mut() {
-                                        fp.image_backdrop = fp.image_backdrop.cycle();
-                                        cx.notify();
-                                    }
-                                })),
+                            toolbar_icon_button(
+                                "fp-backdrop",
+                                WeftleafIcon::Palette,
+                                backdrop_tip,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(fp) = view.file_preview.as_mut() {
+                                    fp.image_backdrop = fp.image_backdrop.cycle();
+                                    cx.notify();
+                                }
+                            })),
                         );
                 } else if let Some(src) = svg_source {
                     let copy_text = src.clone();
                     header_actions = header_actions.child(
-                        Button::new("fp-copy-svg")
-                            .ghost()
-                            .small()
-                            .icon(WeftleafIcon::Copy)
-                            .tooltip("复制 SVG 源码")
+                        toolbar_icon_button("fp-copy-svg", WeftleafIcon::Copy, "复制 SVG 源码")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                                 view.info_notice = Some("已复制 SVG 源码到剪贴板".to_string());
@@ -229,11 +218,7 @@ impl WeftleafApp {
                     text.clone()
                 };
                 header_actions = header_actions.child(
-                    Button::new("fp-copy-text")
-                        .ghost()
-                        .small()
-                        .icon(WeftleafIcon::Copy)
-                        .tooltip("复制预览内容")
+                    toolbar_icon_button("fp-copy-text", WeftleafIcon::Copy, "复制预览内容")
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
                             view.info_notice = Some("已复制预览文本到剪贴板".to_string());
@@ -246,7 +231,6 @@ impl WeftleafApp {
                     header_actions = header_actions.child(
                         Button::new("fp-edit-as-text")
                             .outline()
-                            .small()
                             .label("文本编辑")
                             .tooltip("在源码编辑器中以 UTF-8 打开并编辑此文件")
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -262,35 +246,31 @@ impl WeftleafApp {
         header_actions = header_actions
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(p.border))
             .child(
-                Button::new("fp-refresh")
-                    .ghost()
-                    .small()
-                    .icon(WeftleafIcon::RefreshCw)
-                    .tooltip("重新载入预览")
+                toolbar_icon_button("fp-refresh", WeftleafIcon::RefreshCw, "重新载入预览")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.open_file_preview_now(rel_for_refresh.clone(), false, window, cx);
                     })),
             )
             .child(
-                Button::new("fp-reveal-explorer")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(WeftleafIcon::FolderSearch))
-                    .tooltip("在文件资源管理器中显示")
-                    .on_click(move |_, _, cx| {
-                        cx.reveal_path(Path::new(&canonical_for_reveal));
-                    }),
+                toolbar_icon_button(
+                    "fp-reveal-explorer",
+                    WeftleafIcon::FolderSearch,
+                    "在文件资源管理器中显示",
+                )
+                .on_click(move |_, _, cx| {
+                    cx.reveal_path(Path::new(&canonical_for_reveal));
+                }),
             )
             .when(allow_system_open, |el| {
                 el.child(
-                    Button::new("fp-open-system")
-                        .ghost()
-                        .small()
-                        .icon(WeftleafIcon::ExternalLink)
-                        .tooltip("用系统默认应用打开")
-                        .on_click(move |_, _, cx| {
-                            cx.open_with_system(Path::new(&canonical_for_open));
-                        }),
+                    toolbar_icon_button(
+                        "fp-open-system",
+                        WeftleafIcon::ExternalLink,
+                        "用系统默认应用打开",
+                    )
+                    .on_click(move |_, _, cx| {
+                        cx.open_with_system(Path::new(&canonical_for_open));
+                    }),
                 )
             });
 
@@ -310,7 +290,7 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .child(Icon::new(cat_icon).small().text_color(cat_color))
+                    .child(sized_icon(cat_icon, icon_size::INLINE).text_color(cat_color))
                     .when_some(dir_prefix, |el, dir| {
                         el.child(
                             div()
@@ -1047,7 +1027,7 @@ fn render_archive_preview_body(
                             .items_center()
                             .gap(px(8.0))
                             .min_w_0()
-                            .child(Icon::new(icon).small().text_color(icon_color))
+                            .child(sized_icon(icon, icon_size::LIST).text_color(icon_color))
                             .child(
                                 div()
                                     .min_w_0()
@@ -1224,10 +1204,10 @@ fn render_unsupported_overview_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(52.0))
-                        .rounded(px(12.0))
+                        .size(px(64.0))
+                        .rounded(px(14.0))
                         .bg(p.accent_soft)
-                        .child(Icon::new(cat_icon).size(px(26.0)).text_color(cat_color)),
+                        .child(sized_icon(cat_icon, icon_size::HERO_CARD).text_color(cat_color)),
                 )
                 .child(
                     div()
@@ -1263,25 +1243,31 @@ fn render_unsupported_overview_card(
                         .mt(px(4.0))
                         .when(preview.allow_system_open, |el| {
                             el.child(
-                                Button::new("fp-card-open-system")
-                                    .primary()
-                                    .small()
-                                    .icon(WeftleafIcon::ExternalLink)
-                                    .label("用系统默认应用打开")
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_with_system(Path::new(&canonical_open));
-                                    }),
+                                labeled_icon_button(
+                                    "fp-card-open-system",
+                                    WeftleafIcon::ExternalLink,
+                                    "用系统默认应用打开",
+                                    icon_size::BUTTON_LABEL,
+                                    false,
+                                )
+                                .primary()
+                                .on_click(move |_, _, cx| {
+                                    cx.open_with_system(Path::new(&canonical_open));
+                                }),
                             )
                         })
                         .child(
-                            Button::new("fp-card-reveal")
-                                .outline()
-                                .small()
-                                .icon(Icon::new(WeftleafIcon::FolderSearch))
-                                .label("在资源管理器中显示")
-                                .on_click(move |_, _, cx| {
-                                    cx.reveal_path(Path::new(&canonical_reveal));
-                                }),
+                            labeled_icon_button(
+                                "fp-card-reveal",
+                                WeftleafIcon::FolderSearch,
+                                "在资源管理器中显示",
+                                icon_size::BUTTON_LABEL,
+                                false,
+                            )
+                            .outline()
+                            .on_click(move |_, _, cx| {
+                                cx.reveal_path(Path::new(&canonical_reveal));
+                            }),
                         ),
                 ),
         )

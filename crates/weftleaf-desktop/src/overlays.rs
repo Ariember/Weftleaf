@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use weftleaf_core::{LinkResolutionStatus, ResolvedLinkTarget, SearchHit};
@@ -49,8 +49,8 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     PaletteCommandEntry {
         id: PaletteCommandId::QuickOpen,
         label: "快速打开笔记或标题",
-        shortcut: "Ctrl+P",
-        keywords: "quick open file note jump 快速打开 跳转",
+        shortcut: "Ctrl+P / Ctrl+K",
+        keywords: "quick open file note jump search 快速打开 跳转 搜索",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::GlobalSearch,
@@ -182,9 +182,9 @@ impl WeftleafApp {
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommandId::ToggleInspector => self.toggle_inspector(cx),
             PaletteCommandId::ToggleGraph => self.toggle_graph_view(window, cx),
-            PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, cx),
-            PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, cx),
-            PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, cx),
+            PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, window, cx),
+            PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, window, cx),
+            PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
             PaletteCommandId::ToggleMermaidMode => {
                 self.mermaid_preview_mode = self.mermaid_preview_mode.toggle();
                 self.mermaid_mode_generation = self.mermaid_mode_generation.wrapping_add(1);
@@ -592,6 +592,9 @@ impl WeftleafApp {
                     .child("未找到匹配的笔记或标题"),
             );
         } else {
+            let selected_idx = self
+                .quick_open_selected
+                .min(self.quick_open_items.len().saturating_sub(1));
             for (idx, item) in self.quick_open_items.iter().enumerate() {
                 let rel = item.relative_path.clone();
                 let line = item.matched_line;
@@ -634,7 +637,7 @@ impl WeftleafApp {
                                 .text_color(p.text_secondary)
                                 .child(format!("{}{}", item.relative_path, tags_str)),
                         ),
-                    if idx == 0 {
+                    if idx == selected_idx {
                         p.selected_bg
                     } else {
                         p.hover_bg.opacity(0.0)
@@ -658,6 +661,27 @@ impl WeftleafApp {
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if view.quick_open_input.read(cx).is_composing()
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => Some(-1),
+                    "down" => Some(1),
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    view.quick_open_selected = step_selection_index(
+                        view.quick_open_selected,
+                        view.quick_open_items.len(),
+                        delta,
+                    );
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -666,19 +690,31 @@ impl WeftleafApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("快速打开"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("快速打开"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child("↑↓ 选择 · Enter 打开"),
+                            ),
                     )
                     .child(
                         Button::new("qo-close")
                             .ghost()
                             .compact()
                             .label("Esc 关闭")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.active_overlay = None;
-                                cx.notify();
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
                             })),
                     ),
             )
@@ -721,8 +757,17 @@ impl WeftleafApp {
                     ),
             );
         } else {
+            let selected_idx = self
+                .search_selected
+                .min(self.search_hits.len().saturating_sub(1));
             for (idx, hit) in self.search_hits.iter().enumerate() {
-                results_el = results_el.child(self.render_search_hit_row(idx, hit, p, cx));
+                results_el = results_el.child(self.render_search_hit_row(
+                    idx,
+                    hit,
+                    idx == selected_idx,
+                    p,
+                    cx,
+                ));
             }
             if let Some(cursor) = self.search_next_cursor.clone() {
                 results_el = results_el.child(
@@ -766,6 +811,23 @@ impl WeftleafApp {
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if view.search_input.read(cx).is_composing() || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => Some(-1),
+                    "down" => Some(1),
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    view.search_selected =
+                        step_selection_index(view.search_selected, view.search_hits.len(), delta);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -774,19 +836,31 @@ impl WeftleafApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("全库搜索"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("全库搜索"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child("↑↓ 选择 · Enter 打开"),
+                            ),
                     )
                     .child(
                         Button::new("search-close")
                             .ghost()
                             .compact()
                             .label("Esc 关闭")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.active_overlay = None;
-                                cx.notify();
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
                             })),
                     ),
             )
@@ -824,6 +898,7 @@ impl WeftleafApp {
         &self,
         idx: usize,
         hit: &SearchHit,
+        is_selected: bool,
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
@@ -847,7 +922,11 @@ impl WeftleafApp {
             .py(px(10.0))
             .rounded(radius::MD)
             .border_1()
-            .border_color(p.border_subtle)
+            .border_color(if is_selected {
+                p.accent
+            } else {
+                p.border_subtle
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.active_overlay = None;
@@ -892,7 +971,8 @@ impl WeftleafApp {
                     .child(format!("{}{heading_bread}", hit.relative_path)),
             )
             .child(snippet_el);
-        HoverFill::new(("search-hit-fill", idx), row, p.canvas, p.hover_bg).into_any_element()
+        let base_bg = if is_selected { p.selected_bg } else { p.canvas };
+        HoverFill::new(("search-hit-fill", idx), row, base_bg, p.hover_bg).into_any_element()
     }
 
     fn render_command_palette_card(
@@ -911,6 +991,8 @@ impl WeftleafApp {
             .gap(px(2.0))
             .overflow_y_scroll();
 
+        let filtered_len = filtered.len();
+        let selected_idx = self.command_selected.min(filtered_len.saturating_sub(1));
         if filtered.is_empty() {
             list = list.child(
                 div()
@@ -958,7 +1040,7 @@ impl WeftleafApp {
                                     .child(cmd.shortcut),
                             )
                         }),
-                    if idx == 0 {
+                    if idx == selected_idx {
                         p.selected_bg
                     } else {
                         p.hover_bg.opacity(0.0)
@@ -982,6 +1064,26 @@ impl WeftleafApp {
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if view.command_input.read(cx).is_composing()
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => Some(-1),
+                    "down" => Some(1),
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    let q = view.command_input.read(cx).value().to_string();
+                    let count = filter_palette_commands(&q).len();
+                    view.command_selected =
+                        step_selection_index(view.command_selected, count, delta);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -990,19 +1092,31 @@ impl WeftleafApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("命令面板"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("命令面板"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child("↑↓ 选择 · Enter 执行"),
+                            ),
                     )
                     .child(
                         Button::new("cmd-close")
                             .ghost()
                             .compact()
                             .label("Esc 关闭")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.active_overlay = None;
-                                cx.notify();
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
                             })),
                     ),
             )
@@ -1092,9 +1206,8 @@ impl WeftleafApp {
                         .ghost()
                         .compact()
                         .label("取消")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.active_overlay = None;
-                            cx.notify();
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.close_active_overlay(window, cx);
                         })),
                 ),
             )
@@ -1157,14 +1270,36 @@ impl WeftleafApp {
                             .ghost()
                             .compact()
                             .label("取消")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.active_overlay = None;
-                                cx.notify();
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
                             })),
                     ),
             )
             .into_any_element()
     }
+}
+
+/// Steps a keyboard selection index within `0..len`, wrapping around the ends.
+pub(crate) fn step_selection_index(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = current.min(len - 1) as isize;
+    let len_i = len as isize;
+    (clamped + delta).rem_euclid(len_i) as usize
+}
+
+/// Returns `true` when pressing Enter in Global Search should open the currently
+/// highlighted hit instead of re-running the search query.
+pub(crate) fn should_open_selected_search_hit(
+    current_query: &str,
+    current_tag_filter: Option<&str>,
+    last_query: &str,
+    last_tag_filter: Option<&str>,
+    loading: bool,
+    has_hits: bool,
+) -> bool {
+    !loading && has_hits && current_query == last_query && current_tag_filter == last_tag_filter
 }
 
 /// Renders original-text search snippet with verified UTF-8 byte highlight spans (spec section 12.2).
@@ -1216,4 +1351,60 @@ fn render_highlighted_snippet(
         row = row.child(clean[cursor..].to_string());
     }
     row.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_selection_index_wraps_and_handles_empty() {
+        assert_eq!(step_selection_index(0, 0, 1), 0);
+        assert_eq!(step_selection_index(0, 0, -1), 0);
+        assert_eq!(step_selection_index(0, 3, 1), 1);
+        assert_eq!(step_selection_index(2, 3, 1), 0);
+        assert_eq!(step_selection_index(0, 3, -1), 2);
+        assert_eq!(step_selection_index(99, 3, -1), 1);
+    }
+
+    #[test]
+    fn should_open_selected_search_hit_requires_fresh_non_empty_results() {
+        assert!(should_open_selected_search_hit(
+            "rust", None, "rust", None, false, true
+        ));
+        assert!(!should_open_selected_search_hit(
+            "rust", None, "rus", None, false, true
+        ));
+        assert!(!should_open_selected_search_hit(
+            "rust",
+            Some("dev"),
+            "rust",
+            None,
+            false,
+            true
+        ));
+        assert!(!should_open_selected_search_hit(
+            "rust", None, "rust", None, true, true
+        ));
+        assert!(!should_open_selected_search_hit(
+            "rust", None, "rust", None, false, false
+        ));
+    }
+
+    #[test]
+    fn command_palette_finds_quick_open_by_ctrl_k_and_search() {
+        let by_k = filter_palette_commands("ctrl+k");
+        assert!(by_k.iter().any(|c| c.id == PaletteCommandId::QuickOpen));
+        let by_search = filter_palette_commands("搜索");
+        assert!(
+            by_search
+                .iter()
+                .any(|c| c.id == PaletteCommandId::QuickOpen)
+        );
+        assert!(
+            by_search
+                .iter()
+                .any(|c| c.id == PaletteCommandId::GlobalSearch)
+        );
+    }
 }

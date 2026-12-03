@@ -373,12 +373,12 @@ impl FileSortOrder {
 }
 
 fn sort_display_name(entry: &DirectoryEntry) -> &str {
-    if entry.kind == DirectoryEntryKind::MarkdownFile {
-        if let Some(dot) = entry.name.rfind('.') {
-            let ext = &entry.name[dot..];
-            if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
-                return &entry.name[..dot];
-            }
+    if entry.kind == DirectoryEntryKind::MarkdownFile
+        && let Some(dot) = entry.name.rfind('.')
+    {
+        let ext = &entry.name[dot..];
+        if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
+            return &entry.name[..dot];
         }
     }
     &entry.name

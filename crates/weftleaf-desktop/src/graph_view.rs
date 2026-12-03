@@ -678,6 +678,7 @@ impl WeftleafApp {
         } else {
             self.schedule_graph_frame_if_needed(window, cx);
         }
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -688,6 +689,7 @@ impl WeftleafApp {
             }
             self.graph_open = false;
             self.graph.interaction.on_mouse_cancel(&mut self.graph.sim);
+            self.restore_focus(window, cx);
             cx.notify();
         } else {
             self.open_graph_view(true, window, cx);
@@ -823,7 +825,7 @@ impl WeftleafApp {
                     .as_ref()
                     .is_some_and(|s| s.relative_path.eq_ignore_ascii_case(&rel_path));
                 if already_open {
-                    self.editor.focus(window, cx);
+                    self.restore_focus(window, cx);
                     cx.notify();
                 } else {
                     self.request_open_document_at_line(rel_path, None, false, window, cx);
@@ -837,6 +839,7 @@ impl WeftleafApp {
                     raw_target: node.label,
                     suggested_path: suggested,
                 });
+                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             SimNodeKind::Tag => {

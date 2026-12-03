@@ -246,6 +246,77 @@ impl StateDb {
         })
     }
 
+    /// Batched `get_or_create_source_identity` executing inside a single `synchronous = FULL`
+    /// transaction so bulk vault scans avoid per-file disk fsync storms while preserving full durability.
+    pub fn get_or_create_source_identities_batch(
+        &self,
+        vault_id: VaultId,
+        entries: &[(String, SourceRevision)],
+    ) -> Result<Vec<SourceId>, CoreError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_unix_ms();
+        let vid = vault_id.to_string();
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+
+        let mut out = Vec::with_capacity(entries.len());
+        {
+            let mut select_stmt = tx
+                .prepare_cached(
+                    "SELECT source_id, last_known_revision FROM source_identity
+                     WHERE vault_id = ?1 AND relative_path = ?2",
+                )
+                .map_err(map_sql_err)?;
+            let mut update_stmt = tx
+                .prepare_cached(
+                    "UPDATE source_identity SET last_known_revision = ?1, status = 'active', updated_at_ms = ?2
+                     WHERE source_id = ?3",
+                )
+                .map_err(map_sql_err)?;
+            let mut insert_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO source_identity (source_id, vault_id, relative_path, last_known_revision, status, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                )
+                .map_err(map_sql_err)?;
+
+            for (rel_path, rev) in entries {
+                if let Some((sid_str, old_rev)) = select_stmt
+                    .query_row(params![&vid, rel_path], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    })
+                    .optional()
+                    .map_err(map_sql_err)?
+                {
+                    let source_id = SourceId::from_str(&sid_str)?;
+                    if old_rev.as_deref() != Some(rev.as_str()) {
+                        update_stmt
+                            .execute(params![rev.as_str(), now, &sid_str])
+                            .map_err(map_sql_err)?;
+                    }
+                    out.push(source_id);
+                } else {
+                    let source_id = SourceId::new();
+                    insert_stmt
+                        .execute(params![
+                            source_id.to_string(),
+                            &vid,
+                            rel_path,
+                            rev.as_str(),
+                            now
+                        ])
+                        .map_err(map_sql_err)?;
+                    out.push(source_id);
+                }
+            }
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(out)
+    }
+
     pub fn get_source_identity(
         &self,
         vault_id: VaultId,

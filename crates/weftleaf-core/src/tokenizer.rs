@@ -21,14 +21,72 @@ pub fn is_cjk_ideograph(c: char) -> bool {
     )
 }
 
-/// Tokenizes arbitrary text for indexing into SQLite FTS5:
+/// Tokenizes arbitrary text for indexing into SQLite FTS5 using a single pre-allocated output buffer:
 /// - Continuous Han runs emit every single character (unigram) and every adjacent pair (bigram).
 /// - Latin/alphanumeric words emit their lowercased full identifier (`snake_case` preserved with `_`),
 ///   plus split sub-tokens across `snake_case`, `camelCase`, `PascalCase`, and digit transitions.
 pub fn tokenize_for_index(input: &str) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    tokenize_internal(input, false, &mut tokens);
-    tokens.join(" ")
+    let mut out = String::with_capacity(input.len().saturating_mul(2).max(32));
+    let mut cjk_run: Vec<char> = Vec::new();
+    let mut word_buf = String::new();
+
+    let push_sep = |out: &mut String| {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+    };
+
+    let flush_cjk = |run: &mut Vec<char>, out: &mut String| {
+        if run.is_empty() {
+            return;
+        }
+        for &ch in run.iter() {
+            push_sep(out);
+            out.push(ch);
+        }
+        for pair in run.windows(2) {
+            push_sep(out);
+            out.push(pair[0]);
+            out.push(pair[1]);
+        }
+        run.clear();
+    };
+
+    let flush_word = |buf: &mut String, out: &mut String| {
+        if buf.is_empty() {
+            return;
+        }
+        let lower = buf.to_lowercase();
+        let trimmed = lower.trim_matches('_');
+        if !trimmed.is_empty() {
+            push_sep(out);
+            out.push_str(trimmed);
+            for part in split_identifier_parts(buf) {
+                if part != trimmed {
+                    push_sep(out);
+                    out.push_str(&part);
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in input.chars() {
+        if is_cjk_ideograph(ch) {
+            flush_word(&mut word_buf, &mut out);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' {
+            flush_cjk(&mut cjk_run, &mut out);
+            word_buf.push(ch);
+        } else {
+            flush_cjk(&mut cjk_run, &mut out);
+            flush_word(&mut word_buf, &mut out);
+        }
+    }
+
+    flush_cjk(&mut cjk_run, &mut out);
+    flush_word(&mut word_buf, &mut out);
+    out
 }
 
 /// Extracts code-symbol and path/identifier tokens for the boosted `symbol_tokens` FTS5 column.

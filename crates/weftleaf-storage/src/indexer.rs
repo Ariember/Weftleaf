@@ -23,7 +23,7 @@ use crate::path_security::{
 };
 use crate::state_db::{StateDb, now_unix_ms};
 
-const INDEX_BATCH_SIZE: usize = 32;
+const INDEX_BATCH_SIZE: usize = 64;
 
 const EXCLUDED_DIRS: &[&str] = &[
     ".git",
@@ -217,7 +217,7 @@ impl LocalVaultIndex {
             }
 
             let mut live_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
-            let mut batch: Vec<(u64, PreparedSourceIndex)> = Vec::with_capacity(INDEX_BATCH_SIZE);
+            let mut raw_batch: Vec<ParsedPendingFile> = Vec::with_capacity(INDEX_BATCH_SIZE);
             let mut indexed_files = 0u64;
             let mut skipped_files = 0u64;
             let mut failed_files = 0u64;
@@ -242,34 +242,30 @@ impl LocalVaultIndex {
                 }
 
                 let task_gen = self.claim_path_generation(vault_id, &file.relative_path);
-                match read_and_prepare_file(
-                    &self.state_db,
-                    vault_id,
+                match read_and_parse_file(
                     &vault.root_path,
                     &file.relative_path,
                     file.file_size,
                     file.modified_at_ms,
                 ) {
-                    Ok(Some(prepared)) => {
+                    Ok(parsed_file) => {
                         if !force_rebuild
                             && let Some(fp) = existing.get(&file.relative_path)
-                            && fp.revision == prepared.revision
-                            && fp.source_id == prepared.source_id
+                            && fp.revision == parsed_file.revision
                         {
-                            // Content revision unchanged despite mtime touch; still refresh metadata lazily or skip.
                             skipped_files += 1;
                             continue;
                         }
-                        batch.push((task_gen, prepared));
-                        if batch.len() >= INDEX_BATCH_SIZE {
-                            let flushed = self.commit_guarded_batch(vault_id, &mut batch)?;
+                        raw_batch.push(ParsedPendingFile {
+                            task_gen,
+                            file: parsed_file,
+                        });
+                        if raw_batch.len() >= INDEX_BATCH_SIZE {
+                            let flushed =
+                                self.resolve_and_commit_batch(vault_id, &mut raw_batch)?;
                             indexed_files += flushed;
-                            // Cooperatively yield between small batches so interactive saves/reads never starve.
                             std::thread::yield_now();
                         }
-                    }
-                    Ok(None) => {
-                        skipped_files += 1;
                     }
                     Err(err) => {
                         warn!(
@@ -283,14 +279,17 @@ impl LocalVaultIndex {
                 }
             }
 
-            if !batch.is_empty() {
-                let flushed = self.commit_guarded_batch(vault_id, &mut batch)?;
+            if !raw_batch.is_empty() {
+                let flushed = self.resolve_and_commit_batch(vault_id, &mut raw_batch)?;
                 indexed_files += flushed;
             }
 
             let removed = self.index_db.prune_missing_paths(vault_id, &live_paths)?;
             for rel in &removed {
                 let _ = self.state_db.mark_source_deleted_by_path(vault_id, rel);
+            }
+            if force_rebuild {
+                let _ = self.index_db.optimize_fts();
             }
 
             let status = self
@@ -355,23 +354,47 @@ impl LocalVaultIndex {
         result
     }
 
-    fn commit_guarded_batch(
+    fn resolve_and_commit_batch(
         &self,
         vault_id: VaultId,
-        batch: &mut Vec<(u64, PreparedSourceIndex)>,
+        raw_batch: &mut Vec<ParsedPendingFile>,
     ) -> Result<u64, CoreError> {
-        let drained = std::mem::take(batch);
-        let valid: Vec<PreparedSourceIndex> = drained
+        let drained = std::mem::take(raw_batch);
+        let current_items: Vec<ParsedPendingFile> = drained
             .into_iter()
-            .filter(|(task_gen, item)| {
-                self.is_path_generation_current(vault_id, &item.relative_path, *task_gen)
+            .filter(|p| {
+                self.is_path_generation_current(vault_id, &p.file.relative_path, p.task_gen)
             })
-            .map(|(_, item)| item)
             .collect();
-        let count = valid.len() as u64;
-        if !valid.is_empty() {
-            self.index_db.upsert_source_batch(&valid)?;
+        if current_items.is_empty() {
+            return Ok(0);
         }
+
+        let id_reqs: Vec<(String, SourceRevision)> = current_items
+            .iter()
+            .map(|p| (p.file.relative_path.clone(), p.file.revision.clone()))
+            .collect();
+        let source_ids = self
+            .state_db
+            .get_or_create_source_identities_batch(vault_id, &id_reqs)?;
+
+        let prepared: Vec<PreparedSourceIndex> = current_items
+            .into_iter()
+            .zip(source_ids)
+            .map(|(p, source_id)| {
+                prepare_source_index(
+                    vault_id,
+                    source_id,
+                    p.file.relative_path,
+                    p.file.revision,
+                    p.file.file_size,
+                    p.file.modified_at_ms,
+                    p.file.parsed,
+                )
+            })
+            .collect();
+        let count = prepared.len() as u64;
+        self.index_db.upsert_source_batch(&prepared)?;
         Ok(count)
     }
 }
@@ -672,14 +695,25 @@ fn walk_vault_markdown_files(
     Ok(discovered)
 }
 
-fn read_and_prepare_file(
-    state_db: &StateDb,
-    vault_id: VaultId,
+struct ParsedFileData {
+    relative_path: String,
+    revision: SourceRevision,
+    file_size: u64,
+    modified_at_ms: Option<i64>,
+    parsed: weftleaf_core::markdown::ParsedMarkdown,
+}
+
+struct ParsedPendingFile {
+    task_gen: u64,
+    file: ParsedFileData,
+}
+
+fn read_and_parse_file(
     vault_root: &Path,
     relative_path: &str,
     file_size: u64,
     modified_at_ms: Option<i64>,
-) -> Result<Option<PreparedSourceIndex>, CoreError> {
+) -> Result<ParsedFileData, CoreError> {
     if file_size > READ_ONLY_HARD_MAX_BYTES {
         return Err(CoreError::new(
             ErrorCode::TooLarge,
@@ -705,17 +739,35 @@ fn read_and_prepare_file(
         )
     })?;
 
+    Ok(ParsedFileData {
+        relative_path: relative_path.to_string(),
+        revision,
+        file_size: bytes.len() as u64,
+        modified_at_ms,
+        parsed,
+    })
+}
+
+fn read_and_prepare_file(
+    state_db: &StateDb,
+    vault_id: VaultId,
+    vault_root: &Path,
+    relative_path: &str,
+    file_size: u64,
+    modified_at_ms: Option<i64>,
+) -> Result<Option<PreparedSourceIndex>, CoreError> {
+    let parsed = read_and_parse_file(vault_root, relative_path, file_size, modified_at_ms)?;
     let identity =
-        state_db.get_or_create_source_identity(vault_id, relative_path, Some(&revision))?;
+        state_db.get_or_create_source_identity(vault_id, relative_path, Some(&parsed.revision))?;
 
     Ok(Some(prepare_source_index(
         vault_id,
         identity.source_id,
-        relative_path.to_string(),
-        revision,
-        bytes.len() as u64,
-        modified_at_ms,
-        parsed,
+        parsed.relative_path,
+        parsed.revision,
+        parsed.file_size,
+        parsed.modified_at_ms,
+        parsed.parsed,
     )))
 }
 

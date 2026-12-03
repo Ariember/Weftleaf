@@ -28,7 +28,7 @@ use weftleaf_core::{
 use crate::path_security::{resolve_within_vault, validate_relative_path};
 use crate::state_db::now_unix_ms;
 
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
+pub const INDEX_SCHEMA_VERSION: u32 = 2;
 pub const INDEX_PARSER_VERSION: u32 = 1;
 const READ_POOL_SIZE: usize = 2;
 const SNIPPET_MAX_CHARS: usize = 220;
@@ -302,12 +302,17 @@ impl IndexDb {
 
         {
             let mut del_fts = tx
-                .prepare_cached("DELETE FROM fts_chunks WHERE source_id = ?1")
+                .prepare_cached(
+                    "DELETE FROM fts_chunks WHERE rowid IN (SELECT chunk_id FROM chunks WHERE source_id = ?1)",
+                )
                 .map_err(map_index_sql_err)?;
-            let mut del_source_by_path = tx
+            let mut find_source_by_path = tx
                 .prepare_cached(
                     "SELECT source_id FROM sources WHERE vault_id = ?1 AND relative_path = ?2",
                 )
+                .map_err(map_index_sql_err)?;
+            let mut source_exists_by_id = tx
+                .prepare_cached("SELECT 1 FROM sources WHERE source_id = ?1")
                 .map_err(map_index_sql_err)?;
             let mut del_source = tx
                 .prepare_cached("DELETE FROM sources WHERE source_id = ?1")
@@ -353,7 +358,7 @@ impl IndexDb {
             let mut ins_fts = tx
                 .prepare_cached(
                     "INSERT INTO fts_chunks (
-                        chunk_id, source_id, vault_id, title_tokens, path_tokens,
+                        rowid, vault_tok, tag_tokens, title_tokens, path_tokens,
                         heading_tokens, symbol_tokens, body_tokens
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
@@ -362,26 +367,36 @@ impl IndexDb {
             for item in batch {
                 let sid = item.source_id.to_string();
                 let vid = item.vault_id.to_string();
+                let vtok = vault_fts_token(item.vault_id);
+                let tag_toks = join_tag_fts_tokens(&item.tags);
 
-                if let Some(old_sid) = del_source_by_path
+                let existing_by_path: Option<String> = find_source_by_path
                     .query_row(params![&vid, &item.relative_path], |r| {
                         r.get::<_, String>(0)
                     })
                     .optional()
-                    .map_err(map_index_sql_err)?
-                {
+                    .map_err(map_index_sql_err)?;
+                if let Some(old_sid) = existing_by_path.as_deref() {
                     del_fts
-                        .execute(params![&old_sid])
+                        .execute(params![old_sid])
                         .map_err(map_index_sql_err)?;
                     del_source
-                        .execute(params![&old_sid])
+                        .execute(params![old_sid])
                         .map_err(map_index_sql_err)?;
                 }
 
-                del_fts.execute(params![&sid]).map_err(map_index_sql_err)?;
-                del_source
-                    .execute(params![&sid])
-                    .map_err(map_index_sql_err)?;
+                if existing_by_path.as_deref() != Some(sid.as_str())
+                    && source_exists_by_id
+                        .query_row(params![&sid], |r| r.get::<_, i64>(0))
+                        .optional()
+                        .map_err(map_index_sql_err)?
+                        .is_some()
+                {
+                    del_fts.execute(params![&sid]).map_err(map_index_sql_err)?;
+                    del_source
+                        .execute(params![&sid])
+                        .map_err(map_index_sql_err)?;
+                }
 
                 ins_source
                     .execute(params![
@@ -466,8 +481,8 @@ impl IndexDb {
                     ins_fts
                         .execute(params![
                             chunk_id,
-                            &sid,
-                            &vid,
+                            &vtok,
+                            &tag_toks,
                             &item.title_tokens,
                             &item.path_tokens,
                             "",
@@ -495,13 +510,23 @@ impl IndexDb {
                             ])
                             .map_err(map_index_sql_err)?;
                         let chunk_id = tx.last_insert_rowid();
+                        let title_toks = if idx == 0 {
+                            item.title_tokens.as_str()
+                        } else {
+                            ""
+                        };
+                        let path_toks = if idx == 0 {
+                            item.path_tokens.as_str()
+                        } else {
+                            ""
+                        };
                         ins_fts
                             .execute(params![
                                 chunk_id,
-                                &sid,
-                                &vid,
-                                &item.title_tokens,
-                                &item.path_tokens,
+                                &vtok,
+                                &tag_toks,
+                                title_toks,
+                                path_toks,
                                 &pc.heading_tokens,
                                 &pc.symbol_tokens,
                                 &pc.body_tokens,
@@ -540,8 +565,11 @@ impl IndexDb {
             return Ok(false);
         };
 
-        tx.execute("DELETE FROM fts_chunks WHERE source_id = ?1", params![&sid])
-            .map_err(map_index_sql_err)?;
+        tx.execute(
+            "DELETE FROM fts_chunks WHERE rowid IN (SELECT chunk_id FROM chunks WHERE source_id = ?1)",
+            params![&sid],
+        )
+        .map_err(map_index_sql_err)?;
         tx.execute("DELETE FROM sources WHERE source_id = ?1", params![&sid])
             .map_err(map_index_sql_err)?;
         bump_generation(&tx)?;
@@ -578,8 +606,11 @@ impl IndexDb {
         let mut removed = Vec::new();
         for (sid, rel) in existing {
             if !live_paths.contains(&rel) {
-                tx.execute("DELETE FROM fts_chunks WHERE source_id = ?1", params![&sid])
-                    .map_err(map_index_sql_err)?;
+                tx.execute(
+                    "DELETE FROM fts_chunks WHERE rowid IN (SELECT chunk_id FROM chunks WHERE source_id = ?1)",
+                    params![&sid],
+                )
+                .map_err(map_index_sql_err)?;
                 tx.execute("DELETE FROM sources WHERE source_id = ?1", params![&sid])
                     .map_err(map_index_sql_err)?;
                 removed.push(rel);
@@ -598,13 +629,39 @@ impl IndexDb {
         let conn = self.lock_writer()?;
         let tx = conn.unchecked_transaction().map_err(map_index_sql_err)?;
         let vid = vault_id.to_string();
-        tx.execute("DELETE FROM fts_chunks WHERE vault_id = ?1", params![&vid])
+        let has_other_vaults: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id != ?1 LIMIT 1)",
+                params![&vid],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
             .map_err(map_index_sql_err)?;
+        if has_other_vaults {
+            tx.execute(
+                "DELETE FROM fts_chunks WHERE rowid IN (SELECT chunk_id FROM chunks WHERE vault_id = ?1)",
+                params![&vid],
+            )
+            .map_err(map_index_sql_err)?;
+        } else {
+            tx.execute(
+                "INSERT INTO fts_chunks(fts_chunks) VALUES('delete-all')",
+                [],
+            )
+            .map_err(map_index_sql_err)?;
+        }
         tx.execute("DELETE FROM sources WHERE vault_id = ?1", params![&vid])
             .map_err(map_index_sql_err)?;
         let generation = bump_generation(&tx)?;
         tx.commit().map_err(map_index_sql_err)?;
         Ok(generation)
+    }
+
+    /// Merges FTS5 inverted-index segments after a full rebuild for tighter disk footprint and faster queries.
+    pub fn optimize_fts(&self) -> Result<(), CoreError> {
+        let conn = self.lock_writer()?;
+        conn.execute("INSERT INTO fts_chunks(fts_chunks) VALUES('optimize')", [])
+            .map_err(map_index_sql_err)?;
+        Ok(())
     }
 
     /// Records a job summary in `index_jobs` for diagnostics.
@@ -684,8 +741,35 @@ impl IndexDb {
             );
         }
 
+        let cand_limit = (offset + limit * 5 + 80).clamp(120, 400);
         let candidates = if let Some(fts_expr) = &normalized.fts_match {
-            query_fts_candidates(&conn, &vid, fts_expr, tag_filter_norm.as_deref(), 500)?
+            let has_other_vaults: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id != ?1 LIMIT 1)",
+                    params![&vid],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .map_err(map_index_sql_err)?;
+            let mut clauses = Vec::with_capacity(3);
+            if has_other_vaults {
+                clauses.push(format!("vault_tok : \"{}\"", vault_fts_token(req.vault_id)));
+            }
+            if let Some(tf) = tag_filter_norm.as_deref() {
+                clauses.push(format!("tag_tokens : \"{}\"", tag_fts_token(tf)));
+            }
+            let scoped_fts = if clauses.is_empty() {
+                fts_expr.clone()
+            } else {
+                clauses.push(format!("({fts_expr})"));
+                clauses.join(" AND ")
+            };
+            query_fts_candidates(
+                &conn,
+                &vid,
+                &scoped_fts,
+                tag_filter_norm.as_deref(),
+                cand_limit,
+            )?
         } else {
             query_literal_fallback_candidates(
                 &conn,
@@ -761,6 +845,10 @@ impl IndexDb {
                 .then_with(|| a.relative_path.cmp(&b.relative_path))
                 .then_with(|| a.range.start_line.cmp(&b.range.start_line))
         });
+
+        // Keep the highest-scoring chunk per source note so a long file never crowds out other matching notes.
+        let mut seen_sources: HashSet<SourceId> = HashSet::new();
+        scored_hits.retain(|hit| seen_sources.insert(hit.source_id));
 
         let total_hits = scored_hits.len() as u64;
         let page: Vec<SearchHit> = scored_hits.into_iter().skip(offset).take(limit).collect();
@@ -1192,33 +1280,41 @@ fn query_fts_candidates(
     max_candidates: usize,
 ) -> Result<Vec<FtsCandidate>, CoreError> {
     let sql = if tag_filter_lower.is_some() {
-        "SELECT s.source_id, s.relative_path, s.title, s.revision,
+        "WITH top_hits AS MATERIALIZED (
+            SELECT rowid AS chunk_id, rank
+            FROM fts_chunks
+            WHERE fts_chunks MATCH ?1
+            ORDER BY rank
+            LIMIT ?4
+         )
+         SELECT s.source_id, s.relative_path, s.title, s.revision,
                 c.heading_path_json, c.start_byte, c.end_byte, c.start_line, c.end_line,
-                c.raw_text, c.truncated,
-                bm25(fts_chunks, 0.0, 0.0, 0.0, 8.0, 6.0, 4.0, 5.0, 1.0) AS rank
-         FROM fts_chunks
-         JOIN chunks c ON c.chunk_id = fts_chunks.chunk_id
-         JOIN sources s ON s.source_id = c.source_id
-         WHERE fts_chunks MATCH ?1
-           AND c.vault_id = ?2
+                c.raw_text, c.truncated, top_hits.rank
+         FROM top_hits
+         CROSS JOIN chunks c ON c.chunk_id = top_hits.chunk_id
+         CROSS JOIN sources s ON s.source_id = c.source_id
+         WHERE c.vault_id = ?2
            AND EXISTS (
                SELECT 1 FROM tags t
                WHERE t.source_id = s.source_id AND t.vault_id = ?2 AND t.tag_lower = ?3
            )
-         ORDER BY rank ASC
-         LIMIT ?4"
+         ORDER BY top_hits.rank ASC"
     } else {
-        "SELECT s.source_id, s.relative_path, s.title, s.revision,
+        "WITH top_hits AS MATERIALIZED (
+            SELECT rowid AS chunk_id, rank
+            FROM fts_chunks
+            WHERE fts_chunks MATCH ?1
+            ORDER BY rank
+            LIMIT ?3
+         )
+         SELECT s.source_id, s.relative_path, s.title, s.revision,
                 c.heading_path_json, c.start_byte, c.end_byte, c.start_line, c.end_line,
-                c.raw_text, c.truncated,
-                bm25(fts_chunks, 0.0, 0.0, 0.0, 8.0, 6.0, 4.0, 5.0, 1.0) AS rank
-         FROM fts_chunks
-         JOIN chunks c ON c.chunk_id = fts_chunks.chunk_id
-         JOIN sources s ON s.source_id = c.source_id
-         WHERE fts_chunks MATCH ?1
-           AND c.vault_id = ?2
-         ORDER BY rank ASC
-         LIMIT ?3"
+                c.raw_text, c.truncated, top_hits.rank
+         FROM top_hits
+         CROSS JOIN chunks c ON c.chunk_id = top_hits.chunk_id
+         CROSS JOIN sources s ON s.source_id = c.source_id
+         WHERE c.vault_id = ?2
+         ORDER BY top_hits.rank ASC"
     };
 
     let mut stmt = conn.prepare(sql).map_err(map_index_sql_err)?;
@@ -2400,16 +2496,21 @@ fn create_index_schema(conn: &Connection) -> Result<(), CoreError> {
         );
 
         CREATE VIRTUAL TABLE fts_chunks USING fts5(
-            chunk_id UNINDEXED,
-            source_id UNINDEXED,
-            vault_id UNINDEXED,
+            vault_tok,
+            tag_tokens,
             title_tokens,
             path_tokens,
             heading_tokens,
             symbol_tokens,
             body_tokens,
+            content='',
+            contentless_delete=1,
+            detail=column,
             tokenize = 'unicode61 remove_diacritics 2 tokenchars ''_'''
         );
+
+        INSERT INTO fts_chunks(fts_chunks, rank)
+        VALUES('rank', 'bm25(0.0, 0.0, 8.0, 6.0, 4.0, 5.0, 1.0)');
 
         CREATE TABLE index_jobs (
             job_id TEXT PRIMARY KEY,
@@ -2427,6 +2528,7 @@ fn create_index_schema(conn: &Connection) -> Result<(), CoreError> {
         CREATE INDEX idx_sources_vault_stem ON sources(vault_id, stem_lower);
         CREATE INDEX idx_sources_vault_filename ON sources(vault_id, filename_lower);
         CREATE INDEX idx_chunks_source ON chunks(source_id);
+        CREATE INDEX idx_chunks_vault ON chunks(vault_id);
         CREATE INDEX idx_headings_source ON headings(source_id, ordinal);
         CREATE INDEX idx_headings_vault ON headings(vault_id);
         CREATE INDEX idx_tags_vault_tag ON tags(vault_id, tag_lower);
@@ -2496,6 +2598,34 @@ fn remove_sqlite_files(db_path: &Path) {
     let mut shm = db_path.as_os_str().to_os_string();
     shm.push("-shm");
     let _ = std::fs::remove_file(shm);
+}
+
+fn vault_fts_token(vault_id: VaultId) -> String {
+    format!("v_{}", vault_id.as_uuid().simple())
+}
+
+fn tag_fts_token(tag_lower: &str) -> String {
+    let hash = blake3::hash(tag_lower.as_bytes());
+    let hex = hash.to_hex();
+    format!("tg_{}", &hex.as_str()[..16])
+}
+
+fn join_tag_fts_tokens(tags: &[String]) -> String {
+    if tags.is_empty() {
+        return String::new();
+    }
+    let mut seen = HashSet::with_capacity(tags.len());
+    let mut out = String::with_capacity(tags.len() * 20);
+    for t in tags {
+        let lower = t.to_lowercase();
+        if seen.insert(lower.clone()) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&tag_fts_token(&lower));
+        }
+    }
+    out
 }
 
 fn link_kind_to_str(kind: LinkKind) -> &'static str {

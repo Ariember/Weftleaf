@@ -719,15 +719,38 @@ impl<'a> LatexParser<'a> {
 
     fn parse_required_arg(&mut self) -> MathNode {
         self.skip_ws();
-        if self.peek_char() == Some('{') {
-            self.bump_char();
-            let inner = self.parse_sequence(&[]);
-            if self.peek_char() == Some('}') {
+        match self.peek_char() {
+            None | Some('}') | Some('&') => MathNode::Row(Vec::new()),
+            Some('{') => {
                 self.bump_char();
+                let inner = self.parse_sequence(&[]);
+                if self.peek_char() == Some('}') {
+                    self.bump_char();
+                }
+                collapse_row(inner)
             }
-            collapse_row(inner)
-        } else {
-            self.parse_atom().unwrap_or(MathNode::Row(Vec::new()))
+            Some('\\') => {
+                if matches!(
+                    self.peek_command_name(),
+                    Some("end" | "right" | "\\" | "cr")
+                ) {
+                    MathNode::Row(Vec::new())
+                } else {
+                    self.parse_command().unwrap_or(MathNode::Row(Vec::new()))
+                }
+            }
+            Some(ch) if ch.is_ascii_digit() => {
+                self.bump_char();
+                MathNode::Number(ch.to_string())
+            }
+            Some(ch) if !ch.is_ascii() && is_cjk_or_ideograph(ch) => {
+                self.bump_char();
+                MathNode::Text {
+                    content: ch.to_string(),
+                    is_operator_name: false,
+                }
+            }
+            Some(_) => self.parse_atom().unwrap_or(MathNode::Row(Vec::new())),
         }
     }
 
@@ -1016,6 +1039,103 @@ mod tests {
                 }
             }
             other => panic!("expected Row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_unbraced_single_token_frac_and_scripts() {
+        assert_eq!(
+            parse_latex(r"\frac12"),
+            MathNode::Frac {
+                num: Box::new(MathNode::Number("1".into())),
+                den: Box::new(MathNode::Number("2".into())),
+                style: FracStyle::Auto,
+            }
+        );
+
+        assert_eq!(
+            parse_latex(r"x_12"),
+            MathNode::Row(vec![
+                MathNode::Script {
+                    base: Box::new(MathNode::Ident("x".into())),
+                    sub: Some(Box::new(MathNode::Number("1".into()))),
+                    sup: None,
+                },
+                MathNode::Number("2".into()),
+            ])
+        );
+
+        // Malformed missing denominator must not swallow the enclosing `}`
+        let malformed = parse_latex(r"\frac{\frac{1}}{2}");
+        match malformed {
+            MathNode::Frac { num, den, .. } => {
+                assert_eq!(
+                    *num,
+                    MathNode::Frac {
+                        num: Box::new(MathNode::Number("1".into())),
+                        den: Box::new(MathNode::Row(Vec::new())),
+                        style: FracStyle::Auto,
+                    }
+                );
+                assert_eq!(*den, MathNode::Number("2".into()));
+            }
+            other => panic!("expected outer Frac, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_aligned_with_nested_unbraced_frac12() {
+        let ast = parse_latex(
+            r"\begin{aligned}
+p(x_1\mid0)
+&=\frac{(1-P)\cdot\frac12}{(1-P)\cdot\frac12+P\cdot\frac12}=1-P,\\
+p(x_2\mid0)&=P.
+\end{aligned}",
+        );
+        match ast {
+            MathNode::Matrix {
+                kind: MatrixKind::Aligned,
+                rows,
+            } => {
+                assert_eq!(rows.len(), 2, "expected 2 aligned rows, got: {rows:?}");
+                assert_eq!(rows[0].len(), 2, "expected 2 cells in row 0: {:?}", rows[0]);
+                assert_eq!(rows[1].len(), 2, "expected 2 cells in row 1: {:?}", rows[1]);
+                // Row 0 RHS should contain an outer Frac whose numerator ends with \frac{1}{2}
+                match &rows[0][1] {
+                    MathNode::Row(items) => {
+                        let frac = items
+                            .iter()
+                            .find(|n| matches!(n, MathNode::Frac { .. }))
+                            .expect("expected outer Frac in row 0 RHS");
+                        match frac {
+                            MathNode::Frac { num, den, .. } => {
+                                let has_half = |node: &MathNode| match node {
+                                    MathNode::Row(ns) => ns.iter().any(|n| {
+                                        matches!(
+                                            n,
+                                            MathNode::Frac { num, den, .. }
+                                                if **num == MathNode::Number("1".into())
+                                                    && **den == MathNode::Number("2".into())
+                                        )
+                                    }),
+                                    _ => false,
+                                };
+                                assert!(
+                                    has_half(num),
+                                    "expected \\frac{{1}}{{2}} in numerator: {num:?}"
+                                );
+                                assert!(
+                                    has_half(den),
+                                    "expected \\frac{{1}}{{2}} in denominator: {den:?}"
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    other => panic!("expected Row in row 0 RHS, got {other:?}"),
+                }
+            }
+            other => panic!("expected Aligned matrix, got {other:?}"),
         }
     }
 }

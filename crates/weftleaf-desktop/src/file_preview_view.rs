@@ -22,7 +22,8 @@ use weftleaf_core::{
 use weftleaf_markdown::{MarkdownTheme, MermaidDiagramView, highlight_code};
 
 use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
-use crate::theme::WeftleafPalette;
+use crate::theme::{WeftleafPalette, radius};
+use crate::ui::Segmented;
 use crate::view_models::{FilePreviewSession, ImageBackdrop, ImageZoomMode, PreviewSubMode};
 use crate::views::WeftleafApp;
 
@@ -105,9 +106,8 @@ impl WeftleafApp {
 
                 if is_svg {
                     header_actions = header_actions.child(render_submode_switcher(
-                        "fp-svg-vis",
+                        "fp-svg-mode",
                         "图像",
-                        "fp-svg-raw",
                         "源码",
                         fp.sub_mode,
                         p,
@@ -185,9 +185,8 @@ impl WeftleafApp {
             } => {
                 if table.is_some() {
                     header_actions = header_actions.child(render_submode_switcher(
-                        "fp-tbl-vis",
+                        "fp-tbl-mode",
                         "表格",
-                        "fp-tbl-raw",
                         "原文",
                         fp.sub_mode,
                         p,
@@ -195,9 +194,8 @@ impl WeftleafApp {
                     ));
                 } else if formatted_text.is_some() {
                     header_actions = header_actions.child(render_submode_switcher(
-                        "fp-json-vis",
+                        "fp-json-mode",
                         "格式化",
-                        "fp-json-raw",
                         "原文",
                         fp.sub_mode,
                         p,
@@ -205,9 +203,8 @@ impl WeftleafApp {
                     ));
                 } else if language_label == "Mermaid" {
                     header_actions = header_actions.child(render_submode_switcher(
-                        "fp-mmd-vis",
+                        "fp-mmd-mode",
                         "图表",
-                        "fp-mmd-raw",
                         "源码",
                         fp.sub_mode,
                         p,
@@ -398,7 +395,7 @@ impl WeftleafApp {
                         .min_h_0()
                         .w_full()
                         .overflow_scroll()
-                        .rounded(px(8.0))
+                        .rounded(radius::LG)
                         .border_1()
                         .border_color(p.border)
                         .bg(md_theme.mermaid.canvas_bg)
@@ -482,52 +479,30 @@ impl WeftleafApp {
 }
 
 fn render_submode_switcher(
-    vis_id: &'static str,
+    id: &'static str,
     vis_label: &'static str,
-    raw_id: &'static str,
     raw_label: &'static str,
     current: PreviewSubMode,
     p: WeftleafPalette,
     cx: &mut Context<WeftleafApp>,
 ) -> impl IntoElement {
-    let tab = |id: &'static str, label: &'static str, mode: PreviewSubMode| {
-        let selected = current == mode;
-        div()
-            .id(id)
-            .px(px(9.0))
-            .py(px(2.0))
-            .rounded(px(5.0))
-            .text_size(px(12.0))
-            .cursor_pointer()
-            .when(selected, |el| {
-                el.bg(p.panel_bg)
-                    .text_color(p.text_primary)
-                    .font_weight(FontWeight::MEDIUM)
-                    .shadow_xs()
-            })
-            .when(!selected, |el| {
-                el.text_color(p.text_secondary)
-                    .hover(move |s| s.text_color(p.text_primary))
-            })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if let Some(fp) = view.file_preview.as_mut() {
-                    fp.sub_mode = mode;
-                    cx.notify();
-                }
-            }))
-            .child(label)
+    let set_mode = |mode: PreviewSubMode| {
+        cx.listener(move |view, _, _, cx| {
+            if let Some(fp) = view.file_preview.as_mut() {
+                fp.sub_mode = mode;
+                cx.notify();
+            }
+        })
     };
-
-    div()
-        .flex()
-        .flex_row()
-        .p(px(2.0))
-        .gap(px(2.0))
-        .rounded(px(7.0))
-        .bg(p.hover_bg)
-        .mr(px(4.0))
-        .child(tab(vis_id, vis_label, PreviewSubMode::Visual))
-        .child(tab(raw_id, raw_label, PreviewSubMode::Raw))
+    div().mr(px(4.0)).child(
+        Segmented::new(id, p)
+            .selected(Some(match current {
+                PreviewSubMode::Visual => 0,
+                PreviewSubMode::Raw => 1,
+            }))
+            .item(vis_label, set_mode(PreviewSubMode::Visual))
+            .item(raw_label, set_mode(PreviewSubMode::Raw)),
+    )
 }
 
 fn render_image_viewer_body(
@@ -570,7 +545,7 @@ fn render_image_viewer_body(
                 .h(px(scaled_h))
                 .flex_none()
                 .object_fit(ObjectFit::Contain)
-                .rounded(px(4.0))
+                .rounded(radius::XS)
                 .with_fallback(move || {
                     render_decode_fallback(fallback_bg, fallback_border, fallback_fg, fallback_sub)
                 })
@@ -581,7 +556,7 @@ fn render_image_viewer_body(
             .max_w_full()
             .max_h_full()
             .object_fit(ObjectFit::ScaleDown)
-            .rounded(px(4.0))
+            .rounded(radius::XS)
             .with_fallback(move || {
                 render_decode_fallback(fallback_bg, fallback_border, fallback_fg, fallback_sub)
             })
@@ -599,7 +574,7 @@ fn render_image_viewer_body(
             .justify_center()
             .overflow_hidden()
             .p(px(20.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(stage_bg)
             .border_1()
             .border_color(p.border)
@@ -613,7 +588,7 @@ fn render_image_viewer_body(
             .min_w_0()
             .overflow_scroll()
             .p(px(20.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(stage_bg)
             .border_1()
             .border_color(p.border)
@@ -678,7 +653,7 @@ fn render_decode_fallback(bg: Hsla, border: Hsla, fg: Hsla, sub: Hsla) -> AnyEle
         .gap(px(6.0))
         .px(px(18.0))
         .py(px(14.0))
-        .rounded(px(8.0))
+        .rounded(radius::LG)
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -807,7 +782,7 @@ fn render_table_preview_body(
                 .justify_between()
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
+                .rounded(radius::MD)
                 .bg(p.sidebar_bg)
                 .border_1()
                 .border_color(p.border)
@@ -821,7 +796,7 @@ fn render_table_preview_body(
                 div()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .text_size(px(11.5))
                     .text_color(p.status_warn)
@@ -841,7 +816,7 @@ fn render_table_preview_body(
                 .min_h_0()
                 .min_w_0()
                 .overflow_scroll()
-                .rounded(px(8.0))
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(p.border)
                 .bg(p.panel_bg)
@@ -879,7 +854,7 @@ fn render_code_preview_body(
         .min_w_0()
         .overflow_scroll()
         .py(px(10.0))
-        .rounded(px(8.0))
+        .rounded(radius::LG)
         .bg(md_theme.code_bg)
         .border_1()
         .border_color(md_theme.code_border)
@@ -955,7 +930,7 @@ fn render_code_preview_body(
                     .justify_between()
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.sidebar_bg)
                     .border_1()
                     .border_color(p.border)
@@ -970,10 +945,10 @@ fn render_code_preview_body(
                 div()
                     .px(px(10.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .border_1()
-                    .border_color(p.status_warn)
+                    .border_color(p.status_warn_border)
                     .text_size(px(12.0))
                     .text_color(p.status_warn)
                     .child(warn.to_string()),
@@ -984,7 +959,7 @@ fn render_code_preview_body(
                 div()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .text_size(px(11.5))
                     .text_color(p.status_warn)
@@ -1014,7 +989,7 @@ fn render_archive_preview_body(
         .min_h_0()
         .min_w_0()
         .overflow_y_scroll()
-        .rounded(px(8.0))
+        .rounded(radius::LG)
         .border_1()
         .border_color(p.border)
         .bg(p.panel_bg);
@@ -1098,7 +1073,7 @@ fn render_archive_preview_body(
                 .justify_between()
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded(px(6.0))
+                .rounded(radius::MD)
                 .bg(p.sidebar_bg)
                 .border_1()
                 .border_color(p.border)
@@ -1115,7 +1090,7 @@ fn render_archive_preview_body(
                 div()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .text_size(px(11.5))
                     .text_color(p.status_warn)
@@ -1130,7 +1105,7 @@ fn render_archive_preview_body(
                 div()
                     .px(px(10.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.accent_soft)
                     .text_size(px(11.5))
                     .text_color(p.accent)
@@ -1185,7 +1160,7 @@ fn render_unsupported_overview_card(
         .gap(px(6.0))
         .w_full()
         .p(px(12.0))
-        .rounded(px(8.0))
+        .rounded(radius::LG)
         .bg(p.sidebar_bg)
         .border_1()
         .border_color(p.border);
@@ -1226,7 +1201,7 @@ fn render_unsupported_overview_card(
                 .w(px(460.0))
                 .max_w_full()
                 .p(px(24.0))
-                .rounded(px(12.0))
+                .rounded(radius::XL)
                 .bg(p.panel_bg)
                 .border_1()
                 .border_color(p.border)
@@ -1236,7 +1211,7 @@ fn render_unsupported_overview_card(
                         .items_center()
                         .justify_center()
                         .size(px(64.0))
-                        .rounded(px(14.0))
+                        .rounded(radius::XL)
                         .bg(p.accent_soft)
                         .child(sized_icon(cat_icon, icon_size::HERO_CARD).text_color(cat_color)),
                 )

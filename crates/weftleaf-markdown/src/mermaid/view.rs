@@ -25,7 +25,7 @@ use super::parser::parse_mermaid;
 use crate::code_block::{CodeClickCallback, CodeCopyCallback};
 use crate::icons::MdIcon;
 use crate::syntax::highlight_code;
-use crate::theme::{MarkdownTheme, MermaidTheme};
+use crate::theme::{MarkdownTheme, MermaidTheme, radius};
 
 /// Display mode for a Mermaid block inside Markdown preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -336,7 +336,7 @@ impl RenderOnce for MermaidDiagramView {
             Err(err) => div()
                 .id(self.id)
                 .p(px(16.0))
-                .rounded(px(8.0))
+                .rounded(radius::LG)
                 .bg(self.theme.note_bg)
                 .border_1()
                 .border_color(self.theme.note_border)
@@ -570,7 +570,7 @@ impl RenderOnce for MermaidBlockView {
                 .gap(px(4.0))
                 .px(px(8.0))
                 .py(px(2.0))
-                .rounded(px(4.5))
+                .rounded(radius::SM)
                 .border_1()
                 .border_color(if is_diag_active {
                     active_tab_border
@@ -628,7 +628,7 @@ impl RenderOnce for MermaidBlockView {
             .gap(px(4.0))
             .px(px(8.0))
             .py(px(2.0))
-            .rounded(px(4.5))
+            .rounded(radius::SM)
             .border_1()
             .border_color(if is_src_active {
                 active_tab_border
@@ -677,7 +677,7 @@ impl RenderOnce for MermaidBlockView {
             .items_center()
             .p(px(2.0))
             .gap(px(2.0))
-            .rounded(px(6.5))
+            .rounded(radius::MD)
             .bg(t.code_lang_badge_bg)
             .whitespace_nowrap()
             .child(diag_tab)
@@ -715,7 +715,7 @@ impl RenderOnce for MermaidBlockView {
                                 .justify_center()
                                 .px(px(5.0))
                                 .py(px(3.0))
-                                .rounded(px(4.5))
+                                .rounded(radius::SM)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(move |_, _, cx| {
@@ -732,7 +732,7 @@ impl RenderOnce for MermaidBlockView {
                                 .id(z_rst_id)
                                 .px(px(5.0))
                                 .py(px(2.0))
-                                .rounded(px(4.5))
+                                .rounded(radius::SM)
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
@@ -755,7 +755,7 @@ impl RenderOnce for MermaidBlockView {
                                 .justify_center()
                                 .px(px(5.0))
                                 .py(px(3.0))
-                                .rounded(px(4.5))
+                                .rounded(radius::SM)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(move |_, _, cx| {
@@ -782,7 +782,7 @@ impl RenderOnce for MermaidBlockView {
             .gap(px(5.0))
             .px(px(8.0))
             .py(px(3.0))
-            .rounded(px(5.0))
+            .rounded(radius::SM)
             .cursor_pointer()
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
@@ -824,7 +824,7 @@ impl RenderOnce for MermaidBlockView {
                             .flex_shrink_0()
                             .px(px(7.0))
                             .py(px(1.5))
-                            .rounded(px(4.5))
+                            .rounded(radius::XS)
                             .bg(t.code_lang_badge_bg)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -852,7 +852,7 @@ impl RenderOnce for MermaidBlockView {
             .flex_col()
             .w_full()
             .my(px(8.0))
-            .rounded(px(9.0))
+            .rounded(radius::LG)
             .bg(if is_diag_active {
                 t.mermaid.canvas_bg
             } else {

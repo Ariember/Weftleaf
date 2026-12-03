@@ -38,7 +38,8 @@ use crate::icons::{
 use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
-use crate::theme::{ThemePreference, WeftleafPalette, apply_theme};
+use crate::theme::{ThemePreference, WeftleafPalette, apply_theme, radius};
+use crate::ui::{HoverFill, Segmented, elevation};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
     FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
@@ -2374,7 +2375,7 @@ impl WeftleafApp {
     }
 
     pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.theme_pref.cycle();
+        let next = self.theme_pref.cycle_for(window.appearance());
         self.set_theme_preference(next, window, cx);
     }
 
@@ -2540,11 +2541,11 @@ impl WeftleafApp {
                     .gap(px(8.0))
                     .w(px(320.0))
                     .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
+                    .px(px(12.0))
+                    .rounded(radius::MD)
                     .bg(p.sidebar_bg)
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(p.border_subtle)
                     .text_size(px(12.5))
                     .text_color(p.text_secondary)
                     .when(has_vault, |el| {
@@ -2593,47 +2594,20 @@ impl WeftleafApp {
                 )
             })
             .when(self.session.is_some(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .p(px(2.0))
-                        .gap(px(2.0))
-                        .rounded(px(7.0))
-                        .bg(p.hover_bg)
-                        .children(
-                            [
-                                ("vm-source", ViewMode::Source),
-                                ("vm-split", ViewMode::Split),
-                                ("vm-preview", ViewMode::Preview),
-                            ]
-                            .into_iter()
-                            .map(|(id, m)| {
-                                let selected = !self.graph_open && mode == m;
-                                div()
-                                    .id(id)
-                                    .px(px(10.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .text_size(px(12.0))
-                                    .cursor_pointer()
-                                    .when(selected, |el| {
-                                        el.bg(p.panel_bg)
-                                            .text_color(p.text_primary)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .shadow_xs()
-                                    })
-                                    .when(!selected, |el| {
-                                        el.text_color(p.text_secondary)
-                                            .hover(move |s| s.text_color(p.text_primary))
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.set_view_mode(m, cx);
-                                    }))
-                                    .child(m.label())
+                let selected_mode = (!self.graph_open)
+                    .then(|| ViewMode::ALL.iter().position(|m| *m == mode))
+                    .flatten();
+                el.child(ViewMode::ALL.iter().copied().fold(
+                    Segmented::new("top-view-mode", p).selected(selected_mode),
+                    |seg, m| {
+                        seg.item(
+                            m.label(),
+                            cx.listener(move |view, _, _, cx| {
+                                view.set_view_mode(m, cx);
                             }),
-                        ),
-                )
+                        )
+                    },
+                ))
                 .child(
                     toolbar_icon_button(
                         "toggle-inspector-btn",
@@ -2692,15 +2666,26 @@ impl WeftleafApp {
     }
 
     /// Leftmost vertical icon column (ribbon) with global actions.
-    fn render_ribbon(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ribbon(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let has_vault = self.vault.is_some();
-        let theme_icon = if p.is_dark {
-            WeftleafIcon::Moon
-        } else {
-            WeftleafIcon::Sun
+        // Each preference has its own glyph, so "follow system" is never
+        // mistaken for an explicit light or dark choice.
+        let theme_icon = match self.theme_pref {
+            ThemePreference::System => WeftleafIcon::SunMoon,
+            ThemePreference::Light => WeftleafIcon::Sun,
+            ThemePreference::Dark => WeftleafIcon::Moon,
         };
-        let theme_tip = format!("主题：{}（点击切换）", self.theme_pref.label());
+        let current = if self.theme_pref == ThemePreference::System {
+            format!(
+                "跟随系统（当前{}）",
+                if p.is_dark { "深色" } else { "浅色" }
+            )
+        } else {
+            self.theme_pref.label().to_string()
+        };
+        let next = self.theme_pref.cycle_for(window.appearance());
+        let theme_tip = format!("主题：{current} · 点击切换为{}", next.label());
 
         div()
             .flex()
@@ -2914,24 +2899,17 @@ impl WeftleafApp {
                 let file_name = rel.rsplit('/').next().unwrap_or(&rel);
                 let label = display_note_name(file_name).to_string();
                 let folder = parent_dir(&rel).to_string();
-                list_body = list_body.child(
+                list_body = list_body.child(row_fill(
+                    ("sb-filter-hit-fill", idx),
                     div()
                         .id(("sb-filter-hit", idx))
                         .flex()
                         .flex_col()
                         .gap(px(1.0))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(5.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(radius::SM)
                         .cursor_pointer()
-                        .when(is_selected, |el| el.bg(p.selected_bg))
-                        .hover(move |s| {
-                            s.bg(if is_selected {
-                                p.selected_bg
-                            } else {
-                                p.hover_bg
-                            })
-                        })
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.current_dir = parent_dir(&rel).to_string();
                             view.request_open_path(rel.clone(), None, true, window, cx);
@@ -2954,7 +2932,9 @@ impl WeftleafApp {
                                     .child(folder),
                             )
                         }),
-                );
+                    p,
+                    is_selected,
+                ));
             }
         } else if on_tags {
             if self.vault_tags.is_empty() {
@@ -2965,20 +2945,20 @@ impl WeftleafApp {
             } else {
                 for (idx, t) in self.vault_tags.iter().enumerate() {
                     let tag_name = t.tag.clone();
-                    list_body = list_body.child(
+                    list_body = list_body.child(row_fill(
+                        ("tag-entry-fill", idx),
                         div()
                             .id(("tag-entry", idx))
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(radius::SM)
                             .text_size(px(13.0))
                             .text_color(p.text_primary)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover_bg))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_search_with_tag(tag_name.clone(), window, cx);
                             }))
@@ -2991,14 +2971,16 @@ impl WeftleafApp {
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
+                                    .px(px(7.0))
                                     .rounded_full()
                                     .bg(p.hover_bg)
                                     .text_size(px(11.0))
                                     .text_color(p.text_secondary)
                                     .child(format!("{}", t.note_count)),
                             ),
-                    );
+                        p,
+                        false,
+                    ));
                 }
             }
         } else if !self.file_tree.is_loaded("") {
@@ -3039,11 +3021,12 @@ impl WeftleafApp {
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .p(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(p.panel_bg)
+                        .p(px(10.0))
+                        .rounded(radius::LG)
+                        .bg(p.surface)
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(p.border_subtle)
+                        .shadow(elevation::raised(&p))
                         .child(
                             div()
                                 .min_w_0()
@@ -3217,7 +3200,8 @@ impl WeftleafApp {
                 DirectoryEntryKind::Directory => {
                     let expanded = self.file_tree.is_expanded(&rel);
                     let click_rel = rel.clone();
-                    level = level.child(
+                    level = level.child(row_fill(
+                        row_id.clone(),
                         tree_row(row_id, p, false)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.toggle_tree_folder(click_rel.clone(), window, cx);
@@ -3236,7 +3220,9 @@ impl WeftleafApp {
                                 ),
                             )
                             .child(div().min_w_0().truncate().child(entry.name.clone())),
-                    );
+                        p,
+                        false,
+                    ));
                     if expanded && depth < MAX_TREE_DEPTH {
                         level = level.child(
                             div()
@@ -3269,7 +3255,8 @@ impl WeftleafApp {
                             }),
                         )
                     };
-                    level = level.child(
+                    level = level.child(row_fill(
+                        row_id.clone(),
                         tree_row(row_id, p, is_selected)
                             .when(!is_markdown && !is_selected, |el| {
                                 el.text_color(p.text_secondary)
@@ -3280,7 +3267,9 @@ impl WeftleafApp {
                             }))
                             .child(leading)
                             .child(div().min_w_0().truncate().child(label)),
-                    );
+                        p,
+                        is_selected,
+                    ));
                 }
             }
         }
@@ -3311,10 +3300,10 @@ impl WeftleafApp {
                     .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(7.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .border_1()
-                    .border_color(p.status_warn)
+                    .border_color(p.status_warn_border)
                     .child(
                         div()
                             .flex_1()
@@ -3354,10 +3343,10 @@ impl WeftleafApp {
                     .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .border_1()
-                    .border_color(p.status_warn)
+                    .border_color(p.status_warn_border)
                     .child(
                         div()
                             .flex()
@@ -3448,10 +3437,10 @@ impl WeftleafApp {
                     .justify_between()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .border_1()
-                    .border_color(p.status_warn)
+                    .border_color(p.status_warn_border)
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -3514,10 +3503,10 @@ impl WeftleafApp {
                             .gap(px(6.0))
                             .px(px(12.0))
                             .py(px(8.0))
-                            .rounded(px(6.0))
+                            .rounded(radius::MD)
                             .bg(p.status_err_bg)
                             .border_1()
-                            .border_color(p.status_err)
+                            .border_color(p.status_err_border)
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -3569,10 +3558,10 @@ impl WeftleafApp {
                             .gap(px(4.0))
                             .px(px(12.0))
                             .py(px(8.0))
-                            .rounded(px(6.0))
+                            .rounded(radius::MD)
                             .bg(p.status_warn_bg)
                             .border_1()
-                            .border_color(p.status_warn)
+                            .border_color(p.status_warn_border)
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -3608,10 +3597,10 @@ impl WeftleafApp {
                         .justify_between()
                         .px(px(12.0))
                         .py(px(7.0))
-                        .rounded(px(6.0))
+                        .rounded(radius::MD)
                         .bg(p.status_warn_bg)
                         .border_1()
-                        .border_color(p.status_warn)
+                        .border_color(p.status_warn_border)
                         .child(
                             div()
                                 .text_size(px(12.0))
@@ -3666,10 +3655,10 @@ impl WeftleafApp {
                         .gap(px(8.0))
                         .px(px(12.0))
                         .py(px(7.0))
-                        .rounded(px(6.0))
+                        .rounded(radius::MD)
                         .bg(p.status_warn_bg)
                         .border_1()
-                        .border_color(p.status_warn)
+                        .border_color(p.status_warn_border)
                         .child(
                             div()
                                 .flex_1()
@@ -3714,7 +3703,7 @@ impl WeftleafApp {
                     div()
                         .px(px(12.0))
                         .py(px(6.0))
-                        .rounded(px(6.0))
+                        .rounded(radius::MD)
                         .bg(p.status_warn_bg)
                         .text_size(px(12.0))
                         .text_color(p.status_warn)
@@ -3727,10 +3716,10 @@ impl WeftleafApp {
                     div()
                         .px(px(12.0))
                         .py(px(6.0))
-                        .rounded(px(6.0))
+                        .rounded(radius::MD)
                         .bg(p.status_warn_bg)
                         .border_1()
-                        .border_color(p.status_warn)
+                        .border_color(p.status_warn_border)
                         .text_size(px(11.0))
                         .text_color(p.text_primary)
                         .child(format!(
@@ -3757,10 +3746,10 @@ impl WeftleafApp {
                     .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(7.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_err_bg)
                     .border_1()
-                    .border_color(p.status_err)
+                    .border_color(p.status_err_border)
                     .child(
                         div()
                             .flex_1()
@@ -3796,7 +3785,7 @@ impl WeftleafApp {
                     .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.accent_soft)
                     .child(
                         div()
@@ -3826,7 +3815,7 @@ impl WeftleafApp {
                 div()
                     .px(px(12.0))
                     .py(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(radius::MD)
                     .bg(p.status_warn_bg)
                     .text_size(px(11.0))
                     .text_color(p.status_warn)
@@ -4029,11 +4018,11 @@ pub(crate) fn app_logo(size: f32) -> impl IntoElement {
 pub(crate) fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoElement {
     div()
         .flex_none()
-        .px(px(5.0))
-        .rounded(px(4.0))
+        .px(px(6.0))
+        .rounded(radius::XS)
         .border_1()
-        .border_color(p.border)
-        .bg(p.panel_bg)
+        .border_color(p.border_subtle)
+        .bg(p.surface)
         .text_size(px(10.5))
         .text_color(p.text_secondary)
         .child(keys)
@@ -4057,7 +4046,8 @@ fn display_note_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// Shared row chrome for the sidebar file tree (folders and files).
+/// Shared row chrome for the sidebar file tree (folders and files). The fill is
+/// owned by [`row_fill`], which fades hover in and out.
 fn tree_row(id: SharedString, p: WeftleafPalette, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -4068,14 +4058,25 @@ fn tree_row(id: SharedString, p: WeftleafPalette, selected: bool) -> Stateful<Di
         .h(px(30.0))
         .pl(px(4.0))
         .pr(px(8.0))
-        .rounded(px(5.0))
+        .rounded(radius::SM)
         .text_size(px(13.5))
         .text_color(p.text_primary)
         .cursor_pointer()
-        .when(selected, |el| {
-            el.bg(p.selected_bg).font_weight(FontWeight::MEDIUM)
-        })
-        .hover(move |s| s.bg(if selected { p.selected_bg } else { p.hover_bg }))
+        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+}
+
+/// Smooth hover / selection fill for sidebar list rows.
+fn row_fill(
+    key: impl Into<gpui_kit::ElementId>,
+    row: Stateful<Div>,
+    p: WeftleafPalette,
+    selected: bool,
+) -> HoverFill {
+    if selected {
+        HoverFill::new(key, row, p.selected_bg, p.selected_bg)
+    } else {
+        HoverFill::new(key, row, p.hover_bg.opacity(0.0), p.hover_bg)
+    }
 }
 
 fn tree_hint(text: &'static str, p: WeftleafPalette) -> Div {
@@ -4206,7 +4207,7 @@ impl Render for WeftleafApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.render_ribbon(cx))
+                    .child(self.render_ribbon(window, cx))
                     .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
                     .child(
                         div()
@@ -4295,16 +4296,23 @@ impl Render for WeftleafApp {
                                                     .items_center()
                                                     .gap(px(8.0))
                                                     .when(doc_has_mermaid, |el| {
-                                                        let diag_active = mermaid_mode
-                                                            == MermaidDisplayMode::Diagram;
-                                                        let src_active = mermaid_mode
-                                                            == MermaidDisplayMode::Source;
+                                                        let selected = if mermaid_mode
+                                                            == MermaidDisplayMode::Diagram
+                                                        {
+                                                            Some(0)
+                                                        } else if mermaid_mode
+                                                            == MermaidDisplayMode::Source
+                                                        {
+                                                            Some(1)
+                                                        } else {
+                                                            None
+                                                        };
                                                         el.child(
                                                             div()
                                                                 .flex()
                                                                 .flex_row()
                                                                 .items_center()
-                                                                .gap(px(5.0))
+                                                                .gap(px(6.0))
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(11.0))
@@ -4312,73 +4320,34 @@ impl Render for WeftleafApp {
                                                                         .child("Mermaid"),
                                                                 )
                                                                 .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_row()
-                                                                        .p(px(2.0))
-                                                                        .gap(px(2.0))
-                                                                        .rounded(px(6.5))
-                                                                        .bg(p.hover_bg)
-                                                                        .child(
-                                                                            div()
-                                                                                .id("note-mermaid-diagram")
-                                                                                .px(px(8.0))
-                                                                                .py(px(1.5))
-                                                                                .rounded(px(4.5))
-                                                                                .text_size(px(11.5))
-                                                                                .cursor_pointer()
-                                                                                .when(diag_active, |b| {
-                                                                                    b.bg(p.panel_bg)
-                                                                                        .text_color(p.text_primary)
-                                                                                        .font_weight(FontWeight::MEDIUM)
-                                                                                        .shadow_xs()
-                                                                                })
-                                                                                .when(!diag_active, |b| {
-                                                                                    b.text_color(p.text_secondary)
-                                                                                        .hover(move |s| {
-                                                                                            s.text_color(p.text_primary)
-                                                                                        })
-                                                                                })
-                                                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                                                    view.mermaid_preview_mode =
-                                                                                        MermaidDisplayMode::Diagram;
-                                                                                    view.mermaid_mode_generation =
-                                                                                        view.mermaid_mode_generation
-                                                                                            .wrapping_add(1);
-                                                                                    cx.notify();
-                                                                                }))
-                                                                                .child("图表"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id("note-mermaid-source")
-                                                                                .px(px(8.0))
-                                                                                .py(px(1.5))
-                                                                                .rounded(px(4.5))
-                                                                                .text_size(px(11.5))
-                                                                                .cursor_pointer()
-                                                                                .when(src_active, |b| {
-                                                                                    b.bg(p.panel_bg)
-                                                                                        .text_color(p.text_primary)
-                                                                                        .font_weight(FontWeight::MEDIUM)
-                                                                                        .shadow_xs()
-                                                                                })
-                                                                                .when(!src_active, |b| {
-                                                                                    b.text_color(p.text_secondary)
-                                                                                        .hover(move |s| {
-                                                                                            s.text_color(p.text_primary)
-                                                                                        })
-                                                                                })
-                                                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                                                    view.mermaid_preview_mode =
-                                                                                        MermaidDisplayMode::Source;
-                                                                                    view.mermaid_mode_generation =
-                                                                                        view.mermaid_mode_generation
-                                                                                            .wrapping_add(1);
-                                                                                    cx.notify();
-                                                                                }))
-                                                                                .child("源码"),
-                                                                        ),
+                                                                    Segmented::new(
+                                                                        "note-mermaid-mode",
+                                                                        p,
+                                                                    )
+                                                                    .compact()
+                                                                    .selected(selected)
+                                                                    .item(
+                                                                        "图表",
+                                                                        cx.listener(|view, _, _, cx| {
+                                                                            view.mermaid_preview_mode =
+                                                                                MermaidDisplayMode::Diagram;
+                                                                            view.mermaid_mode_generation = view
+                                                                                .mermaid_mode_generation
+                                                                                .wrapping_add(1);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                    .item(
+                                                                        "源码",
+                                                                        cx.listener(|view, _, _, cx| {
+                                                                            view.mermaid_preview_mode =
+                                                                                MermaidDisplayMode::Source;
+                                                                            view.mermaid_mode_generation = view
+                                                                                .mermaid_mode_generation
+                                                                                .wrapping_add(1);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ),
                                                                 ),
                                                         )
                                                     })

@@ -9,8 +9,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnimationExt as _, AnyElement, ClipboardItem, Context, Div, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use weftleaf_core::{
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, IndexState, PREVIEW_FONT_SIZE_MAX,
@@ -21,7 +22,8 @@ use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
     status_bar_icon_button,
 };
-use crate::theme::{ThemePreference, WeftleafPalette};
+use crate::theme::{ThemePreference, WeftleafPalette, radius};
+use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, motion};
 use crate::view_models::{SettingsSection, ViewMode};
 use crate::views::{WeftleafApp, app_logo, kbd_hint};
 
@@ -68,10 +70,12 @@ impl WeftleafApp {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .px(px(22.0))
-            .py(px(14.0))
+            .px(px(28.0))
+            .pt(px(20.0))
+            .pb(px(16.0))
+            .bg(p.surface)
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
             .child(
                 div()
                     .flex()
@@ -80,7 +84,7 @@ impl WeftleafApp {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(15.5))
+                            .text_size(px(16.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child(section.label()),
@@ -119,7 +123,7 @@ impl WeftleafApp {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .bg(p.panel_bg)
+            .bg(p.canvas)
             .child(content_header)
             .child(
                 div()
@@ -129,26 +133,32 @@ impl WeftleafApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(22.0))
-                    .py(px(16.0))
-                    .gap(px(16.0))
-                    .child(content_body),
+                    .px(px(28.0))
+                    .pt(px(22.0))
+                    .pb(px(28.0))
+                    .gap(px(20.0))
+                    // Each section glides in when it replaces the previous one.
+                    .child(div().relative().child(content_body).with_animation(
+                        ("settings-section-enter", section as usize),
+                        motion::swap(),
+                        |el, t| el.opacity(t).top(px(6.0 * (1.0 - t))),
+                    )),
             );
 
         div()
             .id("settings-modal-card")
-            .w(px(820.0))
+            .w(px(860.0))
             .max_w_full()
-            .h(px(580.0))
+            .h(px(600.0))
             .max_h_full()
             .flex()
             .flex_row()
             .overflow_hidden()
-            .rounded(px(10.0))
-            .bg(p.panel_bg)
+            .rounded(radius::XL)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.border)
-            .shadow_lg()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(nav_column)
             .child(content_column)
@@ -176,6 +186,10 @@ impl WeftleafApp {
             "后台服务运行中"
         };
 
+        let active_index = SettingsSection::ALL
+            .iter()
+            .position(|sec| *sec == active)
+            .unwrap_or(0);
         let nav_items = SettingsSection::ALL.iter().copied().map(|sec| {
             let selected = sec == active;
             let icon = section_icon(sec);
@@ -185,21 +199,20 @@ impl WeftleafApp {
             } else {
                 p.text_secondary
             };
+            let clear = p.hover_bg.opacity(0.0);
 
-            div()
+            let row = div()
                 .id(("settings-nav", sec as usize))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(9.0))
-                .h(px(34.0))
+                .gap(px(10.0))
+                .h(px(NAV_ROW_HEIGHT))
                 .px(px(10.0))
-                .rounded(px(6.0))
+                .rounded(radius::SM)
                 .cursor_pointer()
-                .when(selected, |el| {
-                    el.bg(p.selected_bg).font_weight(FontWeight::MEDIUM)
-                })
-                .hover(move |s| s.bg(if selected { p.selected_bg } else { p.hover_bg }))
+                .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.settings_section = sec;
                     view.settings_reset_confirm = false;
@@ -222,26 +235,29 @@ impl WeftleafApp {
                         .text_size(px(13.0))
                         .text_color(text_color)
                         .child(sec.label()),
-                )
+                );
+            // The selected row's fill is the sliding highlight underneath.
+            let hover = if selected { clear } else { p.hover_bg };
+            HoverFill::new(("settings-nav-fill", sec as usize), row, clear, hover)
         });
 
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(196.0))
+            .w(px(204.0))
             .h_full()
             .bg(p.sidebar_bg)
             .border_r_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .px(px(16.0))
-                    .pt(px(16.0))
-                    .pb(px(12.0))
+                    .px(px(18.0))
+                    .pt(px(20.0))
+                    .pb(px(16.0))
                     .child(
                         div()
                             .flex()
@@ -274,18 +290,30 @@ impl WeftleafApp {
                     .flex_1()
                     .min_h_0()
                     .px(px(10.0))
-                    .gap(px(3.0))
-                    .children(nav_items),
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(NAV_ROW_GAP))
+                            .child(SpringHighlight::new(
+                                "settings-nav-highlight",
+                                active_index as f32 * (NAV_ROW_HEIGHT + NAV_ROW_GAP),
+                                NAV_ROW_HEIGHT,
+                                p.selected_bg,
+                            ))
+                            .children(nav_items),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .px(px(14.0))
-                    .py(px(12.0))
+                    .px(px(18.0))
+                    .py(px(14.0))
                     .border_t_1()
-                    .border_color(p.border)
+                    .border_color(p.border_subtle)
                     .child(
                         div()
                             .flex()
@@ -315,20 +343,17 @@ impl WeftleafApp {
         let default_mode = ViewMode::from_config_str(&cfg.default_view_mode);
         let ui_font = cfg.ui_font_size;
 
-        let theme_control = segmented_shell(
+        let theme_control = segmented(
+            "set-theme",
             p,
             ThemePreference::ALL.iter().copied().map(|pref| {
-                let selected = pref == current_theme;
-                segmented_option(
-                    ("set-theme", pref as usize),
+                (
                     pref.label(),
-                    selected,
-                    false,
-                    p,
+                    pref == current_theme,
+                    Some(cx.listener(move |view, _, window, cx| {
+                        view.set_theme_preference(pref, window, cx);
+                    })),
                 )
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.set_theme_preference(pref, window, cx);
-                }))
             }),
         );
 
@@ -350,24 +375,21 @@ impl WeftleafApp {
             }),
         );
 
-        let view_mode_control = segmented_shell(
+        let view_mode_control = segmented(
+            "set-default-vm",
             p,
             ViewMode::ALL.iter().copied().map(|mode| {
-                let selected = mode == default_mode;
-                segmented_option(
-                    ("set-default-vm", mode as usize),
+                (
                     mode.label(),
-                    selected,
-                    false,
-                    p,
+                    mode == default_mode,
+                    Some(cx.listener(move |view, _, window, cx| {
+                        view.user_config.default_view_mode = mode.as_config_str().to_string();
+                        if !view.graph_open {
+                            view.view_mode = mode;
+                        }
+                        view.apply_runtime_preferences(window, cx);
+                    })),
                 )
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.user_config.default_view_mode = mode.as_config_str().to_string();
-                    if !view.graph_open {
-                        view.view_mode = mode;
-                    }
-                    view.apply_runtime_preferences(window, cx);
-                }))
             }),
         );
 
@@ -402,7 +424,7 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(20.0))
             .child(settings_group(
                 "主题与视觉",
                 p,
@@ -484,16 +506,18 @@ impl WeftleafApp {
             ("1.8 宽松", 1.8),
             ("2.0 超宽", 2.0),
         ];
-        let lh_control = segmented_shell(
+        let lh_control = segmented(
+            "set-ed-lh",
             p,
-            line_heights.iter().enumerate().map(|(idx, (label, val))| {
-                let selected = (line_height - *val).abs() < 0.05;
+            line_heights.iter().map(|(label, val)| {
                 let target = *val;
-                segmented_option(("set-ed-lh", idx), label, selected, false, p).on_click(
-                    cx.listener(move |view, _, window, cx| {
+                (
+                    *label,
+                    (line_height - target).abs() < 0.05,
+                    Some(cx.listener(move |view, _, window, cx| {
                         view.user_config.editor_line_height = target;
                         view.apply_runtime_preferences(window, cx);
-                    }),
+                    })),
                 )
             }),
         );
@@ -518,18 +542,19 @@ impl WeftleafApp {
                 view.apply_runtime_preferences(window, cx);
             }));
 
-        let tab_control = segmented_shell(
+        let tab_control = segmented(
+            "set-ed-tab",
             p,
             [("2 空格", 2u8), ("4 空格", 4u8)]
                 .into_iter()
-                .enumerate()
-                .map(|(idx, (label, spaces))| {
-                    let selected = tab_size == spaces;
-                    segmented_option(("set-ed-tab", idx), label, selected, false, p).on_click(
-                        cx.listener(move |view, _, window, cx| {
+                .map(|(label, spaces)| {
+                    (
+                        label,
+                        tab_size == spaces,
+                        Some(cx.listener(move |view, _, window, cx| {
                             view.user_config.editor_tab_size = spaces;
                             view.apply_runtime_preferences(window, cx);
-                        }),
+                        })),
                     )
                 }),
         );
@@ -537,7 +562,7 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(20.0))
             .child(settings_group(
                 "源码排版",
                 p,
@@ -622,16 +647,18 @@ impl WeftleafApp {
 
         let preview_lhs: &[(&str, f32)] =
             &[("1.5 紧凑", 1.5), ("1.72 舒适", 1.72), ("1.9 宽松", 1.9)];
-        let lh_control = segmented_shell(
+        let lh_control = segmented(
+            "set-pv-lh",
             p,
-            preview_lhs.iter().enumerate().map(|(idx, (label, val))| {
-                let selected = (line_height - *val).abs() < 0.05;
+            preview_lhs.iter().map(|(label, val)| {
                 let target = *val;
-                segmented_option(("set-pv-lh", idx), label, selected, false, p).on_click(
-                    cx.listener(move |view, _, window, cx| {
+                (
+                    *label,
+                    (line_height - target).abs() < 0.05,
+                    Some(cx.listener(move |view, _, window, cx| {
                         view.user_config.preview_line_height = target;
                         view.apply_runtime_preferences(window, cx);
-                    }),
+                    })),
                 )
             }),
         );
@@ -642,16 +669,18 @@ impl WeftleafApp {
             ("920px", 920.0),
             ("1200px", 1200.0),
         ];
-        let width_control = segmented_shell(
+        let width_control = segmented(
+            "set-pv-width",
             p,
-            widths.iter().enumerate().map(|(idx, (label, val))| {
-                let selected = (max_width - *val).abs() < 10.0;
+            widths.iter().map(|(label, val)| {
                 let target = *val;
-                segmented_option(("set-pv-width", idx), label, selected, false, p).on_click(
-                    cx.listener(move |view, _, window, cx| {
+                (
+                    *label,
+                    (max_width - target).abs() < 10.0,
+                    Some(cx.listener(move |view, _, window, cx| {
                         view.user_config.preview_max_width = target;
                         view.apply_runtime_preferences(window, cx);
-                    }),
+                    })),
                 )
             }),
         );
@@ -669,7 +698,7 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(20.0))
             .child(settings_group(
                 "Markdown 原生预览排版",
                 p,
@@ -729,22 +758,24 @@ impl WeftleafApp {
             ("3 秒", 3000),
             ("5 秒", 5000),
         ];
-        let delay_control = segmented_shell(
+        let delay_control = segmented(
+            "set-auto-save-delay",
             p,
-            delays.iter().enumerate().map(|(idx, (label, ms))| {
-                let selected = auto_save_delay == *ms;
+            delays.iter().map(|(label, ms)| {
                 let target = *ms;
-                let mut opt =
-                    segmented_option(("set-auto-save-delay", idx), label, selected, !auto_save, p);
-                if auto_save {
-                    opt = opt.on_click(cx.listener(move |view, _, window, cx| {
-                        view.user_config.auto_save_delay_ms = target;
-                        view.apply_runtime_preferences(window, cx);
-                    }));
-                }
-                opt
+                (
+                    *label,
+                    auto_save_delay == target,
+                    auto_save.then(|| {
+                        cx.listener(move |view, _, window, cx| {
+                            view.user_config.auto_save_delay_ms = target;
+                            view.apply_runtime_preferences(window, cx);
+                        })
+                    }),
+                )
             }),
-        );
+        )
+        .dimmed(!auto_save);
 
         let recovery_switch = Switch::new("set-recovery-drafts")
             .small()
@@ -813,7 +844,7 @@ impl WeftleafApp {
         let mut stack = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(20.0))
             .child(settings_group(
                 "保存与恢复保护",
                 p,
@@ -868,9 +899,9 @@ impl WeftleafApp {
                         .flex_row()
                         .items_start()
                         .gap(px(8.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .when(idx > 0, |el| el.border_t_1().border_color(p.border))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .when(idx > 0, |el| el.border_t_1().border_color(p.border_subtle))
                         .child(
                             sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
                                 .text_color(p.status_warn),
@@ -900,17 +931,19 @@ impl WeftleafApp {
             ("5 分钟", 300),
             ("不自动退出", 0),
         ];
-        let idle_control = segmented_shell(
+        let idle_control = segmented(
+            "set-idle-timeout",
             p,
-            idle_options.iter().enumerate().map(|(idx, (label, secs))| {
-                let selected = idle_secs == *secs;
+            idle_options.iter().map(|(label, secs)| {
                 let target = *secs;
-                segmented_option(("set-idle-timeout", idx), label, selected, false, p).on_click(
-                    cx.listener(move |view, _, window, cx| {
+                (
+                    *label,
+                    idle_secs == target,
+                    Some(cx.listener(move |view, _, window, cx| {
                         view.user_config.idle_shutdown_secs = target;
                         view.apply_runtime_preferences(window, cx);
                         view.refresh_daemon_status(cx);
-                    }),
+                    })),
                 )
             }),
         );
@@ -1085,10 +1118,10 @@ impl WeftleafApp {
         } else if let Some(err) = &self.diagnostics_error {
             diag_rows.push(
                 div()
-                    .px(px(14.0))
-                    .py(px(10.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
                     .border_t_1()
-                    .border_color(p.border)
+                    .border_color(p.border_subtle)
                     .text_size(px(12.0))
                     .text_color(p.status_err)
                     .child(format!("获取诊断信息失败：{} ({})", err.message, err.code))
@@ -1116,7 +1149,7 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(20.0))
             .child(settings_group(
                 "后台进程策略",
                 p,
@@ -1163,9 +1196,9 @@ impl WeftleafApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .when(idx > 0, |el| el.border_t_1().border_color(p.border))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .when(idx > 0, |el| el.border_t_1().border_color(p.border_subtle))
                     .child(
                         div()
                             .text_size(px(12.5))
@@ -1181,10 +1214,10 @@ impl WeftleafApp {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(14.0))
-            .px(px(14.0))
-            .py(px(14.0))
-            .child(app_logo(44.0))
+            .gap(px(20.0))
+            .px(px(18.0))
+            .py(px(18.0))
+            .child(app_logo(48.0))
             .child(
                 div()
                     .flex()
@@ -1268,7 +1301,7 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(20.0))
             .child(settings_group("关于笺织", p, vec![about_card]))
             .child(settings_group(
                 "重置配置",
@@ -1297,14 +1330,20 @@ fn section_icon(sec: SettingsSection) -> WeftleafIcon {
     }
 }
 
+/// Height and spacing of the settings navigation rows; the sliding highlight
+/// derives its offset from the same numbers.
+const NAV_ROW_HEIGHT: f32 = 36.0;
+const NAV_ROW_GAP: f32 = 4.0;
+
+/// A titled white card floating on the settings canvas.
 fn settings_group(title: &'static str, p: WeftleafPalette, rows: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             div()
-                .px(px(2.0))
+                .px(px(4.0))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_secondary)
@@ -1314,10 +1353,11 @@ fn settings_group(title: &'static str, p: WeftleafPalette, rows: Vec<AnyElement>
             div()
                 .flex()
                 .flex_col()
-                .rounded(px(8.0))
-                .bg(p.window_bg)
+                .rounded(radius::LG)
+                .bg(p.surface)
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.border_subtle)
+                .shadow(elevation::raised(&p))
                 .overflow_hidden()
                 .children(rows),
         )
@@ -1335,10 +1375,12 @@ fn setting_row(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(16.0))
-        .px(px(14.0))
-        .py(px(11.0))
-        .when(top_border, |el| el.border_t_1().border_color(p.border))
+        .gap(px(20.0))
+        .px(px(16.0))
+        .py(px(14.0))
+        .when(top_border, |el| {
+            el.border_t_1().border_color(p.border_subtle)
+        })
         .child(
             div()
                 .flex()
@@ -1377,10 +1419,10 @@ fn kv_row(
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(8.5))
+        .px(px(16.0))
+        .py(px(10.0))
         .border_t_1()
-        .border_color(p.border)
+        .border_color(p.border_subtle)
         .child(
             div()
                 .flex_none()
@@ -1420,46 +1462,29 @@ fn kv_row(
         .into_any_element()
 }
 
-fn segmented_shell(p: WeftleafPalette, items: impl IntoIterator<Item = impl IntoElement>) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .flex_none()
-        .items_center()
-        .p(px(2.0))
-        .gap(px(2.0))
-        .rounded(px(7.0))
-        .bg(p.hover_bg)
-        .children(items)
-}
-
-fn segmented_option(
-    id: (&'static str, usize),
-    label: &'static str,
-    selected: bool,
-    disabled: bool,
+/// Builds a sliding [`Segmented`] control from `(label, selected, on_click)`
+/// options; options without a handler render as disabled.
+fn segmented<L, H>(
+    id: &'static str,
     p: WeftleafPalette,
-) -> gpui_kit::Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(9.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
-        .text_size(px(12.0))
-        .when(!disabled, |el| el.cursor_pointer())
-        .when(disabled, |el| el.opacity(0.45))
-        .when(selected, |el| {
-            el.bg(p.panel_bg)
-                .text_color(p.text_primary)
-                .font_weight(FontWeight::MEDIUM)
-                .shadow_xs()
-        })
-        .when(!selected && !disabled, |el| {
-            el.text_color(p.text_secondary)
-                .hover(move |s| s.text_color(p.text_primary))
-        })
-        .when(!selected && disabled, |el| el.text_color(p.text_secondary))
-        .child(label)
+    options: impl IntoIterator<Item = (L, bool, Option<H>)>,
+) -> Segmented
+where
+    L: Into<SharedString>,
+    H: Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+{
+    let mut control = Segmented::new(id, p);
+    let mut selected = None;
+    for (ix, (label, is_selected, on_click)) in options.into_iter().enumerate() {
+        if is_selected {
+            selected = Some(ix);
+        }
+        control = match on_click {
+            Some(handler) => control.item(label, handler),
+            None => control.disabled_item(label),
+        };
+    }
+    control.selected(selected)
 }
 
 fn stepper_control(
@@ -1477,10 +1502,10 @@ fn stepper_control(
         .items_center()
         .gap(px(4.0))
         .p(px(2.0))
-        .rounded(px(7.0))
-        .bg(p.panel_bg)
+        .rounded(radius::MD)
+        .bg(p.surface)
         .border_1()
-        .border_color(p.border)
+        .border_color(p.border_subtle)
         .child(
             status_bar_icon_button((id_prefix, 0usize), WeftleafIcon::Minus, "减小")
                 .disabled(at_min)

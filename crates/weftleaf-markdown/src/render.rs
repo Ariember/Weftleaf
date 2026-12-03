@@ -25,7 +25,7 @@ use crate::mermaid::{MermaidBlockView, MermaidDisplayMode};
 use crate::parser::{
     Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, TableAlign,
 };
-use crate::theme::{CalloutKind, MarkdownTheme};
+use crate::theme::{CalloutKind, MarkdownTheme, radius};
 
 /// Request passed to a host application's custom image/embed renderer.
 #[derive(Debug, Clone)]
@@ -258,7 +258,7 @@ impl<'a> MarkdownView<'a> {
                             .id(("md-fm-tag", tag_id))
                             .px(px(10.0))
                             .py(px(2.5))
-                            .rounded(px(999.0))
+                            .rounded_full()
                             .bg(t.tag_bg)
                             .border_1()
                             .border_color(t.tag_border)
@@ -285,7 +285,7 @@ impl<'a> MarkdownView<'a> {
                             div()
                                 .px(px(6.0))
                                 .py(px(2.0))
-                                .rounded(px(5.0))
+                                .rounded(radius::SM)
                                 .bg(t.alias_chip_bg)
                                 .hover(move |s| s.bg(hover_bg))
                                 .text_size(px(13.5))
@@ -545,7 +545,7 @@ impl<'a> MarkdownView<'a> {
                     .px(px(18.0))
                     .py(px(12.0))
                     .gap(px(5.0))
-                    .rounded(px(8.0))
+                    .rounded(radius::LG)
                     .bg(colors.bg)
                     .border_1()
                     .border_color(colors.border)
@@ -588,7 +588,7 @@ impl<'a> MarkdownView<'a> {
                     .pl(px(14.0))
                     .pr(px(14.0))
                     .gap(px(12.0))
-                    .rounded_r(px(8.0))
+                    .rounded_r(radius::LG)
                     .bg(t.blockquote_bg)
                     .border_l_4()
                     .border_color(t.blockquote_bar)
@@ -629,7 +629,7 @@ impl<'a> MarkdownView<'a> {
                     .flex_col()
                     .w_full()
                     .my(px(10.0))
-                    .rounded(px(8.0))
+                    .rounded(radius::LG)
                     .border_1()
                     .border_color(t.table_border)
                     .overflow_hidden();
@@ -725,7 +725,7 @@ impl<'a> MarkdownView<'a> {
                 .my(px(8.0))
                 .p(px(12.0))
                 .gap(px(4.0))
-                .rounded(px(8.0))
+                .rounded(radius::LG)
                 .bg(t.surface_subtle)
                 .border_1()
                 .border_color(t.border)
@@ -790,7 +790,7 @@ impl<'a> MarkdownView<'a> {
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .rounded(px(4.0))
+                .rounded(radius::XS)
                 .bg(t.checkbox_checked_bg)
                 .child(MdIcon::Check.render(13.0, t.checkbox_checked_fg))
                 .into_any_element(),
@@ -798,7 +798,7 @@ impl<'a> MarkdownView<'a> {
                 .mt(px(4.0))
                 .size(px(17.0))
                 .flex_shrink_0()
-                .rounded(px(4.0))
+                .rounded(radius::XS)
                 .border_1()
                 .border_color(t.checkbox_border)
                 .into_any_element(),
@@ -865,7 +865,7 @@ impl<'a> MarkdownView<'a> {
                 .px(px(14.0))
                 .py(px(10.0))
                 .my(px(4.0))
-                .rounded(px(8.0))
+                .rounded(radius::LG)
                 .bg(t.surface_subtle)
                 .border_1()
                 .border_color(t.border)
@@ -902,7 +902,7 @@ impl<'a> MarkdownView<'a> {
                         .gap(px(4.0))
                         .px(px(9.0))
                         .py(px(4.0))
-                        .rounded(px(5.0))
+                        .rounded(radius::SM)
                         .border_1()
                         .border_color(t.border)
                         .cursor_pointer()
@@ -926,7 +926,7 @@ impl<'a> MarkdownView<'a> {
             .gap(px(8.0))
             .px(px(12.0))
             .py(px(8.0))
-            .rounded(px(8.0))
+            .rounded(radius::LG)
             .bg(t.surface_subtle)
             .border_1()
             .border_color(t.border)
@@ -1029,7 +1029,7 @@ impl<'a> IntoElement for MarkdownView<'a> {
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .mt(px(4.0))
-                                .rounded(px(4.0))
+                                .rounded(radius::XS)
                                 .bg(t.tag_bg)
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)

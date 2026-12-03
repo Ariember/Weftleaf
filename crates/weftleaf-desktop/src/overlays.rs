@@ -4,16 +4,16 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use weftleaf_core::{LinkResolutionStatus, ResolvedLinkTarget, SearchHit};
 
 use crate::icons::{WeftleafIcon, compact_icon_button};
-use crate::theme::WeftleafPalette;
+use crate::theme::{WeftleafPalette, radius};
+use crate::ui::{HoverFill, Segmented, elevation, motion};
 use crate::view_models::{ActiveOverlay, InspectorTab, ViewMode};
 use crate::views::WeftleafApp;
 
@@ -209,41 +209,36 @@ impl WeftleafApp {
             .unwrap_or_default();
         let meta = self.note_metadata.clone();
         let backlink_count = meta.as_ref().map(|m| m.backlinks.len()).unwrap_or(0);
+        let clear = p.hover_bg.opacity(0.0);
 
         let tab_bar = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .pb(px(8.0))
+            .pb(px(10.0))
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("insp-tab-outline")
-                            .ghost()
-                            .small()
-                            .selected(self.inspector_tab == InspectorTab::Outline)
-                            .label(format!("大纲 {}", headings.len()))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.inspector_tab = InspectorTab::Outline;
-                                cx.notify();
-                            })),
+                Segmented::new("insp-tabs", p)
+                    .compact()
+                    .selected(Some(match self.inspector_tab {
+                        InspectorTab::Outline => 0,
+                        InspectorTab::Backlinks => 1,
+                    }))
+                    .item(
+                        format!("大纲 {}", headings.len()),
+                        cx.listener(|view, _, _, cx| {
+                            view.inspector_tab = InspectorTab::Outline;
+                            cx.notify();
+                        }),
                     )
-                    .child(
-                        Button::new("insp-tab-backlinks")
-                            .ghost()
-                            .small()
-                            .selected(self.inspector_tab == InspectorTab::Backlinks)
-                            .label(format!("反链 {backlink_count}"))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.inspector_tab = InspectorTab::Backlinks;
-                                cx.notify();
-                            })),
+                    .item(
+                        format!("反链 {backlink_count}"),
+                        cx.listener(|view, _, _, cx| {
+                            view.inspector_tab = InspectorTab::Backlinks;
+                            cx.notify();
+                        }),
                     ),
             )
             .child(
@@ -278,13 +273,14 @@ impl WeftleafApp {
                     for (idx, h) in headings.into_iter().enumerate() {
                         let indent = (h.level.saturating_sub(1) as f32) * 10.0;
                         let target_line = h.range.start_line;
-                        content = content.child(
+                        content = content.child(HoverFill::new(
+                            ("outline-h-fill", idx),
                             div()
                                 .id(("outline-h", idx))
-                                .pl(px(6.0 + indent))
-                                .pr(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
+                                .pl(px(8.0 + indent))
+                                .pr(px(8.0))
+                                .py(px(5.0))
+                                .rounded(radius::SM)
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -292,7 +288,7 @@ impl WeftleafApp {
                                 .gap(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(p.text_primary)
-                                .hover(move |s| s.bg(p.hover_bg))
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.jump_editor_to_line(target_line, window, cx);
                                 }))
@@ -303,7 +299,9 @@ impl WeftleafApp {
                                         .text_color(p.text_secondary)
                                         .child(format!("L{target_line}")),
                                 ),
-                        );
+                            clear,
+                            p.hover_bg,
+                        ));
                     }
                 }
             }
@@ -341,18 +339,19 @@ impl WeftleafApp {
                             let title_disp = bl.source_title.clone();
                             let path_disp = bl.source_relative_path.clone();
                             let snippet_disp = bl.snippet.clone();
-                            content = content.child(
+                            content = content.child(HoverFill::new(
+                                ("backlink-item-fill", idx),
                                 div()
                                     .id(("backlink-item", idx))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
-                                    .p(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(p.panel_bg)
+                                    .gap(px(3.0))
+                                    .px(px(10.0))
+                                    .py(px(9.0))
+                                    .rounded(radius::MD)
                                     .border_1()
-                                    .border_color(p.border)
-                                    .hover(move |s| s.bg(p.hover_bg))
+                                    .border_color(p.border_subtle)
+                                    .cursor_pointer()
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.verify_and_open_indexed_location(
                                             sid,
@@ -391,16 +390,18 @@ impl WeftleafApp {
                                             .text_color(p.text_primary)
                                             .child(snippet_disp),
                                     ),
-                            );
+                                p.surface,
+                                p.hover_bg,
+                            ));
                         }
                     }
 
                     // Outgoing links summary (surfaces ambiguous & unresolved links explicitly!)
                     content = content.child(
                         div()
-                            .pt(px(8.0))
+                            .pt(px(10.0))
                             .border_t_1()
-                            .border_color(p.border)
+                            .border_color(p.border_subtle)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_secondary)
@@ -416,7 +417,8 @@ impl WeftleafApp {
                         };
                         let raw_t = out.link.raw_target.clone();
                         let kind = out.link.kind;
-                        content = content.child(
+                        content = content.child(HoverFill::new(
+                            ("outlink-item-fill", idx),
                             div()
                                 .id(("outlink-item", idx))
                                 .flex()
@@ -424,10 +426,10 @@ impl WeftleafApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .hover(move |s| s.bg(p.hover_bg))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(radius::SM)
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.activate_link(kind, raw_t.clone(), window, cx);
                                 }))
@@ -446,7 +448,9 @@ impl WeftleafApp {
                                         .text_color(badge_color)
                                         .child(badge),
                                 ),
-                        );
+                            clear,
+                            p.hover_bg,
+                        ));
                     }
                 } else {
                     content = content.child(
@@ -469,7 +473,7 @@ impl WeftleafApp {
             .border_l_1()
             .border_color(p.border)
             .p(px(12.0))
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(tab_bar)
             .child(content)
     }
@@ -482,6 +486,15 @@ impl WeftleafApp {
         let p = self.palette;
 
         let is_centered_modal = matches!(overlay, ActiveOverlay::Settings);
+        // Re-key the entrance per overlay kind so switching surfaces replays it.
+        let enter_key: &'static str = match overlay {
+            ActiveOverlay::QuickOpen => "overlay-enter-quick-open",
+            ActiveOverlay::GlobalSearch => "overlay-enter-search",
+            ActiveOverlay::CommandPalette => "overlay-enter-palette",
+            ActiveOverlay::Settings => "overlay-enter-settings",
+            ActiveOverlay::AmbiguousLink { .. } => "overlay-enter-ambiguous",
+            ActiveOverlay::UnresolvedLink { .. } => "overlay-enter-unresolved",
+        };
         let card = match overlay {
             ActiveOverlay::QuickOpen => self.render_quick_open_card(p, cx),
             ActiveOverlay::GlobalSearch => self.render_global_search_card(p, cx),
@@ -497,6 +510,10 @@ impl WeftleafApp {
             } => self.render_unresolved_link_card(raw_target, suggested_path, p, cx),
         };
 
+        let scrim_alpha = if is_centered_modal { 0.32 } else { 0.24 };
+        // The dialog rises a little further than the top-anchored popovers.
+        let rise = if is_centered_modal { 14.0 } else { 8.0 };
+
         Some(
             div()
                 .id("weftleaf-overlay-backdrop")
@@ -504,22 +521,41 @@ impl WeftleafApp {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(gpui_kit::hsla(
-                    0.0,
-                    0.0,
-                    0.0,
-                    if is_centered_modal { 0.42 } else { 0.35 },
-                ))
-                .flex()
-                .flex_col()
-                .items_center()
-                .when(is_centered_modal, |el| el.justify_center().py(px(28.0)))
-                .when(!is_centered_modal, |el| el.pt(px(56.0)))
-                .px(px(20.0))
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.close_active_overlay(window, cx);
                 }))
-                .child(card)
+                // Dimmed scrim fades in underneath the content layer.
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, scrim_alpha))
+                        .with_animation(
+                            (gpui_kit::ElementId::from(enter_key), "scrim"),
+                            motion::enter(),
+                            move |el, t| el.bg(gpui_kit::hsla(0.0, 0.0, 0.0, scrim_alpha * t)),
+                        ),
+                )
+                // Content layer keeps the original centring, then floats up into place.
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .when(is_centered_modal, |el| el.justify_center().py(px(28.0)))
+                        .when(!is_centered_modal, |el| el.pt(px(56.0)))
+                        .px(px(20.0))
+                        .child(card)
+                        .with_animation(
+                            (gpui_kit::ElementId::from(enter_key), "card"),
+                            motion::enter(),
+                            move |el, t| el.opacity(t).top(px(rise * (1.0 - t))),
+                        ),
+                )
                 .into_any_element(),
         )
     }
@@ -570,17 +606,17 @@ impl WeftleafApp {
                     format!("  #{}", item.tags.join(" #"))
                 };
 
-                list = list.child(
+                list = list.child(HoverFill::new(
+                    ("qo-item-fill", idx),
                     div()
                         .id(("qo-item", idx))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .when(idx == 0, |el| el.bg(p.selected_bg))
-                        .hover(move |s| s.bg(p.hover_bg))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.active_overlay = None;
                             view.request_open_document_at_line(rel.clone(), line, true, window, cx);
@@ -598,7 +634,13 @@ impl WeftleafApp {
                                 .text_color(p.text_secondary)
                                 .child(format!("{}{}", item.relative_path, tags_str)),
                         ),
-                );
+                    if idx == 0 {
+                        p.selected_bg
+                    } else {
+                        p.hover_bg.opacity(0.0)
+                    },
+                    p.hover_bg,
+                ));
             }
         }
 
@@ -609,11 +651,12 @@ impl WeftleafApp {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .bg(p.panel_bg)
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -716,11 +759,12 @@ impl WeftleafApp {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .bg(p.panel_bg)
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -794,17 +838,17 @@ impl WeftleafApp {
         };
         let snippet_el = render_highlighted_snippet(&hit.snippet, &hit.highlight_ranges, p);
 
-        div()
+        let row = div()
             .id(("search-hit", idx))
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .p(px(9.0))
-            .rounded(px(6.0))
-            .bg(p.sidebar_bg)
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(radius::MD)
             .border_1()
-            .border_color(p.border)
-            .hover(move |s| s.bg(p.hover_bg))
+            .border_color(p.border_subtle)
+            .cursor_pointer()
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.active_overlay = None;
                 view.verify_and_open_indexed_location(
@@ -847,8 +891,8 @@ impl WeftleafApp {
                     .text_color(p.text_secondary)
                     .child(format!("{}{heading_bread}", hit.relative_path)),
             )
-            .child(snippet_el)
-            .into_any_element()
+            .child(snippet_el);
+        HoverFill::new(("search-hit-fill", idx), row, p.canvas, p.hover_bg).into_any_element()
     }
 
     fn render_command_palette_card(
@@ -879,18 +923,18 @@ impl WeftleafApp {
         } else {
             for (idx, cmd) in filtered.into_iter().enumerate() {
                 let cmd_id = cmd.id;
-                list = list.child(
+                list = list.child(HoverFill::new(
+                    ("cmd-item-fill", idx),
                     div()
                         .id(("cmd-item", idx))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .when(idx == 0, |el| el.bg(p.selected_bg))
-                        .hover(move |s| s.bg(p.hover_bg))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.execute_palette_command(cmd_id, window, cx);
                         }))
@@ -905,16 +949,22 @@ impl WeftleafApp {
                                 div()
                                     .px(px(6.0))
                                     .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(p.sidebar_bg)
+                                    .rounded(radius::XS)
+                                    .bg(p.canvas)
                                     .border_1()
-                                    .border_color(p.border)
+                                    .border_color(p.border_subtle)
                                     .text_size(px(11.0))
                                     .text_color(p.text_secondary)
                                     .child(cmd.shortcut),
                             )
                         }),
-                );
+                    if idx == 0 {
+                        p.selected_bg
+                    } else {
+                        p.hover_bg.opacity(0.0)
+                    },
+                    p.hover_bg,
+                ));
             }
         }
 
@@ -925,11 +975,12 @@ impl WeftleafApp {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .bg(p.panel_bg)
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -972,19 +1023,19 @@ impl WeftleafApp {
             let rel = cand.relative_path.clone();
             let line = cand.heading_line;
             let title = cand.title.clone().unwrap_or_else(|| rel.clone());
-            list = list.child(
+            list = list.child(HoverFill::new(
+                ("ambig-cand-fill", idx),
                 div()
                     .id(("ambig-cand", idx))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(p.sidebar_bg)
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(radius::MD)
                     .border_1()
-                    .border_color(p.border)
-                    .hover(move |s| s.bg(p.hover_bg))
+                    .border_color(p.border_subtle)
+                    .cursor_pointer()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.active_overlay = None;
                         view.request_open_document_at_line(rel.clone(), line, true, window, cx);
@@ -1002,7 +1053,9 @@ impl WeftleafApp {
                             .text_color(p.text_secondary)
                             .child(cand.relative_path.clone()),
                     ),
-            );
+                p.canvas,
+                p.hover_bg,
+            ));
         }
 
         div()
@@ -1012,11 +1065,12 @@ impl WeftleafApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .bg(p.panel_bg)
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.status_warn)
+            .border_color(p.status_warn_border)
+            .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -1062,11 +1116,12 @@ impl WeftleafApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .bg(p.panel_bg)
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -1148,7 +1203,7 @@ fn render_highlighted_snippet(
             row = row.child(
                 div()
                     .px(px(2.0))
-                    .rounded(px(3.0))
+                    .rounded(radius::XS)
                     .bg(p.accent_soft)
                     .text_color(p.accent)
                     .font_weight(FontWeight::SEMIBOLD)

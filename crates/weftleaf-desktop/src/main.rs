@@ -11,6 +11,7 @@ mod preview;
 mod service_client;
 mod settings_panel;
 mod theme;
+mod ui;
 mod view_models;
 mod views;
 

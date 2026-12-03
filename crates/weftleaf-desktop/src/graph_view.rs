@@ -19,7 +19,8 @@ use weftleaf_core::{CoreError, GraphNodeKind, IndexState, SourceId, VaultGraphRe
 
 use crate::graph_sim::{GraphCamera, GraphInteraction, GraphSimulation, PointerAction};
 use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
-use crate::theme::WeftleafPalette;
+use crate::theme::{WeftleafPalette, radius};
+use crate::ui::elevation;
 use crate::view_models::{ActiveOverlay, NavTarget};
 use crate::views::WeftleafApp;
 
@@ -815,8 +816,9 @@ impl WeftleafApp {
                         .bottom(px(8.0))
                         .px(px(10.0))
                         .py(px(5.0))
-                        .rounded(px(7.0))
+                        .rounded(radius::MD)
                         .bg(p.panel_bg.opacity(0.92))
+                        .shadow(elevation::hovering(&p))
                         .border_1()
                         .border_color(if hover_footer.2 { p.accent } else { p.border })
                         .flex()

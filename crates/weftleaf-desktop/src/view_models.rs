@@ -10,6 +10,8 @@ use weftleaf_core::{
     TextEncodingInfo, VaultId,
 };
 
+use crate::icons::WeftleafIcon;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveState {
     Saved,
@@ -299,6 +301,14 @@ impl ViewMode {
             Self::Preview => "预览",
         }
     }
+
+    pub fn icon(self) -> WeftleafIcon {
+        match self {
+            Self::Source => WeftleafIcon::PenLine,
+            Self::Split => WeftleafIcon::BookOpen,
+            Self::Preview => WeftleafIcon::Eye,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -373,12 +383,12 @@ impl FileSortOrder {
 }
 
 fn sort_display_name(entry: &DirectoryEntry) -> &str {
-    if entry.kind == DirectoryEntryKind::MarkdownFile {
-        if let Some(dot) = entry.name.rfind('.') {
-            let ext = &entry.name[dot..];
-            if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
-                return &entry.name[..dot];
-            }
+    if entry.kind == DirectoryEntryKind::MarkdownFile
+        && let Some(dot) = entry.name.rfind('.')
+    {
+        let ext = &entry.name[dot..];
+        if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
+            return &entry.name[..dot];
         }
     }
     &entry.name
@@ -893,5 +903,12 @@ mod tests {
             names(&entries),
             ["未命名 10.md", "未命名 2.md", "未命名 1.md", "未命名.md"]
         );
+    }
+
+    #[test]
+    fn view_mode_icons_map_to_distinct_glyphs() {
+        assert_eq!(ViewMode::Source.icon(), WeftleafIcon::PenLine);
+        assert_eq!(ViewMode::Split.icon(), WeftleafIcon::BookOpen);
+        assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::Eye);
     }
 }

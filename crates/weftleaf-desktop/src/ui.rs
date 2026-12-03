@@ -19,12 +19,14 @@ use std::rc::Rc;
 
 use gpui_kit::base::{spring, transition};
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, RenderOnce, Rgba,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 
+use crate::icons::{WeftleafIcon, icon_size, sized_icon};
 use crate::theme::{WeftleafPalette, radius};
 
 /// Layered shadow recipes. Each level stacks a tight contact shadow with a wide,
@@ -195,9 +197,16 @@ impl RenderOnce for HoverFill {
 /// Shared click handler of a segmented option.
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+/// Visual content of a [`Segmented`] option.
+enum SegmentedContent {
+    Text(SharedString),
+    Icon(WeftleafIcon),
+}
+
 /// One option of a [`Segmented`] control.
 struct SegmentedItem {
-    label: SharedString,
+    content: SegmentedContent,
+    tooltip: Option<SharedString>,
     disabled: bool,
     on_click: Option<ClickHandler>,
 }
@@ -260,7 +269,24 @@ impl Segmented {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.items.push(SegmentedItem {
-            label: label.into(),
+            content: SegmentedContent::Text(label.into()),
+            tooltip: None,
+            disabled: false,
+            on_click: Some(Rc::new(on_click)),
+        });
+        self
+    }
+
+    /// An icon-only option with a hover tooltip (e.g. view-mode switcher).
+    pub fn icon_item(
+        mut self,
+        icon: WeftleafIcon,
+        tooltip: impl Into<SharedString>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.items.push(SegmentedItem {
+            content: SegmentedContent::Icon(icon),
+            tooltip: Some(tooltip.into()),
             disabled: false,
             on_click: Some(Rc::new(on_click)),
         });
@@ -270,29 +296,40 @@ impl Segmented {
     /// An option that is shown but cannot be chosen.
     pub fn disabled_item(mut self, label: impl Into<SharedString>) -> Self {
         self.items.push(SegmentedItem {
-            label: label.into(),
+            content: SegmentedContent::Text(label.into()),
+            tooltip: None,
             disabled: true,
             on_click: None,
         });
         self
     }
 
-    /// Measures the widest label so every segment shares one width; equal
+    /// Measures the widest option so every segment shares one width; equal
     /// widths keep the thumb's travel a pure translation.
-    fn segment_width(&self, font_size: Pixels, pad_x: f32, window: &Window, cx: &App) -> f32 {
+    fn segment_width(
+        &self,
+        font_size: Pixels,
+        pad_x: f32,
+        icon_px: f32,
+        window: &Window,
+        cx: &App,
+    ) -> f32 {
         let family = Theme::global(cx).font_family.clone();
         let widest = self
             .items
             .iter()
-            .map(|item| {
-                let mut run = window.text_style().to_run(item.label.len());
-                run.font.family = family.clone();
-                run.font.weight = FontWeight::MEDIUM;
-                let shaped =
-                    window
-                        .text_system()
-                        .shape_line(item.label.clone(), font_size, &[run], None);
-                f32::from(shaped.width)
+            .map(|item| match &item.content {
+                SegmentedContent::Text(label) => {
+                    let mut run = window.text_style().to_run(label.len());
+                    run.font.family = family.clone();
+                    run.font.weight = FontWeight::MEDIUM;
+                    let shaped =
+                        window
+                            .text_system()
+                            .shape_line(label.clone(), font_size, &[run], None);
+                    f32::from(shaped.width)
+                }
+                SegmentedContent::Icon(_) => icon_px,
             })
             .fold(0.0_f32, f32::max);
         (widest + pad_x * 2.0 + 2.0).ceil()
@@ -302,14 +339,25 @@ impl Segmented {
 impl RenderOnce for Segmented {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let (font_size, seg_h, pad_x) = match self.size {
-            SegmentedSize::Regular => (12.0_f32, 24.0_f32, 10.0_f32),
-            SegmentedSize::Compact => (11.5, 20.0, 8.0),
+        let icon_only = !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| matches!(item.content, SegmentedContent::Icon(_)));
+        let (font_size, seg_h, pad_x, icon_px) = match (self.size, icon_only) {
+            (SegmentedSize::Regular, true) => (12.0_f32, 28.0_f32, 7.0_f32, icon_size::INLINE),
+            (SegmentedSize::Compact, true) => (11.5, 22.0, 5.5, 15.0),
+            (SegmentedSize::Regular, false) => (12.0, 24.0, 10.0, icon_size::BADGE),
+            (SegmentedSize::Compact, false) => (11.5, 20.0, 8.0, 14.0),
         };
         const INSET: f32 = 2.0;
         const GAP: f32 = 2.0;
 
-        let seg_w = self.segment_width(px(font_size), pad_x, window, cx);
+        let seg_w = if icon_only {
+            (icon_px + pad_x * 2.0).ceil()
+        } else {
+            self.segment_width(px(font_size), pad_x, icon_px, window, cx)
+        };
         let thumb_target = self
             .selected
             .filter(|ix| *ix < self.items.len())
@@ -340,8 +388,14 @@ impl RenderOnce for Segmented {
                 .h(px(seg_h))
                 .rounded(radius::SM)
                 .text_size(px(font_size))
-                .whitespace_nowrap()
-                .child(item.label);
+                .whitespace_nowrap();
+            seg = match item.content {
+                SegmentedContent::Text(label) => seg.child(label),
+                SegmentedContent::Icon(icon) => seg.child(sized_icon(icon, icon_px)),
+            };
+            if let Some(tip) = item.tooltip {
+                seg = seg.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+            }
             seg = if selected {
                 seg.text_color(p.text_primary)
                     .font_weight(FontWeight::MEDIUM)

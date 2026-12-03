@@ -16,3 +16,6 @@ tracing-subscriber.workspace = true
 weftleaf-core.workspace = true
 weftleaf-protocol.workspace = true
 weftleaf-storage.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

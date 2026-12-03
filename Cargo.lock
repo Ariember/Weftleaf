@@ -7737,6 +7737,7 @@ name = "weftleaf-daemon"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

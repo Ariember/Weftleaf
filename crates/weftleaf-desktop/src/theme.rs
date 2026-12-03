@@ -11,6 +11,22 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
     pub fn cycle(self) -> Self {
         match self {
             Self::System => Self::Light,
@@ -55,6 +71,7 @@ pub struct WeftleafPalette {
     pub selected_bg: Hsla,
     pub status_ok: Hsla,
     pub status_warn: Hsla,
+    pub status_warn_bg: Hsla,
     pub status_err: Hsla,
     pub status_err_bg: Hsla,
 }
@@ -75,6 +92,7 @@ impl WeftleafPalette {
             selected_bg: rgb(0xE2E7FA).into(),
             status_ok: rgb(0x1F8A5B).into(),
             status_warn: rgb(0xB4690E).into(),
+            status_warn_bg: rgb(0xFEF6E7).into(),
             status_err: rgb(0xC63838).into(),
             status_err_bg: rgb(0xFDECEC).into(),
         }
@@ -95,6 +113,7 @@ impl WeftleafPalette {
             selected_bg: rgb(0x26304A).into(),
             status_ok: rgb(0x4AC28B).into(),
             status_warn: rgb(0xE5A94C).into(),
+            status_warn_bg: rgb(0x332A19).into(),
             status_err: rgb(0xF07178).into(),
             status_err_bg: rgb(0x361E22).into(),
         }

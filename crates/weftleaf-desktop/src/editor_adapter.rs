@@ -1,4 +1,4 @@
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Styled as _, Subscription, Window, px, relative,
 };
@@ -56,6 +56,36 @@ impl EditorAdapter {
         }
     }
 
+    pub fn load_document_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        self.buffer_revision = BufferRevision::new(1);
+        let owned = text.to_string();
+        self.state.update(cx, |state, cx| {
+            state.set_value(owned, window, cx);
+        });
+    }
+
+    /// Replaces editor text on a clean external reload while attempting to keep the cursor near
+    /// its previous line/column.
+    pub fn reload_preserving_cursor(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        let prev_pos: Position = self.state.read(cx).cursor_position();
+        self.buffer_revision = BufferRevision::new(1);
+        let owned = text.to_string();
+        let max_line = owned.lines().count().saturating_sub(1) as u32;
+        let clamped_pos = Position::new(prev_pos.line.min(max_line), prev_pos.character);
+        self.state.update(cx, |state, cx| {
+            state.set_value(owned, window, cx);
+            state.set_cursor_position(clamped_pos, window, cx);
+        });
+    }
+
+    pub fn current_text(&self, cx: &App) -> String {
+        self.state.read(cx).value().to_string()
+    }
+
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.state.read(cx).is_composing()
+    }
+
     pub fn bump_revision(&mut self) -> BufferRevision {
         self.buffer_revision = self.buffer_revision.next();
         self.buffer_revision
@@ -64,8 +94,7 @@ impl EditorAdapter {
     pub fn metrics(&self, cx: &App) -> EditorMetrics {
         let state = self.state.read(cx);
         let pos = state.cursor_position();
-        let rope = state.text();
-        let text_str = rope.to_string();
+        let text_str = state.text().to_string();
         let line_count = text_str.lines().count().max(1);
         let char_count = text_str.chars().count();
         EditorMetrics {
@@ -78,9 +107,10 @@ impl EditorAdapter {
         }
     }
 
-    pub fn render_editor(&self, palette: &WeftleafPalette) -> Editor {
+    pub fn render_editor(&self, palette: &WeftleafPalette, readonly: bool) -> Editor {
         Editor::new(&self.state)
             .size_full()
+            .readonly(readonly)
             .bordered(false)
             .appearance(false)
             .bg(palette.panel_bg)

@@ -1,6 +1,10 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
 mod editor_adapter;
 mod service_client;
 mod theme;
+mod view_models;
 mod views;
 
 use std::path::PathBuf;
@@ -23,6 +27,10 @@ struct Args {
     /// Isolated profile directory matching weftleafd and weftleaf-cli.
     #[arg(long)]
     profile_dir: Option<PathBuf>,
+
+    /// Optional local Markdown vault directory to open on startup.
+    #[arg(long)]
+    vault: Option<PathBuf>,
 }
 
 fn main() {
@@ -53,13 +61,22 @@ fn main() {
         }
     };
 
+    let initial_vault = args.vault.map(|p| p.to_string_lossy().into_owned());
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale("zh-CN");
+            commands::register_keybindings(cx);
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-            let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -72,8 +89,9 @@ fn main() {
             };
 
             let client_for_window = service_client.clone();
+            let vault_for_window = initial_vault.clone();
             if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WeftleafApp::new(client_for_window, window, cx))
+                cx.new(|cx| WeftleafApp::new(client_for_window, vault_for_window, window, cx))
             }) {
                 error!(error = ?err, "failed to open Weftleaf main window");
                 service_client.shutdown();

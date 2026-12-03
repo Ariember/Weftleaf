@@ -121,6 +121,11 @@ gpui_kit::assets::icon_assets!(
         Table,
         ZoomIn,
         ZoomOut,
+        Tags,
+        FilePlus,
+        FileSearch,
+        GitFork,
+        Folders,
     ]
 );
 

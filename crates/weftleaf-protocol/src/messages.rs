@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonInstanceId, DaemonStatus,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, HealthInfo, OpenedDocument,
-    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, SaveDocumentOutcome,
-    SaveDocumentRequest, SourceId, SourceRevision, UserConfig, VaultId, VaultSummary,
+    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonInstanceId,
+    DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState, HealthInfo,
+    IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
+    NoteMetadata, OpenedDocument, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
+    SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
+    TagSummary, UserConfig, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -39,6 +42,7 @@ pub enum ServiceRequest {
     OpenVault {
         root_path: String,
     },
+    ListVaults,
     ListDirectory {
         vault_id: VaultId,
         relative_dir: String,
@@ -64,6 +68,37 @@ pub enum ServiceRequest {
     },
     LoadUserConfig,
     SaveUserConfig(UserConfig),
+    // S2 derived index, search, links, and local preview assets
+    GetIndexStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<VaultId>,
+    },
+    TriggerIndexScan {
+        vault_id: VaultId,
+    },
+    RebuildIndex {
+        vault_id: VaultId,
+    },
+    SearchNotes(SearchNotesRequest),
+    QuickOpen(QuickOpenRequest),
+    ListTags {
+        vault_id: VaultId,
+    },
+    GetNoteMetadata {
+        vault_id: VaultId,
+        source_id: SourceId,
+    },
+    GetBacklinks {
+        vault_id: VaultId,
+        source_id: SourceId,
+    },
+    ResolveLink(ResolveLinkRequest),
+    LocateSource(LocateSourceRequest),
+    ReadLocalImage {
+        vault_id: VaultId,
+        from_relative_path: String,
+        raw_target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +108,7 @@ pub enum ServiceResponse {
     Status(Box<DaemonStatus>),
     Diagnostics(Box<DiagnosticsReport>),
     VaultOpened(VaultSummary),
+    VaultsListed(Vec<VaultSummary>),
     DirectoryListed(DirectoryListing),
     DocumentOpened(Box<OpenedDocument>),
     DocumentCreated(Box<OpenedDocument>),
@@ -82,6 +118,17 @@ pub enum ServiceResponse {
     RecoveriesListed(Vec<RecoveryDraftSummary>),
     UserConfigLoaded(ConfigLoadOutcome),
     UserConfigSaved,
+    IndexStatus(Box<IndexStatus>),
+    IndexScanQueued { vault_id: VaultId },
+    IndexRebuilt(IndexRebuildReport),
+    NotesSearched(SearchNotesResponse),
+    QuickOpenListed(Vec<QuickOpenItem>),
+    TagsListed(Vec<TagSummary>),
+    NoteMetadata(Box<NoteMetadata>),
+    BacklinksListed(Vec<BacklinkEntry>),
+    LinkResolved(ResolvedLink),
+    SourceLocated(LocateSourceResponse),
+    LocalImageLoaded(LocalImageAsset),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,5 +1,7 @@
+mod indexer_worker;
+
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -10,13 +12,15 @@ use tokio::time::timeout;
 use tracing::{error, info, warn};
 use weftleaf_core::{
     CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, ErrorCode, HealthInfo,
-    IndexState, VaultStoragePort,
+    IndexState, SaveDocumentOutcome, VaultIndexPort, VaultStoragePort,
 };
 use weftleaf_protocol::{
     Envelope, HandshakeResponse, MessagePayload, PROTOCOL_MAJOR_VERSION, ProfilePaths,
     ServiceRequest, ServiceResponse, read_frame, write_frame,
 };
-use weftleaf_storage::LocalVaultStorage;
+use weftleaf_storage::{LocalVaultIndex, LocalVaultStorage};
+
+use crate::indexer_worker::IndexerCoordinator;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +46,8 @@ struct DaemonState {
     started_at: Instant,
     profile: ProfilePaths,
     storage: Arc<dyn VaultStoragePort>,
+    indexer: Option<Arc<IndexerCoordinator>>,
+    index_init_error: Option<String>,
     idle_timeout_secs: u64,
     active_clients: AtomicU32,
     pending_operations: AtomicU32,
@@ -52,6 +58,8 @@ impl DaemonState {
     fn new(
         profile: ProfilePaths,
         storage: Arc<dyn VaultStoragePort>,
+        indexer: Option<Arc<IndexerCoordinator>>,
+        index_init_error: Option<String>,
         idle_timeout_secs: u64,
     ) -> Self {
         Self {
@@ -59,11 +67,24 @@ impl DaemonState {
             started_at: Instant::now(),
             profile,
             storage,
+            indexer,
+            index_init_error,
             idle_timeout_secs,
             active_clients: AtomicU32::new(0),
             pending_operations: AtomicU32::new(0),
             activity_notify: Notify::new(),
         }
+    }
+
+    fn require_indexer(&self) -> Result<&Arc<IndexerCoordinator>, CoreError> {
+        self.indexer.as_ref().ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::IndexUnavailable,
+                self.index_init_error
+                    .clone()
+                    .unwrap_or_else(|| "derived index subsystem is unavailable".to_string()),
+            )
+        })
     }
 
     fn health(&self) -> HealthInfo {
@@ -77,6 +98,21 @@ impl DaemonState {
     }
 
     fn status(&self) -> DaemonStatus {
+        let (index_state, index_generation, indexed_sources, pending_index_jobs) =
+            if let Some(coord) = &self.indexer {
+                match coord.index().index_status(None) {
+                    Ok(st) => (
+                        st.state,
+                        st.generation.value(),
+                        st.indexed_sources,
+                        st.pending_jobs,
+                    ),
+                    Err(_) => (IndexState::Unavailable, 0, 0, 0),
+                }
+            } else {
+                (IndexState::Unavailable, 0, 0, 0)
+            };
+
         DaemonStatus {
             daemon_instance_id: self.instance_id,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -87,16 +123,20 @@ impl DaemonState {
             active_clients: self.active_clients.load(Ordering::SeqCst),
             pending_operations: self.pending_operations.load(Ordering::SeqCst),
             idle_shutdown_secs: self.idle_timeout_secs,
-            // Derived FTS5/link index is wired in Phase S2.3; honestly report Unavailable until active.
-            index_state: IndexState::Unavailable,
-            index_generation: 0,
-            indexed_sources: 0,
-            pending_index_jobs: 0,
+            index_state,
+            index_generation,
+            indexed_sources,
+            pending_index_jobs,
         }
     }
 
     fn diagnostics(&self) -> DiagnosticsReport {
         let mut warnings = self.storage.startup_warnings();
+        if let Some(coord) = &self.indexer {
+            warnings.extend(coord.index().startup_warnings());
+        } else if let Some(err) = &self.index_init_error {
+            warnings.push(format!("derived index unavailable: {err}"));
+        }
         if let Ok(cfg) = self.storage.load_user_config()
             && !cfg.unknown_keys.is_empty()
         {
@@ -106,6 +146,12 @@ impl DaemonState {
             ));
         }
 
+        let status = self.status();
+        let index_schema = self
+            .indexer
+            .as_ref()
+            .map(|c| c.index().index_db_schema_version());
+
         DiagnosticsReport {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: PROTOCOL_MAJOR_VERSION,
@@ -114,11 +160,11 @@ impl DaemonState {
             profile_dir: self.profile.profile_dir.to_string_lossy().into_owned(),
             pipe_name: self.profile.pipe_name.clone(),
             daemon_connected: true,
-            daemon_status: Some(self.status()),
+            index_db_schema_version: index_schema,
+            index_generation: Some(status.index_generation),
+            index_state: Some(status.index_state),
+            daemon_status: Some(status),
             state_db_schema_version: Some(self.storage.state_db_schema_version()),
-            index_db_schema_version: None,
-            index_generation: None,
-            index_state: Some(IndexState::Unavailable),
             recoverable_warnings: warnings,
         }
     }
@@ -240,7 +286,7 @@ fn main() -> std::process::ExitCode {
             }
         };
 
-        let storage: Arc<dyn VaultStoragePort> =
+        let local_storage =
             match LocalVaultStorage::open(&profile.state_db_path, profile.config_path.clone()) {
                 Ok(s) => Arc::new(s),
                 Err(err) => {
@@ -249,11 +295,26 @@ fn main() -> std::process::ExitCode {
                 }
             };
 
+        let (local_index, index_init_error) = match LocalVaultIndex::open(
+            local_storage.state_db(),
+            &profile.index_db_path,
+        ) {
+            Ok(idx) => (Some(Arc::new(idx)), None),
+            Err(err) => {
+                warn!(error = %err, "derived index failed to open; file editing remains available");
+                (None, Some(err.to_string()))
+            }
+        };
+
+        let storage: Arc<dyn VaultStoragePort> = local_storage;
+
         let _ = std::fs::write(&profile.pid_file_path, format!("{}\n", std::process::id()));
 
+        // Bounded runtime: 2 async workers, max 6 blocking threads (2 capped for background indexing,
+        // leaving 4 dedicated to high-priority interactive saves/reads/searches).
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(4)
+            .max_blocking_threads(6)
             .thread_name("weftleafd-worker")
             .enable_all()
             .build()
@@ -265,12 +326,24 @@ fn main() -> std::process::ExitCode {
             }
         };
 
-        let state = Arc::new(DaemonState::new(
-            profile.clone(),
-            storage,
-            args.idle_timeout_secs,
-        ));
-        let exit_result = runtime.block_on(run_windows_server(Arc::clone(&state)));
+        let profile_for_server = profile.clone();
+        let exit_result = runtime.block_on(async move {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let indexer =
+                local_index.map(|idx| IndexerCoordinator::start(idx, shutdown_rx.clone()));
+            let state = Arc::new(DaemonState::new(
+                profile_for_server,
+                storage,
+                indexer,
+                index_init_error,
+                args.idle_timeout_secs,
+            ));
+            let res = run_windows_server(Arc::clone(&state), shutdown_tx, shutdown_rx).await;
+            if let Some(coord) = &state.indexer {
+                coord.cancel_all();
+            }
+            res
+        });
 
         let _ = std::fs::remove_file(&profile.pid_file_path);
 
@@ -316,9 +389,11 @@ fn create_pipe_instance(
 }
 
 #[cfg(windows)]
-async fn run_windows_server(state: Arc<DaemonState>) -> Result<(), CoreError> {
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
+async fn run_windows_server(
+    state: Arc<DaemonState>,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), CoreError> {
     info!(
         instance_id = %state.instance_id,
         pid = std::process::id(),
@@ -463,6 +538,10 @@ async fn handle_connection(
                         "documents".to_string(),
                         "recovery".to_string(),
                         "config".to_string(),
+                        "index".to_string(),
+                        "search".to_string(),
+                        "links".to_string(),
+                        "watcher".to_string(),
                     ],
                 }),
             );
@@ -567,6 +646,38 @@ async fn handle_envelope(state: Arc<DaemonState>, frame: Envelope) -> Envelope {
                 MessagePayload::Response(ServiceResponse::Status(Box::new(state.status()))),
             );
         }
+        ServiceRequest::RebuildIndex { vault_id } => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = match state.require_indexer() {
+                Ok(coord) => coord.rebuild_vault(vault_id).await,
+                Err(err) => Err(err),
+            };
+            return match res {
+                Ok(report) => Envelope::new(
+                    request_id,
+                    MessagePayload::Response(ServiceResponse::IndexRebuilt(report)),
+                ),
+                Err(err) => Envelope::new(
+                    request_id,
+                    MessagePayload::Error(err.with_request_id(request_id)),
+                ),
+            };
+        }
+        ServiceRequest::TriggerIndexScan { vault_id } => {
+            return match state.require_indexer() {
+                Ok(coord) => {
+                    coord.trigger_scan(vault_id);
+                    Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::IndexScanQueued { vault_id }),
+                    )
+                }
+                Err(err) => Envelope::new(
+                    request_id,
+                    MessagePayload::Error(err.with_request_id(request_id)),
+                ),
+            };
+        }
         _ => {}
     }
 
@@ -601,8 +712,18 @@ fn dispatch_storage_request(
             Ok(ServiceResponse::Diagnostics(Box::new(state.diagnostics())))
         }
         ServiceRequest::OpenVault { root_path } => {
-            let summary = storage.open_vault(std::path::Path::new(&root_path))?;
+            let summary = storage.open_vault(Path::new(&root_path))?;
+            if let Some(coord) = &state.indexer {
+                coord.ensure_vault_watched_and_scanned(
+                    summary.vault_id,
+                    Path::new(&summary.root_path),
+                );
+            }
             Ok(ServiceResponse::VaultOpened(summary))
+        }
+        ServiceRequest::ListVaults => {
+            let vaults = storage.list_vaults()?;
+            Ok(ServiceResponse::VaultsListed(vaults))
         }
         ServiceRequest::ListDirectory {
             vault_id,
@@ -622,10 +743,54 @@ fn dispatch_storage_request(
         }
         ServiceRequest::CreateDocument(create_req) => {
             let doc = storage.create_document(create_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(doc.vault_id, doc.relative_path.clone());
+            }
             Ok(ServiceResponse::DocumentCreated(Box::new(doc)))
         }
         ServiceRequest::SaveDocument(save_req) => {
+            let vault_id = save_req.vault_id;
+            let source_id = save_req.source_id;
             let outcome = storage.save_document(save_req)?;
+            let outcome = match outcome {
+                SaveDocumentOutcome::Saved {
+                    source_id: saved_sid,
+                    new_revision,
+                    ..
+                } => {
+                    let next_index_state = if let Some(coord) = &state.indexer {
+                        coord.enqueue_high_priority_source(vault_id, source_id);
+                        IndexState::Indexing
+                    } else {
+                        IndexState::Unavailable
+                    };
+                    SaveDocumentOutcome::Saved {
+                        source_id: saved_sid,
+                        new_revision,
+                        index_state: next_index_state,
+                    }
+                }
+                SaveDocumentOutcome::CommittedWithConflict {
+                    source_id: saved_sid,
+                    new_revision,
+                    conflicting_backup_ref,
+                    ..
+                } => {
+                    let next_index_state = if let Some(coord) = &state.indexer {
+                        coord.enqueue_high_priority_source(vault_id, source_id);
+                        IndexState::Indexing
+                    } else {
+                        IndexState::Unavailable
+                    };
+                    SaveDocumentOutcome::CommittedWithConflict {
+                        source_id: saved_sid,
+                        new_revision,
+                        conflicting_backup_ref,
+                        index_state: next_index_state,
+                    }
+                }
+                other => other,
+            };
             Ok(ServiceResponse::DocumentSaved(outcome))
         }
         ServiceRequest::SaveRecoveryDraft(draft_req) => {
@@ -652,7 +817,64 @@ fn dispatch_storage_request(
             storage.save_user_config(&config)?;
             Ok(ServiceResponse::UserConfigSaved)
         }
-        ServiceRequest::Health | ServiceRequest::GetStatus => {
+        ServiceRequest::GetIndexStatus { vault_id } => {
+            let coord = state.require_indexer()?;
+            let status = coord.index().index_status(vault_id)?;
+            Ok(ServiceResponse::IndexStatus(Box::new(status)))
+        }
+        ServiceRequest::SearchNotes(search_req) => {
+            let coord = state.require_indexer()?;
+            let resp = coord.index().search_notes(&search_req)?;
+            Ok(ServiceResponse::NotesSearched(resp))
+        }
+        ServiceRequest::QuickOpen(qo_req) => {
+            let coord = state.require_indexer()?;
+            let items = coord.index().quick_open(&qo_req)?;
+            Ok(ServiceResponse::QuickOpenListed(items))
+        }
+        ServiceRequest::ListTags { vault_id } => {
+            let coord = state.require_indexer()?;
+            let tags = coord.index().list_tags(vault_id)?;
+            Ok(ServiceResponse::TagsListed(tags))
+        }
+        ServiceRequest::GetNoteMetadata {
+            vault_id,
+            source_id,
+        } => {
+            let coord = state.require_indexer()?;
+            let meta = coord.index().get_note_metadata(vault_id, source_id)?;
+            Ok(ServiceResponse::NoteMetadata(Box::new(meta)))
+        }
+        ServiceRequest::GetBacklinks {
+            vault_id,
+            source_id,
+        } => {
+            let coord = state.require_indexer()?;
+            let backlinks = coord.index().get_backlinks(vault_id, source_id)?;
+            Ok(ServiceResponse::BacklinksListed(backlinks))
+        }
+        ServiceRequest::ResolveLink(link_req) => {
+            let coord = state.require_indexer()?;
+            let resolved = coord.index().resolve_link(&link_req)?;
+            Ok(ServiceResponse::LinkResolved(resolved))
+        }
+        ServiceRequest::LocateSource(loc_req) => {
+            let coord = state.require_indexer()?;
+            let located = coord.index().locate_source(&loc_req)?;
+            Ok(ServiceResponse::SourceLocated(located))
+        }
+        ServiceRequest::ReadLocalImage {
+            vault_id,
+            from_relative_path,
+            raw_target,
+        } => {
+            let asset = storage.read_local_image(vault_id, &from_relative_path, &raw_target)?;
+            Ok(ServiceResponse::LocalImageLoaded(asset))
+        }
+        ServiceRequest::Health
+        | ServiceRequest::GetStatus
+        | ServiceRequest::RebuildIndex { .. }
+        | ServiceRequest::TriggerIndexScan { .. } => {
             unreachable!("handled directly before blocking dispatch")
         }
     }

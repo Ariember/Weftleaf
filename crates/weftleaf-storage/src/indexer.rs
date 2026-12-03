@@ -80,6 +80,11 @@ impl LocalVaultIndex {
         self.index_db.startup_warnings()
     }
 
+    pub fn index_source_id(&self, vault_id: VaultId, source_id: SourceId) -> Result<(), CoreError> {
+        let identity = self.state_db.get_source_identity(vault_id, source_id)?;
+        self.index_single_path(vault_id, &identity.relative_path)
+    }
+
     pub fn mark_vault_stale(&self, vault_id: VaultId) {
         if let Ok(mut guard) = self.runtime.write() {
             let entry = guard.entry(vault_id).or_default();

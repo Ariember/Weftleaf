@@ -4,10 +4,13 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport,
-    DirectoryListing, DocumentExternalState, ErrorCode, HealthInfo, OpenedDocument,
-    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, SaveDocumentOutcome,
-    SaveDocumentRequest, SourceId, SourceRevision, UserConfig, VaultId, VaultSummary,
+    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, HealthInfo,
+    IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
+    NoteMetadata, OpenedDocument, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
+    SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
+    TagSummary, UserConfig, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -43,6 +46,15 @@ impl IpcClient {
     pub async fn send_request(
         &mut self,
         request: ServiceRequest,
+    ) -> Result<ServiceResponse, CoreError> {
+        let dur = self.request_timeout;
+        self.send_request_with_timeout(request, dur).await
+    }
+
+    pub async fn send_request_with_timeout(
+        &mut self,
+        request: ServiceRequest,
+        timeout_dur: Duration,
     ) -> Result<ServiceResponse, CoreError> {
         let req_id = RequestId::new();
         let envelope = Envelope::new(req_id, MessagePayload::Request(request));
@@ -87,10 +99,10 @@ impl IpcClient {
             }
         };
 
-        timeout(self.request_timeout, fut).await.map_err(|_| {
+        timeout(timeout_dur, fut).await.map_err(|_| {
             CoreError::new(
                 ErrorCode::Busy,
-                format!("IPC request timed out after {:?}", self.request_timeout),
+                format!("IPC request timed out after {timeout_dur:?}"),
             )
             .with_request_id(req_id)
         })?
@@ -285,6 +297,191 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected UserConfigSaved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_vaults(&mut self) -> Result<Vec<VaultSummary>, CoreError> {
+        match self.send_request(ServiceRequest::ListVaults).await? {
+            ServiceResponse::VaultsListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultsListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_index_status(
+        &mut self,
+        vault_id: Option<VaultId>,
+    ) -> Result<IndexStatus, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetIndexStatus { vault_id })
+            .await?
+        {
+            ServiceResponse::IndexStatus(st) => Ok(*st),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected IndexStatus response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn trigger_index_scan(&mut self, vault_id: VaultId) -> Result<VaultId, CoreError> {
+        match self
+            .send_request(ServiceRequest::TriggerIndexScan { vault_id })
+            .await?
+        {
+            ServiceResponse::IndexScanQueued { vault_id } => Ok(vault_id),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected IndexScanQueued response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn rebuild_index(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<IndexRebuildReport, CoreError> {
+        match self
+            .send_request_with_timeout(
+                ServiceRequest::RebuildIndex { vault_id },
+                Duration::from_secs(300),
+            )
+            .await?
+        {
+            ServiceResponse::IndexRebuilt(report) => Ok(report),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected IndexRebuilt response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn search_notes(
+        &mut self,
+        req: SearchNotesRequest,
+    ) -> Result<SearchNotesResponse, CoreError> {
+        match self.send_request(ServiceRequest::SearchNotes(req)).await? {
+            ServiceResponse::NotesSearched(resp) => Ok(resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected NotesSearched response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn quick_open(
+        &mut self,
+        req: QuickOpenRequest,
+    ) -> Result<Vec<QuickOpenItem>, CoreError> {
+        match self.send_request(ServiceRequest::QuickOpen(req)).await? {
+            ServiceResponse::QuickOpenListed(items) => Ok(items),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected QuickOpenListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_tags(&mut self, vault_id: VaultId) -> Result<Vec<TagSummary>, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListTags { vault_id })
+            .await?
+        {
+            ServiceResponse::TagsListed(tags) => Ok(tags),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected TagsListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_note_metadata(
+        &mut self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<NoteMetadata, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetNoteMetadata {
+                vault_id,
+                source_id,
+            })
+            .await?
+        {
+            ServiceResponse::NoteMetadata(meta) => Ok(*meta),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected NoteMetadata response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_backlinks(
+        &mut self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<Vec<BacklinkEntry>, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetBacklinks {
+                vault_id,
+                source_id,
+            })
+            .await?
+        {
+            ServiceResponse::BacklinksListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected BacklinksListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn resolve_link(
+        &mut self,
+        req: ResolveLinkRequest,
+    ) -> Result<ResolvedLink, CoreError> {
+        match self.send_request(ServiceRequest::ResolveLink(req)).await? {
+            ServiceResponse::LinkResolved(res) => Ok(res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected LinkResolved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn locate_source(
+        &mut self,
+        req: LocateSourceRequest,
+    ) -> Result<LocateSourceResponse, CoreError> {
+        match self.send_request(ServiceRequest::LocateSource(req)).await? {
+            ServiceResponse::SourceLocated(res) => Ok(res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SourceLocated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn read_local_image(
+        &mut self,
+        vault_id: VaultId,
+        from_relative_path: String,
+        raw_target: String,
+    ) -> Result<LocalImageAsset, CoreError> {
+        match self
+            .send_request(ServiceRequest::ReadLocalImage {
+                vault_id,
+                from_relative_path,
+                raw_target,
+            })
+            .await?
+        {
+            ServiceResponse::LocalImageLoaded(asset) => Ok(asset),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected LocalImageLoaded response, got {other:?}"),
             )),
         }
     }

@@ -4,7 +4,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use weftleaf_core::{LinkResolutionStatus, ResolvedLinkTarget, SearchHit};
 
+use crate::icons::WeftleafIcon;
 use crate::theme::WeftleafPalette;
 use crate::view_models::{ActiveOverlay, InspectorTab, ViewMode};
 use crate::views::WeftleafApp;
@@ -229,7 +230,7 @@ impl WeftleafApp {
                 Button::new("insp-close")
                     .ghost()
                     .xsmall()
-                    .icon(IconName::Close)
+                    .icon(WeftleafIcon::Close)
                     .tooltip("关闭面板")
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.inspector_open = false;

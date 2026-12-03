@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, Edges, Font, FontWeight,
@@ -18,6 +18,7 @@ use gpui_kit::{
 use weftleaf_core::{CoreError, GraphNodeKind, IndexState, SourceId, VaultGraphRequest};
 
 use crate::graph_sim::{GraphCamera, GraphInteraction, GraphSimulation, PointerAction};
+use crate::icons::WeftleafIcon;
 use crate::theme::WeftleafPalette;
 use crate::view_models::{ActiveOverlay, NavTarget};
 use crate::views::WeftleafApp;
@@ -420,7 +421,7 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .child(Icon::new(IconName::Network).small().text_color(p.accent))
+                    .child(Icon::new(WeftleafIcon::Network).small().text_color(p.accent))
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -467,9 +468,9 @@ impl WeftleafApp {
                             .small()
                             .selected(show_ghosts)
                             .icon(if show_ghosts {
-                                IconName::Eye
+                                WeftleafIcon::Eye
                             } else {
-                                IconName::EyeOff
+                                WeftleafIcon::EyeOff
                             })
                             .tooltip(if show_ghosts {
                                 "隐藏未创建的链接节点"
@@ -486,7 +487,7 @@ impl WeftleafApp {
                         Button::new("graph-zoom-out")
                             .ghost()
                             .small()
-                            .icon(IconName::Minus)
+                            .icon(WeftleafIcon::Minus)
                             .tooltip("缩小图谱")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let (vw, vh) = view.graph.viewport_size();
@@ -519,7 +520,7 @@ impl WeftleafApp {
                         Button::new("graph-zoom-in")
                             .ghost()
                             .small()
-                            .icon(IconName::Plus)
+                            .icon(WeftleafIcon::Plus)
                             .tooltip("放大图谱")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let (vw, vh) = view.graph.viewport_size();
@@ -537,7 +538,7 @@ impl WeftleafApp {
                         Button::new("graph-fit-view")
                             .ghost()
                             .small()
-                            .icon(IconName::Maximize)
+                            .icon(WeftleafIcon::Maximize)
                             .tooltip("居中适配视图")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 let (vw, vh) = view.graph.viewport_size();
@@ -552,7 +553,7 @@ impl WeftleafApp {
                         Button::new("graph-relayout")
                             .ghost()
                             .small()
-                            .icon(IconName::RefreshCw)
+                            .icon(WeftleafIcon::RefreshCw)
                             .tooltip("重新布局并刷新图谱")
                             .loading(self.graph.loading)
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -567,7 +568,7 @@ impl WeftleafApp {
                                 Button::new("graph-back-to-note")
                                     .ghost()
                                     .small()
-                                    .icon(IconName::FileText)
+                                    .icon(WeftleafIcon::FileText)
                                     .label("返回笔记")
                                     .tooltip("返回当前打开的笔记 (Ctrl+G)")
                                     .on_click(cx.listener(|view, _, window, cx| {
@@ -626,7 +627,7 @@ impl WeftleafApp {
                 .justify_center()
                 .gap(px(10.0))
                 .child(
-                    Icon::new(IconName::TriangleAlert)
+                    Icon::new(WeftleafIcon::TriangleAlert)
                         .large()
                         .text_color(p.status_err),
                 )
@@ -649,7 +650,7 @@ impl WeftleafApp {
                     Button::new("graph-retry-btn")
                         .primary()
                         .small()
-                        .icon(IconName::RefreshCw)
+                        .icon(WeftleafIcon::RefreshCw)
                         .label("重试")
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.refresh_vault_graph(false, window, cx);
@@ -665,7 +666,7 @@ impl WeftleafApp {
                 .justify_center()
                 .gap(px(10.0))
                 .child(
-                    Icon::new(IconName::Network)
+                    Icon::new(WeftleafIcon::Network)
                         .large()
                         .text_color(p.text_secondary),
                 )
@@ -691,7 +692,7 @@ impl WeftleafApp {
                         Button::new("graph-empty-scan")
                             .ghost()
                             .small()
-                            .icon(IconName::RefreshCw)
+                            .icon(WeftleafIcon::RefreshCw)
                             .label("立即扫描并刷新")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.trigger_active_vault_scan(window, cx);

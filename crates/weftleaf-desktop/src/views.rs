@@ -2,11 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
@@ -28,6 +27,7 @@ use crate::commands::{
     OpenVaultDialog, QuickOpen, SaveDocument, ToggleGraph, ToggleInspector, TogglePreviewMode,
     ToggleSidebar,
 };
+use crate::icons::WeftleafIcon;
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
 use crate::graph_view::GraphViewState;
@@ -2152,9 +2152,9 @@ impl WeftleafApp {
             .map(|s| &s.save_state)
             .filter(|s| !matches!(s, SaveState::Saved));
         let theme_icon = if p.is_dark {
-            IconName::Moon
+            WeftleafIcon::Moon
         } else {
-            IconName::Sun
+            WeftleafIcon::Sun
         };
         let theme_tip = format!("主题：{}（点击切换）", self.theme_pref.label());
         let mode = self.view_mode;
@@ -2170,23 +2170,23 @@ impl WeftleafApp {
                 icon_button(
                     "toggle-sidebar",
                     if self.sidebar_open {
-                        IconName::PanelLeftClose
+                        WeftleafIcon::PanelLeftClose
                     } else {
-                        IconName::PanelLeftOpen
+                        WeftleafIcon::PanelLeftOpen
                     },
                     "切换侧栏 (Ctrl+B)",
                 )
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
             )
             .child(
-                icon_button("nav-back", IconName::ChevronLeft, "后退 (Alt+←)")
+                icon_button("nav-back", WeftleafIcon::ChevronLeft, "后退 (Alt+←)")
                     .disabled(!self.history.can_go_back())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.navigate_back(window, cx);
                     })),
             )
             .child(
-                icon_button("nav-forward", IconName::ChevronRight, "前进 (Alt+→)")
+                icon_button("nav-forward", WeftleafIcon::ChevronRight, "前进 (Alt+→)")
                     .disabled(!self.history.can_go_forward())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.navigate_forward(window, cx);
@@ -2210,21 +2210,21 @@ impl WeftleafApp {
             )
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(10.0)).bg(p.border))
             .child(
-                icon_button("open-vault", IconName::FolderOpen, "打开笔记目录 (Ctrl+O)").on_click(
+                icon_button("open-vault", WeftleafIcon::FolderOpen, "打开笔记目录 (Ctrl+O)").on_click(
                     cx.listener(|view, _, window, cx| {
                         view.prompt_open_vault(window, cx);
                     }),
                 ),
             )
             .child(
-                icon_button("new-note", IconName::Plus, "新建笔记 (Ctrl+N)").on_click(cx.listener(
+                icon_button("new-note", WeftleafIcon::Plus, "新建笔记 (Ctrl+N)").on_click(cx.listener(
                     |view, _, window, cx| {
                         view.toggle_new_note_panel(window, cx);
                     },
                 )),
             )
             .child(
-                icon_button("toggle-graph", IconName::Network, "关系图谱 (Ctrl+G)")
+                icon_button("toggle-graph", WeftleafIcon::Network, "关系图谱 (Ctrl+G)")
                     .disabled(!has_vault)
                     .selected(self.graph_open)
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -2263,7 +2263,7 @@ impl WeftleafApp {
                     })
                     .when(!has_vault, |el| el.opacity(0.55))
                     .child(
-                        Icon::new(IconName::FileText)
+                        Icon::new(WeftleafIcon::FileText)
                             .small()
                             .text_color(p.text_secondary),
                     )
@@ -2273,7 +2273,7 @@ impl WeftleafApp {
             .child(
                 icon_button(
                     "global-search-btn",
-                    IconName::Search,
+                    WeftleafIcon::Search,
                     "全库搜索 (Ctrl+Shift+F)",
                 )
                 .disabled(!has_vault)
@@ -2357,9 +2357,9 @@ impl WeftleafApp {
                     icon_button(
                         "toggle-inspector-btn",
                         if self.inspector_open {
-                            IconName::PanelRightClose
+                            WeftleafIcon::PanelRightClose
                         } else {
-                            IconName::PanelRightOpen
+                            WeftleafIcon::PanelRightOpen
                         },
                         "大纲 / 反链 (Ctrl+Shift+O)",
                     )
@@ -2373,7 +2373,7 @@ impl WeftleafApp {
                         .small()
                         .when(dirty, |b| b.primary())
                         .when(!dirty, |b| b.ghost())
-                        .icon(IconName::Check)
+                        .icon(WeftleafIcon::Check)
                         .label("保存")
                         .tooltip("保存 (Ctrl+S)")
                         .disabled(!can_save)
@@ -2386,7 +2386,7 @@ impl WeftleafApp {
             .child(
                 icon_button(
                     "cmd-palette-btn",
-                    IconName::SquareTerminal,
+                    WeftleafIcon::SquareTerminal,
                     "命令面板 (Ctrl+Shift+P)",
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -2430,9 +2430,9 @@ impl WeftleafApp {
 
         // ── Toolbar: compact icon row, centred like a native file explorer ──
         let sort_icon = if self.sort_order.is_descending() {
-            AssetIcon::ArrowDownWideNarrow
+            WeftleafIcon::ArrowDownWideNarrow
         } else {
-            AssetIcon::ArrowUpNarrowWide
+            WeftleafIcon::ArrowUpNarrowWide
         };
         let tags_tip = if on_tags {
             "返回文件列表".to_string()
@@ -2448,7 +2448,7 @@ impl WeftleafApp {
             .justify_center()
             .gap(px(6.0))
             .child(
-                icon_button("sb-new-note", AssetIcon::SquarePen, "新建笔记 (Ctrl+N)")
+                icon_button("sb-new-note", WeftleafIcon::SquarePen, "新建笔记 (Ctrl+N)")
                     .disabled(!has_vault)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_new_note_panel(window, cx);
@@ -2459,7 +2459,7 @@ impl WeftleafApp {
                 // affordance visible but explicitly unavailable.
                 icon_button(
                     "sb-new-folder",
-                    AssetIcon::FolderPlus,
+                    WeftleafIcon::FolderPlus,
                     "新建文件夹（暂未支持）",
                 )
                 .disabled(true),
@@ -2476,7 +2476,7 @@ impl WeftleafApp {
             .child(
                 icon_button(
                     "sb-reveal",
-                    AssetIcon::LocateFixed,
+                    WeftleafIcon::LocateFixed,
                     "在文件树中定位当前文件",
                 )
                 .disabled(!has_active_file)
@@ -2485,7 +2485,7 @@ impl WeftleafApp {
                 })),
             )
             .child(
-                icon_button("sb-collapse", AssetIcon::ChevronsDownUp, "全部折叠")
+                icon_button("sb-collapse", WeftleafIcon::ChevronsDownUp, "全部折叠")
                     .disabled(!self.file_tree.has_expanded())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.file_tree.collapse_all();
@@ -2493,7 +2493,7 @@ impl WeftleafApp {
                     })),
             )
             .child(
-                icon_button("sb-tags", AssetIcon::Tag, tags_tip)
+                icon_button("sb-tags", WeftleafIcon::Tag, tags_tip)
                     .selected(on_tags)
                     .disabled(!has_vault)
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -2515,7 +2515,7 @@ impl WeftleafApp {
                 .cleanable(true)
                 .disabled(!has_vault)
                 .prefix(
-                    Icon::new(IconName::Search)
+                    Icon::new(WeftleafIcon::Search)
                         .small()
                         .text_color(p.text_secondary),
                 ),
@@ -2549,7 +2549,7 @@ impl WeftleafApp {
                         Button::new("sidebar-open-vault")
                             .primary()
                             .small()
-                            .icon(IconName::FolderOpen)
+                            .icon(WeftleafIcon::FolderOpen)
                             .label("选择笔记目录…")
                             .loading(self.nav_loading)
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -2760,7 +2760,7 @@ impl WeftleafApp {
                                     .gap(px(6.0))
                                     .text_size(px(11.5))
                                     .text_color(p.status_warn)
-                                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                    .child(Icon::new(WeftleafIcon::TriangleAlert).xsmall())
                                     .child(format!(
                                         "{} 个未处理的恢复草稿",
                                         self.unresolved_recoveries
@@ -2781,7 +2781,7 @@ impl WeftleafApp {
                                         Button::new("sidebar-refresh-daemon")
                                             .ghost()
                                             .xsmall()
-                                            .icon(IconName::RefreshCw)
+                                            .icon(WeftleafIcon::RefreshCw)
                                             .label("重连")
                                             .loading(self.daemon_loading)
                                             .on_click(cx.listener(|view, _, _, cx| {
@@ -2811,7 +2811,7 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w_0()
-                                .child(Icon::new(IconName::BookOpen).small().text_color(p.accent))
+                                .child(Icon::new(WeftleafIcon::BookOpen).small().text_color(p.accent))
                                 .child(
                                     div()
                                         .min_w_0()
@@ -2823,7 +2823,7 @@ impl WeftleafApp {
                                 ),
                         )
                         .child(
-                            icon_button("refresh-dir", IconName::RefreshCw, "刷新文件树")
+                            icon_button("refresh-dir", WeftleafIcon::RefreshCw, "刷新文件树")
                                 .xsmall()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.refresh_file_tree(window, cx);
@@ -2868,9 +2868,9 @@ impl WeftleafApp {
                             .child(
                                 div().flex().flex_none().w(px(16.0)).justify_center().child(
                                     Icon::new(if expanded {
-                                        IconName::ChevronDown
+                                        WeftleafIcon::ChevronDown
                                     } else {
-                                        IconName::ChevronRight
+                                        WeftleafIcon::ChevronRight
                                     })
                                     .small()
                                     .text_color(p.text_secondary),
@@ -3589,7 +3589,7 @@ impl WeftleafApp {
                     )
                     .when(self.vault.is_some() && !self.index_rebuilding, |el| {
                         el.child(
-                            icon_button("status-rebuild-idx", IconName::RotateCw, "重建索引")
+                            icon_button("status-rebuild-idx", WeftleafIcon::RotateCw, "重建索引")
                                 .xsmall()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.rebuild_active_vault_index(window, cx);
@@ -3876,7 +3876,7 @@ impl Render for WeftleafApp {
                                                     .gap(px(8.0))
                                                     .min_w_0()
                                                     .child(
-                                                        Icon::new(IconName::FileText)
+                                                        Icon::new(WeftleafIcon::FileText)
                                                             .small()
                                                             .text_color(p.text_secondary),
                                                     )
@@ -4025,7 +4025,7 @@ impl Render for WeftleafApp {
                                                         Button::new("empty-open-vault")
                                                             .primary()
                                                             .mt(px(6.0))
-                                                            .icon(IconName::FolderOpen)
+                                                            .icon(WeftleafIcon::FolderOpen)
                                                             .label("打开笔记目录")
                                                             .on_click(cx.listener(
                                                                 |view, _, window, cx| {

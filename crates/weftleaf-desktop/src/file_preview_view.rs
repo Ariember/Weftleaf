@@ -7,9 +7,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _,
@@ -21,36 +20,37 @@ use weftleaf_core::{
     LocalImageFormat, TablePreviewData, format_file_size,
 };
 
+use crate::icons::WeftleafIcon;
 use crate::theme::WeftleafPalette;
 use crate::view_models::{FilePreviewSession, ImageBackdrop, ImageZoomMode, PreviewSubMode};
 use crate::views::WeftleafApp;
 
-/// Returns a distinct Lucide icon and subtle accent color for non-Markdown files in the sidebar & header.
+/// Returns a distinct bespoke icon and subtle accent color for non-Markdown files in the sidebar & header.
 pub(crate) fn category_icon(
     category: FilePreviewCategory,
     p: WeftleafPalette,
-) -> (AssetIconName, Hsla) {
+) -> (WeftleafIcon, Hsla) {
     match category {
         FilePreviewCategory::Image | FilePreviewCategory::Svg => {
-            (AssetIconName::FileImage, p.accent)
+            (WeftleafIcon::FileImage, p.accent)
         }
-        FilePreviewCategory::Table => (AssetIconName::FileSpreadsheet, p.status_ok),
+        FilePreviewCategory::Table => (WeftleafIcon::FileSpreadsheet, p.status_ok),
         FilePreviewCategory::Json | FilePreviewCategory::Toml | FilePreviewCategory::Yaml => {
-            (AssetIconName::FileBraces, p.status_warn)
+            (WeftleafIcon::FileBraces, p.status_warn)
         }
         FilePreviewCategory::Code | FilePreviewCategory::Markup => {
-            (AssetIconName::FileCode, p.text_secondary)
+            (WeftleafIcon::FileCode, p.text_secondary)
         }
-        FilePreviewCategory::Archive => (AssetIconName::FileArchive, p.status_warn),
-        FilePreviewCategory::Audio => (AssetIconName::FileMusic, p.accent),
-        FilePreviewCategory::Video => (AssetIconName::FileVideoCamera, p.accent),
-        FilePreviewCategory::Database => (AssetIconName::Database, p.text_secondary),
+        FilePreviewCategory::Archive => (WeftleafIcon::FileArchive, p.status_warn),
+        FilePreviewCategory::Audio => (WeftleafIcon::FileMusic, p.accent),
+        FilePreviewCategory::Video => (WeftleafIcon::FileVideoCamera, p.accent),
+        FilePreviewCategory::Database => (WeftleafIcon::Database, p.text_secondary),
         FilePreviewCategory::Pdf | FilePreviewCategory::Office => {
-            (AssetIconName::FileText, p.text_secondary)
+            (WeftleafIcon::FileText, p.text_secondary)
         }
         FilePreviewCategory::PlainText
         | FilePreviewCategory::Executable
-        | FilePreviewCategory::Binary => (AssetIconName::File, p.text_secondary),
+        | FilePreviewCategory::Binary => (WeftleafIcon::File, p.text_secondary),
     }
 }
 
@@ -124,7 +124,7 @@ impl WeftleafApp {
                             Button::new("fp-zoom-out")
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(AssetIconName::ZoomOut))
+                                .icon(Icon::new(WeftleafIcon::ZoomOut))
                                 .tooltip("缩小")
                                 .disabled(!has_dims)
                                 .on_click(cx.listener(|view, _, _, cx| {
@@ -152,7 +152,7 @@ impl WeftleafApp {
                             Button::new("fp-zoom-in")
                                 .ghost()
                                 .small()
-                                .icon(Icon::new(AssetIconName::ZoomIn))
+                                .icon(Icon::new(WeftleafIcon::ZoomIn))
                                 .tooltip("放大")
                                 .disabled(!has_dims)
                                 .on_click(cx.listener(|view, _, _, cx| {
@@ -166,7 +166,7 @@ impl WeftleafApp {
                             Button::new("fp-backdrop")
                                 .ghost()
                                 .small()
-                                .icon(IconName::Palette)
+                                .icon(WeftleafIcon::Palette)
                                 .tooltip(backdrop_tip)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(fp) = view.file_preview.as_mut() {
@@ -181,7 +181,7 @@ impl WeftleafApp {
                         Button::new("fp-copy-svg")
                             .ghost()
                             .small()
-                            .icon(IconName::Copy)
+                            .icon(WeftleafIcon::Copy)
                             .tooltip("复制 SVG 源码")
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
@@ -231,7 +231,7 @@ impl WeftleafApp {
                     Button::new("fp-copy-text")
                         .ghost()
                         .small()
-                        .icon(IconName::Copy)
+                        .icon(WeftleafIcon::Copy)
                         .tooltip("复制预览内容")
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
@@ -264,7 +264,7 @@ impl WeftleafApp {
                 Button::new("fp-refresh")
                     .ghost()
                     .small()
-                    .icon(IconName::RefreshCw)
+                    .icon(WeftleafIcon::RefreshCw)
                     .tooltip("重新载入预览")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.open_file_preview_now(rel_for_refresh.clone(), false, window, cx);
@@ -274,7 +274,7 @@ impl WeftleafApp {
                 Button::new("fp-reveal-explorer")
                     .ghost()
                     .small()
-                    .icon(Icon::new(AssetIconName::FolderSearch))
+                    .icon(Icon::new(WeftleafIcon::FolderSearch))
                     .tooltip("在文件资源管理器中显示")
                     .on_click(move |_, _, cx| {
                         cx.reveal_path(Path::new(&canonical_for_reveal));
@@ -285,7 +285,7 @@ impl WeftleafApp {
                     Button::new("fp-open-system")
                         .ghost()
                         .small()
-                        .icon(IconName::ExternalLink)
+                        .icon(WeftleafIcon::ExternalLink)
                         .tooltip("用系统默认应用打开")
                         .on_click(move |_, _, cx| {
                             cx.open_with_system(Path::new(&canonical_for_open));
@@ -1100,9 +1100,9 @@ fn render_archive_preview_body(
     } else {
         for (idx, entry) in entries.iter().enumerate() {
             let icon = if entry.is_dir {
-                IconName::Folder
+                WeftleafIcon::Folder
             } else {
-                IconName::File
+                WeftleafIcon::File
             };
             let icon_color = if entry.is_dir {
                 p.accent
@@ -1347,7 +1347,7 @@ fn render_unsupported_overview_card(
                                 Button::new("fp-card-open-system")
                                     .primary()
                                     .small()
-                                    .icon(IconName::ExternalLink)
+                                    .icon(WeftleafIcon::ExternalLink)
                                     .label("用系统默认应用打开")
                                     .on_click(move |_, _, cx| {
                                         cx.open_with_system(Path::new(&canonical_open));
@@ -1358,7 +1358,7 @@ fn render_unsupported_overview_card(
                             Button::new("fp-card-reveal")
                                 .outline()
                                 .small()
-                                .icon(Icon::new(AssetIconName::FolderSearch))
+                                .icon(Icon::new(WeftleafIcon::FolderSearch))
                                 .label("在资源管理器中显示")
                                 .on_click(move |_, _, cx| {
                                     cx.reveal_path(Path::new(&canonical_reveal));

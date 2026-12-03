@@ -31,6 +31,9 @@ pub enum MdIcon {
     ChevronRight,
     Code,
     Image,
+    Diagram,
+    ZoomIn,
+    ZoomOut,
 }
 
 impl MdIcon {
@@ -76,6 +79,12 @@ impl MdIcon {
             Self::Code => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m8.2 7.5-4.4 4.5 4.4 4.5M15.8 7.5l4.4 4.5-4.4 4.5M13.5 5.2l-3 13.6"/></svg>"#,
             // Image
             Self::Image => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.4" fill="currentColor" fill-opacity="0.10"/><circle cx="8.8" cy="9.5" r="1.4" fill="currentColor" stroke="none"/><path d="m4.5 17 4.8-4.8a1.4 1.4 0 0 1 2 0l2.6 2.6 2-2a1.4 1.4 0 0 1 2 0L20 15"/></svg>"#,
+            // Mermaid / Flowchart diagram
+            Self::Diagram => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" width="6.5" height="5" rx="1.4" fill="currentColor" fill-opacity="0.16"/><rect x="14.5" y="3.5" width="6.5" height="5" rx="1.4" fill="currentColor" fill-opacity="0.10"/><rect x="8.8" y="15.5" width="6.5" height="5" rx="1.4" fill="currentColor" fill-opacity="0.16"/><path d="M9.5 6h5M6.25 8.5v2.4a1.6 1.6 0 0 0 1.6 1.6h8.3a1.6 1.6 0 0 0 1.6-1.6V8.5M12 12.5v3"/></svg>"#,
+            // Zoom In
+            Self::ZoomIn => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.8" cy="10.8" r="6.8" fill="currentColor" fill-opacity="0.10"/><path d="m16 16 4.5 4.5M8.2 10.8h5.2M10.8 8.2v5.2"/></svg>"#,
+            // Zoom Out
+            Self::ZoomOut => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.8" cy="10.8" r="6.8" fill="currentColor" fill-opacity="0.10"/><path d="m16 16 4.5 4.5M8.2 10.8h5.2"/></svg>"#,
         }
     }
 

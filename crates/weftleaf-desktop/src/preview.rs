@@ -156,6 +156,11 @@ impl WeftleafApp {
         Some(self.preview_cache.get_or_parse(source_id, buf_rev, &text))
     }
 
+    pub(crate) fn active_doc_has_mermaid(&mut self, cx: &gpui_kit::App) -> bool {
+        self.current_parsed_markdown(cx)
+            .is_some_and(|doc| doc.has_mermaid())
+    }
+
     pub(crate) fn trigger_local_image_load(
         &mut self,
         vault_id: VaultId,
@@ -213,6 +218,8 @@ impl WeftleafApp {
         };
         let vault_id = session.vault_id;
         let from_rel = session.relative_path.clone();
+        let (scope_hi, scope_lo) = session.source_id.as_uuid().as_u64_pair();
+        let mermaid_scope = scope_hi ^ scope_lo;
 
         // Collect local image targets and kick off bounded lazy IPC loads via daemon.
         let local_targets = parsed.collect_local_image_targets();
@@ -251,6 +258,9 @@ impl WeftleafApp {
 
         let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
             .compact_padding(compact)
+            .mermaid_scope(mermaid_scope)
+            .mermaid_default_mode(self.mermaid_preview_mode)
+            .mermaid_mode_generation(self.mermaid_mode_generation)
             .on_link(move |url, is_external, window, cx| {
                 if is_external {
                     cx.open_url(&url);

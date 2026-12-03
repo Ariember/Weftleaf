@@ -137,6 +137,10 @@ pub enum Block {
         latex: String,
         range: LineRange,
     },
+    Mermaid {
+        code: String,
+        range: LineRange,
+    },
     CodeBlock {
         language: Option<String>,
         code: String,
@@ -236,6 +240,26 @@ impl MarkdownDocument {
         }
         out
     }
+
+    /// Returns `true` if this document contains at least one fenced `mermaid` diagram block.
+    pub fn has_mermaid(&self) -> bool {
+        blocks_contain_mermaid(&self.blocks)
+            || self
+                .footnotes
+                .iter()
+                .any(|f| blocks_contain_mermaid(&f.blocks))
+    }
+}
+
+fn blocks_contain_mermaid(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Mermaid { .. } => true,
+        Block::Callout { blocks, .. } | Block::BlockQuote { blocks, .. } => {
+            blocks_contain_mermaid(blocks)
+        }
+        Block::List { items, .. } => items.iter().any(|i| blocks_contain_mermaid(&i.blocks)),
+        _ => false,
+    })
 }
 
 fn collect_outline_headings(blocks: &[Block], out: &mut Vec<OutlineHeading>) {
@@ -910,16 +934,13 @@ impl<'a> DocBuilder<'a> {
                                 latex: code.trim().to_string(),
                                 range,
                             });
+                        } else if matches!(lower_lang.as_deref(), Some("mermaid") | Some("mmd")) {
+                            self.push_block(Block::Mermaid { code, range });
                         } else {
-                            let notice = if lower_lang.as_deref() == Some("mermaid") {
-                                Some("Mermaid 图表当前保留源码展示".to_string())
-                            } else {
-                                None
-                            };
                             self.push_block(Block::CodeBlock {
                                 language,
                                 code,
-                                notice,
+                                notice: None,
                                 range,
                             });
                         }
@@ -1622,5 +1643,19 @@ $$
             }
             other => panic!("expected Table, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_mermaid_fence_into_dedicated_mermaid_block() {
+        let md = "```mermaid\nflowchart LR\n  Editor --> Daemon --> IndexSQLite\n```\n";
+        let doc = MarkdownDocument::parse(md);
+        assert!(doc.has_mermaid());
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            Block::Mermaid { code, .. } if code.contains("IndexSQLite")
+        )));
+
+        let plain = MarkdownDocument::parse("# 标题\n\n```rust\nfn main() {}\n```\n");
+        assert!(!plain.has_mermaid());
     }
 }

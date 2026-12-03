@@ -21,16 +21,17 @@ use weftleaf_core::{
     SearchNotesRequest, SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId,
     VaultSummary, is_markdown_path,
 };
+use weftleaf_markdown::MermaidDisplayMode;
 
 use crate::commands::{
     CloseOverlay, CommandPalette, GlobalSearch, NavigateBack, NavigateForward, NewDocument,
     OpenVaultDialog, QuickOpen, SaveDocument, ToggleGraph, ToggleInspector, TogglePreviewMode,
     ToggleSidebar,
 };
-use crate::icons::WeftleafIcon;
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
 use crate::graph_view::GraphViewState;
+use crate::icons::WeftleafIcon;
 use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
@@ -55,6 +56,7 @@ pub struct StartupOptions {
     pub open_graph: bool,
     pub theme_override: Option<ThemePreference>,
     pub inspector_open: bool,
+    pub mermaid_mode: Option<MermaidDisplayMode>,
 }
 
 pub struct WeftleafApp {
@@ -101,6 +103,8 @@ pub struct WeftleafApp {
     preview_loading: bool,
     pub(crate) preview_cache: PreviewCache,
     pub(crate) image_cache: LocalImageCache,
+    pub(crate) mermaid_preview_mode: MermaidDisplayMode,
+    pub(crate) mermaid_mode_generation: u64,
     pub(crate) note_metadata: Option<NoteMetadata>,
     pub(crate) metadata_loading: bool,
     pending_navigation: Option<PendingNavigation>,
@@ -330,6 +334,8 @@ impl WeftleafApp {
             preview_loading: false,
             preview_cache: PreviewCache::default(),
             image_cache: LocalImageCache::default(),
+            mermaid_preview_mode: startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram),
+            mermaid_mode_generation: 0,
             note_metadata: None,
             metadata_loading: false,
             pending_navigation: None,
@@ -2217,9 +2223,11 @@ impl WeftleafApp {
                                 "全库搜索 (Ctrl+Shift+F)",
                             )
                             .disabled(!has_vault)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_global_search(None, window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.open_global_search(None, window, cx);
+                                },
+                            )),
                         )
                         .child(
                             icon_button("sb-tab-tags", WeftleafIcon::Tags, tags_tip)
@@ -2454,11 +2462,15 @@ impl WeftleafApp {
                     })),
             )
             .child(
-                icon_button("rb-quick-open", WeftleafIcon::FileSearch, "快速打开 (Ctrl+P)")
-                    .disabled(!has_vault)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_quick_open(window, cx);
-                    })),
+                icon_button(
+                    "rb-quick-open",
+                    WeftleafIcon::FileSearch,
+                    "快速打开 (Ctrl+P)",
+                )
+                .disabled(!has_vault)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_quick_open(window, cx);
+                })),
             )
             .child(
                 icon_button("toggle-graph", WeftleafIcon::GitFork, "关系图谱 (Ctrl+G)")
@@ -2868,7 +2880,11 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w_0()
-                                .child(Icon::new(WeftleafIcon::BookOpen).small().text_color(p.accent))
+                                .child(
+                                    Icon::new(WeftleafIcon::BookOpen)
+                                        .small()
+                                        .text_color(p.accent),
+                                )
                                 .child(
                                     div()
                                         .min_w_0()
@@ -3817,6 +3833,8 @@ impl Render for WeftleafApp {
         } else {
             None
         };
+        let doc_has_mermaid = show_preview && self.active_doc_has_mermaid(cx);
+        let mermaid_mode = self.mermaid_preview_mode;
         let preview_pane = if show_preview {
             Some(self.render_preview_pane(window, cx))
         } else {
@@ -3985,18 +4003,113 @@ impl Render for WeftleafApp {
                                                         )
                                                     }),
                                             )
-                                            .when(session.is_readonly(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(7.0))
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(p.status_warn_bg)
-                                                        .text_size(px(11.0))
-                                                        .text_color(p.status_warn)
-                                                        .child("只读"),
-                                                )
-                                            }),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .when(doc_has_mermaid, |el| {
+                                                        let diag_active = mermaid_mode
+                                                            == MermaidDisplayMode::Diagram;
+                                                        let src_active = mermaid_mode
+                                                            == MermaidDisplayMode::Source;
+                                                        el.child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(p.text_secondary)
+                                                                        .child("Mermaid"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .p(px(2.0))
+                                                                        .gap(px(2.0))
+                                                                        .rounded(px(6.5))
+                                                                        .bg(p.hover_bg)
+                                                                        .child(
+                                                                            div()
+                                                                                .id("note-mermaid-diagram")
+                                                                                .px(px(8.0))
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(4.5))
+                                                                                .text_size(px(11.5))
+                                                                                .cursor_pointer()
+                                                                                .when(diag_active, |b| {
+                                                                                    b.bg(p.panel_bg)
+                                                                                        .text_color(p.text_primary)
+                                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                                        .shadow_xs()
+                                                                                })
+                                                                                .when(!diag_active, |b| {
+                                                                                    b.text_color(p.text_secondary)
+                                                                                        .hover(move |s| {
+                                                                                            s.text_color(p.text_primary)
+                                                                                        })
+                                                                                })
+                                                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                                                    view.mermaid_preview_mode =
+                                                                                        MermaidDisplayMode::Diagram;
+                                                                                    view.mermaid_mode_generation =
+                                                                                        view.mermaid_mode_generation
+                                                                                            .wrapping_add(1);
+                                                                                    cx.notify();
+                                                                                }))
+                                                                                .child("图表"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id("note-mermaid-source")
+                                                                                .px(px(8.0))
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(4.5))
+                                                                                .text_size(px(11.5))
+                                                                                .cursor_pointer()
+                                                                                .when(src_active, |b| {
+                                                                                    b.bg(p.panel_bg)
+                                                                                        .text_color(p.text_primary)
+                                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                                        .shadow_xs()
+                                                                                })
+                                                                                .when(!src_active, |b| {
+                                                                                    b.text_color(p.text_secondary)
+                                                                                        .hover(move |s| {
+                                                                                            s.text_color(p.text_primary)
+                                                                                        })
+                                                                                })
+                                                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                                                    view.mermaid_preview_mode =
+                                                                                        MermaidDisplayMode::Source;
+                                                                                    view.mermaid_mode_generation =
+                                                                                        view.mermaid_mode_generation
+                                                                                            .wrapping_add(1);
+                                                                                    cx.notify();
+                                                                                }))
+                                                                                .child("源码"),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .when(session.is_readonly(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px(px(7.0))
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(p.status_warn_bg)
+                                                                .text_size(px(11.0))
+                                                                .text_color(p.status_warn)
+                                                                .child("只读"),
+                                                        )
+                                                    }),
+                                            ),
                                     )
                                     .child(
                                         div()

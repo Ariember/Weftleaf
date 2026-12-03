@@ -1,6 +1,6 @@
 # `weftleaf-markdown`
 
-独立、零 WebView、零额外第三方依赖的原生 GPUI **Markdown + LaTeX 数学排版 + 多语言代码语法高亮** 组件库。
+独立、零 WebView、零额外第三方依赖的原生 GPUI **Markdown + LaTeX 数学排版 + Mermaid 图表渲染 + 多语言代码语法高亮** 组件库。
 
 ## 特性
 
@@ -11,6 +11,10 @@
   - 9 类 Obsidian / GFM Callout 语义卡片（`abstract/题目`、`tip/核心操作`、`note`、`success`、`question`、`warning`、`danger`、`example`、`quote`）
   - 自定义 `InlineFlowElement`：中文避头尾（Kinsoku）+ 英文单词自然换行，实现中文、英文、行内代码胶囊、标签胶囊与**行内 LaTeX 公式统一基线对齐**
   - 对齐表格、任务清单、多级列表、脚注、高亮 `==mark==`、`[[wikilink]]`、`#tag`，原始 HTML 与远程图片默认安全隔离
+- **纯 Rust 原生 GPUI Mermaid 图表引擎（`MermaidBlockView` / `MermaidDiagramView`）**：
+  - 支持 8 类常用图表：流程图（`flowchart` / `graph`，含 14 种节点形状、`subgraph`、样式指令与双向/虚线/粗线边）、时序图（`sequenceDiagram`，含 `actor`、激活条、`alt`/`loop`/`opt`/`par` 与 `Note`）、状态图（`stateDiagram-v2`）、类图（`classDiagram`）、ER 图（`erDiagram`）、饼图（`pie`）、思维导图（`mindmap`）与甘特图（`gantt`）
+  - 每个 Mermaid 卡片顶部内置 **「图表 / 源码」分段切换**、自适应/手动缩放（`适应` / `50%`–`200%`）与一键复制源码；支持宿主级批量同步切换与文档作用域隔离
+  - 未支持图表类型或语法错误时自动展示清晰提示横幅与 Mermaid 语法高亮源码，绝不伪造图形
 - **纯 Rust 原生 GPUI LaTeX 引擎（`MathView`）**：
   - 支持行内 `$...$`、块级 `$$...$$` 与 ```` ```math/latex/katex ````
   - 遵循 TeX 盒子与间距模型：分式（`\frac` / `\dfrac` / `\tfrac` / `\binom`）、根式（`\sqrt[n]{...}`）、上下标与大算子上下限（`\sum` / `\prod` / `\int` / `\lim`）、`\boxed{...}` 盒装公式、可伸缩矢量定界符（`\left ... \right`）、矩阵与分段函数（`pmatrix` / `bmatrix` / `cases` / `aligned`）、重音符号、黑板粗体/花体与公式内中文文本

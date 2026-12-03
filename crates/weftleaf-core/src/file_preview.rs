@@ -206,7 +206,7 @@ impl FilePreviewCategory {
                 | "cmd" | "lua" | "rb" | "php" | "swift" | "zig" | "vue" | "svelte" | "astro"
                 | "graphql" | "gql" | "proto" | "cmake" | "diff" | "patch" | "r" | "dart" | "ex"
                 | "exs" | "erl" | "hs" | "scala" | "groovy" | "gradle" | "tf" | "hcl" | "nix" | "v"
-                | "sv" | "asm" | "s",
+                | "sv" | "asm" | "s" | "mmd" | "mermaid",
             ) => Self::Code,
             Some(
                 "txt" | "log" | "ini" | "cfg" | "conf" | "env" | "properties" | "lock" | "tex"
@@ -463,6 +463,7 @@ pub fn language_label_for_path(path: &str) -> String {
         Some("txt") => "纯文本".into(),
         Some("lock") => "Lockfile".into(),
         Some("tex" | "bib") => "LaTeX".into(),
+        Some("mmd" | "mermaid") => "Mermaid".into(),
         Some(ext) => ext.to_ascii_uppercase(),
         None => {
             if filename.eq_ignore_ascii_case("makefile") {

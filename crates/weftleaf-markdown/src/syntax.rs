@@ -102,6 +102,7 @@ pub enum Language {
     Css,
     Diff,
     Latex,
+    Mermaid,
     Plain,
 }
 
@@ -127,6 +128,7 @@ impl Language {
             "css" | "scss" | "sass" | "less" => Self::Css,
             "diff" | "patch" => Self::Diff,
             "tex" | "latex" => Self::Latex,
+            "mermaid" | "mmd" => Self::Mermaid,
             _ => Self::Plain,
         }
     }
@@ -157,7 +159,7 @@ impl Language {
                 "svg" => "SVG".into(),
                 "css" => "CSS".into(),
                 "diff" | "patch" => "Diff".into(),
-                "mermaid" => "Mermaid".into(),
+                "mermaid" | "mmd" => "Mermaid".into(),
                 "tex" | "latex" => "LaTeX".into(),
                 "md" | "markdown" => "Markdown".into(),
                 other => other.to_string(),
@@ -216,8 +218,193 @@ fn highlight_line(
         Language::Markup => highlight_markup_line(line, state),
         Language::Css => highlight_css_line(line, state),
         Language::Latex => highlight_latex_line(line),
+        Language::Mermaid => highlight_mermaid_line(line),
         _ => highlight_code_line(lang, line, state),
     }
+}
+
+fn highlight_mermaid_line(line: &str) -> Vec<(Range<usize>, TokenKind)> {
+    const MERMAID_KEYWORDS: &[&str] = &[
+        "flowchart",
+        "flowchart-v2",
+        "graph",
+        "subgraph",
+        "end",
+        "direction",
+        "LR",
+        "RL",
+        "TB",
+        "TD",
+        "BT",
+        "classDef",
+        "class",
+        "style",
+        "linkStyle",
+        "click",
+        "sequenceDiagram",
+        "participant",
+        "actor",
+        "as",
+        "activate",
+        "deactivate",
+        "Note",
+        "note",
+        "over",
+        "left",
+        "right",
+        "of",
+        "loop",
+        "alt",
+        "else",
+        "opt",
+        "par",
+        "and",
+        "critical",
+        "option",
+        "break",
+        "rect",
+        "autonumber",
+        "stateDiagram",
+        "stateDiagram-v2",
+        "state",
+        "classDiagram",
+        "classDiagram-v2",
+        "erDiagram",
+        "pie",
+        "showData",
+        "mindmap",
+        "gantt",
+        "title",
+        "section",
+        "dateFormat",
+        "axisFormat",
+        "excludes",
+        "after",
+        "done",
+        "active",
+        "crit",
+        "milestone",
+    ];
+
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Mermaid comments `%% ...`
+        if b == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+            push_span(&mut spans, i..bytes.len(), TokenKind::Comment);
+            break;
+        }
+        // Quoted strings
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::String);
+            continue;
+        }
+        // Hex colors `#RRGGBB`
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::MacroAttr);
+            continue;
+        }
+        // Stereotype annotations `<<interface>>`
+        if b == b'<'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'<'
+            && let Some(rel_end) = line[i + 2..].find(">>")
+        {
+            let end = i + 2 + rel_end + 2;
+            push_span(&mut spans, i..end, TokenKind::MacroAttr);
+            i = end;
+            continue;
+        }
+        // Edge & arrow operators
+        let rest = &line[i..];
+        if let Some(op_len) = match_mermaid_operator(rest) {
+            push_span(&mut spans, i..i + op_len, TokenKind::Operator);
+            i += op_len;
+            continue;
+        }
+        // Brackets & delimiters
+        if matches!(
+            b,
+            b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'|' | b':' | b';' | b','
+        ) {
+            push_span(&mut spans, i..i + 1, TokenKind::Punctuation);
+            i += 1;
+            continue;
+        }
+        // Numbers
+        if b.is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'd' | b'w' | b'h' | b'm') {
+                i += 1;
+            }
+            push_span(&mut spans, start..i, TokenKind::Number);
+            continue;
+        }
+        // Identifiers & keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                if bytes[i] == b'-'
+                    && i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'-' | b'>' | b'.' | b')' | b'x')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            let word = &line[start..i];
+            if MERMAID_KEYWORDS.contains(&word) {
+                push_span(&mut spans, start..i, TokenKind::Keyword);
+            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                push_span(&mut spans, start..i, TokenKind::Type);
+            }
+            continue;
+        }
+        i += line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+
+    spans
+}
+
+fn match_mermaid_operator(rest: &str) -> Option<usize> {
+    const OPS: &[&str] = &[
+        "||--o{", "}o--||", "||--|{", "}|--||", "||--||", "||..o{", "}o..||", "<-.->", "<-->",
+        "<==>", "-->", "-.->", "==>", "-->>", "->>", "<|--", "--|>", "<|..", "..|>", "~~~", "---",
+        "===", "-.-", "*--", "--*", "o--", "--o", "<--", "..>", "<..", "--)", "-)", "--x", "-x",
+        "->", ":::", "&",
+    ];
+    for op in OPS {
+        if rest.starts_with(op) {
+            return Some(op.len());
+        }
+    }
+    None
 }
 
 fn push_span(spans: &mut Vec<(Range<usize>, TokenKind)>, range: Range<usize>, kind: TokenKind) {
@@ -1765,6 +1952,22 @@ fn compute<'a>(x: &'a str) -> Option<usize> {
                 .spans
                 .iter()
                 .any(|(_, k)| *k == TokenKind::Number)
+        );
+    }
+
+    #[test]
+    fn highlights_mermaid_keywords_arrows_comments_and_strings() {
+        let src = "%% 架构图\nflowchart LR\n  GUI[\"桌面端\"] --> Daemon";
+        let lines = highlight_code(Some("mermaid"), src);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].spans.iter().any(|(_, k)| *k == TokenKind::Comment));
+        assert!(lines[1].spans.iter().any(|(_, k)| *k == TokenKind::Keyword));
+        assert!(lines[2].spans.iter().any(|(_, k)| *k == TokenKind::String));
+        assert!(
+            lines[2]
+                .spans
+                .iter()
+                .any(|(_, k)| *k == TokenKind::Operator)
         );
     }
 }

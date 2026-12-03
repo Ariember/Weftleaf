@@ -19,7 +19,7 @@ use weftleaf_core::{
     ArchiveEntrySummary, FilePreviewCategory, FilePreviewContent, ImageDimensions,
     LocalImageFormat, TablePreviewData, format_file_size,
 };
-use weftleaf_markdown::{MarkdownTheme, highlight_code};
+use weftleaf_markdown::{MarkdownTheme, MermaidDiagramView, highlight_code};
 
 use crate::icons::WeftleafIcon;
 use crate::theme::WeftleafPalette;
@@ -193,6 +193,7 @@ impl WeftleafApp {
                 }
             }
             FilePreviewContent::Text {
+                language_label,
                 text,
                 formatted_text,
                 table,
@@ -215,6 +216,16 @@ impl WeftleafApp {
                         "格式化",
                         "fp-json-raw",
                         "原文",
+                        fp.sub_mode,
+                        p,
+                        cx,
+                    ));
+                } else if language_label == "Mermaid" {
+                    header_actions = header_actions.child(render_submode_switcher(
+                        "fp-mmd-vis",
+                        "图表",
+                        "fp-mmd-raw",
+                        "源码",
                         fp.sub_mode,
                         p,
                         cx,
@@ -405,6 +416,32 @@ impl WeftleafApp {
                         *truncated,
                         p,
                     )
+                } else if language_label == "Mermaid" && fp.sub_mode == PreviewSubMode::Visual {
+                    let md_theme = MarkdownTheme::for_dark(p.is_dark);
+                    div()
+                        .id("fp-mermaid-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_scroll()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(md_theme.mermaid.canvas_bg)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_center()
+                                .min_w_full()
+                                .p(px(16.0))
+                                .child(MermaidDiagramView::new(
+                                    "fp-mermaid-view",
+                                    text.clone(),
+                                    md_theme.mermaid,
+                                )),
+                        )
+                        .into_any_element()
                 } else {
                     let display_text = if fp.sub_mode == PreviewSubMode::Visual
                         && let Some(fmt_text) = formatted_text

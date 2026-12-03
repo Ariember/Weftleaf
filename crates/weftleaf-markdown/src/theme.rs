@@ -152,6 +152,140 @@ pub struct MathTheme {
     pub inline_scale: f32,
 }
 
+/// Mermaid native GPU diagram color & typography tokens.
+#[derive(Debug, Clone)]
+pub struct MermaidTheme {
+    pub is_dark: bool,
+    pub font_family: SharedString,
+    pub mono_font_family: SharedString,
+    pub canvas_bg: Hsla,
+    pub title_text: Hsla,
+    pub node_bg: Hsla,
+    pub node_border: Hsla,
+    pub node_text: Hsla,
+    pub decision_bg: Hsla,
+    pub decision_border: Hsla,
+    pub cylinder_bg: Hsla,
+    pub cylinder_border: Hsla,
+    pub subgraph_bg: Hsla,
+    pub subgraph_border: Hsla,
+    pub subgraph_title: Hsla,
+    pub header_accent_bg: Hsla,
+    pub edge_stroke: Hsla,
+    pub edge_label_bg: Hsla,
+    pub edge_label_border: Hsla,
+    pub edge_label_text: Hsla,
+    pub note_bg: Hsla,
+    pub note_border: Hsla,
+    pub note_text: Hsla,
+    pub seq_lifeline: Hsla,
+    pub seq_activation_bg: Hsla,
+    pub seq_activation_border: Hsla,
+    pub seq_block_bg: Hsla,
+    pub seq_block_border: Hsla,
+    pub seq_block_badge_bg: Hsla,
+    pub seq_block_badge_text: Hsla,
+    pub start_end_fill: Hsla,
+    pub grid_line: Hsla,
+    pub palette: [Hsla; 8],
+}
+
+impl MermaidTheme {
+    pub fn light() -> Self {
+        Self {
+            is_dark: false,
+            font_family: SharedString::from("Microsoft YaHei UI"),
+            mono_font_family: SharedString::from("Cascadia Mono"),
+            canvas_bg: rgb(0xFCFDFE).into(),
+            title_text: rgb(0x141821).into(),
+            node_bg: rgb(0xF5F4FF).into(),
+            node_border: rgb(0x7C71E8).into(),
+            node_text: rgb(0x1E2430).into(),
+            decision_bg: rgb(0xFFF9EC).into(),
+            decision_border: rgb(0xD99124).into(),
+            cylinder_bg: rgb(0xEFFBF8).into(),
+            cylinder_border: rgb(0x0F9488).into(),
+            subgraph_bg: rgb(0xF4F6FA).into(),
+            subgraph_border: rgb(0xCBD4E1).into(),
+            subgraph_title: rgb(0x475569).into(),
+            header_accent_bg: rgb(0xECEAFF).into(),
+            edge_stroke: rgb(0x64748B).into(),
+            edge_label_bg: rgb(0xFFFFFF).into(),
+            edge_label_border: rgb(0xE2E8F0).into(),
+            edge_label_text: rgb(0x334155).into(),
+            note_bg: rgb(0xFFFBEB).into(),
+            note_border: rgb(0xE5B85B).into(),
+            note_text: rgb(0x784A12).into(),
+            seq_lifeline: rgb(0xB8C3D4).into(),
+            seq_activation_bg: rgb(0xE5E2FF).into(),
+            seq_activation_border: rgb(0x7C71E8).into(),
+            seq_block_bg: rgba(0x6D5CE70A).into(),
+            seq_block_border: rgb(0xA6B0C3).into(),
+            seq_block_badge_bg: rgb(0xEAE7FE).into(),
+            seq_block_badge_text: rgb(0x5243C7).into(),
+            start_end_fill: rgb(0x334155).into(),
+            grid_line: rgb(0xE6EAF2).into(),
+            palette: [
+                rgb(0x6D5CE7).into(),
+                rgb(0x0D9488).into(),
+                rgb(0x0284C7).into(),
+                rgb(0xD97706).into(),
+                rgb(0xE11D48).into(),
+                rgb(0x059669).into(),
+                rgb(0x9333EA).into(),
+                rgb(0x475569).into(),
+            ],
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            is_dark: true,
+            font_family: SharedString::from("Microsoft YaHei UI"),
+            mono_font_family: SharedString::from("Cascadia Mono"),
+            canvas_bg: rgb(0x161A22).into(),
+            title_text: rgb(0xF3F6FB).into(),
+            node_bg: rgb(0x222736).into(),
+            node_border: rgb(0x847AF0).into(),
+            node_text: rgb(0xE8EDF5).into(),
+            decision_bg: rgb(0x2B251B).into(),
+            decision_border: rgb(0xDDA03B).into(),
+            cylinder_bg: rgb(0x192B2B).into(),
+            cylinder_border: rgb(0x2EB8A8).into(),
+            subgraph_bg: rgb(0x1B202B).into(),
+            subgraph_border: rgb(0x374154).into(),
+            subgraph_title: rgb(0x9EAAC0).into(),
+            header_accent_bg: rgb(0x2A2B45).into(),
+            edge_stroke: rgb(0x8896AE).into(),
+            edge_label_bg: rgb(0x1E232E).into(),
+            edge_label_border: rgb(0x323B4D).into(),
+            edge_label_text: rgb(0xCBD5E1).into(),
+            note_bg: rgb(0x2D2618).into(),
+            note_border: rgb(0x8A6A2C).into(),
+            note_text: rgb(0xF4CF82).into(),
+            seq_lifeline: rgb(0x444F64).into(),
+            seq_activation_bg: rgb(0x34325B).into(),
+            seq_activation_border: rgb(0x948BF5).into(),
+            seq_block_bg: rgba(0x8B80F912).into(),
+            seq_block_border: rgb(0x4A556A).into(),
+            seq_block_badge_bg: rgb(0x2D2B4C).into(),
+            seq_block_badge_text: rgb(0xC7BFFF).into(),
+            start_end_fill: rgb(0xCBD5E1).into(),
+            grid_line: rgb(0x262D3B).into(),
+            palette: [
+                rgb(0x6C5CE7).into(),
+                rgb(0x0F766E).into(),
+                rgb(0x0369A1).into(),
+                rgb(0xB45309).into(),
+                rgb(0xBE123C).into(),
+                rgb(0x047857).into(),
+                rgb(0x7E22CE).into(),
+                rgb(0x475569).into(),
+            ],
+        }
+    }
+}
+
 /// Complete configurable theme for [`crate::MarkdownView`], [`crate::MathView`],
 /// and [`crate::CodeBlockView`].
 #[derive(Debug, Clone)]
@@ -232,6 +366,7 @@ pub struct MarkdownTheme {
     // Sub-themes
     pub syntax: SyntaxTheme,
     pub math: MathTheme,
+    pub mermaid: MermaidTheme,
 }
 
 impl MarkdownTheme {
@@ -311,6 +446,7 @@ impl MarkdownTheme {
                 display_font_size: 17.5,
                 inline_scale: 1.04,
             },
+            mermaid: MermaidTheme::light(),
         }
     }
 
@@ -390,6 +526,7 @@ impl MarkdownTheme {
                 display_font_size: 17.5,
                 inline_scale: 1.04,
             },
+            mermaid: MermaidTheme::dark(),
         }
     }
 

@@ -30,6 +30,7 @@ pub enum PaletteCommandId {
     ModeSource,
     ModeSplit,
     ModePreview,
+    ToggleMermaidMode,
     CycleTheme,
     TriggerIndexScan,
     RebuildIndex,
@@ -111,6 +112,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "preview readonly markdown 预览 只读",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::ToggleMermaidMode,
+        label: "切换 Mermaid 图表 / 源码显示",
+        shortcut: "",
+        keywords: "mermaid diagram source chart code 图表 源码 流程图 时序图 切换",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::CycleTheme,
         label: "切换主题",
         shortcut: "",
@@ -171,6 +178,11 @@ impl WeftleafApp {
             PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, cx),
             PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, cx),
+            PaletteCommandId::ToggleMermaidMode => {
+                self.mermaid_preview_mode = self.mermaid_preview_mode.toggle();
+                self.mermaid_mode_generation = self.mermaid_mode_generation.wrapping_add(1);
+                cx.notify();
+            }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
             PaletteCommandId::TriggerIndexScan => self.trigger_active_vault_scan(window, cx),
             PaletteCommandId::RebuildIndex => self.rebuild_active_vault_index(window, cx),

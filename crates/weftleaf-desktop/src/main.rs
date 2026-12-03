@@ -16,10 +16,9 @@ mod views;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use gpui_kit::{
-    AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use tracing::error;
+use weftleaf_markdown::MermaidDisplayMode;
 use weftleaf_protocol::ProfilePaths;
 
 use crate::icons::WeftleafAssets;
@@ -64,6 +63,21 @@ impl From<CliTheme> for ThemePreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMermaidMode {
+    Diagram,
+    Source,
+}
+
+impl From<CliMermaidMode> for MermaidDisplayMode {
+    fn from(value: CliMermaidMode) -> Self {
+        match value {
+            CliMermaidMode::Diagram => Self::Diagram,
+            CliMermaidMode::Source => Self::Source,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "weftleaf",
@@ -94,6 +108,10 @@ struct Args {
     /// Open the right outline/backlinks inspector panel on startup.
     #[arg(long)]
     inspector: bool,
+
+    /// Optional initial Mermaid preview display mode (diagram, source).
+    #[arg(long, value_enum)]
+    mermaid_mode: Option<CliMermaidMode>,
 }
 
 fn main() {
@@ -138,6 +156,7 @@ fn main() {
         open_graph,
         theme_override: args.theme.map(Into::into),
         inspector_open: args.inspector,
+        mermaid_mode: args.mermaid_mode.map(Into::into),
     };
 
     gpui_kit::application()

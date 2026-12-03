@@ -21,6 +21,7 @@ use crate::code_block::{CodeBlockView, CodeCopyCallback};
 use crate::icons::MdIcon;
 use crate::inline_flow::{FlowAlign, InlineAction, InlineClickHandler, InlineFlowElement};
 use crate::latex::MathView;
+use crate::mermaid::{MermaidBlockView, MermaidDisplayMode};
 use crate::parser::{
     Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, TableAlign,
 };
@@ -50,6 +51,9 @@ pub struct MarkdownView<'a> {
     document_title: Option<String>,
     show_frontmatter: bool,
     compact_padding: bool,
+    mermaid_scope: u64,
+    mermaid_default_mode: MermaidDisplayMode,
+    mermaid_mode_generation: u64,
     on_link: Option<LinkCallback>,
     on_wikilink: Option<WikiLinkCallback>,
     on_tag: Option<TagCallback>,
@@ -71,6 +75,9 @@ impl<'a> MarkdownView<'a> {
             document_title: None,
             show_frontmatter: true,
             compact_padding: false,
+            mermaid_scope: 0,
+            mermaid_default_mode: MermaidDisplayMode::Diagram,
+            mermaid_mode_generation: 0,
             on_link: None,
             on_wikilink: None,
             on_tag: None,
@@ -98,6 +105,24 @@ impl<'a> MarkdownView<'a> {
     /// Reduces outer horizontal padding for narrow split panes.
     pub fn compact_padding(mut self, compact: bool) -> Self {
         self.compact_padding = compact;
+        self
+    }
+
+    /// Scopes per-block Mermaid UI state (diagram/source mode & zoom) to a document ID.
+    pub fn mermaid_scope(mut self, scope: u64) -> Self {
+        self.mermaid_scope = scope;
+        self
+    }
+
+    /// Sets the initial or synced display mode (`Diagram` or `Source`) for Mermaid blocks.
+    pub fn mermaid_default_mode(mut self, mode: MermaidDisplayMode) -> Self {
+        self.mermaid_default_mode = mode;
+        self
+    }
+
+    /// Incremented by host-level "switch all Mermaid blocks" toggles to synchronize cards.
+    pub fn mermaid_mode_generation(mut self, generation: u64) -> Self {
+        self.mermaid_mode_generation = generation;
         self
     }
 
@@ -442,6 +467,24 @@ impl<'a> MarkdownView<'a> {
                     container = container.on_click(move |_, window, cx| cb(line, window, cx));
                 }
                 container.into_any_element()
+            }
+            Block::Mermaid { code, range } => {
+                let mut view = MermaidBlockView::new(("md-mermaid", block_id), code.clone(), t)
+                    .state_scope(self.mermaid_scope)
+                    .default_mode(self.mermaid_default_mode)
+                    .mode_generation(self.mermaid_mode_generation);
+
+                if let Some(cb) = &self.on_copy_code {
+                    view = view.on_copy(cb.clone());
+                }
+                if let Some(cb) = &self.on_block_click
+                    && range.start_line > 0
+                {
+                    let line = range.start_line;
+                    let cb = cb.clone();
+                    view = view.on_click(Rc::new(move |window, cx| cb(line, window, cx)));
+                }
+                view.into_any_element()
             }
             Block::CodeBlock {
                 language,

@@ -11,7 +11,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
-use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView};
+use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView, MermaidDisplayMode};
 
 struct SampleDoc {
     tab_label: &'static str,
@@ -21,7 +21,7 @@ struct SampleDoc {
 
 const SAMPLES: &[SampleDoc] = &[
     SampleDoc {
-        tab_label: "概率例题（参考风格）",
+        tab_label: "概率例题",
         title: "二元对称信道-重复码后验概率例题",
         markdown: r#"---
 aliases:
@@ -86,7 +86,7 @@ impl BscChannel {
 "#,
     },
     SampleDoc {
-        tab_label: "LaTeX 排版总览",
+        tab_label: "LaTeX",
         title: "原生 GPUI LaTeX 数学排版展示",
         markdown: r#"---
 tags: [LaTeX, 数学排版, GPUI, 矢量绘制]
@@ -127,7 +127,7 @@ $$
 "#,
     },
     SampleDoc {
-        tab_label: "代码高亮与排版组件",
+        tab_label: "代码高亮",
         title: "多语言代码高亮与完整 Markdown 样式",
         markdown: r#"---
 aliases:
@@ -216,18 +216,157 @@ LIMIT 20;
 [^1]: 本组件库所有样式令牌均可通过 `MarkdownTheme` 自由定制。
 "#,
     },
+    SampleDoc {
+        tab_label: "Mermaid 流程",
+        title: "原生 GPUI Mermaid 流程图与源码切换",
+        markdown: r#"---
+tags: [Mermaid, 流程图, 零WebView, GPUI]
+---
+
+点击卡片右上角 **「图表 / 源码」** 可自由切换查看渲染效果或语法高亮源代码。
+
+```mermaid
+flowchart LR
+  Editor --> Daemon --> IndexSQLite
+```
+
+```mermaid
+flowchart TB
+  subgraph client [客户端层]
+    GUI["weftleaf.exe (GPUI 桌面端)"]
+    CLI["weftleaf-cli.exe (零 GPUI 依赖)"]
+  end
+  GUI --> IPC["Windows Named Pipe IPC"]
+  CLI --> IPC
+  IPC --> Check{修订号校验}
+  Check -->|一致| Save[("state.sqlite + ReplaceFileW")]
+  Check -.->|冲突| Rec([".weftleaf/recovery 保护副本"])
+```
+"#,
+    },
+    SampleDoc {
+        tab_label: "时序/类/ER",
+        title: "时序图 · 类图 · ER 实体关系图",
+        markdown: r#"```mermaid
+sequenceDiagram
+  autonumber
+  actor U as 用户
+  participant GUI as 桌面编辑器
+  participant D as weftleafd 后台
+  U->>GUI: 按下 Ctrl+S 保存
+  GUI->>+D: save_document(expected_rev)
+  alt 修订号匹配
+    D-->>GUI: Saved(new_rev)
+    Note right of GUI: 异步刷新 FTS5 派生索引
+  else 磁盘已被外部修改
+    D-->>-GUI: Conflict(recovery_ref)
+  end
+```
+
+```mermaid
+classDiagram
+  direction LR
+  class MarkdownDocument {
+    +frontmatter: Option~Frontmatter~
+    +blocks: Vec~Block~
+    +parse(input: str) MarkdownDocument
+    +has_mermaid() bool
+  }
+  class MermaidBlockView {
+    +default_mode: MermaidDisplayMode
+    +render() AnyElement
+  }
+  MarkdownDocument --> MermaidBlockView : renders
+```
+
+```mermaid
+erDiagram
+  direction LR
+  VAULT ||--o{ DOCUMENT : contains
+  DOCUMENT ||--o{ LINK : references
+  DOCUMENT {
+    int source_id PK
+    string relative_path
+    string blake3_rev
+  }
+```
+"#,
+    },
+    SampleDoc {
+        tab_label: "状态/饼/导图",
+        title: "状态图 · 饼图 · 思维导图 · 甘特图 · 诚实回退",
+        markdown: r#"```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> Clean
+  Clean --> Dirty : 编辑文本
+  Dirty --> Saving : Ctrl+S
+  Saving --> Clean : 原子替换成功
+  Saving --> Conflict : 修订号冲突
+  Conflict --> [*]
+```
+
+```mermaid
+pie showData
+  title 知识库笔记构成示例
+  "架构设计" : 42
+  "算法与数学" : 28
+  "开发日志" : 18
+  "工具配置" : 12
+```
+
+```mermaid
+mindmap
+  root((笺织 Weftleaf))
+    源码优先
+      UTF-8 / BOM / CRLF
+      安全原子写入
+    原生预览
+      LaTeX 数学引擎
+      Mermaid 图表引擎
+      20+ 语言代码高亮
+    本地索引
+      SQLite FTS5
+      双链与关系图谱
+    客户端隔离
+      单实例 daemon
+      零 WebView
+```
+
+```mermaid
+gantt
+  title Mermaid 原生渲染演进里程碑
+  dateFormat YYYY-MM-DD
+  section 引擎内核
+  AST 与 8 类解析器 :done, p1, 2026-12-01, 2d
+  Sugiyama 布局与 GPU 绘制 :active, p2, after p1, 3d
+  section 预览交互
+  图表/源码自由切换与缩放 :p3, after p2, 2d
+  Windows 真机视觉验收 :milestone, m1, after p3, 0d
+```
+
+```mermaid
+quadrantChart
+  title 暂未支持的图表类型示例
+  x-axis 低成本 --> 高成本
+  y-axis 低收益 --> 高收益
+```
+"#,
+    },
 ];
 
 struct ShowcaseApp {
     is_dark: bool,
     sample_idx: usize,
     font_size: f32,
+    mermaid_mode: MermaidDisplayMode,
+    mermaid_gen: u64,
     parsed_docs: Vec<MarkdownDocument>,
     status_toast: Option<String>,
 }
 
 impl ShowcaseApp {
-    fn new(is_dark: bool, sample_idx: usize) -> Self {
+    fn new(is_dark: bool, sample_idx: usize, mermaid_mode: MermaidDisplayMode) -> Self {
         let parsed_docs = SAMPLES
             .iter()
             .map(|s| MarkdownDocument::parse(s.markdown))
@@ -236,6 +375,8 @@ impl ShowcaseApp {
             is_dark,
             sample_idx: sample_idx.min(SAMPLES.len().saturating_sub(1)),
             font_size: 15.5,
+            mermaid_mode,
+            mermaid_gen: 0,
             parsed_docs,
             status_toast: None,
         }
@@ -255,6 +396,9 @@ impl Render for ShowcaseApp {
 
         let md_view = MarkdownView::new(("showcase-md", self.sample_idx), doc, &theme)
             .document_title(sample.title)
+            .mermaid_scope(self.sample_idx as u64)
+            .mermaid_default_mode(self.mermaid_mode)
+            .mermaid_mode_generation(self.mermaid_gen)
             .on_wikilink(move |target, _, cx| {
                 let _ = entity_wiki.update(cx, |this, cx| {
                     this.status_toast = Some(format!("点击双链：[[{target}]]"));
@@ -367,6 +511,29 @@ impl Render for ShowcaseApp {
             )
             .child(
                 div()
+                    .id("toggle-mermaid-mode")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mermaid_mode = this.mermaid_mode.toggle();
+                        this.mermaid_gen = this.mermaid_gen.wrapping_add(1);
+                        cx.notify();
+                    }))
+                    .child(match self.mermaid_mode {
+                        MermaidDisplayMode::Diagram => "Mermaid: 切全部源码",
+                        MermaidDisplayMode::Source => "Mermaid: 切全部图表",
+                    }),
+            )
+            .child(
+                div()
                     .id("toggle-theme")
                     .px(px(10.0))
                     .py(px(4.0))
@@ -417,6 +584,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut is_dark = false;
     let mut sample_idx = 0usize;
+    let mut mermaid_mode = MermaidDisplayMode::Diagram;
 
     let mut i = 1;
     while i < args.len() {
@@ -427,6 +595,12 @@ fn main() {
             }
             "--sample" if i + 1 < args.len() => {
                 sample_idx = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--mermaid-mode" if i + 1 < args.len() => {
+                if args[i + 1].eq_ignore_ascii_case("source") {
+                    mermaid_mode = MermaidDisplayMode::Source;
+                }
                 i += 2;
             }
             _ => i += 1,
@@ -455,7 +629,7 @@ fn main() {
         };
 
         let _ = gpui_kit::open_window(options, cx, |_, cx| {
-            cx.new(|_| ShowcaseApp::new(is_dark, sample_idx))
+            cx.new(|_| ShowcaseApp::new(is_dark, sample_idx, mermaid_mode))
         });
     });
 }

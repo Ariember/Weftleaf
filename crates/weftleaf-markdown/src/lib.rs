@@ -28,6 +28,7 @@ pub mod code_block;
 pub mod icons;
 pub mod inline_flow;
 pub mod latex;
+pub mod mermaid;
 pub mod parser;
 pub mod render;
 pub mod syntax;
@@ -37,10 +38,14 @@ pub use code_block::CodeBlockView;
 pub use icons::MdIcon;
 pub use inline_flow::{FlowAlign, InlineAction, InlineFlowElement};
 pub use latex::{MathBox, MathNode, MathStyle, MathView, parse_latex};
+pub use mermaid::{
+    MermaidBlockView, MermaidCanvas, MermaidDiagram, MermaidDiagramKind, MermaidDiagramView,
+    MermaidDisplayMode, MermaidParseError, layout_mermaid, paint_mermaid_canvas, parse_mermaid,
+};
 pub use parser::{
     Block, FootnoteDef, Frontmatter, FrontmatterProperty, FrontmatterValue, Inline, LineRange,
     ListItem, MarkdownDocument, OutlineHeading, TableAlign,
 };
 pub use render::{ImageRenderRequest, MarkdownView};
 pub use syntax::{HighlightedLine, Language, TokenKind, highlight_code};
-pub use theme::{CalloutColors, CalloutKind, MarkdownTheme, MathTheme, SyntaxTheme};
+pub use theme::{CalloutColors, CalloutKind, MarkdownTheme, MathTheme, MermaidTheme, SyntaxTheme};

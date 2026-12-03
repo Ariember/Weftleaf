@@ -9,6 +9,7 @@ mod icons;
 mod overlays;
 mod preview;
 mod service_client;
+mod settings_panel;
 mod theme;
 mod view_models;
 mod views;
@@ -112,6 +113,10 @@ struct Args {
     /// Optional initial Mermaid preview display mode (diagram, source).
     #[arg(long, value_enum)]
     mermaid_mode: Option<CliMermaidMode>,
+
+    /// Open the settings management panel immediately on startup.
+    #[arg(long)]
+    settings: bool,
 }
 
 fn main() {
@@ -157,6 +162,7 @@ fn main() {
         theme_override: args.theme.map(Into::into),
         inspector_open: args.inspector,
         mermaid_mode: args.mermaid_mode.map(Into::into),
+        open_settings: args.settings,
     };
 
     gpui_kit::application()

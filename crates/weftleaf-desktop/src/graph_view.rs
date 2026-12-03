@@ -5,8 +5,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Selectable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, Edges, Font, FontWeight,
@@ -18,9 +18,7 @@ use gpui_kit::{
 use weftleaf_core::{CoreError, GraphNodeKind, IndexState, SourceId, VaultGraphRequest};
 
 use crate::graph_sim::{GraphCamera, GraphInteraction, GraphSimulation, PointerAction};
-use crate::icons::{
-    WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button,
-};
+use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
 use crate::theme::WeftleafPalette;
 use crate::view_models::{ActiveOverlay, NavTarget};
 use crate::views::WeftleafApp;
@@ -423,7 +421,9 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .child(sized_icon(WeftleafIcon::Network, icon_size::INLINE).text_color(p.accent))
+                    .child(
+                        sized_icon(WeftleafIcon::Network, icon_size::INLINE).text_color(p.accent),
+                    )
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -567,9 +567,11 @@ impl WeftleafApp {
                                 )
                                 .ghost()
                                 .tooltip("返回当前打开的笔记 (Ctrl+G)")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.toggle_graph_view(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.toggle_graph_view(window, cx);
+                                    },
+                                )),
                             )
                     }),
             );

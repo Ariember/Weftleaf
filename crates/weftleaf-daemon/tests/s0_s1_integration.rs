@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use weftleaf_core::{
     CreateDocumentRequest, DocumentExternalState, DocumentWriteOptions, ErrorCode, OperationId,
-    RequestId, SaveDocumentOutcome, SaveDocumentRequest, SourceRevision,
+    RequestId, SaveDocumentOutcome, SaveDocumentRequest, SourceRevision, UserConfig,
 };
 use weftleaf_protocol::{
     ClientKind, Envelope, HandshakeRequest, MessagePayload, ProfilePaths, ensure_daemon,
@@ -23,6 +23,19 @@ impl DaemonProcessGuard {
             .arg(&profile.profile_dir)
             .arg("--idle-timeout-secs")
             .arg(idle_timeout_secs.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn weftleafd test instance");
+        Self(Some(child))
+    }
+
+    fn spawn_from_config(profile: &ProfilePaths) -> Self {
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_weftleafd"));
+        let child = Command::new(exe)
+            .arg("--profile-dir")
+            .arg(&profile.profile_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -370,5 +383,63 @@ async fn config_unknown_keys_and_diagnostics_schema_version_are_reported() {
             .any(|w| w.contains("unrecognized_setting")),
         "expected unknown key warning in diagnostics: {:?}",
         diag.recoverable_warnings
+    );
+}
+
+#[tokio::test]
+async fn save_user_config_roundtrips_settings_and_updates_daemon_idle_timeout_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ProfilePaths::resolve(Some(&tmp.path().join("profile"))).unwrap();
+    profile.ensure_dirs().unwrap();
+    std::fs::write(&profile.config_path, "idle_shutdown_secs = 120\n").unwrap();
+
+    let _daemon = DaemonProcessGuard::spawn_from_config(&profile);
+    let mut client = wait_connect(&profile, ClientKind::Desktop).await;
+
+    let initial_status = client.client.get_status().await.unwrap();
+    assert_eq!(
+        initial_status.idle_shutdown_secs, 120,
+        "daemon without CLI --idle-timeout-secs should load idle_shutdown_secs from config.toml"
+    );
+
+    let updated = UserConfig {
+        theme: "dark".to_string(),
+        ui_font_size: 15.0,
+        default_view_mode: "split".to_string(),
+        inspector_open: true,
+        editor_font_size: 18.0,
+        editor_line_height: 1.8,
+        editor_line_numbers: false,
+        editor_soft_wrap: false,
+        editor_tab_size: 2,
+        preview_font_size: 17.0,
+        preview_line_height: 1.9,
+        preview_max_width: 920.0,
+        preview_code_line_numbers: false,
+        auto_save_file: true,
+        auto_save_delay_ms: 3000,
+        recovery_drafts_enabled: false,
+        idle_shutdown_secs: 300,
+        sidebar_open: false,
+        ..UserConfig::default()
+    };
+    client
+        .client
+        .save_user_config(updated.clone())
+        .await
+        .unwrap();
+
+    let loaded = client.client.load_user_config().await.unwrap();
+    assert!(
+        loaded.unknown_keys.is_empty(),
+        "saved config should have zero unknown keys: {:?}",
+        loaded.unknown_keys
+    );
+    assert_eq!(loaded.config, updated);
+
+    let live_status = client.client.get_status().await.unwrap();
+    assert_eq!(
+        live_status.idle_shutdown_secs, 300,
+        "saving UserConfig should update daemon idle_shutdown_secs live"
     );
 }

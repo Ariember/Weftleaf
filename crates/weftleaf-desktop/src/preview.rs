@@ -245,7 +245,12 @@ impl WeftleafApp {
             }
         }
 
-        let md_theme = MarkdownTheme::for_dark(p.is_dark).with_bg(p.panel_bg);
+        let mut md_theme = MarkdownTheme::for_dark(p.is_dark)
+            .with_bg(p.panel_bg)
+            .with_base_font_size(self.user_config.preview_font_size)
+            .with_max_reading_width(self.user_config.preview_max_width)
+            .with_code_line_numbers(self.user_config.preview_code_line_numbers);
+        md_theme.line_height_ratio = self.user_config.preview_line_height;
         let note_title = compute_display_title(&from_rel, &parsed);
         let compact = self.view_mode == ViewMode::Split;
 

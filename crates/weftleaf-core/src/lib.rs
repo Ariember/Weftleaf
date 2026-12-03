@@ -12,7 +12,12 @@ pub mod text;
 pub mod tokenizer;
 pub mod vault;
 
-pub use config::{ConfigLoadOutcome, UserConfig};
+pub use config::{
+    AUTO_SAVE_DELAY_MS_MAX, AUTO_SAVE_DELAY_MS_MIN, ConfigLoadOutcome, EDITOR_FONT_SIZE_MAX,
+    EDITOR_FONT_SIZE_MIN, EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN, PREVIEW_FONT_SIZE_MAX,
+    PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX, PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX,
+    PREVIEW_MAX_WIDTH_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UserConfig,
+};
 pub use document::{
     CreateDocumentRequest, DocumentExternalState, DocumentReadMode, DocumentWriteOptions,
     OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,

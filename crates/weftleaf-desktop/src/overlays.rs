@@ -32,6 +32,7 @@ pub enum PaletteCommandId {
     ModePreview,
     ToggleMermaidMode,
     CycleTheme,
+    OpenSettings,
     TriggerIndexScan,
     RebuildIndex,
     RefreshDaemon,
@@ -124,6 +125,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "theme light dark system 主题 深色 浅色",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::OpenSettings,
+        label: "打开管理面板 / 软件设置",
+        shortcut: "Ctrl+,",
+        keywords: "settings config preferences options management 管理面板 设置 偏好 配置 诊断",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::TriggerIndexScan,
         label: "增量扫描当前库",
         shortcut: "",
@@ -184,6 +191,7 @@ impl WeftleafApp {
                 cx.notify();
             }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
+            PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),
             PaletteCommandId::TriggerIndexScan => self.trigger_active_vault_scan(window, cx),
             PaletteCommandId::RebuildIndex => self.rebuild_active_vault_index(window, cx),
             PaletteCommandId::RefreshDaemon => self.refresh_daemon_status(cx),
@@ -473,10 +481,12 @@ impl WeftleafApp {
         let overlay = self.active_overlay.as_ref()?;
         let p = self.palette;
 
+        let is_centered_modal = matches!(overlay, ActiveOverlay::Settings);
         let card = match overlay {
             ActiveOverlay::QuickOpen => self.render_quick_open_card(p, cx),
             ActiveOverlay::GlobalSearch => self.render_global_search_card(p, cx),
             ActiveOverlay::CommandPalette => self.render_command_palette_card(p, cx),
+            ActiveOverlay::Settings => self.render_settings_modal_card(p, cx),
             ActiveOverlay::AmbiguousLink {
                 raw_target,
                 candidates,
@@ -494,15 +504,20 @@ impl WeftleafApp {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.35))
+                .bg(gpui_kit::hsla(
+                    0.0,
+                    0.0,
+                    0.0,
+                    if is_centered_modal { 0.42 } else { 0.35 },
+                ))
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(px(56.0))
+                .when(is_centered_modal, |el| el.justify_center().py(px(28.0)))
+                .when(!is_centered_modal, |el| el.pt(px(56.0)))
                 .px(px(20.0))
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.active_overlay = None;
-                    cx.notify();
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.close_active_overlay(window, cx);
                 }))
                 .child(card)
                 .into_any_element(),

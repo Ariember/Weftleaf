@@ -251,6 +251,8 @@ define_weftleaf_icons! {
     ZoomIn => "zoom-in.svg",
     ZoomOut => "zoom-out.svg",
     Palette => "palette.svg",
+    Settings => "settings.svg",
+    Keyboard => "keyboard.svg",
     LocateFixed => "locate-fixed.svg",
     ArrowUpNarrowWide => "arrow-up-narrow-wide.svg",
     ArrowDownWideNarrow => "arrow-down-wide-narrow.svg",
@@ -329,10 +331,7 @@ mod tests {
         let mut seen_paths = HashSet::new();
         for &icon in WeftleafIcon::ALL {
             let path = icon.asset_path();
-            assert!(
-                seen_paths.insert(path),
-                "duplicate icon asset path: {path}"
-            );
+            assert!(seen_paths.insert(path), "duplicate icon asset path: {path}");
 
             let bytes = WeftleafAssets
                 .load(path)
@@ -344,7 +343,10 @@ mod tests {
                 svg.contains("viewBox=\"0 0 24 24\""),
                 "missing 24x24 viewBox in {path}"
             );
-            assert!(svg.trim_end().ends_with("</svg>"), "missing </svg> in {path}");
+            assert!(
+                svg.trim_end().ends_with("</svg>"),
+                "missing </svg> in {path}"
+            );
         }
     }
 

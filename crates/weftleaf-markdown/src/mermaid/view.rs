@@ -725,7 +725,7 @@ impl RenderOnce for MermaidBlockView {
                                         cx.notify();
                                     });
                                 })
-                                .child(MdIcon::ZoomOut.render(13.0, t.text_secondary)),
+                                .child(MdIcon::ZoomOut.render(15.5, t.text_secondary)),
                         )
                         .child(
                             div()
@@ -765,7 +765,7 @@ impl RenderOnce for MermaidBlockView {
                                         cx.notify();
                                     });
                                 })
-                                .child(MdIcon::ZoomIn.render(13.0, t.text_secondary)),
+                                .child(MdIcon::ZoomIn.render(15.5, t.text_secondary)),
                         ),
                 )
                 .child(div().w(px(1.0)).h(px(14.0)).bg(t.code_border));
@@ -795,7 +795,7 @@ impl RenderOnce for MermaidBlockView {
                     cb(copy_payload.clone(), window, cx);
                 }
             })
-            .child(MdIcon::Copy.render(13.0, t.text_secondary))
+            .child(MdIcon::Copy.render(16.0, t.text_secondary))
             .child("复制");
 
         right_actions = right_actions.child(mode_switcher).child(copy_button);
@@ -818,7 +818,7 @@ impl RenderOnce for MermaidBlockView {
                     .items_center()
                     .min_w_0()
                     .gap(px(8.0))
-                    .child(MdIcon::Diagram.render(14.0, t.code_lang_badge_text))
+                    .child(MdIcon::Diagram.render(16.5, t.code_lang_badge_text))
                     .child(
                         div()
                             .flex_shrink_0()

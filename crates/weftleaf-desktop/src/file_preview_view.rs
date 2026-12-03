@@ -7,8 +7,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _,
@@ -21,9 +21,7 @@ use weftleaf_core::{
 };
 use weftleaf_markdown::{MarkdownTheme, MermaidDiagramView, highlight_code};
 
-use crate::icons::{
-    WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button,
-};
+use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
 use crate::theme::WeftleafPalette;
 use crate::view_models::{FilePreviewSession, ImageBackdrop, ImageZoomMode, PreviewSubMode};
 use crate::views::WeftleafApp;
@@ -157,17 +155,13 @@ impl WeftleafApp {
                                 })),
                         )
                         .child(
-                            toolbar_icon_button(
-                                "fp-backdrop",
-                                WeftleafIcon::Palette,
-                                backdrop_tip,
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(fp) = view.file_preview.as_mut() {
-                                    fp.image_backdrop = fp.image_backdrop.cycle();
-                                    cx.notify();
-                                }
-                            })),
+                            toolbar_icon_button("fp-backdrop", WeftleafIcon::Palette, backdrop_tip)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Some(fp) = view.file_preview.as_mut() {
+                                        fp.image_backdrop = fp.image_backdrop.cycle();
+                                        cx.notify();
+                                    }
+                                })),
                         );
                 } else if let Some(src) = svg_source {
                     let copy_text = src.clone();

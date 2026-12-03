@@ -1,0 +1,47 @@
+use std::path::Path;
+
+use crate::config::{ConfigLoadOutcome, UserConfig};
+use crate::document::{
+    CreateDocumentRequest, DocumentExternalState, OpenedDocument, RecoveryDraftRequest,
+    RecoveryDraftSummary, SaveDocumentOutcome, SaveDocumentRequest,
+};
+use crate::error::CoreError;
+use crate::model::{SourceId, SourceRevision, VaultId};
+use crate::vault::{DirectoryListing, VaultSummary};
+
+/// Core storage port implemented by `weftleaf-storage` and invoked exclusively by `weftleaf-daemon`.
+pub trait VaultStoragePort: Send + Sync {
+    fn state_db_schema_version(&self) -> u32;
+    fn startup_warnings(&self) -> Vec<String>;
+
+    fn open_vault(&self, root_path: &Path) -> Result<VaultSummary, CoreError>;
+    fn list_directory(
+        &self,
+        vault_id: VaultId,
+        relative_dir: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DirectoryListing, CoreError>;
+
+    fn open_document(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<OpenedDocument, CoreError>;
+    fn create_document(&self, req: CreateDocumentRequest) -> Result<OpenedDocument, CoreError>;
+    fn save_document(&self, req: SaveDocumentRequest) -> Result<SaveDocumentOutcome, CoreError>;
+    fn save_recovery_draft(
+        &self,
+        req: RecoveryDraftRequest,
+    ) -> Result<RecoveryDraftSummary, CoreError>;
+    fn check_document_state(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        known_revision: &SourceRevision,
+    ) -> Result<DocumentExternalState, CoreError>;
+    fn list_recoveries(&self, vault_id: VaultId) -> Result<Vec<RecoveryDraftSummary>, CoreError>;
+
+    fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError>;
+    fn save_user_config(&self, config: &UserConfig) -> Result<(), CoreError>;
+}

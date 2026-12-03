@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, HealthInfo, RequestId,
+    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonInstanceId, DaemonStatus,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, HealthInfo, OpenedDocument,
+    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, SaveDocumentOutcome,
+    SaveDocumentRequest, SourceId, SourceRevision, UserConfig, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -27,23 +30,61 @@ pub struct HandshakeResponse {
     pub capabilities: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", rename_all = "snake_case")]
 pub enum ServiceRequest {
     Health,
     GetStatus,
     GetDiagnostics,
+    OpenVault {
+        root_path: String,
+    },
+    ListDirectory {
+        vault_id: VaultId,
+        relative_dir: String,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        limit: usize,
+    },
+    OpenDocument {
+        vault_id: VaultId,
+        relative_path: String,
+    },
+    CreateDocument(CreateDocumentRequest),
+    SaveDocument(SaveDocumentRequest),
+    SaveRecoveryDraft(RecoveryDraftRequest),
+    CheckDocumentState {
+        vault_id: VaultId,
+        source_id: SourceId,
+        known_revision: SourceRevision,
+    },
+    ListRecoveries {
+        vault_id: VaultId,
+    },
+    LoadUserConfig,
+    SaveUserConfig(UserConfig),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "data", rename_all = "snake_case")]
 pub enum ServiceResponse {
     Health(HealthInfo),
-    Status(DaemonStatus),
-    Diagnostics(DiagnosticsReport),
+    Status(Box<DaemonStatus>),
+    Diagnostics(Box<DiagnosticsReport>),
+    VaultOpened(VaultSummary),
+    DirectoryListed(DirectoryListing),
+    DocumentOpened(Box<OpenedDocument>),
+    DocumentCreated(Box<OpenedDocument>),
+    DocumentSaved(SaveDocumentOutcome),
+    RecoveryDraftSaved(RecoveryDraftSummary),
+    DocumentStateChecked(DocumentExternalState),
+    RecoveriesListed(Vec<RecoveryDraftSummary>),
+    UserConfigLoaded(ConfigLoadOutcome),
+    UserConfigSaved,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
 pub enum MessagePayload {
     HandshakeRequest(HandshakeRequest),
@@ -53,7 +94,7 @@ pub enum MessagePayload {
     Error(CoreError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub protocol_version: u32,
     pub request_id: RequestId,

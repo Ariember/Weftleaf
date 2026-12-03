@@ -9,12 +9,14 @@ use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 use weftleaf_core::{
-    CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, ErrorCode, HealthInfo, IndexState,
+    CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, ErrorCode, HealthInfo,
+    IndexState, VaultStoragePort,
 };
 use weftleaf_protocol::{
     Envelope, HandshakeResponse, MessagePayload, PROTOCOL_MAJOR_VERSION, ProfilePaths,
     ServiceRequest, ServiceResponse, read_frame, write_frame,
 };
+use weftleaf_storage::LocalVaultStorage;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +41,7 @@ struct DaemonState {
     instance_id: DaemonInstanceId,
     started_at: Instant,
     profile: ProfilePaths,
+    storage: Arc<dyn VaultStoragePort>,
     idle_timeout_secs: u64,
     active_clients: AtomicU32,
     pending_operations: AtomicU32,
@@ -46,11 +49,16 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn new(profile: ProfilePaths, idle_timeout_secs: u64) -> Self {
+    fn new(
+        profile: ProfilePaths,
+        storage: Arc<dyn VaultStoragePort>,
+        idle_timeout_secs: u64,
+    ) -> Self {
         Self {
             instance_id: DaemonInstanceId::new(),
             started_at: Instant::now(),
             profile,
+            storage,
             idle_timeout_secs,
             active_clients: AtomicU32::new(0),
             pending_operations: AtomicU32::new(0),
@@ -79,12 +87,22 @@ impl DaemonState {
             active_clients: self.active_clients.load(Ordering::SeqCst),
             pending_operations: self.pending_operations.load(Ordering::SeqCst),
             idle_shutdown_secs: self.idle_timeout_secs,
-            // S0 has no derived index yet; honestly report Unavailable until S2 indexing lands.
+            // Derived FTS5/link index lands in S2; honestly report Unavailable in S1.
             index_state: IndexState::Unavailable,
         }
     }
 
     fn diagnostics(&self) -> DiagnosticsReport {
+        let mut warnings = self.storage.startup_warnings();
+        if let Ok(cfg) = self.storage.load_user_config()
+            && !cfg.unknown_keys.is_empty()
+        {
+            warnings.push(format!(
+                "config.toml contains unrecognized keys: {}",
+                cfg.unknown_keys.join(", ")
+            ));
+        }
+
         DiagnosticsReport {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: PROTOCOL_MAJOR_VERSION,
@@ -94,8 +112,8 @@ impl DaemonState {
             pipe_name: self.profile.pipe_name.clone(),
             daemon_connected: true,
             daemon_status: Some(self.status()),
-            state_db_schema_version: None,
-            recoverable_warnings: vec![],
+            state_db_schema_version: Some(self.storage.state_db_schema_version()),
+            recoverable_warnings: warnings,
         }
     }
 }
@@ -124,6 +142,25 @@ impl Drop for ClientGuard {
     }
 }
 
+struct PendingOpGuard {
+    state: Arc<DaemonState>,
+}
+
+impl PendingOpGuard {
+    fn enter(state: Arc<DaemonState>) -> Self {
+        state.pending_operations.fetch_add(1, Ordering::SeqCst);
+        state.activity_notify.notify_waiters();
+        Self { state }
+    }
+}
+
+impl Drop for PendingOpGuard {
+    fn drop(&mut self) {
+        self.state.pending_operations.fetch_sub(1, Ordering::SeqCst);
+        self.state.activity_notify.notify_waiters();
+    }
+}
+
 fn init_logging(profile: &ProfilePaths) {
     let log_path = profile.logs_dir.join("weftleafd.log");
     if let Ok(meta) = std::fs::metadata(&log_path)
@@ -147,7 +184,6 @@ fn init_logging(profile: &ProfilePaths) {
                 .try_init();
         }
         Err(_) => {
-            // Never log to stdout; fall back to stderr only if log file cannot be opened.
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
                 .with_ansi(false)
@@ -198,6 +234,15 @@ fn main() -> std::process::ExitCode {
             }
         };
 
+        let storage: Arc<dyn VaultStoragePort> =
+            match LocalVaultStorage::open(&profile.state_db_path, profile.config_path.clone()) {
+                Ok(s) => Arc::new(s),
+                Err(err) => {
+                    error!(error = %err, "failed to initialize persistent state storage");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+
         let _ = std::fs::write(&profile.pid_file_path, format!("{}\n", std::process::id()));
 
         let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -214,7 +259,11 @@ fn main() -> std::process::ExitCode {
             }
         };
 
-        let state = Arc::new(DaemonState::new(profile.clone(), args.idle_timeout_secs));
+        let state = Arc::new(DaemonState::new(
+            profile.clone(),
+            storage,
+            args.idle_timeout_secs,
+        ));
         let exit_result = runtime.block_on(run_windows_server(Arc::clone(&state)));
 
         let _ = std::fs::remove_file(&profile.pid_file_path);
@@ -269,10 +318,10 @@ async fn run_windows_server(state: Arc<DaemonState>) -> Result<(), CoreError> {
         pid = std::process::id(),
         pipe = %state.profile.pipe_name,
         idle_timeout_secs = state.idle_timeout_secs,
+        state_db_schema = state.storage.state_db_schema_version(),
         "weftleafd starting named pipe IPC server"
     );
 
-    // Spawn idle shutdown monitor.
     if state.idle_timeout_secs > 0 {
         let idle_state = Arc::clone(&state);
         let idle_shutdown = shutdown_tx.clone();
@@ -305,7 +354,6 @@ async fn run_windows_server(state: Arc<DaemonState>) -> Result<(), CoreError> {
         });
     }
 
-    // Spawn Ctrl+C handler for manual daemon runs.
     let ctrl_c_shutdown = shutdown_tx.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -327,7 +375,6 @@ async fn run_windows_server(state: Arc<DaemonState>) -> Result<(), CoreError> {
                 match connect_res {
                     Ok(()) => {
                         let connected_pipe = server;
-                        // Create the next pipe listener immediately so concurrent clients never fail with not-found.
                         server = create_pipe_instance(&state.profile.pipe_name, false)?;
                         let conn_state = Arc::clone(&state);
                         let conn_shutdown = shutdown_rx.clone();
@@ -406,6 +453,10 @@ async fn handle_connection(
                         "health".to_string(),
                         "status".to_string(),
                         "diagnostics".to_string(),
+                        "vault".to_string(),
+                        "documents".to_string(),
+                        "recovery".to_string(),
+                        "config".to_string(),
                     ],
                 }),
             );
@@ -441,7 +492,7 @@ async fn handle_connection(
             frame_res = read_frame(&mut pipe) => {
                 match frame_res {
                     Ok(Some(frame)) => {
-                        let response = handle_envelope(&state, frame);
+                        let response = handle_envelope(Arc::clone(&state), frame).await;
                         if let Err(err) = write_frame(&mut pipe, &response).await {
                             warn!(error = %err, "failed to send IPC response");
                             break;
@@ -462,10 +513,11 @@ async fn handle_connection(
     }
 }
 
-fn handle_envelope(state: &DaemonState, frame: Envelope) -> Envelope {
+async fn handle_envelope(state: Arc<DaemonState>, frame: Envelope) -> Envelope {
+    let request_id = frame.request_id;
     if frame.protocol_version != PROTOCOL_MAJOR_VERSION {
         return Envelope::new(
-            frame.request_id,
+            request_id,
             MessagePayload::Error(
                 CoreError::new(
                     ErrorCode::ProtocolMismatch,
@@ -474,29 +526,128 @@ fn handle_envelope(state: &DaemonState, frame: Envelope) -> Envelope {
                         frame.protocol_version, PROTOCOL_MAJOR_VERSION
                     ),
                 )
-                .with_request_id(frame.request_id),
+                .with_request_id(request_id),
             ),
         );
     }
 
-    match frame.payload {
-        MessagePayload::Request(req) => {
-            let resp = match req {
-                ServiceRequest::Health => ServiceResponse::Health(state.health()),
-                ServiceRequest::GetStatus => ServiceResponse::Status(state.status()),
-                ServiceRequest::GetDiagnostics => ServiceResponse::Diagnostics(state.diagnostics()),
-            };
-            Envelope::new(frame.request_id, MessagePayload::Response(resp))
+    let req = match frame.payload {
+        MessagePayload::Request(req) => req,
+        other => {
+            return Envelope::new(
+                request_id,
+                MessagePayload::Error(
+                    CoreError::new(
+                        ErrorCode::ProtocolMismatch,
+                        format!("unexpected message payload after handshake: {other:?}"),
+                    )
+                    .with_request_id(request_id),
+                ),
+            );
         }
-        other => Envelope::new(
-            frame.request_id,
-            MessagePayload::Error(
+    };
+
+    // Fast in-memory requests stay off the blocking thread pool.
+    match req {
+        ServiceRequest::Health => {
+            return Envelope::new(
+                request_id,
+                MessagePayload::Response(ServiceResponse::Health(state.health())),
+            );
+        }
+        ServiceRequest::GetStatus => {
+            return Envelope::new(
+                request_id,
+                MessagePayload::Response(ServiceResponse::Status(Box::new(state.status()))),
+            );
+        }
+        _ => {}
+    }
+
+    // All filesystem & SQLite work executes on bounded blocking threads under a pending-op guard.
+    let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+    let state_for_blocking = Arc::clone(&state);
+    let outcome =
+        tokio::task::spawn_blocking(move || dispatch_storage_request(&state_for_blocking, req))
+            .await
+            .map_err(|err| {
                 CoreError::new(
-                    ErrorCode::ProtocolMismatch,
-                    format!("unexpected message payload after handshake: {other:?}"),
+                    ErrorCode::Internal,
+                    format!("storage worker task failed: {err}"),
                 )
-                .with_request_id(frame.request_id),
-            ),
-        ),
+                .with_request_id(request_id)
+            })
+            .and_then(|res| res.map_err(|err| err.with_request_id(request_id)));
+
+    match outcome {
+        Ok(resp) => Envelope::new(request_id, MessagePayload::Response(resp)),
+        Err(err) => Envelope::new(request_id, MessagePayload::Error(err)),
+    }
+}
+
+fn dispatch_storage_request(
+    state: &DaemonState,
+    req: ServiceRequest,
+) -> Result<ServiceResponse, CoreError> {
+    let storage = state.storage.as_ref();
+    match req {
+        ServiceRequest::GetDiagnostics => {
+            Ok(ServiceResponse::Diagnostics(Box::new(state.diagnostics())))
+        }
+        ServiceRequest::OpenVault { root_path } => {
+            let summary = storage.open_vault(std::path::Path::new(&root_path))?;
+            Ok(ServiceResponse::VaultOpened(summary))
+        }
+        ServiceRequest::ListDirectory {
+            vault_id,
+            relative_dir,
+            offset,
+            limit,
+        } => {
+            let listing = storage.list_directory(vault_id, &relative_dir, offset, limit)?;
+            Ok(ServiceResponse::DirectoryListed(listing))
+        }
+        ServiceRequest::OpenDocument {
+            vault_id,
+            relative_path,
+        } => {
+            let doc = storage.open_document(vault_id, &relative_path)?;
+            Ok(ServiceResponse::DocumentOpened(Box::new(doc)))
+        }
+        ServiceRequest::CreateDocument(create_req) => {
+            let doc = storage.create_document(create_req)?;
+            Ok(ServiceResponse::DocumentCreated(Box::new(doc)))
+        }
+        ServiceRequest::SaveDocument(save_req) => {
+            let outcome = storage.save_document(save_req)?;
+            Ok(ServiceResponse::DocumentSaved(outcome))
+        }
+        ServiceRequest::SaveRecoveryDraft(draft_req) => {
+            let summary = storage.save_recovery_draft(draft_req)?;
+            Ok(ServiceResponse::RecoveryDraftSaved(summary))
+        }
+        ServiceRequest::CheckDocumentState {
+            vault_id,
+            source_id,
+            known_revision,
+        } => {
+            let ext_state = storage.check_document_state(vault_id, source_id, &known_revision)?;
+            Ok(ServiceResponse::DocumentStateChecked(ext_state))
+        }
+        ServiceRequest::ListRecoveries { vault_id } => {
+            let list = storage.list_recoveries(vault_id)?;
+            Ok(ServiceResponse::RecoveriesListed(list))
+        }
+        ServiceRequest::LoadUserConfig => {
+            let loaded = storage.load_user_config()?;
+            Ok(ServiceResponse::UserConfigLoaded(loaded))
+        }
+        ServiceRequest::SaveUserConfig(config) => {
+            storage.save_user_config(&config)?;
+            Ok(ServiceResponse::UserConfigSaved)
+        }
+        ServiceRequest::Health | ServiceRequest::GetStatus => {
+            unreachable!("handled directly before blocking dispatch")
+        }
     }
 }

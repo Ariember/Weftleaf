@@ -3,7 +3,12 @@ use std::time::{Duration, Instant};
 
 use tokio::time::timeout;
 use tracing::{debug, warn};
-use weftleaf_core::{CoreError, DaemonStatus, DiagnosticsReport, ErrorCode, HealthInfo, RequestId};
+use weftleaf_core::{
+    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport,
+    DirectoryListing, DocumentExternalState, ErrorCode, HealthInfo, OpenedDocument,
+    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, SaveDocumentOutcome,
+    SaveDocumentRequest, SourceId, SourceRevision, UserConfig, VaultId, VaultSummary,
+};
 
 use crate::PROTOCOL_MAJOR_VERSION;
 use crate::endpoint::ProfilePaths;
@@ -103,7 +108,7 @@ impl IpcClient {
 
     pub async fn get_status(&mut self) -> Result<DaemonStatus, CoreError> {
         match self.send_request(ServiceRequest::GetStatus).await? {
-            ServiceResponse::Status(status) => Ok(status),
+            ServiceResponse::Status(status) => Ok(*status),
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected Status response, got {other:?}"),
@@ -113,10 +118,173 @@ impl IpcClient {
 
     pub async fn get_diagnostics(&mut self) -> Result<DiagnosticsReport, CoreError> {
         match self.send_request(ServiceRequest::GetDiagnostics).await? {
-            ServiceResponse::Diagnostics(diag) => Ok(diag),
+            ServiceResponse::Diagnostics(diag) => Ok(*diag),
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected Diagnostics response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn open_vault(&mut self, root_path: String) -> Result<VaultSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::OpenVault { root_path })
+            .await?
+        {
+            ServiceResponse::VaultOpened(vault) => Ok(vault),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultOpened response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_directory(
+        &mut self,
+        vault_id: VaultId,
+        relative_dir: String,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DirectoryListing, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListDirectory {
+                vault_id,
+                relative_dir,
+                offset,
+                limit,
+            })
+            .await?
+        {
+            ServiceResponse::DirectoryListed(listing) => Ok(listing),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DirectoryListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn open_document(
+        &mut self,
+        vault_id: VaultId,
+        relative_path: String,
+    ) -> Result<OpenedDocument, CoreError> {
+        match self
+            .send_request(ServiceRequest::OpenDocument {
+                vault_id,
+                relative_path,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentOpened(doc) => Ok(*doc),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentOpened response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn create_document(
+        &mut self,
+        req: CreateDocumentRequest,
+    ) -> Result<OpenedDocument, CoreError> {
+        match self
+            .send_request(ServiceRequest::CreateDocument(req))
+            .await?
+        {
+            ServiceResponse::DocumentCreated(doc) => Ok(*doc),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentCreated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn save_document(
+        &mut self,
+        req: SaveDocumentRequest,
+    ) -> Result<SaveDocumentOutcome, CoreError> {
+        match self.send_request(ServiceRequest::SaveDocument(req)).await? {
+            ServiceResponse::DocumentSaved(outcome) => Ok(outcome),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentSaved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn save_recovery_draft(
+        &mut self,
+        req: RecoveryDraftRequest,
+    ) -> Result<RecoveryDraftSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::SaveRecoveryDraft(req))
+            .await?
+        {
+            ServiceResponse::RecoveryDraftSaved(summary) => Ok(summary),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected RecoveryDraftSaved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn check_document_state(
+        &mut self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        known_revision: SourceRevision,
+    ) -> Result<DocumentExternalState, CoreError> {
+        match self
+            .send_request(ServiceRequest::CheckDocumentState {
+                vault_id,
+                source_id,
+                known_revision,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentStateChecked(state) => Ok(state),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentStateChecked response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_recoveries(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<Vec<RecoveryDraftSummary>, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListRecoveries { vault_id })
+            .await?
+        {
+            ServiceResponse::RecoveriesListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected RecoveriesListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn load_user_config(&mut self) -> Result<ConfigLoadOutcome, CoreError> {
+        match self.send_request(ServiceRequest::LoadUserConfig).await? {
+            ServiceResponse::UserConfigLoaded(outcome) => Ok(outcome),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected UserConfigLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn save_user_config(&mut self, config: UserConfig) -> Result<(), CoreError> {
+        match self
+            .send_request(ServiceRequest::SaveUserConfig(config))
+            .await?
+        {
+            ServiceResponse::UserConfigSaved => Ok(()),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected UserConfigSaved response, got {other:?}"),
             )),
         }
     }

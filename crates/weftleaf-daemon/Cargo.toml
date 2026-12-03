@@ -1,0 +1,17 @@
+[package]
+name = "weftleaf-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "weftleafd"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+weftleaf-core.workspace = true
+weftleaf-protocol.workspace = true

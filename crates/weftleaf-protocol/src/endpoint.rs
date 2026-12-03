@@ -1,0 +1,162 @@
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use weftleaf_core::{CoreError, ErrorCode};
+
+/// Resolved local application profile paths and deterministic OS IPC identifiers.
+#[derive(Debug, Clone)]
+pub struct ProfilePaths {
+    pub profile_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub state_db_path: PathBuf,
+    pub index_db_path: PathBuf,
+    pub pid_file_path: PathBuf,
+    pub config_path: PathBuf,
+    pub instance_key: String,
+    pub pipe_name: String,
+    pub daemon_mutex_name: String,
+    pub startup_mutex_name: String,
+}
+
+impl ProfilePaths {
+    pub fn resolve(override_dir: Option<&Path>) -> Result<Self, CoreError> {
+        let raw_dir = match override_dir {
+            Some(dir) => {
+                if dir.is_absolute() {
+                    dir.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|err| {
+                            CoreError::new(
+                                ErrorCode::InvalidPath,
+                                format!("failed to resolve current directory: {err}"),
+                            )
+                        })?
+                        .join(dir)
+                }
+            }
+            None => default_profile_dir()?,
+        };
+
+        let normalized = normalize_path_for_identity(&raw_dir);
+        let user_scope = current_user_scope()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(user_scope.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(normalized.as_bytes());
+        let digest = hasher.finalize().to_hex();
+        let instance_key = digest[..16].to_string();
+
+        let pipe_name = format!(r"\\.\pipe\weftleaf-v1-{instance_key}");
+        let daemon_mutex_name = format!(r"Local\weftleaf-daemon-v1-{instance_key}");
+        let startup_mutex_name = format!(r"Local\weftleaf-startup-v1-{instance_key}");
+
+        Ok(Self {
+            logs_dir: raw_dir.join("logs"),
+            cache_dir: raw_dir.join("cache"),
+            state_db_path: raw_dir.join("state.sqlite"),
+            index_db_path: raw_dir.join("index.sqlite"),
+            pid_file_path: raw_dir.join("daemon.pid"),
+            config_path: raw_dir.join("config.toml"),
+            profile_dir: raw_dir,
+            instance_key,
+            pipe_name,
+            daemon_mutex_name,
+            startup_mutex_name,
+        })
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), CoreError> {
+        std::fs::create_dir_all(&self.profile_dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "failed to create profile directory {}: {err}",
+                    self.profile_dir.display()
+                ),
+            )
+        })?;
+        std::fs::create_dir_all(&self.logs_dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "failed to create logs directory {}: {err}",
+                    self.logs_dir.display()
+                ),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn default_profile_dir() -> Result<PathBuf, CoreError> {
+    let dirs = ProjectDirs::from("com", "weftleaf", "Weftleaf").ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::Internal,
+            "unable to determine OS local application data directory",
+        )
+    })?;
+    Ok(dirs.data_local_dir().join("profile"))
+}
+
+fn normalize_path_for_identity(path: &Path) -> String {
+    let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| clean_lexical_path(path));
+    let mut s = candidate.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn current_user_scope() -> Result<String, CoreError> {
+    #[cfg(windows)]
+    {
+        crate::win_ipc::current_user_sid_string()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn different_profiles_produce_distinct_ipc_endpoints() {
+        let a = ProfilePaths::resolve(Some(Path::new(r"C:\Temp\weftleaf-a"))).unwrap();
+        let b = ProfilePaths::resolve(Some(Path::new(r"C:\Temp\weftleaf-b"))).unwrap();
+        assert_ne!(a.instance_key, b.instance_key);
+        assert_ne!(a.pipe_name, b.pipe_name);
+        assert_ne!(a.daemon_mutex_name, b.daemon_mutex_name);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_case_variants_resolve_to_same_endpoint() {
+        let a = ProfilePaths::resolve(Some(Path::new(r"C:\Temp\WeftleafTest\"))).unwrap();
+        let b = ProfilePaths::resolve(Some(Path::new(r"c:\temp\weftleaftest"))).unwrap();
+        assert_eq!(a.instance_key, b.instance_key);
+        assert_eq!(a.pipe_name, b.pipe_name);
+    }
+}

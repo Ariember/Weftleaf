@@ -2,6 +2,8 @@
 
 mod commands;
 mod editor_adapter;
+mod overlays;
+mod preview;
 mod service_client;
 mod theme;
 mod view_models;

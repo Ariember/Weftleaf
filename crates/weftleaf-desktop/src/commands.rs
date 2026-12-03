@@ -2,15 +2,39 @@ use gpui_kit::{App, KeyBinding, actions};
 
 actions!(
     weftleaf,
-    [SaveDocument, NewDocument, OpenVaultDialog, ToggleSidebar]
+    [
+        SaveDocument,
+        NewDocument,
+        OpenVaultDialog,
+        ToggleSidebar,
+        QuickOpen,
+        GlobalSearch,
+        CommandPalette,
+        TogglePreviewMode,
+        ToggleInspector,
+        NavigateBack,
+        NavigateForward,
+        CloseOverlay
+    ]
 );
 
-/// Registers Weftleaf S1 application-level keyboard shortcuts (spec section 18.4).
-/// `Ctrl+F` (find in document) and `Ctrl+Z` / `Ctrl+Y` (undo/redo) are handled natively by Kit's `EditorState`.
+/// Registers Weftleaf S1 + S2 keyboard shortcuts (spec section 18.4).
+/// Verified against `gpui-base 0.12.0`: `EditorState` does NOT bind `ctrl-b`, `ctrl-p`,
+/// `ctrl-shift-f`, `ctrl-shift-p`, `ctrl-shift-v`, `ctrl-shift-o`, `alt-left`, or `alt-right`.
+/// `Ctrl+F` (in-document find) and `Ctrl+Z` / `Ctrl+Y` (undo/redo) remain native to `EditorState`.
 pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-s", SaveDocument, None),
         KeyBinding::new("ctrl-n", NewDocument, None),
         KeyBinding::new("ctrl-o", OpenVaultDialog, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-p", QuickOpen, None),
+        KeyBinding::new("ctrl-shift-f", GlobalSearch, None),
+        KeyBinding::new("ctrl-shift-p", CommandPalette, None),
+        KeyBinding::new("ctrl-shift-v", TogglePreviewMode, None),
+        KeyBinding::new("ctrl-shift-o", ToggleInspector, None),
+        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("escape", CloseOverlay, None),
     ]);
 }

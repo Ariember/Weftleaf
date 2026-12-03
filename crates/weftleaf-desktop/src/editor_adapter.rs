@@ -64,6 +64,20 @@ impl EditorAdapter {
         });
     }
 
+    /// Moves the editor cursor to a 1-based line number and focuses the editor (for outline/search/link jumps).
+    pub fn jump_to_line(&self, line_1based: u32, window: &mut Window, cx: &mut App) {
+        let target = Position::new(line_1based.saturating_sub(1), 0);
+        self.state.update(cx, |state, cx| {
+            state.set_cursor_position(target, window, cx);
+        });
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+    }
+
     /// Replaces editor text on a clean external reload while attempting to keep the cursor near
     /// its previous line/column.
     pub fn reload_preserving_cursor(&mut self, text: &str, window: &mut Window, cx: &mut App) {

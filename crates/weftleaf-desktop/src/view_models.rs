@@ -1,6 +1,6 @@
 use weftleaf_core::{
     BufferRevision, DocumentReadMode, ErrorCode, LineEnding, OpenedDocument, OperationId,
-    RecoveryDraftSummary, SourceId, SourceRevision, TextEncodingInfo, VaultId,
+    RecoveryDraftSummary, ResolvedLinkTarget, SourceId, SourceRevision, TextEncodingInfo, VaultId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +118,132 @@ impl EditorSession {
 
 #[derive(Debug, Clone)]
 pub enum PendingNavigation {
-    OpenDocument(String),
+    OpenDocument {
+        relative_path: String,
+        target_line: Option<u32>,
+        record_history: bool,
+    },
     OpenVault(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    Source,
+    Split,
+    Preview,
+}
+
+impl ViewMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Source => Self::Split,
+            Self::Split => Self::Preview,
+            Self::Preview => Self::Source,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "源码",
+            Self::Split => "分栏",
+            Self::Preview => "预览",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarTab {
+    #[default]
+    Files,
+    Tags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Outline,
+    Backlinks,
+}
+
+#[derive(Debug, Clone)]
+pub enum ActiveOverlay {
+    QuickOpen,
+    GlobalSearch,
+    CommandPalette,
+    AmbiguousLink {
+        raw_target: String,
+        candidates: Vec<ResolvedLinkTarget>,
+    },
+    UnresolvedLink {
+        raw_target: String,
+        suggested_path: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct StaleLocateNotice {
+    pub relative_path: String,
+    pub expected_revision: SourceRevision,
+    pub current_revision: Option<SourceRevision>,
+    pub deleted: bool,
+    pub relocated_line: Option<u32>,
+    pub reason: String,
+}
+
+/// Bounded in-session navigation history for Back (`Alt+Left`) / Forward (`Alt+Right`).
+#[derive(Debug, Default)]
+pub struct NavigationHistory {
+    back: Vec<String>,
+    forward: Vec<String>,
+}
+
+impl NavigationHistory {
+    const MAX_LEN: usize = 64;
+
+    pub fn push_visit(&mut self, previous_path: String) {
+        if self.back.last().is_some_and(|p| p == &previous_path) {
+            return;
+        }
+        self.back.push(previous_path);
+        if self.back.len() > Self::MAX_LEN {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    pub fn go_back(&mut self, current_path: Option<String>) -> Option<String> {
+        let target = self.back.pop()?;
+        if let Some(cur) = current_path {
+            self.forward.push(cur);
+            if self.forward.len() > Self::MAX_LEN {
+                self.forward.remove(0);
+            }
+        }
+        Some(target)
+    }
+
+    pub fn go_forward(&mut self, current_path: Option<String>) -> Option<String> {
+        let target = self.forward.pop()?;
+        if let Some(cur) = current_path {
+            self.back.push(cur);
+            if self.back.len() > Self::MAX_LEN {
+                self.back.remove(0);
+            }
+        }
+        Some(target)
+    }
+
+    pub fn clear(&mut self) {
+        self.back.clear();
+        self.forward.clear();
+    }
 }

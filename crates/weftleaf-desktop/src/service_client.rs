@@ -5,9 +5,11 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DirectoryListing,
-    DocumentExternalState, ErrorCode, OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary,
-    SaveDocumentOutcome, SaveDocumentRequest, SourceId, SourceRevision, UserConfig, VaultId,
-    VaultSummary,
+    DocumentExternalState, ErrorCode, IndexRebuildReport, IndexStatus, LocalImageAsset,
+    LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument, QuickOpenItem,
+    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
+    SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
+    SourceRevision, TagSummary, UserConfig, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
     ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
@@ -286,6 +288,119 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn get_index_status(
+        &self,
+        vault_id: Option<VaultId>,
+    ) -> Result<IndexStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetIndexStatus { vault_id })
+            .await?
+        {
+            ServiceResponse::IndexStatus(st) => Ok(*st),
+            other => Err(protocol_mismatch("IndexStatus", other)),
+        }
+    }
+
+    pub async fn trigger_index_scan(&self, vault_id: VaultId) -> Result<VaultId, CoreError> {
+        match self
+            .await_call(ServiceRequest::TriggerIndexScan { vault_id })
+            .await?
+        {
+            ServiceResponse::IndexScanQueued { vault_id } => Ok(vault_id),
+            other => Err(protocol_mismatch("IndexScanQueued", other)),
+        }
+    }
+
+    pub async fn rebuild_index(&self, vault_id: VaultId) -> Result<IndexRebuildReport, CoreError> {
+        match self
+            .await_call(ServiceRequest::RebuildIndex { vault_id })
+            .await?
+        {
+            ServiceResponse::IndexRebuilt(report) => Ok(report),
+            other => Err(protocol_mismatch("IndexRebuilt", other)),
+        }
+    }
+
+    pub async fn search_notes(
+        &self,
+        req: SearchNotesRequest,
+    ) -> Result<SearchNotesResponse, CoreError> {
+        match self.await_call(ServiceRequest::SearchNotes(req)).await? {
+            ServiceResponse::NotesSearched(resp) => Ok(resp),
+            other => Err(protocol_mismatch("NotesSearched", other)),
+        }
+    }
+
+    pub async fn quick_open(&self, req: QuickOpenRequest) -> Result<Vec<QuickOpenItem>, CoreError> {
+        match self.await_call(ServiceRequest::QuickOpen(req)).await? {
+            ServiceResponse::QuickOpenListed(items) => Ok(items),
+            other => Err(protocol_mismatch("QuickOpenListed", other)),
+        }
+    }
+
+    pub async fn list_tags(&self, vault_id: VaultId) -> Result<Vec<TagSummary>, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListTags { vault_id })
+            .await?
+        {
+            ServiceResponse::TagsListed(tags) => Ok(tags),
+            other => Err(protocol_mismatch("TagsListed", other)),
+        }
+    }
+
+    pub async fn get_note_metadata(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<NoteMetadata, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetNoteMetadata {
+                vault_id,
+                source_id,
+            })
+            .await?
+        {
+            ServiceResponse::NoteMetadata(meta) => Ok(*meta),
+            other => Err(protocol_mismatch("NoteMetadata", other)),
+        }
+    }
+
+    pub async fn resolve_link(&self, req: ResolveLinkRequest) -> Result<ResolvedLink, CoreError> {
+        match self.await_call(ServiceRequest::ResolveLink(req)).await? {
+            ServiceResponse::LinkResolved(res) => Ok(res),
+            other => Err(protocol_mismatch("LinkResolved", other)),
+        }
+    }
+
+    pub async fn locate_source(
+        &self,
+        req: LocateSourceRequest,
+    ) -> Result<LocateSourceResponse, CoreError> {
+        match self.await_call(ServiceRequest::LocateSource(req)).await? {
+            ServiceResponse::SourceLocated(res) => Ok(res),
+            other => Err(protocol_mismatch("SourceLocated", other)),
+        }
+    }
+
+    pub async fn read_local_image(
+        &self,
+        vault_id: VaultId,
+        from_relative_path: String,
+        raw_target: String,
+    ) -> Result<LocalImageAsset, CoreError> {
+        match self
+            .await_call(ServiceRequest::ReadLocalImage {
+                vault_id,
+                from_relative_path,
+                raw_target,
+            })
+            .await?
+        {
+            ServiceResponse::LocalImageLoaded(asset) => Ok(asset),
+            other => Err(protocol_mismatch("LocalImageLoaded", other)),
+        }
+    }
+
     async fn await_call(&self, req: ServiceRequest) -> Result<ServiceResponse, CoreError> {
         match self.send_call(req).await {
             Ok(res) => res,
@@ -330,14 +445,25 @@ async fn send_request_with_reconnect(
     conn: &mut Option<ConnectedClient>,
     request: ServiceRequest,
 ) -> Result<ServiceResponse, CoreError> {
+    let req_timeout = match &request {
+        ServiceRequest::RebuildIndex { .. } => Duration::from_secs(300),
+        _ => Duration::from_secs(10),
+    };
     let active = ensure_connected(profile, conn).await?;
-    match active.client.send_request(request.clone()).await {
+    match active
+        .client
+        .send_request_with_timeout(request.clone(), req_timeout)
+        .await
+    {
         Ok(resp) => Ok(resp),
         Err(err) if err.code == ErrorCode::TransportDisconnected => {
             warn!(error = %err, "IPC disconnected; reconnecting and retrying request");
             *conn = None;
             let reconnected = ensure_connected(profile, conn).await?;
-            reconnected.client.send_request(request).await
+            reconnected
+                .client
+                .send_request_with_timeout(request, req_timeout)
+                .await
         }
         Err(err) => Err(err),
     }

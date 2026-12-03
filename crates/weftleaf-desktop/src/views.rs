@@ -2,70 +2,115 @@ use std::time::Duration;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntry, DirectoryEntryKind,
-    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, LineEnding, OperationId,
-    RecoveryDraftRequest, SaveDocumentOutcome, SaveDocumentRequest, UserConfig, VaultSummary,
+    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, IndexGeneration, IndexState,
+    IndexStatus, LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest,
+    LocateSourceResponse, NoteMetadata, OperationId, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest, SearchHit,
+    SearchNotesRequest, SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId,
+    VaultSummary,
 };
 
-use crate::commands::{NewDocument, OpenVaultDialog, SaveDocument, ToggleSidebar};
+use crate::commands::{
+    CloseOverlay, CommandPalette, GlobalSearch, NavigateBack, NavigateForward, NewDocument,
+    OpenVaultDialog, QuickOpen, SaveDocument, ToggleInspector, TogglePreviewMode, ToggleSidebar,
+};
 use crate::editor_adapter::EditorAdapter;
+use crate::overlays::filter_palette_commands;
+use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle};
 use crate::theme::{ThemePreference, WeftleafPalette, apply_theme};
-use crate::view_models::{EditorSession, ExternalChangeNotice, PendingNavigation, SaveState};
+use crate::view_models::{
+    ActiveOverlay, EditorSession, ExternalChangeNotice, InspectorTab, NavigationHistory,
+    PendingNavigation, SaveState, SidebarTab, StaleLocateNotice, ViewMode,
+};
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
 const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
 pub struct WeftleafApp {
-    service_client: ServiceClientHandle,
+    pub(crate) service_client: ServiceClientHandle,
     user_config: UserConfig,
     config_warnings: Vec<String>,
     theme_pref: ThemePreference,
-    palette: WeftleafPalette,
+    pub(crate) palette: WeftleafPalette,
     sidebar_open: bool,
+    sidebar_tab: SidebarTab,
+    pub(crate) view_mode: ViewMode,
+    pub(crate) inspector_open: bool,
+    pub(crate) inspector_tab: InspectorTab,
 
     // Vault & directory navigation state
-    vault: Option<VaultSummary>,
+    pub(crate) vault: Option<VaultSummary>,
     current_dir: String,
     entries: Vec<DirectoryEntry>,
+    vault_tags: Vec<TagSummary>,
     unresolved_recoveries: usize,
     nav_loading: bool,
+    history: NavigationHistory,
 
     // Inline new-note prompt state
     new_note_open: bool,
     new_note_input: Entity<InputState>,
 
-    // Active editing session
-    editor: EditorAdapter,
-    session: Option<EditorSession>,
+    // Active editing session & preview/metadata state
+    pub(crate) editor: EditorAdapter,
+    pub(crate) session: Option<EditorSession>,
+    pub(crate) preview_cache: PreviewCache,
+    pub(crate) image_cache: LocalImageCache,
+    pub(crate) note_metadata: Option<NoteMetadata>,
+    pub(crate) metadata_loading: bool,
     pending_navigation: Option<PendingNavigation>,
 
-    // Feedback & daemon status
+    // S2 overlays (Quick Open / Global Search / Command Palette / Link Chooser)
+    pub(crate) active_overlay: Option<ActiveOverlay>,
+    pub(crate) quick_open_input: Entity<InputState>,
+    pub(crate) quick_open_items: Vec<QuickOpenItem>,
+    pub(crate) quick_open_loading: bool,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) search_tag_filter: Option<String>,
+    pub(crate) search_hits: Vec<SearchHit>,
+    pub(crate) search_total_hits: u64,
+    pub(crate) search_next_cursor: Option<String>,
+    pub(crate) search_generation: Option<IndexGeneration>,
+    pub(crate) search_freshness: Option<IndexState>,
+    pub(crate) search_loading: bool,
+    pub(crate) command_input: Entity<InputState>,
+
+    // Feedback, stale-locate banner, index & daemon status
+    stale_locate_notice: Option<StaleLocateNotice>,
     banner_error: Option<CoreError>,
     info_notice: Option<String>,
     daemon_loading: bool,
     daemon_capabilities: Vec<String>,
     daemon_status: Option<DaemonStatus>,
     daemon_error: Option<CoreError>,
+    index_status: Option<IndexStatus>,
+    index_rebuilding: bool,
 
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
     latest_open_seq: u64,
     latest_list_seq: u64,
+    latest_quick_open_seq: u64,
+    latest_search_seq: u64,
+    latest_metadata_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
     _status_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
     _list_task: Option<Task<()>>,
+    _tags_task: Option<Task<()>>,
     _doc_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _recovery_task: Option<Task<()>>,
@@ -73,6 +118,12 @@ pub struct WeftleafApp {
     _external_poll_task: Option<Task<()>>,
     _picker_task: Option<Task<()>>,
     _config_save_task: Option<Task<()>>,
+    _quick_open_task: Option<Task<()>>,
+    _search_task: Option<Task<()>>,
+    _metadata_task: Option<Task<()>>,
+    _index_task: Option<Task<()>>,
+    _link_task: Option<Task<()>>,
+    _locate_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -88,7 +139,7 @@ impl WeftleafApp {
 
         let editor = EditorAdapter::new(
             "",
-            "请从左侧选择一个 Markdown 笔记，或点击「新建笔记」开始编辑…",
+            "请从左侧选择一个 Markdown 笔记，按 Ctrl+P 快速打开，或点击「新建笔记」开始编辑…",
             window,
             cx,
             |view, window, cx| {
@@ -98,6 +149,14 @@ impl WeftleafApp {
 
         let new_note_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入笔记名称，如 架构笔记.md"));
+        let quick_open_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入文件名、路径、标题或标签…"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入中文词、英文词、代码符号（如 SourceRevision）或 \"精确短语\"…")
+        });
+        let command_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入命令名称或快捷键筛选…"));
 
         let new_note_sub =
             cx.subscribe_in(&new_note_input, window, |view, _, event, window, cx| {
@@ -105,6 +164,54 @@ impl WeftleafApp {
                     view.submit_new_note(window, cx);
                 }
             });
+
+        let quick_open_sub = cx.subscribe_in(
+            &quick_open_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => view.run_quick_open(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    if let Some(first) = view.quick_open_items.first().cloned() {
+                        view.active_overlay = None;
+                        view.request_open_document_at_line(
+                            first.relative_path,
+                            first.matched_line,
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let search_sub =
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |view, _, event, window, cx| match event {
+                    InputEvent::Change => view.schedule_global_search(window, cx),
+                    InputEvent::PressEnter { .. } => view.run_global_search(None, window, cx),
+                    _ => {}
+                },
+            );
+
+        let command_sub =
+            cx.subscribe_in(
+                &command_input,
+                window,
+                |view, _, event, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        let q = view.command_input.read(cx).value().to_string();
+                        if let Some(first) = filter_palette_commands(&q).first() {
+                            view.execute_palette_command(first.id, window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            );
 
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             view.palette = apply_theme(view.theme_pref, window.appearance(), cx);
@@ -114,6 +221,7 @@ impl WeftleafApp {
         let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.check_active_document_external_state(window, cx);
+                view.refresh_index_status(window, cx);
             }
         });
 
@@ -135,29 +243,59 @@ impl WeftleafApp {
             theme_pref,
             palette,
             sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            view_mode: ViewMode::Source,
+            inspector_open: false,
+            inspector_tab: InspectorTab::Outline,
             vault: None,
             current_dir: String::new(),
             entries: Vec::new(),
+            vault_tags: Vec::new(),
             unresolved_recoveries: 0,
             nav_loading: false,
+            history: NavigationHistory::default(),
             new_note_open: false,
             new_note_input,
             editor,
             session: None,
+            preview_cache: PreviewCache::default(),
+            image_cache: LocalImageCache::default(),
+            note_metadata: None,
+            metadata_loading: false,
             pending_navigation: None,
+            active_overlay: None,
+            quick_open_input,
+            quick_open_items: Vec::new(),
+            quick_open_loading: false,
+            search_input,
+            search_tag_filter: None,
+            search_hits: Vec::new(),
+            search_total_hits: 0,
+            search_next_cursor: None,
+            search_generation: None,
+            search_freshness: None,
+            search_loading: false,
+            command_input,
+            stale_locate_notice: None,
             banner_error: None,
             info_notice: None,
             daemon_loading: true,
             daemon_capabilities: Vec::new(),
             daemon_status: None,
             daemon_error: None,
+            index_status: None,
+            index_rebuilding: false,
             latest_status_seq: 0,
             latest_open_seq: 0,
             latest_list_seq: 0,
+            latest_quick_open_seq: 0,
+            latest_search_seq: 0,
+            latest_metadata_seq: 0,
             _status_task: None,
             _startup_task: None,
             _vault_task: None,
             _list_task: None,
+            _tags_task: None,
             _doc_task: None,
             _save_task: None,
             _recovery_task: None,
@@ -165,7 +303,21 @@ impl WeftleafApp {
             _external_poll_task: None,
             _picker_task: None,
             _config_save_task: None,
-            _subscriptions: vec![new_note_sub, appearance_sub, activation_sub, bounds_sub],
+            _quick_open_task: None,
+            _search_task: None,
+            _metadata_task: None,
+            _index_task: None,
+            _link_task: None,
+            _locate_task: None,
+            _subscriptions: vec![
+                new_note_sub,
+                quick_open_sub,
+                search_sub,
+                command_sub,
+                appearance_sub,
+                activation_sub,
+                bounds_sub,
+            ],
         };
 
         app.refresh_daemon_status(cx);
@@ -224,8 +376,16 @@ impl WeftleafApp {
                     .await;
                 let keep_going = this
                     .update_in(cx, |view, window, cx| {
-                        if window.is_window_active() && view.session.is_some() {
-                            view.check_active_document_external_state(window, cx);
+                        if window.is_window_active() {
+                            if view.session.is_some() {
+                                view.check_active_document_external_state(window, cx);
+                            }
+                            let needs_index_poll = view.index_status.as_ref().is_none_or(|st| {
+                                matches!(st.state, IndexState::Indexing | IndexState::Stale)
+                            });
+                            if view.vault.is_some() && needs_index_poll {
+                                view.refresh_index_status(window, cx);
+                            }
                         }
                     })
                     .is_ok();
@@ -246,7 +406,7 @@ impl WeftleafApp {
         self._config_save_task = Some(task);
     }
 
-    fn refresh_daemon_status(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_daemon_status(&mut self, cx: &mut Context<Self>) {
         self.latest_status_seq = self.latest_status_seq.saturating_add(1);
         let seq = self.latest_status_seq;
         self.daemon_loading = true;
@@ -287,7 +447,101 @@ impl WeftleafApp {
         self._status_task = Some(task);
     }
 
-    fn prompt_open_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_index_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vault_id = self.vault.as_ref().map(|v| v.vault_id);
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(st) = client.get_index_status(vault_id).await {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    let prev_gen = view.index_status.as_ref().map(|s| s.generation);
+                    view.index_status = Some(st.clone());
+                    if prev_gen != Some(st.generation) {
+                        if let Some(vid) = vault_id {
+                            view.load_vault_tags(vid, window, cx);
+                        }
+                        view.refresh_active_note_metadata(window, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._index_task = Some(task);
+    }
+
+    pub(crate) fn trigger_active_vault_scan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            self.info_notice = Some("请先打开一个笔记库目录".to_string());
+            cx.notify();
+            return;
+        };
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.trigger_index_scan(vault_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(_) => {
+                        view.info_notice = Some("已触发后台增量索引扫描".to_string());
+                        view.refresh_index_status(window, cx);
+                    }
+                    Err(err) => view.banner_error = Some(err),
+                }
+                cx.notify();
+            });
+        });
+        self._index_task = Some(task);
+    }
+
+    pub(crate) fn rebuild_active_vault_index(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            self.info_notice = Some("请先打开一个笔记库目录".to_string());
+            cx.notify();
+            return;
+        };
+        self.index_rebuilding = true;
+        self.banner_error = None;
+        self.info_notice =
+            Some("正在后台重建派生索引（state.sqlite 持久状态与恢复记录不受影响）…".to_string());
+        cx.notify();
+
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.rebuild_index(vault_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.index_rebuilding = false;
+                match res {
+                    Ok(report) => {
+                        view.info_notice = Some(format!(
+                            "派生索引重建完成：{} 篇笔记、{} 块、{} 条链接、{} 个标签（{} ms，gen {}）",
+                            report.indexed_files,
+                            report.total_chunks,
+                            report.total_links,
+                            report.total_tags,
+                            report.elapsed_ms,
+                            report.generation
+                        ));
+                        view.refresh_index_status(window, cx);
+                        view.load_vault_tags(vault_id, window, cx);
+                        view.refresh_active_note_metadata(window, cx);
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._index_task = Some(task);
+    }
+
+    pub(crate) fn prompt_open_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -321,6 +575,8 @@ impl WeftleafApp {
         self.nav_loading = true;
         self.banner_error = None;
         self.pending_navigation = None;
+        self.active_overlay = None;
+        self.stale_locate_notice = None;
         cx.notify();
 
         let client = self.service_client.clone();
@@ -336,9 +592,17 @@ impl WeftleafApp {
                         view.vault = Some(vault);
                         view.current_dir.clear();
                         view.session = None;
+                        view.note_metadata = None;
+                        view.vault_tags.clear();
+                        view.history.clear();
+                        view.preview_cache.clear();
+                        view.image_cache.clear();
+                        view.index_status = None;
                         view.editor.load_document_text("", window, cx);
                         view.info_notice = None;
                         view.load_directory_listing(vault_id, String::new(), window, cx);
+                        view.load_vault_tags(vault_id, window, cx);
+                        view.refresh_index_status(window, cx);
                     }
                     Err(err) => {
                         view.banner_error = Some(err);
@@ -352,7 +616,7 @@ impl WeftleafApp {
 
     fn load_directory_listing(
         &mut self,
-        vault_id: weftleaf_core::VaultId,
+        vault_id: VaultId,
         relative_dir: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -388,7 +652,7 @@ impl WeftleafApp {
                         };
                         view.entries = listing.entries;
                         if let Some(first_md) = auto_open {
-                            view.open_document_now(first_md, window, cx);
+                            view.open_document_now(first_md, None, false, window, cx);
                         }
                     }
                     Err(err) => {
@@ -401,39 +665,106 @@ impl WeftleafApp {
         self._list_task = Some(task);
     }
 
-    fn request_open_document(
+    fn load_vault_tags(&mut self, vault_id: VaultId, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(tags) = client.list_tags(vault_id).await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.vault.as_ref().is_some_and(|v| v.vault_id == vault_id) {
+                        view.vault_tags = tags;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self._tags_task = Some(task);
+    }
+
+    fn refresh_active_note_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            self.note_metadata = None;
+            return;
+        };
+        let vault_id = session.vault_id;
+        let source_id = session.source_id;
+        self.latest_metadata_seq = self.latest_metadata_seq.saturating_add(1);
+        let seq = self.latest_metadata_seq;
+        self.metadata_loading = true;
+        let client = self.service_client.clone();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.get_note_metadata(vault_id, source_id).await;
+            let _ = this.update(cx, |view, cx| {
+                if seq != view.latest_metadata_seq {
+                    return;
+                }
+                view.metadata_loading = false;
+                if view
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.source_id == source_id)
+                {
+                    view.note_metadata = res.ok();
+                }
+                cx.notify();
+            });
+        });
+        self._metadata_task = Some(task);
+    }
+
+    pub(crate) fn request_open_document_at_line(
         &mut self,
         relative_path: String,
+        target_line: Option<u32>,
+        record_history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = &self.session {
-            if session.relative_path == relative_path {
+            if session.relative_path.eq_ignore_ascii_case(&relative_path) {
+                if let Some(line) = target_line {
+                    self.jump_editor_to_line(line, window, cx);
+                }
                 return;
             }
             if session.dirty {
-                self.pending_navigation = Some(PendingNavigation::OpenDocument(relative_path));
+                self.pending_navigation = Some(PendingNavigation::OpenDocument {
+                    relative_path,
+                    target_line,
+                    record_history,
+                });
                 cx.notify();
                 return;
             }
         }
-        self.open_document_now(relative_path, window, cx);
+        self.open_document_now(relative_path, target_line, record_history, window, cx);
     }
 
     fn open_document_now(
         &mut self,
         relative_path: String,
+        target_line: Option<u32>,
+        record_history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
+        if record_history
+            && let Some(prev) = self.session.as_ref().map(|s| s.relative_path.clone())
+            && !prev.eq_ignore_ascii_case(&relative_path)
+        {
+            self.history.push_visit(prev);
+        }
+
         self.latest_open_seq = self.latest_open_seq.saturating_add(1);
         let seq = self.latest_open_seq;
         self.pending_navigation = None;
         self.banner_error = None;
         self.info_notice = None;
+        self.stale_locate_notice = None;
+        self.note_metadata = None;
         self._recovery_task = None;
 
         let client = self.service_client.clone();
@@ -448,6 +779,419 @@ impl WeftleafApp {
                         let text = doc.content.clone();
                         view.session = Some(EditorSession::from_opened(doc));
                         view.editor.load_document_text(&text, window, cx);
+                        if let Some(line) = target_line {
+                            view.jump_editor_to_line(line, window, cx);
+                        }
+                        view.refresh_active_note_metadata(window, cx);
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._doc_task = Some(task);
+    }
+
+    pub(crate) fn jump_editor_to_line(
+        &mut self,
+        line_1based: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_mode == ViewMode::Preview {
+            self.view_mode = ViewMode::Split;
+        }
+        self.editor.jump_to_line(line_1based.max(1), window, cx);
+        cx.notify();
+    }
+
+    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(|s| s.dirty) {
+            self.info_notice = Some("当前文档有未保存修改，请先保存或放弃后再使用历史导航".into());
+            cx.notify();
+            return;
+        }
+        let cur = self.session.as_ref().map(|s| s.relative_path.clone());
+        if let Some(target) = self.history.go_back(cur) {
+            self.open_document_now(target, None, false, window, cx);
+        }
+    }
+
+    fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(|s| s.dirty) {
+            self.info_notice = Some("当前文档有未保存修改，请先保存或放弃后再使用历史导航".into());
+            cx.notify();
+            return;
+        }
+        let cur = self.session.as_ref().map(|s| s.relative_path.clone());
+        if let Some(target) = self.history.go_forward(cur) {
+            self.open_document_now(target, None, false, window, cx);
+        }
+    }
+
+    pub(crate) fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault.is_none() {
+            self.info_notice = Some("请先打开一个本地 Markdown 目录，再使用快速打开".to_string());
+            cx.notify();
+            return;
+        }
+        self.active_overlay = Some(ActiveOverlay::QuickOpen);
+        self.quick_open_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.run_quick_open(window, cx);
+        cx.notify();
+    }
+
+    fn run_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let query = self.quick_open_input.read(cx).value().to_string();
+        self.latest_quick_open_seq = self.latest_quick_open_seq.saturating_add(1);
+        let seq = self.latest_quick_open_seq;
+        self.quick_open_loading = true;
+        let client = self.service_client.clone();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client
+                .quick_open(QuickOpenRequest {
+                    vault_id,
+                    query,
+                    tag_filter: None,
+                    limit: Some(30),
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if seq != view.latest_quick_open_seq {
+                    return;
+                }
+                view.quick_open_loading = false;
+                match res {
+                    Ok(items) => view.quick_open_items = items,
+                    Err(err) => view.banner_error = Some(err),
+                }
+                cx.notify();
+            });
+        });
+        self._quick_open_task = Some(task);
+    }
+
+    pub(crate) fn open_global_search(
+        &mut self,
+        tag_filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault.is_none() {
+            self.info_notice = Some("请先打开一个本地 Markdown 目录，再执行全库搜索".to_string());
+            cx.notify();
+            return;
+        }
+        self.search_tag_filter = tag_filter;
+        self.active_overlay = Some(ActiveOverlay::GlobalSearch);
+        self.search_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+        });
+        self.run_global_search(None, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_search_with_tag(
+        &mut self,
+        tag: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.open_global_search(Some(tag), window, cx);
+    }
+
+    fn schedule_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if matches!(view.active_overlay, Some(ActiveOverlay::GlobalSearch)) {
+                    view.run_global_search(None, window, cx);
+                }
+            });
+        });
+        self._search_task = Some(task);
+    }
+
+    pub(crate) fn run_global_search(
+        &mut self,
+        cursor: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let query = self.search_input.read(cx).value().to_string();
+        let tag_filter = self.search_tag_filter.clone();
+        let is_append = cursor.is_some();
+
+        self.latest_search_seq = self.latest_search_seq.saturating_add(1);
+        let seq = self.latest_search_seq;
+        self.search_loading = true;
+        cx.notify();
+
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client
+                .search_notes(SearchNotesRequest {
+                    vault_id,
+                    query,
+                    tag_filter,
+                    limit: Some(20),
+                    cursor,
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if seq != view.latest_search_seq {
+                    return;
+                }
+                view.search_loading = false;
+                match res {
+                    Ok(resp) => {
+                        view.search_total_hits = resp.total_hits;
+                        view.search_next_cursor = resp.next_cursor;
+                        view.search_generation = Some(resp.index_generation);
+                        view.search_freshness = Some(resp.freshness);
+                        if is_append {
+                            view.search_hits.extend(resp.hits);
+                        } else {
+                            view.search_hits = resp.hits;
+                        }
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._search_task = Some(task);
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_overlay = Some(ActiveOverlay::CommandPalette);
+        self.command_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn activate_link(
+        &mut self,
+        kind: LinkKind,
+        raw_target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let vault_id = session.vault_id;
+        let from_relative_path = session.relative_path.clone();
+        let client = self.service_client.clone();
+        let req = ResolveLinkRequest {
+            vault_id,
+            from_relative_path,
+            kind,
+            raw_target: raw_target.clone(),
+        };
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.resolve_link(req).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(resolved) => match resolved.status {
+                        LinkResolutionStatus::External => {
+                            cx.open_url(&raw_target);
+                        }
+                        LinkResolutionStatus::Resolved => {
+                            if let Some(target) = resolved.resolved {
+                                if target.source_id.is_some()
+                                    || target.relative_path.to_ascii_lowercase().ends_with(".md")
+                                    || target
+                                        .relative_path
+                                        .to_ascii_lowercase()
+                                        .ends_with(".markdown")
+                                {
+                                    view.request_open_document_at_line(
+                                        target.relative_path,
+                                        target.heading_line,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                    if target.heading_matched == Some(false) {
+                                        view.info_notice = Some(
+                                            "目标笔记已打开，但指定标题锚点在当前版本中未找到"
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    view.info_notice =
+                                        Some(format!("已定位本地附件：{}", target.relative_path));
+                                }
+                            }
+                        }
+                        LinkResolutionStatus::Ambiguous => {
+                            view.active_overlay = Some(ActiveOverlay::AmbiguousLink {
+                                raw_target,
+                                candidates: resolved.candidates,
+                            });
+                        }
+                        LinkResolutionStatus::Unresolved => {
+                            let clean = resolved.link.target_path.trim().replace('\\', "/");
+                            let suggested = if clean.is_empty() {
+                                "未命名笔记.md".to_string()
+                            } else if clean.to_ascii_lowercase().ends_with(".md")
+                                || clean.to_ascii_lowercase().ends_with(".markdown")
+                            {
+                                clean
+                            } else {
+                                format!("{clean}.md")
+                            };
+                            view.active_overlay = Some(ActiveOverlay::UnresolvedLink {
+                                raw_target,
+                                suggested_path: suggested,
+                            });
+                        }
+                        LinkResolutionStatus::Blocked => {
+                            view.banner_error = Some(CoreError::new(
+                                weftleaf_core::ErrorCode::PermissionDenied,
+                                resolved
+                                    .reason
+                                    .unwrap_or_else(|| "链接目标越出已授权笔记库范围".to_string()),
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._link_task = Some(task);
+    }
+
+    pub(crate) fn verify_and_open_indexed_location(
+        &mut self,
+        source_id: SourceId,
+        expected_revision: SourceRevision,
+        range: SourceRange,
+        expected_heading: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let client = self.service_client.clone();
+        let req = LocateSourceRequest {
+            vault_id,
+            source_id,
+            expected_revision,
+            range,
+            expected_heading,
+        };
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.locate_source(req).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(LocateSourceResponse::Current {
+                        relative_path,
+                        range,
+                        ..
+                    }) => {
+                        view.stale_locate_notice = None;
+                        view.request_open_document_at_line(
+                            relative_path,
+                            Some(range.start_line),
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(LocateSourceResponse::StaleRevision {
+                        relative_path,
+                        expected_revision,
+                        current_revision,
+                        deleted,
+                        relocated_range,
+                        reason,
+                        ..
+                    }) => {
+                        view.stale_locate_notice = Some(StaleLocateNotice {
+                            relative_path,
+                            expected_revision,
+                            current_revision,
+                            deleted,
+                            relocated_line: relocated_range.map(|r| r.start_line),
+                            reason,
+                        });
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._locate_task = Some(task);
+    }
+
+    pub(crate) fn create_and_open_note_at_path(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let stem = relative_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&relative_path)
+            .trim_end_matches(".md")
+            .trim_end_matches(".markdown");
+        let initial_content = format!("# {stem}\n\n");
+        let client = self.service_client.clone();
+        let current_dir = self.current_dir.clone();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client
+                .create_document(CreateDocumentRequest {
+                    vault_id,
+                    relative_path,
+                    content: initial_content,
+                    operation_id: OperationId::new(),
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(doc) => {
+                        let text = doc.content.clone();
+                        if let Some(prev) = view.session.as_ref().map(|s| s.relative_path.clone()) {
+                            view.history.push_visit(prev);
+                        }
+                        view.session = Some(EditorSession::from_opened(doc));
+                        view.editor.load_document_text(&text, window, cx);
+                        view.load_directory_listing(vault_id, current_dir, window, cx);
+                        view.refresh_index_status(window, cx);
                     }
                     Err(err) => {
                         view.banner_error = Some(err);
@@ -472,11 +1216,9 @@ impl WeftleafApp {
             ) {
                 session.save_state = SaveState::Unsaved;
             }
-            // Start a fresh operation_id for the next logical edit save.
             session.pending_operation_id = None;
         }
 
-        // Spec sections 8.5 & 9.3: NEVER write half-composed IME text into recovery drafts.
         if !is_composing && self.user_config.recovery_drafts_enabled {
             self.schedule_recovery_draft(new_rev, window, cx);
         }
@@ -498,7 +1240,6 @@ impl WeftleafApp {
         let expected_source = session.source_id;
         let client = self.service_client.clone();
 
-        // Replacing `_recovery_task` automatically cancels the previous debounce timer.
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RECOVERY_DEBOUNCE).await;
 
@@ -546,7 +1287,7 @@ impl WeftleafApp {
         self._recovery_task = Some(task);
     }
 
-    fn save_active_document(
+    pub(crate) fn save_active_document(
         &mut self,
         then_continue_nav: bool,
         window: &mut Window,
@@ -611,7 +1352,6 @@ impl WeftleafApp {
                     return;
                 };
                 if session.source_id != target_source {
-                    // User switched documents before save completed; do not mutate new session.
                     return;
                 }
 
@@ -629,13 +1369,16 @@ impl WeftleafApp {
                             session.dirty = false;
                             session.save_state = SaveState::Saved;
                         } else {
-                            // User typed more characters while save was in flight.
                             session.dirty = true;
                             session.save_state = SaveState::Unsaved;
                         }
 
+                        let is_clean = !session.dirty;
+                        // Refresh derived metadata, tags, and index status shortly after commit.
+                        view.schedule_post_save_index_refresh(target_vault, window, cx);
+
                         if then_continue_nav
-                            && !session.dirty
+                            && is_clean
                             && let Some(nav) = view.pending_navigation.take()
                         {
                             view.execute_pending_navigation(nav, window, cx);
@@ -668,6 +1411,7 @@ impl WeftleafApp {
                         session.save_state = SaveState::CommittedWithConflict {
                             conflicting_backup_ref,
                         };
+                        view.schedule_post_save_index_refresh(target_vault, window, cx);
                     }
                     Err(err) => {
                         session.dirty = true;
@@ -683,6 +1427,25 @@ impl WeftleafApp {
             });
         });
         self._save_task = Some(task);
+    }
+
+    fn schedule_post_save_index_refresh(
+        &mut self,
+        vault_id: VaultId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.refresh_index_status(window, cx);
+                view.load_vault_tags(vault_id, window, cx);
+                view.refresh_active_note_metadata(window, cx);
+            });
+        });
+        self._index_task = Some(task);
     }
 
     fn save_conflict_as_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -714,6 +1477,7 @@ impl WeftleafApp {
                         view.session = Some(EditorSession::from_opened(doc));
                         view.editor.load_document_text(&text, window, cx);
                         view.load_directory_listing(vault_id, current_dir, window, cx);
+                        view.refresh_active_note_metadata(window, cx);
                     }
                     Err(err) => {
                         view.banner_error = Some(err);
@@ -733,7 +1497,7 @@ impl WeftleafApp {
         let Some(rel_path) = self.session.as_ref().map(|s| s.relative_path.clone()) else {
             return;
         };
-        self.open_document_now(rel_path, window, cx);
+        self.open_document_now(rel_path, None, false, window, cx);
     }
 
     fn check_active_document_external_state(
@@ -763,7 +1527,9 @@ impl WeftleafApp {
 
             match ext_state {
                 DocumentExternalState::Unchanged { .. } => {}
-                DocumentExternalState::ModifiedExternally { observed_revision, .. } => {
+                DocumentExternalState::ModifiedExternally {
+                    observed_revision, ..
+                } => {
                     let is_dirty = this
                         .update(cx, |view, _| {
                             view.session
@@ -776,7 +1542,6 @@ impl WeftleafApp {
 
                     match is_dirty {
                         Some(false) => {
-                            // Clean buffer: silently reload new version while preserving cursor position (spec section 8.4).
                             if let Ok(reloaded) = client.open_document(vault_id, rel_path).await {
                                 let _ = this.update_in(cx, |view, window, cx| {
                                     if let Some(current) = &view.session
@@ -790,13 +1555,13 @@ impl WeftleafApp {
                                             "检测到外部修改（当前无未保存改动），已自动重新载入最新版本"
                                                 .to_string(),
                                         );
+                                        view.refresh_active_note_metadata(window, cx);
                                         cx.notify();
                                     }
                                 });
                             }
                         }
                         Some(true) => {
-                            // Dirty buffer: NEVER overwrite! Mark external change notice.
                             let _ = this.update(cx, |view, cx| {
                                 if let Some(session) = view.session.as_mut()
                                     && session.source_id == source_id
@@ -832,12 +1597,14 @@ impl WeftleafApp {
         self._external_check_task = Some(task);
     }
 
-    fn toggle_new_note_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_new_note_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.vault.is_none() {
             self.info_notice = Some("请先打开一个本地 Markdown 目录，再新建笔记".to_string());
             cx.notify();
             return;
         }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Files;
         self.new_note_open = !self.new_note_open;
         if self.new_note_open {
             self.new_note_input.update(cx, |input, cx| {
@@ -849,9 +1616,6 @@ impl WeftleafApp {
     }
 
     fn submit_new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
-            return;
-        };
         let raw_name = self.new_note_input.read(cx).value().trim().to_string();
         if raw_name.is_empty() {
             return;
@@ -869,46 +1633,9 @@ impl WeftleafApp {
         } else {
             format!("{}/{with_ext}", self.current_dir)
         };
-
-        let stem = relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&relative_path)
-            .trim_end_matches(".md")
-            .trim_end_matches(".markdown");
-        let initial_content = format!("# {stem}\n\n");
-
-        let client = self.service_client.clone();
-        let current_dir = self.current_dir.clone();
         self.new_note_open = false;
         self.banner_error = None;
-        cx.notify();
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let res = client
-                .create_document(CreateDocumentRequest {
-                    vault_id,
-                    relative_path,
-                    content: initial_content,
-                    operation_id: OperationId::new(),
-                })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                match res {
-                    Ok(doc) => {
-                        let text = doc.content.clone();
-                        view.session = Some(EditorSession::from_opened(doc));
-                        view.editor.load_document_text(&text, window, cx);
-                        view.load_directory_listing(vault_id, current_dir, window, cx);
-                    }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._doc_task = Some(task);
+        self.create_and_open_note_at_path(relative_path, window, cx);
     }
 
     fn execute_pending_navigation(
@@ -918,7 +1645,11 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         match nav {
-            PendingNavigation::OpenDocument(rel) => self.open_document_now(rel, window, cx),
+            PendingNavigation::OpenDocument {
+                relative_path,
+                target_line,
+                record_history,
+            } => self.open_document_now(relative_path, target_line, record_history, window, cx),
             PendingNavigation::OpenVault(path) => self.open_vault_path(path, window, cx),
         }
     }
@@ -947,7 +1678,7 @@ impl WeftleafApp {
         self.load_directory_listing(vault_id, parent, window, cx);
     }
 
-    fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_pref = self.theme_pref.cycle();
         self.palette = apply_theme(self.theme_pref, window.appearance(), cx);
         self.user_config.theme = self.theme_pref.as_config_str().to_string();
@@ -955,10 +1686,20 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.user_config.sidebar_open = self.sidebar_open;
         self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        cx.notify();
+    }
+
+    pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.view_mode = mode;
         cx.notify();
     }
 
@@ -977,7 +1718,7 @@ impl WeftleafApp {
             .items_center()
             .justify_between()
             .h(px(44.0))
-            .px(px(14.0))
+            .px(px(12.0))
             .bg(p.window_bg)
             .border_b_1()
             .border_color(p.border)
@@ -986,22 +1727,43 @@ impl WeftleafApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         Button::new("toggle-sidebar")
                             .ghost()
                             .compact()
                             .label(if self.sidebar_open {
-                                "隐藏侧栏"
+                                "侧栏"
                             } else {
                                 "显示侧栏"
                             })
                             .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
                     )
                     .child(
+                        Button::new("nav-back")
+                            .ghost()
+                            .compact()
+                            .label("←")
+                            .disabled(!self.history.can_go_back())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.navigate_back(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("nav-forward")
+                            .ghost()
+                            .compact()
+                            .label("→")
+                            .disabled(!self.history.can_go_forward())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.navigate_forward(window, cx);
+                            })),
+                    )
+                    .child(
                         div()
+                            .px(px(4.0))
                             .text_size(px(14.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("Weftleaf · 笺织"),
                     )
@@ -1009,7 +1771,7 @@ impl WeftleafApp {
                         Button::new("open-vault")
                             .outline()
                             .compact()
-                            .label("打开目录")
+                            .label("目录")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.prompt_open_vault(window, cx);
                             })),
@@ -1018,16 +1780,36 @@ impl WeftleafApp {
                         Button::new("new-note")
                             .outline()
                             .compact()
-                            .label("新建笔记")
+                            .label("新建")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.toggle_new_note_panel(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("quick-open-btn")
+                            .outline()
+                            .compact()
+                            .label("快速打开 (Ctrl+P)")
+                            .disabled(self.vault.is_none())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_quick_open(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("global-search-btn")
+                            .outline()
+                            .compact()
+                            .label("搜索 (Ctrl+Shift+F)")
+                            .disabled(self.vault.is_none())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_global_search(None, window, cx);
                             })),
                     )
                     .child(
                         Button::new("save-note")
                             .primary()
                             .compact()
-                            .label("保存 (Ctrl+S)")
+                            .label("保存")
                             .disabled(!can_save)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.save_active_document(false, window, cx);
@@ -1039,7 +1821,7 @@ impl WeftleafApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .when_some(save_badge, |el, state| {
                         let (bg, fg) = match state {
                             SaveState::Saved => (p.accent_soft, p.status_ok),
@@ -1052,16 +1834,46 @@ impl WeftleafApp {
                         };
                         el.child(
                             div()
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
                                 .rounded(px(6.0))
                                 .bg(bg)
                                 .text_color(fg)
-                                .text_size(px(12.0))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(state.badge_label()),
                         )
                     })
+                    .when(self.session.is_some(), |el| {
+                        el.child(
+                            Button::new("view-mode-btn")
+                                .outline()
+                                .compact()
+                                .label(format!("视图: {}", self.view_mode.label()))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.set_view_mode(view.view_mode.cycle(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("toggle-inspector-btn")
+                                .compact()
+                                .when(self.inspector_open, |b| b.primary())
+                                .when(!self.inspector_open, |b| b.outline())
+                                .label("大纲/反链")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.toggle_inspector(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("cmd-palette-btn")
+                            .ghost()
+                            .compact()
+                            .label("命令")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_command_palette(window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("cycle-theme")
                             .outline()
@@ -1094,7 +1906,7 @@ impl WeftleafApp {
                         .child(
                             div()
                                 .text_size(px(13.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
                                 .child(vault.display_name.clone()),
                         )
@@ -1110,30 +1922,65 @@ impl WeftleafApp {
                                         window,
                                         cx,
                                     );
+                                    view.load_vault_tags(vault_id, window, cx);
                                 })),
                         ),
                 )
-                .when(!self.current_dir.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(p.text_secondary)
-                            .child(format!("/{}", self.current_dir))
-                            .child(
-                                Button::new("dir-up")
-                                    .ghost()
-                                    .compact()
-                                    .label("上级")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.navigate_up_dir(window, cx);
-                                    })),
-                            ),
-                    )
-                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            Button::new("sb-tab-files")
+                                .compact()
+                                .when(self.sidebar_tab == SidebarTab::Files, |b| b.primary())
+                                .when(self.sidebar_tab != SidebarTab::Files, |b| b.ghost())
+                                .label("文件")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.sidebar_tab = SidebarTab::Files;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("sb-tab-tags")
+                                .compact()
+                                .when(self.sidebar_tab == SidebarTab::Tags, |b| b.primary())
+                                .when(self.sidebar_tab != SidebarTab::Tags, |b| b.ghost())
+                                .label(format!("标签 ({})", self.vault_tags.len()))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.sidebar_tab = SidebarTab::Tags;
+                                    if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
+                                        view.load_vault_tags(vid, window, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(
+                    self.sidebar_tab == SidebarTab::Files && !self.current_dir.is_empty(),
+                    |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .text_color(p.text_secondary)
+                                .child(format!("/{}", self.current_dir))
+                                .child(
+                                    Button::new("dir-up")
+                                        .ghost()
+                                        .compact()
+                                        .label("上级")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.navigate_up_dir(window, cx);
+                                        })),
+                                ),
+                        )
+                    },
+                )
         } else {
             div()
                 .flex()
@@ -1156,8 +2003,8 @@ impl WeftleafApp {
                 )
         };
 
-        let mut file_list = div()
-            .id("vault-file-list")
+        let mut list_body = div()
+            .id("vault-sidebar-scroll")
             .flex()
             .flex_col()
             .flex_1()
@@ -1165,73 +2012,130 @@ impl WeftleafApp {
             .gap(px(2.0))
             .overflow_y_scroll();
 
-        if self.nav_loading {
-            file_list = file_list.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(p.text_secondary)
-                    .child("正在读取目录…"),
-            );
-        } else if self.vault.is_some() && self.entries.is_empty() {
-            file_list = file_list.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(p.text_secondary)
-                    .child("当前目录暂无文件，可点击「新建笔记」"),
-            );
-        } else {
-            for (idx, entry) in self.entries.iter().enumerate() {
-                let is_selected = active_path == Some(entry.relative_path.as_str());
-                let rel = entry.relative_path.clone();
-                let kind = entry.kind;
-                let vault_id_opt = self.vault.as_ref().map(|v| v.vault_id);
+        match self.sidebar_tab {
+            SidebarTab::Files => {
+                if self.nav_loading {
+                    list_body = list_body.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child("正在读取目录…"),
+                    );
+                } else if self.vault.is_some() && self.entries.is_empty() {
+                    list_body = list_body.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child("当前目录暂无文件，可点击「新建」"),
+                    );
+                } else {
+                    for (idx, entry) in self.entries.iter().enumerate() {
+                        let is_selected = active_path == Some(entry.relative_path.as_str());
+                        let rel = entry.relative_path.clone();
+                        let kind = entry.kind;
+                        let vault_id_opt = self.vault.as_ref().map(|v| v.vault_id);
 
-                let prefix = match kind {
-                    DirectoryEntryKind::Directory => "▸ ",
-                    DirectoryEntryKind::MarkdownFile => "• ",
-                    DirectoryEntryKind::OtherFile => "  ",
-                };
-                let label = format!("{prefix}{}", entry.name);
-                let text_color = match kind {
-                    DirectoryEntryKind::OtherFile => p.text_secondary,
-                    _ => p.text_primary,
-                };
+                        let prefix = match kind {
+                            DirectoryEntryKind::Directory => "▸ ",
+                            DirectoryEntryKind::MarkdownFile => "• ",
+                            DirectoryEntryKind::OtherFile => "  ",
+                        };
+                        let label = format!("{prefix}{}", entry.name);
+                        let text_color = match kind {
+                            DirectoryEntryKind::OtherFile => p.text_secondary,
+                            _ => p.text_primary,
+                        };
 
-                file_list = file_list.child(
-                    div()
-                        .id(("file-entry", idx))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .text_size(px(13.0))
-                        .text_color(text_color)
-                        .when(is_selected, |el| {
-                            el.bg(p.selected_bg)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        })
-                        .hover(move |s| {
-                            s.bg(if is_selected {
-                                p.selected_bg
-                            } else {
-                                p.hover_bg
-                            })
-                        })
-                        .on_click(cx.listener(move |view, _, window, cx| match kind {
-                            DirectoryEntryKind::Directory => {
-                                if let Some(vid) = vault_id_opt {
-                                    view.load_directory_listing(vid, rel.clone(), window, cx);
-                                }
-                            }
-                            DirectoryEntryKind::MarkdownFile | DirectoryEntryKind::OtherFile => {
-                                view.request_open_document(rel.clone(), window, cx);
-                            }
-                        }))
-                        .child(label),
-                );
+                        list_body = list_body.child(
+                            div()
+                                .id(("file-entry", idx))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .text_size(px(13.0))
+                                .text_color(text_color)
+                                .when(is_selected, |el| {
+                                    el.bg(p.selected_bg).font_weight(FontWeight::MEDIUM)
+                                })
+                                .hover(move |s| {
+                                    s.bg(if is_selected {
+                                        p.selected_bg
+                                    } else {
+                                        p.hover_bg
+                                    })
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| match kind {
+                                    DirectoryEntryKind::Directory => {
+                                        if let Some(vid) = vault_id_opt {
+                                            view.load_directory_listing(
+                                                vid,
+                                                rel.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    DirectoryEntryKind::MarkdownFile
+                                    | DirectoryEntryKind::OtherFile => {
+                                        view.request_open_document_at_line(
+                                            rel.clone(),
+                                            None,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(label),
+                        );
+                    }
+                }
+            }
+            SidebarTab::Tags => {
+                if self.vault_tags.is_empty() {
+                    list_body = list_body.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(p.text_secondary)
+                            .child(
+                                "当前笔记库暂未索引到标签（支持 frontmatter tags 与正文 #标签）",
+                            ),
+                    );
+                } else {
+                    for (idx, t) in self.vault_tags.iter().enumerate() {
+                        let tag_name = t.tag.clone();
+                        list_body = list_body.child(
+                            div()
+                                .id(("tag-entry", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .text_size(px(12.5))
+                                .text_color(p.text_primary)
+                                .hover(move |s| s.bg(p.hover_bg))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_search_with_tag(tag_name.clone(), window, cx);
+                                }))
+                                .child(div().text_color(p.accent).child(format!("#{}", t.tag)))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(format!("{}", t.note_count)),
+                                ),
+                        );
+                    }
+                }
             }
         }
 
@@ -1249,7 +2153,7 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .w(px(268.0))
+            .w(px(260.0))
             .h_full()
             .bg(p.sidebar_bg)
             .border_r_1()
@@ -1296,7 +2200,7 @@ impl WeftleafApp {
                         ),
                 )
             })
-            .child(file_list)
+            .child(list_body)
             .child(
                 div()
                     .pt(px(8.0))
@@ -1346,15 +2250,7 @@ impl WeftleafApp {
                             .text_size(px(10.0))
                             .text_color(p.text_secondary)
                             .child(format!("Pipe: {}", self.service_client.pipe_name())),
-                    )
-                    .when(!self.daemon_capabilities.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(p.text_secondary)
-                                .child(format!("能力: {}", self.daemon_capabilities.join(", "))),
-                        )
-                    }),
+                    ),
             )
     }
 
@@ -1362,10 +2258,101 @@ impl WeftleafApp {
         let p = self.palette;
         let mut stack = div().flex().flex_col().gap(px(6.0));
 
+        if let Some(stale) = self.stale_locate_notice.clone() {
+            let rel_for_open = stale.relative_path.clone();
+            let relocated = stale.relocated_line;
+            let deleted = stale.deleted;
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(p.status_warn_bg)
+                    .border_1()
+                    .border_color(p.status_warn)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.status_warn)
+                                    .child(format!(
+                                        "索引来源已过期（{}）：{}",
+                                        stale.relative_path, stale.reason
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "期望版本 {} → 当前磁盘 {}",
+                                        &stale.expected_revision.as_str()
+                                            [..stale.expected_revision.as_str().len().min(13)],
+                                        stale
+                                            .current_revision
+                                            .as_ref()
+                                            .map(|r| &r.as_str()[..r.as_str().len().min(13)])
+                                            .unwrap_or("已删除")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .when(!deleted, |el| {
+                                let label = match relocated {
+                                    Some(line) => format!("打开最新版并定位 L{line}"),
+                                    None => "打开最新磁盘版本".to_string(),
+                                };
+                                el.child(
+                                    Button::new("stale-open-latest")
+                                        .primary()
+                                        .compact()
+                                        .label(label)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.stale_locate_notice = None;
+                                            view.request_open_document_at_line(
+                                                rel_for_open.clone(),
+                                                relocated,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("stale-dismiss")
+                                    .ghost()
+                                    .compact()
+                                    .label("关闭")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.stale_locate_notice = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
         if let Some(pending) = self.pending_navigation.clone() {
-            let target_label = match &pending {
-                PendingNavigation::OpenDocument(path) => format!("切换到 `{path}`"),
-                PendingNavigation::OpenVault(path) => format!("打开目录 `{path}`"),
+            let target_desc = match &pending {
+                PendingNavigation::OpenDocument { relative_path, .. } => {
+                    format!("切换到笔记 `{relative_path}`")
+                }
+                PendingNavigation::OpenVault(p) => format!("切换到目录 `{p}`"),
             };
             stack = stack.child(
                 div()
@@ -1383,7 +2370,7 @@ impl WeftleafApp {
                         div()
                             .text_size(px(12.0))
                             .text_color(p.text_primary)
-                            .child(format!("当前笔记有未保存修改，准备{target_label}：")),
+                            .child(format!("当前笔记有未保存修改，确定要{target_desc}？")),
                     )
                     .child(
                         div()
@@ -1448,7 +2435,7 @@ impl WeftleafApp {
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.status_err)
                                     .child(format!("保存冲突：{reason}")),
                             )
@@ -1503,7 +2490,7 @@ impl WeftleafApp {
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.status_warn)
                                     .child("提交窗口检测到外部并发修改（已保存当前版本，同时保留外部冲突备份）"),
                             )
@@ -1744,14 +2731,30 @@ impl WeftleafApp {
         stack
     }
 
-    fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let metrics = self.editor.metrics(cx);
 
+        let index_summary = if self.index_rebuilding {
+            "索引重建中…".to_string()
+        } else if let Some(st) = &self.index_status {
+            format!(
+                "索引 {} · gen {} · {} 篇",
+                st.state, st.generation, st.indexed_sources
+            )
+        } else if let Some(status) = &self.daemon_status {
+            format!(
+                "索引 {} · gen {} · {} 篇",
+                status.index_state, status.index_generation, status.indexed_sources
+            )
+        } else {
+            "索引未知".to_string()
+        };
+
         let daemon_summary = if let Some(status) = &self.daemon_status {
             format!(
-                "weftleafd PID {} · {} 客户端 · 索引 {}",
-                status.pid, status.active_clients, status.index_state
+                "weftleafd PID {} · {} 客户端 · {index_summary}",
+                status.pid, status.active_clients
             )
         } else if let Some(err) = &self.daemon_error {
             format!("后台断开: {}", err.code)
@@ -1792,7 +2795,18 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(div().size(px(7.0)).rounded_full().bg(dot_color))
-                    .child(daemon_summary),
+                    .child(daemon_summary)
+                    .when(self.vault.is_some() && !self.index_rebuilding, |el| {
+                        el.child(
+                            Button::new("status-rebuild-idx")
+                                .ghost()
+                                .compact()
+                                .label("重建索引")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.rebuild_active_vault_index(window, cx);
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1804,7 +2818,7 @@ impl WeftleafApp {
                         el.child(
                             div()
                                 .text_color(p.accent)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .font_weight(FontWeight::MEDIUM)
                                 .child("IME 组合中"),
                         )
                     })
@@ -1837,12 +2851,30 @@ impl Drop for WeftleafApp {
 }
 
 impl Render for WeftleafApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
+        let show_preview =
+            self.session.is_some() && matches!(self.view_mode, ViewMode::Split | ViewMode::Preview);
+        let show_editor =
+            self.session.is_some() && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
+        let show_inspector = self.inspector_open && self.session.is_some();
+
+        let preview_pane = if show_preview {
+            Some(self.render_preview_pane(window, cx))
+        } else {
+            None
+        };
+        let inspector_pane = if show_inspector {
+            Some(self.render_inspector_panel(cx))
+        } else {
+            None
+        };
+        let overlay = self.render_active_overlay(cx);
 
         div()
             .id("weftleaf-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1859,6 +2891,45 @@ impl Render for WeftleafApp {
             }))
             .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| {
                 view.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|view, _: &QuickOpen, window, cx| {
+                view.open_quick_open(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &GlobalSearch, window, cx| {
+                view.open_global_search(None, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CommandPalette, window, cx| {
+                view.open_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &TogglePreviewMode, _, cx| {
+                view.set_view_mode(view.view_mode.cycle(), cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| {
+                view.toggle_inspector(cx);
+            }))
+            .on_action(cx.listener(|view, _: &NavigateBack, window, cx| {
+                view.navigate_back(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &NavigateForward, window, cx| {
+                view.navigate_forward(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CloseOverlay, window, cx| {
+                if view.active_overlay.take().is_some() {
+                    view.editor.focus(window, cx);
+                    cx.notify();
+                } else if view.new_note_open {
+                    view.new_note_open = false;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
+                if view.active_overlay.take().is_some() {
+                    view.editor.focus(window, cx);
+                    cx.notify();
+                } else if view.new_note_open {
+                    view.new_note_open = false;
+                    cx.notify();
+                }
             }))
             .child(self.render_top_bar(cx))
             .child(
@@ -1877,7 +2948,7 @@ impl Render for WeftleafApp {
                             .min_w_0()
                             .h_full()
                             .bg(p.panel_bg)
-                            .px(px(20.0))
+                            .px(px(18.0))
                             .py(px(12.0))
                             .gap(px(10.0))
                             .child(self.render_banners(cx))
@@ -1894,7 +2965,7 @@ impl Render for WeftleafApp {
                                         .child(
                                             div()
                                                 .text_size(px(13.0))
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(p.text_primary)
                                                 .child(format!(
                                                     "{}{}",
@@ -1915,10 +2986,35 @@ impl Render for WeftleafApp {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_row()
                                         .flex_1()
                                         .min_h_0()
                                         .w_full()
-                                        .child(self.editor.render_editor(&p, readonly)),
+                                        .gap(px(12.0))
+                                        .when(show_editor, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .h_full()
+                                                    .child(self.editor.render_editor(&p, readonly)),
+                                            )
+                                        })
+                                        .when_some(preview_pane, |row, prev| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .min_h_0()
+                                                    .h_full()
+                                                    .when(show_editor, |d| {
+                                                        d.border_l_1().border_color(p.border)
+                                                    })
+                                                    .child(prev),
+                                            )
+                                        }),
                                 )
                             })
                             .when(self.session.is_none(), |el| {
@@ -1933,7 +3029,7 @@ impl Render for WeftleafApp {
                                         .child(
                                             div()
                                                 .text_size(px(16.0))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.text_primary)
                                                 .child("Weftleaf · 笺织"),
                                         )
@@ -1941,7 +3037,7 @@ impl Render for WeftleafApp {
                                             div()
                                                 .text_size(px(13.0))
                                                 .text_color(p.text_secondary)
-                                                .child("打开一个本地 Markdown 目录，或点击「新建笔记」开始记录。"),
+                                                .child("打开一个本地 Markdown 目录，或使用 Ctrl+P 快速打开 / Ctrl+Shift+F 全库检索。"),
                                         )
                                         .child(
                                             Button::new("empty-open-vault")
@@ -1953,8 +3049,10 @@ impl Render for WeftleafApp {
                                         ),
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(inspector_pane, |el, insp| el.child(insp)),
             )
             .child(self.render_status_bar(cx))
+            .when_some(overlay, |el, modal| el.child(modal))
     }
 }

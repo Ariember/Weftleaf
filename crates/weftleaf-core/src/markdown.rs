@@ -1007,10 +1007,10 @@ impl<'a> PreviewBuilder<'a> {
                         current_row,
                         ..
                     }) = self.stack.last_mut()
+                        && !*in_head
+                        && !current_row.is_empty()
                     {
-                        if !*in_head && !current_row.is_empty() {
-                            rows.push(std::mem::take(current_row));
-                        }
+                        rows.push(std::mem::take(current_row));
                     }
                 }
                 TagEnd::TableCell => {
@@ -1638,11 +1638,8 @@ mod tests {
         assert_eq!(parsed.links[0].link.alias.as_deref(), Some("样本"));
 
         // Verify exact byte range points back into original raw bytes!
-        let slice = std::str::from_utf8(
-            &doc.as_bytes()
-                [parsed.links[0].link.range.start_byte..parsed.links[0].link.range.end_byte],
-        )
-        .unwrap();
+        let slice =
+            &doc[parsed.links[0].link.range.start_byte..parsed.links[0].link.range.end_byte];
         assert_eq!(slice, "[[samples/unicode-and-code#代码片段|样本]]");
 
         assert_eq!(parsed.links[1].link.kind, LinkKind::WikiEmbed);

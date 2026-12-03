@@ -28,7 +28,7 @@ type BeforeReplaceHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 /// Unified local storage service implementing `VaultStoragePort` behind `weftleaf-daemon`.
 pub struct LocalVaultStorage {
-    state_db: StateDb,
+    state_db: Arc<StateDb>,
     config_path: PathBuf,
     source_locks: Mutex<HashMap<SourceId, Arc<Mutex<()>>>>,
     #[cfg(test)]
@@ -37,7 +37,7 @@ pub struct LocalVaultStorage {
 
 impl LocalVaultStorage {
     pub fn open(state_db_path: &Path, config_path: PathBuf) -> Result<Self, CoreError> {
-        let state_db = StateDb::open(state_db_path)?;
+        let state_db = Arc::new(StateDb::open(state_db_path)?);
         Ok(Self {
             state_db,
             config_path,
@@ -45,6 +45,10 @@ impl LocalVaultStorage {
             #[cfg(test)]
             before_replace_hook: Mutex::new(None),
         })
+    }
+
+    pub fn state_db(&self) -> Arc<StateDb> {
+        Arc::clone(&self.state_db)
     }
 
     #[cfg(test)]

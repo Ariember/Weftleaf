@@ -7790,6 +7790,8 @@ dependencies = [
 name = "weftleaf-storage"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "notify",
  "rusqlite",
  "serde",
  "serde_json",

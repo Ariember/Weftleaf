@@ -265,7 +265,7 @@ fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
@@ -279,7 +279,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

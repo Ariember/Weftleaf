@@ -292,6 +292,21 @@ impl StateDb {
         Ok(())
     }
 
+    pub fn mark_source_deleted_by_path(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE source_identity SET status = 'deleted', updated_at_ms = ?1
+             WHERE vault_id = ?2 AND relative_path = ?3",
+            params![now_unix_ms(), vault_id.to_string(), relative_path],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
     pub fn lookup_operation(
         &self,
         operation_id: OperationId,

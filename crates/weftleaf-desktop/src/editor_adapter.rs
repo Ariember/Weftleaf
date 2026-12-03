@@ -1,4 +1,4 @@
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, TabSize};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Styled as _, Subscription, Window, px, relative,
 };
@@ -38,6 +38,10 @@ impl EditorAdapter {
             EditorState::new(window, cx)
                 .line_number(true)
                 .soft_wrap(true)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
                 .searchable(true)
                 .placeholder(placeholder_str)
                 .default_value(initial)
@@ -75,6 +79,28 @@ impl EditorAdapter {
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.state.update(cx, |state, cx| {
             state.focus(window, cx);
+        });
+    }
+
+    pub fn apply_preferences(
+        &self,
+        line_numbers: bool,
+        soft_wrap: bool,
+        tab_size: u8,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let spaces = usize::from(if tab_size <= 2 { 2u8 } else { 4u8 });
+        self.state.update(cx, |state, cx| {
+            state.set_line_number(line_numbers, window, cx);
+            state.set_soft_wrap(soft_wrap, window, cx);
+            state.set_tab_size(
+                TabSize {
+                    tab_size: spaces,
+                    hard_tabs: false,
+                },
+                cx,
+            );
         });
     }
 
@@ -121,7 +147,13 @@ impl EditorAdapter {
         }
     }
 
-    pub fn render_editor(&self, palette: &WeftleafPalette, readonly: bool) -> Editor {
+    pub fn render_editor(
+        &self,
+        palette: &WeftleafPalette,
+        readonly: bool,
+        font_size: f32,
+        line_height: f32,
+    ) -> Editor {
         Editor::new(&self.state)
             .size_full()
             .readonly(readonly)
@@ -129,7 +161,7 @@ impl EditorAdapter {
             .appearance(false)
             .bg(palette.panel_bg)
             .text_color(palette.text_primary)
-            .text_size(px(16.0))
-            .line_height(relative(1.6))
+            .text_size(px(font_size))
+            .line_height(relative(line_height))
     }
 }

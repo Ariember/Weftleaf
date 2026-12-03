@@ -9,6 +9,7 @@ mod icons;
 mod overlays;
 mod preview;
 mod service_client;
+mod settings_panel;
 mod theme;
 mod view_models;
 mod views;
@@ -16,9 +17,7 @@ mod views;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use gpui_kit::{
-    AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use tracing::error;
 use weftleaf_protocol::ProfilePaths;
 
@@ -94,6 +93,10 @@ struct Args {
     /// Open the right outline/backlinks inspector panel on startup.
     #[arg(long)]
     inspector: bool,
+
+    /// Open the settings management panel immediately on startup.
+    #[arg(long)]
+    settings: bool,
 }
 
 fn main() {
@@ -138,6 +141,7 @@ fn main() {
         open_graph,
         theme_override: args.theme.map(Into::into),
         inspector_open: args.inspector,
+        open_settings: args.settings,
     };
 
     gpui_kit::application()

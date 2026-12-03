@@ -4,10 +4,10 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DirectoryListing,
-    DocumentExternalState, ErrorCode, IndexRebuildReport, IndexStatus, LocalImageAsset,
-    LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
-    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport,
+    DirectoryListing, DocumentExternalState, ErrorCode, IndexRebuildReport, IndexStatus,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
     ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
     SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
     VaultGraphRequest, VaultId, VaultSummary,
@@ -180,6 +180,13 @@ impl ServiceClientHandle {
             return err_rx;
         }
         reply_rx
+    }
+
+    pub async fn get_diagnostics(&self) -> Result<DiagnosticsReport, CoreError> {
+        match self.await_call(ServiceRequest::GetDiagnostics).await? {
+            ServiceResponse::Diagnostics(diag) => Ok(*diag),
+            other => Err(protocol_mismatch("Diagnostics", other)),
+        }
     }
 
     pub async fn open_vault(&self, root_path: String) -> Result<VaultSummary, CoreError> {

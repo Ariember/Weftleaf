@@ -264,6 +264,24 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
+    pub const ALL: &'static [Self] = &[Self::Source, Self::Split, Self::Preview];
+
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "split" => Self::Split,
+            "preview" => Self::Preview,
+            _ => Self::Source,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Split => "split",
+            Self::Preview => "preview",
+        }
+    }
+
     pub fn cycle(self) -> Self {
         match self {
             Self::Source => Self::Split,
@@ -479,11 +497,56 @@ pub enum InspectorTab {
     Backlinks,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Editor,
+    Preview,
+    Files,
+    Service,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: &'static [Self] = &[
+        Self::Appearance,
+        Self::Editor,
+        Self::Preview,
+        Self::Files,
+        Self::Service,
+        Self::About,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观与界面",
+            Self::Editor => "编辑器",
+            Self::Preview => "阅读与预览",
+            Self::Files => "文件与保存",
+            Self::Service => "索引与后台",
+            Self::About => "快捷键与关于",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Appearance => "主题模式、界面字号与默认工作区布局",
+            Self::Editor => "源码编辑器的字号、行高、行号、折行与缩进",
+            Self::Preview => "Markdown 预览排版字号、行距、阅读栏宽与代码块样式",
+            Self::Files => "自动保存策略、恢复草稿保护与当前笔记库管理",
+            Self::Service => "后台服务生命周期、派生索引维护与实时运行诊断",
+            Self::About => "全局快捷键速览、版本信息与恢复默认设置",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     QuickOpen,
     GlobalSearch,
     CommandPalette,
+    Settings,
     AmbiguousLink {
         raw_target: String,
         candidates: Vec<ResolvedLinkTarget>,

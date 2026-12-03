@@ -13,32 +13,32 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
 };
 use weftleaf_core::{
-    CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
-    DocumentReadMode, DocumentWriteOptions, FilePreviewCategory, IndexGeneration, IndexState,
-    IndexStatus, LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest,
-    LocateSourceResponse, NoteMetadata, OperationId, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest, SearchHit,
-    SearchNotesRequest, SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId,
-    VaultSummary, is_markdown_path,
+    CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
+    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, FilePreviewCategory,
+    IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind, LinkResolutionStatus,
+    LocateSourceRequest, LocateSourceResponse, NoteMetadata, OperationId, QuickOpenItem,
+    QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
+    SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision,
+    TagSummary, UserConfig, VaultId, VaultSummary, is_markdown_path,
 };
 
 use crate::commands::{
     CloseOverlay, CommandPalette, GlobalSearch, NavigateBack, NavigateForward, NewDocument,
-    OpenVaultDialog, QuickOpen, SaveDocument, ToggleGraph, ToggleInspector, TogglePreviewMode,
-    ToggleSidebar,
+    OpenSettings, OpenVaultDialog, QuickOpen, SaveDocument, ToggleGraph, ToggleInspector,
+    TogglePreviewMode, ToggleSidebar,
 };
-use crate::icons::WeftleafIcon;
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
 use crate::graph_view::GraphViewState;
+use crate::icons::WeftleafIcon;
 use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::theme::{ThemePreference, WeftleafPalette, apply_theme};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
-    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState, SidebarTab,
-    StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
+    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
+    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -55,16 +55,19 @@ pub struct StartupOptions {
     pub open_graph: bool,
     pub theme_override: Option<ThemePreference>,
     pub inspector_open: bool,
+    pub open_settings: bool,
 }
 
 pub struct WeftleafApp {
     pub(crate) service_client: ServiceClientHandle,
-    user_config: UserConfig,
-    config_warnings: Vec<String>,
-    theme_pref: ThemePreference,
-    theme_override: Option<ThemePreference>,
+    pub(crate) user_config: UserConfig,
+    pub(crate) config_warnings: Vec<String>,
+    pub(crate) theme_pref: ThemePreference,
+    pub(crate) theme_override: Option<ThemePreference>,
+    startup_mode_override: bool,
+    startup_inspector_override: bool,
     pub(crate) palette: WeftleafPalette,
-    sidebar_open: bool,
+    pub(crate) sidebar_open: bool,
     sidebar_tab: SidebarTab,
     pub(crate) view_mode: ViewMode,
     pub(crate) graph_open: bool,
@@ -81,7 +84,7 @@ pub struct WeftleafApp {
     file_tree: FileTree,
     sort_order: FileSortOrder,
     vault_tags: Vec<TagSummary>,
-    unresolved_recoveries: usize,
+    pub(crate) unresolved_recoveries: usize,
     nav_loading: bool,
     pub(crate) history: NavigationHistory,
 
@@ -105,8 +108,13 @@ pub struct WeftleafApp {
     pub(crate) metadata_loading: bool,
     pending_navigation: Option<PendingNavigation>,
 
-    // S2 overlays (Quick Open / Global Search / Command Palette / Link Chooser)
+    // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
+    pub(crate) settings_section: SettingsSection,
+    pub(crate) settings_reset_confirm: bool,
+    pub(crate) diagnostics_report: Option<DiagnosticsReport>,
+    pub(crate) diagnostics_loading: bool,
+    pub(crate) diagnostics_error: Option<CoreError>,
     pub(crate) quick_open_input: Entity<InputState>,
     pub(crate) quick_open_items: Vec<QuickOpenItem>,
     pub(crate) quick_open_loading: bool,
@@ -124,15 +132,16 @@ pub struct WeftleafApp {
     stale_locate_notice: Option<StaleLocateNotice>,
     banner_error: Option<CoreError>,
     pub(crate) info_notice: Option<String>,
-    daemon_loading: bool,
-    daemon_capabilities: Vec<String>,
-    daemon_status: Option<DaemonStatus>,
-    daemon_error: Option<CoreError>,
+    pub(crate) daemon_loading: bool,
+    pub(crate) daemon_capabilities: Vec<String>,
+    pub(crate) daemon_status: Option<DaemonStatus>,
+    pub(crate) daemon_error: Option<CoreError>,
     pub(crate) index_status: Option<IndexStatus>,
-    index_rebuilding: bool,
+    pub(crate) index_rebuilding: bool,
 
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
+    latest_diagnostics_seq: u64,
     latest_open_seq: u64,
     latest_sidebar_filter_seq: u64,
     latest_quick_open_seq: u64,
@@ -142,6 +151,7 @@ pub struct WeftleafApp {
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
     _status_task: Option<Task<()>>,
+    _diagnostics_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
     /// One in-flight listing per directory; a newer request for the same
@@ -151,6 +161,7 @@ pub struct WeftleafApp {
     _tags_task: Option<Task<()>>,
     _doc_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
+    _auto_save_task: Option<Task<()>>,
     _recovery_task: Option<Task<()>>,
     _external_check_task: Option<Task<()>>,
     _external_poll_task: Option<Task<()>>,
@@ -172,8 +183,15 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let defaults = UserConfig::default();
         let theme_pref = startup.theme_override.unwrap_or(ThemePreference::System);
-        let palette = apply_theme(theme_pref, window.appearance(), cx);
+        let palette = apply_theme(
+            theme_pref,
+            window.appearance(),
+            defaults.ui_font_size,
+            defaults.editor_font_size,
+            cx,
+        );
 
         let editor = EditorAdapter::new(
             "",
@@ -274,7 +292,13 @@ impl WeftleafApp {
             );
 
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
-            view.palette = apply_theme(view.theme_pref, window.appearance(), cx);
+            view.palette = apply_theme(
+                view.theme_pref,
+                window.appearance(),
+                view.user_config.ui_font_size,
+                view.user_config.editor_font_size,
+                cx,
+            );
             cx.notify();
         });
 
@@ -296,12 +320,15 @@ impl WeftleafApp {
             }
         });
 
+        let open_settings_on_start = startup.open_settings;
         let mut app = Self {
             service_client,
-            user_config: UserConfig::default(),
+            user_config: defaults,
             config_warnings: Vec::new(),
             theme_pref,
             theme_override: startup.theme_override,
+            startup_mode_override: startup.mode.is_some() || startup.open_graph,
+            startup_inspector_override: startup.inspector_open,
             palette,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
@@ -333,7 +360,12 @@ impl WeftleafApp {
             note_metadata: None,
             metadata_loading: false,
             pending_navigation: None,
-            active_overlay: None,
+            active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
+            settings_section: SettingsSection::default(),
+            settings_reset_confirm: false,
+            diagnostics_report: None,
+            diagnostics_loading: false,
+            diagnostics_error: None,
             quick_open_input,
             quick_open_items: Vec::new(),
             quick_open_loading: false,
@@ -356,6 +388,7 @@ impl WeftleafApp {
             index_status: None,
             index_rebuilding: false,
             latest_status_seq: 0,
+            latest_diagnostics_seq: 0,
             latest_open_seq: 0,
             latest_sidebar_filter_seq: 0,
             latest_quick_open_seq: 0,
@@ -363,6 +396,7 @@ impl WeftleafApp {
             latest_metadata_seq: 0,
             _graph_task: None,
             _status_task: None,
+            _diagnostics_task: None,
             _startup_task: None,
             _vault_task: None,
             _tree_tasks: HashMap::new(),
@@ -370,6 +404,7 @@ impl WeftleafApp {
             _tags_task: None,
             _doc_task: None,
             _save_task: None,
+            _auto_save_task: None,
             _recovery_task: None,
             _external_check_task: None,
             _external_poll_task: None,
@@ -394,6 +429,9 @@ impl WeftleafApp {
         };
 
         app.refresh_daemon_status(cx);
+        if open_settings_on_start {
+            app.refresh_diagnostics(cx);
+        }
         app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
         app
@@ -411,13 +449,36 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 let mut vault_to_open = cli_vault;
                 match cfg_res {
-                    Ok(loaded) => {
+                    Ok(mut loaded) => {
+                        loaded.config.sanitize();
                         view.theme_pref = view.theme_override.unwrap_or_else(|| {
                             ThemePreference::from_config_str(&loaded.config.theme)
                         });
-                        view.palette = apply_theme(view.theme_pref, window.appearance(), cx);
+                        view.palette = apply_theme(
+                            view.theme_pref,
+                            window.appearance(),
+                            loaded.config.ui_font_size,
+                            loaded.config.editor_font_size,
+                            cx,
+                        );
+                        view.editor.apply_preferences(
+                            loaded.config.editor_line_numbers,
+                            loaded.config.editor_soft_wrap,
+                            loaded.config.editor_tab_size,
+                            window,
+                            cx,
+                        );
                         view.sidebar_open = loaded.config.sidebar_open;
-                        if !loaded.unknown_keys.is_empty() {
+                        if !view.startup_mode_override {
+                            view.view_mode =
+                                ViewMode::from_config_str(&loaded.config.default_view_mode);
+                        }
+                        if !view.startup_inspector_override {
+                            view.inspector_open = loaded.config.inspector_open;
+                        }
+                        if loaded.unknown_keys.is_empty() {
+                            view.config_warnings.clear();
+                        } else {
                             view.config_warnings = vec![format!(
                                 "config.toml 包含未识别配置项（未生效）: {}",
                                 loaded.unknown_keys.join(", ")
@@ -475,13 +536,141 @@ impl WeftleafApp {
         self._external_poll_task = Some(task);
     }
 
-    fn persist_user_config(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn persist_user_config(&mut self, cx: &mut Context<Self>) {
+        self.user_config.sanitize();
         let client = self.service_client.clone();
         let cfg = self.user_config.clone();
-        let task = cx.spawn(async move |_, _| {
-            let _ = client.save_user_config(cfg).await;
+        let task = cx.spawn(async move |this, cx| {
+            if let Err(err) = client.save_user_config(cfg).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.banner_error = Some(err);
+                    cx.notify();
+                });
+            }
         });
         self._config_save_task = Some(task);
+    }
+
+    pub(crate) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.latest_diagnostics_seq = self.latest_diagnostics_seq.saturating_add(1);
+        let seq = self.latest_diagnostics_seq;
+        self.diagnostics_loading = true;
+        self.diagnostics_error = None;
+        cx.notify();
+
+        let client = self.service_client.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.get_diagnostics().await;
+            let _ = this.update(cx, |view, cx| {
+                if seq != view.latest_diagnostics_seq {
+                    return;
+                }
+                view.diagnostics_loading = false;
+                match res {
+                    Ok(report) => {
+                        view.diagnostics_report = Some(report);
+                        view.diagnostics_error = None;
+                    }
+                    Err(err) => {
+                        view.diagnostics_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._diagnostics_task = Some(task);
+    }
+
+    pub(crate) fn open_settings_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_overlay, Some(ActiveOverlay::Settings)) {
+            self.close_active_overlay(window, cx);
+            return;
+        }
+        self.active_overlay = Some(ActiveOverlay::Settings);
+        self.settings_reset_confirm = false;
+        self.refresh_daemon_status(cx);
+        self.refresh_diagnostics(cx);
+        if self.vault.is_some() {
+            self.refresh_index_status(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_reset_confirm = false;
+        if self.active_overlay.take().is_some() {
+            if self.session.is_some() {
+                self.editor.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_override = None;
+        self.theme_pref = pref;
+        self.user_config.theme = pref.as_config_str().to_string();
+        self.palette = apply_theme(
+            self.theme_pref,
+            window.appearance(),
+            self.user_config.ui_font_size,
+            self.user_config.editor_font_size,
+            cx,
+        );
+        self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_runtime_preferences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_config.sanitize();
+        self.palette = apply_theme(
+            self.theme_pref,
+            window.appearance(),
+            self.user_config.ui_font_size,
+            self.user_config.editor_font_size,
+            cx,
+        );
+        self.editor.apply_preferences(
+            self.user_config.editor_line_numbers,
+            self.user_config.editor_soft_wrap,
+            self.user_config.editor_tab_size,
+            window,
+            cx,
+        );
+        if !self.user_config.auto_save_file {
+            self._auto_save_task = None;
+        }
+        if !self.user_config.recovery_drafts_enabled {
+            self._recovery_task = None;
+        }
+        self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_settings_to_defaults(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_config.reset_preferences();
+        self.theme_override = None;
+        self.theme_pref = ThemePreference::from_config_str(&self.user_config.theme);
+        self.sidebar_open = self.user_config.sidebar_open;
+        self.inspector_open = self.user_config.inspector_open;
+        self.settings_reset_confirm = false;
+        self.apply_runtime_preferences(window, cx);
+        self.refresh_daemon_status(cx);
+        self.info_notice = Some("已恢复默认软件设置".to_string());
+        cx.notify();
     }
 
     pub(crate) fn refresh_daemon_status(&mut self, cx: &mut Context<Self>) {
@@ -663,7 +852,9 @@ impl WeftleafApp {
         self.nav_loading = true;
         self.banner_error = None;
         self.pending_navigation = None;
-        self.active_overlay = None;
+        if !matches!(self.active_overlay, Some(ActiveOverlay::Settings)) {
+            self.active_overlay = None;
+        }
         self.stale_locate_notice = None;
         cx.notify();
 
@@ -792,7 +983,7 @@ impl WeftleafApp {
     }
 
     /// Reloads the root and every expanded folder, keeping expansion state.
-    fn refresh_file_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_file_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
@@ -1100,6 +1291,7 @@ impl WeftleafApp {
         self.stale_locate_notice = None;
         self.note_metadata = None;
         self.preview_loading = false;
+        self._auto_save_task = None;
         self._recovery_task = None;
 
         let client = self.service_client.clone();
@@ -1159,6 +1351,7 @@ impl WeftleafApp {
         self.info_notice = None;
         self.stale_locate_notice = None;
         self.note_metadata = None;
+        self._auto_save_task = None;
         self._recovery_task = None;
         self.preview_loading = true;
         cx.notify();
@@ -1658,7 +1851,62 @@ impl WeftleafApp {
         if !is_composing && self.user_config.recovery_drafts_enabled {
             self.schedule_recovery_draft(new_rev, window, cx);
         }
+        if !is_composing && self.user_config.auto_save_file {
+            self.schedule_auto_save(new_rev, window, cx);
+        }
         cx.notify();
+    }
+
+    fn schedule_auto_save(
+        &mut self,
+        target_buffer_rev: weftleaf_core::BufferRevision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if !session.dirty
+            || session.is_readonly()
+            || session.external_notice.is_some()
+            || matches!(
+                session.save_state,
+                SaveState::Saving
+                    | SaveState::Conflict { .. }
+                    | SaveState::CommittedWithConflict { .. }
+            )
+        {
+            return;
+        }
+        let expected_source = session.source_id;
+        let delay = Duration::from_millis(self.user_config.auto_save_delay_ms);
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                if !view.user_config.auto_save_file || view.editor.is_composing(cx) {
+                    return;
+                }
+                let should_save = view.session.as_ref().is_some_and(|session| {
+                    session.dirty
+                        && !session.is_readonly()
+                        && session.external_notice.is_none()
+                        && session.source_id == expected_source
+                        && session.buffer_revision == target_buffer_rev
+                        && !matches!(
+                            session.save_state,
+                            SaveState::Saving
+                                | SaveState::Conflict { .. }
+                                | SaveState::CommittedWithConflict { .. }
+                        )
+                });
+                if should_save {
+                    view.save_active_document(false, window, cx);
+                }
+            });
+        });
+        self._auto_save_task = Some(task);
     }
 
     fn schedule_recovery_draft(
@@ -1768,6 +2016,7 @@ impl WeftleafApp {
         let saved_buffer_rev = session.buffer_revision;
         let target_vault = session.vault_id;
         let client = self.service_client.clone();
+        self._auto_save_task = None;
         self.banner_error = None;
         self.info_notice = None;
         cx.notify();
@@ -1810,8 +2059,16 @@ impl WeftleafApp {
                         }
 
                         let is_clean = !session.dirty;
+                        let next_rev = session.buffer_revision;
                         // Refresh derived metadata, tags, and index status shortly after commit.
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
+
+                        if !is_clean
+                            && view.user_config.auto_save_file
+                            && !view.editor.is_composing(cx)
+                        {
+                            view.schedule_auto_save(next_rev, window, cx);
+                        }
 
                         if then_continue_nav
                             && is_clean
@@ -2108,11 +2365,8 @@ impl WeftleafApp {
     }
 
     pub(crate) fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme_pref = self.theme_pref.cycle();
-        self.palette = apply_theme(self.theme_pref, window.appearance(), cx);
-        self.user_config.theme = self.theme_pref.as_config_str().to_string();
-        self.persist_user_config(cx);
-        cx.notify();
+        let next = self.theme_pref.cycle();
+        self.set_theme_preference(next, window, cx);
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -2124,6 +2378,8 @@ impl WeftleafApp {
 
     pub(crate) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = !self.inspector_open;
+        self.user_config.inspector_open = self.inspector_open;
+        self.persist_user_config(cx);
         cx.notify();
     }
 
@@ -2217,9 +2473,11 @@ impl WeftleafApp {
                                 "全库搜索 (Ctrl+Shift+F)",
                             )
                             .disabled(!has_vault)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_global_search(None, window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.open_global_search(None, window, cx);
+                                },
+                            )),
                         )
                         .child(
                             icon_button("sb-tab-tags", WeftleafIcon::Tags, tags_tip)
@@ -2454,11 +2712,15 @@ impl WeftleafApp {
                     })),
             )
             .child(
-                icon_button("rb-quick-open", WeftleafIcon::FileSearch, "快速打开 (Ctrl+P)")
-                    .disabled(!has_vault)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_quick_open(window, cx);
-                    })),
+                icon_button(
+                    "rb-quick-open",
+                    WeftleafIcon::FileSearch,
+                    "快速打开 (Ctrl+P)",
+                )
+                .disabled(!has_vault)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_quick_open(window, cx);
+                })),
             )
             .child(
                 icon_button("toggle-graph", WeftleafIcon::GitFork, "关系图谱 (Ctrl+G)")
@@ -2492,6 +2754,17 @@ impl WeftleafApp {
                         view.cycle_theme(window, cx);
                     },
                 )),
+            )
+            .child(
+                icon_button(
+                    "open-settings",
+                    WeftleafIcon::Settings,
+                    "管理面板与设置 (Ctrl+,)",
+                )
+                .selected(matches!(self.active_overlay, Some(ActiveOverlay::Settings)))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_settings_panel(window, cx);
+                })),
             )
     }
 
@@ -2868,7 +3141,11 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w_0()
-                                .child(Icon::new(WeftleafIcon::BookOpen).small().text_color(p.accent))
+                                .child(
+                                    Icon::new(WeftleafIcon::BookOpen)
+                                        .small()
+                                        .text_color(p.accent),
+                                )
                                 .child(
                                     div()
                                         .min_w_0()
@@ -3715,12 +3992,12 @@ static APP_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
 });
 
 /// Full-colour app mark (the same artwork as the executable icon).
-fn app_logo(size: f32) -> impl IntoElement {
+pub(crate) fn app_logo(size: f32) -> impl IntoElement {
     img(APP_LOGO.clone()).size(px(size)).flex_none()
 }
 
 /// Square ghost toolbar button with an icon and a tooltip in place of a text label.
-fn icon_button(
+pub(crate) fn icon_button(
     id: &'static str,
     icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
@@ -3728,7 +4005,7 @@ fn icon_button(
     Button::new(id).ghost().small().icon(icon).tooltip(tooltip)
 }
 
-fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoElement {
+pub(crate) fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoElement {
     div()
         .flex_none()
         .px(px(5.0))
@@ -3879,19 +4156,20 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &NavigateForward, window, cx| {
                 view.navigate_forward(window, cx);
             }))
+            .on_action(cx.listener(|view, _: &OpenSettings, window, cx| {
+                view.open_settings_panel(window, cx);
+            }))
             .on_action(cx.listener(|view, _: &CloseOverlay, window, cx| {
-                if view.active_overlay.take().is_some() {
-                    view.editor.focus(window, cx);
-                    cx.notify();
+                if view.active_overlay.is_some() {
+                    view.close_active_overlay(window, cx);
                 } else if view.new_note_open {
                     view.new_note_open = false;
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
-                if view.active_overlay.take().is_some() {
-                    view.editor.focus(window, cx);
-                    cx.notify();
+                if view.active_overlay.is_some() {
+                    view.close_active_overlay(window, cx);
                 } else if view.new_note_open {
                     view.new_note_open = false;
                     cx.notify();
@@ -4013,9 +4291,12 @@ impl Render for WeftleafApp {
                                                         .min_w_0()
                                                         .min_h_0()
                                                         .h_full()
-                                                        .child(
-                                                            self.editor.render_editor(&p, readonly),
-                                                        ),
+                                                        .child(self.editor.render_editor(
+                                                            &p,
+                                                            readonly,
+                                                            self.user_config.editor_font_size,
+                                                            self.user_config.editor_line_height,
+                                                        )),
                                                 )
                                             })
                                             .when_some(preview_pane, |row, prev| {

@@ -421,7 +421,11 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .child(Icon::new(WeftleafIcon::Network).small().text_color(p.accent))
+                    .child(
+                        Icon::new(WeftleafIcon::Network)
+                            .small()
+                            .text_color(p.accent),
+                    )
                     .child(
                         div()
                             .text_size(px(13.5))

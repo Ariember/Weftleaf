@@ -11,6 +11,8 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
+    pub const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
+
     pub fn from_config_str(raw: &str) -> Self {
         match raw.to_ascii_lowercase().as_str() {
             "light" => Self::Light,
@@ -128,10 +130,12 @@ impl WeftleafPalette {
     }
 }
 
-/// Applies Weftleaf theme mode and typography defaults onto GPUI Kit's global Theme.
+/// Applies Weftleaf theme mode and typography settings onto GPUI Kit's global Theme.
 pub fn apply_theme(
     pref: ThemePreference,
     appearance: WindowAppearance,
+    ui_font_size: f32,
+    editor_font_size: f32,
     cx: &mut App,
 ) -> WeftleafPalette {
     let palette = WeftleafPalette::for_mode(pref, appearance);
@@ -143,8 +147,8 @@ pub fn apply_theme(
     Theme::change(mode, None, cx);
 
     let theme = Theme::global_mut(cx);
-    theme.font_size = px(14.0);
-    theme.mono_font_size = px(16.0);
+    theme.font_size = px(ui_font_size);
+    theme.mono_font_size = px(editor_font_size);
     theme.radius = px(6.0);
     theme.radius_lg = px(8.0);
     theme.colors.background = palette.panel_bg;

@@ -15,13 +15,14 @@ actions!(
         ToggleGraph,
         NavigateBack,
         NavigateForward,
+        OpenSettings,
         CloseOverlay
     ]
 );
 
 /// Registers Weftleaf S1 + S2 keyboard shortcuts (spec section 18.4).
 /// Verified against `gpui-base 0.12.0`: `EditorState` does NOT bind `ctrl-b`, `ctrl-g`, `ctrl-p`,
-/// `ctrl-shift-f`, `ctrl-shift-p`, `ctrl-shift-v`, `ctrl-shift-o`, `alt-left`, or `alt-right`.
+/// `ctrl-,`, `ctrl-shift-f`, `ctrl-shift-p`, `ctrl-shift-v`, `ctrl-shift-o`, `alt-left`, or `alt-right`.
 /// `Ctrl+F` (in-document find) and `Ctrl+Z` / `Ctrl+Y` (undo/redo) remain native to `EditorState`.
 pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
@@ -37,6 +38,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-o", ToggleInspector, None),
         KeyBinding::new("alt-left", NavigateBack, None),
         KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("escape", CloseOverlay, None),
     ]);
 }

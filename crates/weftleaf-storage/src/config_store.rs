@@ -6,7 +6,20 @@ use weftleaf_core::{ConfigLoadOutcome, CoreError, ErrorCode, UserConfig};
 const KNOWN_CONFIG_KEYS: &[&str] = &[
     "language",
     "theme",
+    "ui_font_size",
+    "default_view_mode",
+    "inspector_open",
+    "editor_font_size",
+    "editor_line_height",
+    "editor_line_numbers",
+    "editor_soft_wrap",
+    "editor_tab_size",
+    "preview_font_size",
+    "preview_line_height",
+    "preview_max_width",
+    "preview_code_line_numbers",
     "auto_save_file",
+    "auto_save_delay_ms",
     "recovery_drafts_enabled",
     "idle_shutdown_secs",
     "last_vault_path",
@@ -48,12 +61,13 @@ pub fn load_config(path: &Path) -> Result<ConfigLoadOutcome, CoreError> {
         }
     }
 
-    let config: UserConfig = toml::from_str(&text).map_err(|err| {
+    let mut config: UserConfig = toml::from_str(&text).map_err(|err| {
         CoreError::new(
             ErrorCode::UnsupportedEncoding,
             format!("failed to parse config.toml values: {err}"),
         )
     })?;
+    config.sanitize();
 
     Ok(ConfigLoadOutcome {
         config,
@@ -72,7 +86,8 @@ pub fn save_config(path: &Path, config: &UserConfig) -> Result<(), CoreError> {
         })?;
     }
 
-    let serialized = toml::to_string_pretty(config).map_err(|err| {
+    let sanitized = config.sanitized();
+    let serialized = toml::to_string_pretty(&sanitized).map_err(|err| {
         CoreError::new(
             ErrorCode::Internal,
             format!("failed to serialize user configuration: {err}"),
@@ -149,5 +164,44 @@ mod tests {
         let loaded = load_config(&cfg_path).unwrap();
         assert_eq!(loaded.config.theme, "dark");
         assert_eq!(loaded.unknown_keys, vec!["future_unimplemented_flag"]);
+    }
+
+    #[test]
+    fn roundtrips_full_user_config_with_zero_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let original = UserConfig {
+            theme: "dark".to_string(),
+            ui_font_size: 15.0,
+            default_view_mode: "split".to_string(),
+            inspector_open: true,
+            editor_font_size: 18.0,
+            editor_line_height: 1.8,
+            editor_line_numbers: false,
+            editor_soft_wrap: false,
+            editor_tab_size: 2,
+            preview_font_size: 17.0,
+            preview_line_height: 1.9,
+            preview_max_width: 920.0,
+            preview_code_line_numbers: false,
+            auto_save_file: true,
+            auto_save_delay_ms: 3000,
+            recovery_drafts_enabled: false,
+            idle_shutdown_secs: 300,
+            last_vault_path: Some("E:/notes".to_string()),
+            window_width: Some(1360.0),
+            window_height: Some(860.0),
+            sidebar_open: false,
+            ..UserConfig::default()
+        };
+
+        save_config(&cfg_path, &original).unwrap();
+        let loaded = load_config(&cfg_path).unwrap();
+        assert!(
+            loaded.unknown_keys.is_empty(),
+            "expected all serialized keys to be known, got {:?}",
+            loaded.unknown_keys
+        );
+        assert_eq!(loaded.config, original);
     }
 }

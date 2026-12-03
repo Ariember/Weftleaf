@@ -3,7 +3,7 @@ mod indexer_worker;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -37,8 +37,9 @@ struct Args {
     profile_dir: Option<PathBuf>,
 
     /// Idle timeout in seconds before shutting down when no clients are connected (0 disables auto-exit).
-    #[arg(long, default_value_t = 60)]
-    idle_timeout_secs: u64,
+    /// When omitted, initialized from `config.toml` (`idle_shutdown_secs`, default 60) and updated live on config save.
+    #[arg(long)]
+    idle_timeout_secs: Option<u64>,
 }
 
 struct DaemonState {
@@ -48,7 +49,8 @@ struct DaemonState {
     storage: Arc<dyn VaultStoragePort>,
     indexer: Option<Arc<IndexerCoordinator>>,
     index_init_error: Option<String>,
-    idle_timeout_secs: u64,
+    idle_timeout_secs: AtomicU64,
+    idle_timeout_override: bool,
     active_clients: AtomicU32,
     pending_operations: AtomicU32,
     activity_notify: Notify,
@@ -61,6 +63,7 @@ impl DaemonState {
         indexer: Option<Arc<IndexerCoordinator>>,
         index_init_error: Option<String>,
         idle_timeout_secs: u64,
+        idle_timeout_override: bool,
     ) -> Self {
         Self {
             instance_id: DaemonInstanceId::new(),
@@ -69,10 +72,22 @@ impl DaemonState {
             storage,
             indexer,
             index_init_error,
-            idle_timeout_secs,
+            idle_timeout_secs: AtomicU64::new(idle_timeout_secs),
+            idle_timeout_override,
             active_clients: AtomicU32::new(0),
             pending_operations: AtomicU32::new(0),
             activity_notify: Notify::new(),
+        }
+    }
+
+    fn current_idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs.load(Ordering::SeqCst)
+    }
+
+    fn apply_config_idle_timeout(&self, secs: u64) {
+        if !self.idle_timeout_override {
+            self.idle_timeout_secs.store(secs, Ordering::SeqCst);
+            self.activity_notify.notify_waiters();
         }
     }
 
@@ -122,7 +137,7 @@ impl DaemonState {
             uptime_secs: self.started_at.elapsed().as_secs(),
             active_clients: self.active_clients.load(Ordering::SeqCst),
             pending_operations: self.pending_operations.load(Ordering::SeqCst),
-            idle_shutdown_secs: self.idle_timeout_secs,
+            idle_shutdown_secs: self.current_idle_timeout_secs(),
             index_state,
             index_generation,
             indexed_sources,
@@ -326,6 +341,14 @@ fn main() -> std::process::ExitCode {
             }
         };
 
+        let initial_idle_timeout = args.idle_timeout_secs.unwrap_or_else(|| {
+            storage
+                .load_user_config()
+                .map(|loaded| loaded.config.idle_shutdown_secs)
+                .unwrap_or(60)
+        });
+        let idle_timeout_override = args.idle_timeout_secs.is_some();
+
         let profile_for_server = profile.clone();
         let exit_result = runtime.block_on(async move {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -336,7 +359,8 @@ fn main() -> std::process::ExitCode {
                 storage,
                 indexer,
                 index_init_error,
-                args.idle_timeout_secs,
+                initial_idle_timeout,
+                idle_timeout_override,
             ));
             let res = run_windows_server(Arc::clone(&state), shutdown_tx, shutdown_rx).await;
             if let Some(coord) = &state.indexer {
@@ -398,29 +422,37 @@ async fn run_windows_server(
         instance_id = %state.instance_id,
         pid = std::process::id(),
         pipe = %state.profile.pipe_name,
-        idle_timeout_secs = state.idle_timeout_secs,
+        idle_timeout_secs = state.current_idle_timeout_secs(),
         state_db_schema = state.storage.state_db_schema_version(),
         "weftleafd starting named pipe IPC server"
     );
 
-    if state.idle_timeout_secs > 0 {
+    {
         let idle_state = Arc::clone(&state);
         let idle_shutdown = shutdown_tx.clone();
         tokio::spawn(async move {
-            let idle_dur = Duration::from_secs(idle_state.idle_timeout_secs);
             loop {
+                let timeout_secs = idle_state.current_idle_timeout_secs();
+                if timeout_secs == 0 {
+                    idle_state.activity_notify.notified().await;
+                    continue;
+                }
                 if idle_state.active_clients.load(Ordering::SeqCst) == 0
                     && idle_state.pending_operations.load(Ordering::SeqCst) == 0
                 {
+                    let idle_dur = Duration::from_secs(timeout_secs);
                     let notified = idle_state.activity_notify.notified();
                     tokio::select! {
                         _ = notified => continue,
                         _ = tokio::time::sleep(idle_dur) => {
-                            if idle_state.active_clients.load(Ordering::SeqCst) == 0
+                            let latest_timeout = idle_state.current_idle_timeout_secs();
+                            if latest_timeout > 0
+                                && latest_timeout == timeout_secs
+                                && idle_state.active_clients.load(Ordering::SeqCst) == 0
                                 && idle_state.pending_operations.load(Ordering::SeqCst) == 0
                             {
                                 info!(
-                                    idle_secs = idle_state.idle_timeout_secs,
+                                    idle_secs = latest_timeout,
                                     "idle timeout reached with zero active clients; shutting down"
                                 );
                                 let _ = idle_shutdown.send(true);
@@ -805,7 +837,9 @@ fn dispatch_storage_request(
             Ok(ServiceResponse::UserConfigLoaded(loaded))
         }
         ServiceRequest::SaveUserConfig(config) => {
-            storage.save_user_config(&config)?;
+            let clean = config.sanitized();
+            storage.save_user_config(&clean)?;
+            state.apply_config_idle_timeout(clean.idle_shutdown_secs);
             Ok(ServiceResponse::UserConfigSaved)
         }
         ServiceRequest::GetIndexStatus { vault_id } => {

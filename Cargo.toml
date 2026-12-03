@@ -43,3 +43,11 @@ windows-sys = { version = "0.101", features = [
 weftleaf-core = { path = "crates/weftleaf-core" }
 weftleaf-protocol = { path = "crates/weftleaf-protocol" }
 weftleaf-storage = { path = "crates/weftleaf-storage" }
+
+# Keep full line-number backtraces while shrinking Windows PDB/link time for fast UI iteration.
+[profile.dev]
+debug = "line-tables-only"
+
+# Compile external UI/storage dependencies once at -O1 so debug GPUI rendering stays smooth.
+[profile.dev.package."*"]
+opt-level = 1

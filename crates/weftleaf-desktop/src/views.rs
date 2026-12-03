@@ -37,11 +37,21 @@ const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
 const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
+#[derive(Debug, Clone, Default)]
+pub struct StartupOptions {
+    pub vault: Option<String>,
+    pub file: Option<String>,
+    pub mode: Option<ViewMode>,
+    pub theme_override: Option<ThemePreference>,
+    pub inspector_open: bool,
+}
+
 pub struct WeftleafApp {
     pub(crate) service_client: ServiceClientHandle,
     user_config: UserConfig,
     config_warnings: Vec<String>,
     theme_pref: ThemePreference,
+    theme_override: Option<ThemePreference>,
     pub(crate) palette: WeftleafPalette,
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
@@ -51,6 +61,7 @@ pub struct WeftleafApp {
 
     // Vault & directory navigation state
     pub(crate) vault: Option<VaultSummary>,
+    pending_startup_file: Option<String>,
     current_dir: String,
     entries: Vec<DirectoryEntry>,
     vault_tags: Vec<TagSummary>,
@@ -130,11 +141,11 @@ pub struct WeftleafApp {
 impl WeftleafApp {
     pub fn new(
         service_client: ServiceClientHandle,
-        initial_vault: Option<String>,
+        startup: StartupOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme_pref = ThemePreference::System;
+        let theme_pref = startup.theme_override.unwrap_or(ThemePreference::System);
         let palette = apply_theme(theme_pref, window.appearance(), cx);
 
         let editor = EditorAdapter::new(
@@ -241,13 +252,15 @@ impl WeftleafApp {
             user_config: UserConfig::default(),
             config_warnings: Vec::new(),
             theme_pref,
+            theme_override: startup.theme_override,
             palette,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
-            view_mode: ViewMode::Source,
-            inspector_open: false,
+            view_mode: startup.mode.unwrap_or(ViewMode::Source),
+            inspector_open: startup.inspector_open,
             inspector_tab: InspectorTab::Outline,
             vault: None,
+            pending_startup_file: startup.file,
             current_dir: String::new(),
             entries: Vec::new(),
             vault_tags: Vec::new(),
@@ -321,7 +334,7 @@ impl WeftleafApp {
         };
 
         app.refresh_daemon_status(cx);
-        app.bootstrap_config_and_vault(initial_vault, window, cx);
+        app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
         app
     }
@@ -339,7 +352,9 @@ impl WeftleafApp {
                 let mut vault_to_open = cli_vault;
                 match cfg_res {
                     Ok(loaded) => {
-                        view.theme_pref = ThemePreference::from_config_str(&loaded.config.theme);
+                        view.theme_pref = view.theme_override.unwrap_or_else(|| {
+                            ThemePreference::from_config_str(&loaded.config.theme)
+                        });
                         view.palette = apply_theme(view.theme_pref, window.appearance(), cx);
                         view.sidebar_open = loaded.config.sidebar_open;
                         if !loaded.unknown_keys.is_empty() {
@@ -642,11 +657,13 @@ impl WeftleafApp {
                     Ok(listing) => {
                         view.current_dir = listing.relative_dir;
                         let auto_open = if view.session.is_none() && view.current_dir.is_empty() {
-                            listing
-                                .entries
-                                .iter()
-                                .find(|e| e.kind == DirectoryEntryKind::MarkdownFile)
-                                .map(|e| e.relative_path.clone())
+                            view.pending_startup_file.take().or_else(|| {
+                                listing
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.kind == DirectoryEntryKind::MarkdownFile)
+                                    .map(|e| e.relative_path.clone())
+                            })
                         } else {
                             None
                         };

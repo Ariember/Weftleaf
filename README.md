@@ -51,8 +51,21 @@ $WeftleafDemoVault  = Join-Path (Get-Location) "fixtures\demo-vault"
 .\target\debug\weftleaf-cli.exe --profile-dir "$WeftleafDevProfile" index rebuild --vault "$WeftleafDemoVault" --json
 .\target\debug\weftleaf-cli.exe --profile-dir "$WeftleafDevProfile" search --vault "$WeftleafDemoVault" "索引" --json
 
-# 3. 启动桌面端并打开公开示例库
-.\target\debug\weftleaf.exe --profile-dir "$WeftleafDevProfile" --vault "$WeftleafDemoVault"
+# 3. 启动桌面端并打开公开示例库（支持 --file / --mode / --theme / --inspector）
+.\target\debug\weftleaf.exe --profile-dir "$WeftleafDevProfile" --vault "$WeftleafDemoVault" --file "S2-本地知识库演示.md" --mode split
+```
+
+### UI 开发自动编译重载（`cargo watch`）
+
+使用 `cargo-watch` 监听桌面端源码改动并自动重编译重启前端（`weftleafd` 独立常驻后台，重连耗时 < 0.5 秒；配合 `--file` / `--mode` / `--theme` / `--inspector` 可直接恢复到指定笔记和视图模式）：
+
+```powershell
+# 首次安装 cargo-watch，并预编译一次 debug 后台服务
+cargo install cargo-watch --locked
+cargo build -p weftleaf-daemon --locked
+
+# 监听桌面端源码，保存 .rs 后自动增量重编译并重启窗口（默认打开 S2 演示文档分栏模式）
+cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked -- --profile-dir $env:TEMP\weftleaf-ui-dev --vault fixtures\demo-vault --file S2-本地知识库演示.md --mode split --inspector"
 ```
 
 ## 验证与基准脚本

@@ -11,13 +11,49 @@ mod views;
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use tracing::error;
 use weftleaf_protocol::ProfilePaths;
 
 use crate::service_client::ServiceClientHandle;
-use crate::views::WeftleafApp;
+use crate::theme::ThemePreference;
+use crate::view_models::ViewMode;
+use crate::views::{StartupOptions, WeftleafApp};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliViewMode {
+    Source,
+    Split,
+    Preview,
+}
+
+impl From<CliViewMode> for ViewMode {
+    fn from(value: CliViewMode) -> Self {
+        match value {
+            CliViewMode::Source => Self::Source,
+            CliViewMode::Split => Self::Split,
+            CliViewMode::Preview => Self::Preview,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTheme {
+    System,
+    Light,
+    Dark,
+}
+
+impl From<CliTheme> for ThemePreference {
+    fn from(value: CliTheme) -> Self {
+        match value {
+            CliTheme::System => Self::System,
+            CliTheme::Light => Self::Light,
+            CliTheme::Dark => Self::Dark,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,6 +69,22 @@ struct Args {
     /// Optional local Markdown vault directory to open on startup.
     #[arg(long)]
     vault: Option<PathBuf>,
+
+    /// Optional vault-relative Markdown file to open immediately on startup.
+    #[arg(long)]
+    file: Option<String>,
+
+    /// Optional initial workspace view mode (source, split, preview).
+    #[arg(long, value_enum)]
+    mode: Option<CliViewMode>,
+
+    /// Optional session-only theme override (system, light, dark).
+    #[arg(long, value_enum)]
+    theme: Option<CliTheme>,
+
+    /// Open the right outline/backlinks inspector panel on startup.
+    #[arg(long)]
+    inspector: bool,
 }
 
 fn main() {
@@ -63,7 +115,16 @@ fn main() {
         }
     };
 
-    let initial_vault = args.vault.map(|p| p.to_string_lossy().into_owned());
+    let startup_options = StartupOptions {
+        vault: args.vault.map(|p| p.to_string_lossy().into_owned()),
+        file: args
+            .file
+            .map(|f| f.trim().replace('\\', "/"))
+            .filter(|f| !f.is_empty()),
+        mode: args.mode.map(Into::into),
+        theme_override: args.theme.map(Into::into),
+        inspector_open: args.inspector,
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -91,9 +152,9 @@ fn main() {
             };
 
             let client_for_window = service_client.clone();
-            let vault_for_window = initial_vault.clone();
+            let startup_for_window = startup_options.clone();
             if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WeftleafApp::new(client_for_window, vault_for_window, window, cx))
+                cx.new(|cx| WeftleafApp::new(client_for_window, startup_for_window, window, cx))
             }) {
                 error!(error = ?err, "failed to open Weftleaf main window");
                 service_client.shutdown();

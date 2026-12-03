@@ -633,6 +633,7 @@ async fn s2_background_rebuild_does_not_block_interactive_open_and_save() {
                 relative_path: "interactive_live.md".into(),
                 content: "# 交互写入\n\n第一版。\n".into(),
                 operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
             })
             .await
             .unwrap();
@@ -892,6 +893,7 @@ async fn s2_vault_graph_ipc_live_update_and_vault_boundary() {
             relative_path: "尚未创建的节点.md".into(),
             content: "# 尚未创建的节点\n\n现在已创建！\n".into(),
             operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
         })
         .await
         .unwrap();

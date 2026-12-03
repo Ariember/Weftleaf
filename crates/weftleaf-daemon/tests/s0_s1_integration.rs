@@ -174,6 +174,7 @@ async fn end_to_end_ipc_vault_create_save_conflict_and_external_detection() {
             relative_path: "中文目录/第一篇.md".to_string(),
             content: "# 笺织测试\n初始正文\n".to_string(),
             operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
         })
         .await
         .unwrap();

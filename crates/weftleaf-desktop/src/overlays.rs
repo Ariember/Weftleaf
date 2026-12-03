@@ -176,7 +176,7 @@ impl WeftleafApp {
         match cmd {
             PaletteCommandId::QuickOpen => self.open_quick_open(window, cx),
             PaletteCommandId::GlobalSearch => self.open_global_search(None, window, cx),
-            PaletteCommandId::NewNote => self.toggle_new_note_panel(window, cx),
+            PaletteCommandId::NewNote => self.create_untitled_note(window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),

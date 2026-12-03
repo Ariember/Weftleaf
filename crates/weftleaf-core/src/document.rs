@@ -55,6 +55,10 @@ pub struct DocumentWriteOptions {
     /// Explicit user-requested line-ending normalization (required before saving a Mixed-EOL file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_ending_override: Option<LineEnding>,
+    /// When true, synchronize the file name on disk with the document's primary H1 heading after
+    /// committing the content (auto-numbering on sibling collision, preserving `SourceId`).
+    #[serde(default)]
+    pub sync_filename_with_title: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +67,11 @@ pub struct CreateDocumentRequest {
     pub relative_path: String,
     pub content: String,
     pub operation_id: OperationId,
+    /// When true, if `relative_path` already exists on disk, automatically allocate the next
+    /// available numbered sibling (`<stem> 1.<ext>`, `<stem> 2.<ext>`, ...) and update the
+    /// initial `# <stem>` heading to match.
+    #[serde(default)]
+    pub auto_rename_on_conflict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +93,9 @@ pub enum SaveDocumentOutcome {
         source_id: SourceId,
         new_revision: SourceRevision,
         index_state: IndexState,
+        /// Populated when `sync_filename_with_title` renamed the file on disk during this save.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_relative_path: Option<String>,
     },
     Conflict {
         source_id: SourceId,

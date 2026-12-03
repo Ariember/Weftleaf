@@ -779,6 +779,7 @@ fn dispatch_storage_request(
                 SaveDocumentOutcome::Saved {
                     source_id: saved_sid,
                     new_revision,
+                    new_relative_path,
                     ..
                 } => {
                     let next_index_state = if let Some(coord) = &state.indexer {
@@ -791,6 +792,7 @@ fn dispatch_storage_request(
                         source_id: saved_sid,
                         new_revision,
                         index_state: next_index_state,
+                        new_relative_path,
                     }
                 }
                 SaveDocumentOutcome::CommittedWithConflict {

@@ -24,7 +24,7 @@ use weftleaf_core::{
 use crate::config_store;
 use crate::path_security::{canonicalize_vault_root, resolve_within_vault, validate_relative_path};
 use crate::state_db::{StateDb, now_unix_ms};
-use crate::win_replace::replace_existing_file_with_backup;
+use crate::win_replace::{rename_file_no_overwrite, replace_existing_file_with_backup};
 
 const DEFAULT_LIST_LIMIT: usize = 200;
 const MAX_LIST_LIMIT: usize = 500;
@@ -111,6 +111,137 @@ impl LocalVaultStorage {
         }
         Ok(dest)
     }
+
+    /// Best-effort filename synchronization with the document's primary H1 heading after a clean
+    /// save. Preserves the parent directory, extension, and `SourceId`, and auto-numbers on
+    /// sibling collisions without ever overwriting another file.
+    #[allow(clippy::too_many_arguments)]
+    fn try_sync_filename_with_heading(
+        &self,
+        vault_root: &Path,
+        vault_id: VaultId,
+        source_id: SourceId,
+        current_rel_path: &str,
+        current_abs_path: &Path,
+        content: &str,
+        new_revision: &SourceRevision,
+    ) -> Option<String> {
+        let heading = weftleaf_core::markdown::extract_primary_heading(content)?;
+        let desired_stem = weftleaf_core::markdown::sanitize_heading_for_filename(&heading)?;
+        let (dir_prefix, _current_stem, current_ext) =
+            split_relative_dir_stem_ext(current_rel_path);
+        let ext = if current_ext.is_empty() {
+            ".md"
+        } else {
+            current_ext
+        };
+
+        for attempt in 0..10_000u32 {
+            let candidate_stem = if attempt == 0 {
+                desired_stem.clone()
+            } else {
+                format!("{desired_stem} {attempt}")
+            };
+            let candidate_rel = join_relative_dir_stem_ext(dir_prefix, &candidate_stem, ext);
+            if candidate_rel == current_rel_path {
+                return None;
+            }
+            let Ok(candidate_abs) = resolve_within_vault(vault_root, &candidate_rel, false) else {
+                return None;
+            };
+            let is_case_only_rename = candidate_rel.eq_ignore_ascii_case(current_rel_path);
+            if !is_case_only_rename && candidate_abs.exists() {
+                continue;
+            }
+            match rename_file_no_overwrite(current_abs_path, &candidate_abs, is_case_only_rename) {
+                Ok(()) => {
+                    if let Err(err) = self.state_db.rename_source_path(
+                        vault_id,
+                        source_id,
+                        &candidate_rel,
+                        new_revision,
+                    ) {
+                        warn!(
+                            source_id = %source_id,
+                            from = %current_rel_path,
+                            to = %candidate_rel,
+                            error = %err,
+                            "renamed file on disk but failed to update state_db; reverting rename"
+                        );
+                        let _ = rename_file_no_overwrite(
+                            &candidate_abs,
+                            current_abs_path,
+                            is_case_only_rename,
+                        );
+                        return None;
+                    }
+                    info!(
+                        source_id = %source_id,
+                        from = %current_rel_path,
+                        to = %candidate_rel,
+                        "synchronized document filename with primary heading"
+                    );
+                    return Some(candidate_rel);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
+                Err(err) => {
+                    warn!(
+                        source_id = %source_id,
+                        from = %current_rel_path,
+                        to = %candidate_rel,
+                        error = %err,
+                        "failed to synchronize filename with primary heading; keeping existing path"
+                    );
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Splits a validated vault-relative path into `(dir_prefix, stem, extension_with_dot)`.
+/// For Markdown files (`.md` / `.markdown`), preserves the exact casing of the extension.
+fn split_relative_dir_stem_ext(relative_path: &str) -> (&str, &str, &str) {
+    let (dir, filename) = match relative_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", relative_path),
+    };
+    if let Some((stem, ext_dot)) = split_filename_stem_ext(filename) {
+        (dir, stem, ext_dot)
+    } else {
+        (dir, filename, "")
+    }
+}
+
+fn split_filename_stem_ext(filename: &str) -> Option<(&str, &str)> {
+    let dot_idx = filename.rfind('.')?;
+    if dot_idx == 0 {
+        return None;
+    }
+    Some((&filename[..dot_idx], &filename[dot_idx..]))
+}
+
+fn join_relative_dir_stem_ext(dir_prefix: &str, stem: &str, ext: &str) -> String {
+    if dir_prefix.is_empty() {
+        format!("{stem}{ext}")
+    } else {
+        format!("{dir_prefix}/{stem}{ext}")
+    }
+}
+
+/// If `content` starts with `# <old_stem>` on its first line, rewrites that heading to
+/// `# <new_stem>` while preserving the rest of the document byte-for-byte.
+fn rewrite_initial_h1_heading(content: &str, old_stem: &str, new_stem: &str) -> String {
+    let expected = format!("# {old_stem}");
+    if let Some(rest) = content.strip_prefix(&expected)
+        && (rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n"))
+    {
+        return format!("# {new_stem}{rest}");
+    }
+    content.to_string()
 }
 
 impl VaultStoragePort for LocalVaultStorage {
@@ -320,10 +451,10 @@ impl VaultStoragePort for LocalVaultStorage {
         }
 
         let vault = self.state_db.get_vault(req.vault_id)?;
-        let normalized = validate_relative_path(&req.relative_path, false)?;
-        let abs_path = resolve_within_vault(&vault.root_path, &normalized, false)?;
+        let requested_normalized = validate_relative_path(&req.relative_path, false)?;
+        let initial_abs_path = resolve_within_vault(&vault.root_path, &requested_normalized, false)?;
 
-        if let Some(parent) = abs_path.parent() {
+        if let Some(parent) = initial_abs_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
                 CoreError::new(
                     ErrorCode::PermissionDenied,
@@ -332,15 +463,122 @@ impl VaultStoragePort for LocalVaultStorage {
                 .with_operation_id(req.operation_id)
             })?;
             // Re-verify parent stays inside vault after creation.
-            let _ = resolve_within_vault(&vault.root_path, &normalized, false)?;
+            let _ = resolve_within_vault(&vault.root_path, &requested_normalized, false)?;
         }
+
+        let (dir_prefix, base_stem, base_ext) = split_relative_dir_stem_ext(&requested_normalized);
+        let max_attempts: u32 = if req.auto_rename_on_conflict { 10_000 } else { 1 };
+
+        let mut chosen_rel = requested_normalized.clone();
+        let mut chosen_abs = initial_abs_path;
+        let mut chosen_stem = base_stem.to_string();
+        let mut opened_file: Option<File> = None;
+
+        for attempt in 0..max_attempts {
+            let candidate_stem = if attempt == 0 {
+                base_stem.to_string()
+            } else {
+                format!("{base_stem} {attempt}")
+            };
+            let candidate_rel = if attempt == 0 {
+                requested_normalized.clone()
+            } else {
+                join_relative_dir_stem_ext(dir_prefix, &candidate_stem, base_ext)
+            };
+            let candidate_abs = resolve_within_vault(&vault.root_path, &candidate_rel, false)?;
+
+            // Must never overwrite an existing file when creating a new document (spec section 8.3).
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate_abs)
+            {
+                Ok(f) => {
+                    chosen_rel = candidate_rel;
+                    chosen_abs = candidate_abs;
+                    chosen_stem = candidate_stem;
+                    opened_file = Some(f);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !req.auto_rename_on_conflict || attempt + 1 >= max_attempts {
+                        let core_err = CoreError::new(
+                            ErrorCode::RevisionConflict,
+                            format!("document already exists at `{candidate_rel}`"),
+                        )
+                        .with_operation_id(req.operation_id)
+                        .with_recoverable(true);
+                        let _ = self.state_db.record_operation_start(
+                            req.operation_id,
+                            req.vault_id,
+                            None,
+                            "create_document",
+                            &candidate_rel,
+                            None,
+                            &SourceRevision::from_bytes(req.content.as_bytes()),
+                            None,
+                            None,
+                        );
+                        let _ = self.state_db.finish_operation(
+                            req.operation_id,
+                            "failed",
+                            None,
+                            Some(core_err.code),
+                        );
+                        return Err(core_err);
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    let core_err = CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("failed to create file `{candidate_rel}`: {err}"),
+                    )
+                    .with_operation_id(req.operation_id)
+                    .with_recoverable(true);
+                    let _ = self.state_db.record_operation_start(
+                        req.operation_id,
+                        req.vault_id,
+                        None,
+                        "create_document",
+                        &candidate_rel,
+                        None,
+                        &SourceRevision::from_bytes(req.content.as_bytes()),
+                        None,
+                        None,
+                    );
+                    let _ = self.state_db.finish_operation(
+                        req.operation_id,
+                        "failed",
+                        None,
+                        Some(core_err.code),
+                    );
+                    return Err(core_err);
+                }
+            }
+        }
+
+        let mut file = opened_file.ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::RevisionConflict,
+                format!("unable to allocate unique filename for `{requested_normalized}`"),
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true)
+        })?;
+
+        let final_content = if chosen_stem != base_stem {
+            rewrite_initial_h1_heading(&req.content, base_stem, &chosen_stem)
+        } else {
+            req.content.clone()
+        };
 
         let encoding = TextEncodingInfo {
             has_utf8_bom: false,
             line_ending: LineEnding::Lf,
-            trailing_newline: req.content.ends_with('\n'),
+            trailing_newline: final_content.ends_with('\n'),
         };
-        let bytes = encode_utf8_document(&req.content, encoding, Some(LineEnding::Lf))?;
+        let bytes = encode_utf8_document(&final_content, encoding, Some(LineEnding::Lf))?;
         let candidate_revision = SourceRevision::from_bytes(&bytes);
 
         self.state_db.record_operation_start(
@@ -348,59 +586,19 @@ impl VaultStoragePort for LocalVaultStorage {
             req.vault_id,
             None,
             "create_document",
-            &normalized,
+            &chosen_rel,
             None,
             &candidate_revision,
             None,
             None,
         )?;
 
-        // Must never overwrite an existing file when creating a new document (spec section 8.3).
-        let create_result = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&abs_path);
-
-        let mut file = match create_result {
-            Ok(f) => f,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let core_err = CoreError::new(
-                    ErrorCode::RevisionConflict,
-                    format!("document already exists at `{normalized}`"),
-                )
-                .with_operation_id(req.operation_id)
-                .with_recoverable(true);
-                let _ = self.state_db.finish_operation(
-                    req.operation_id,
-                    "failed",
-                    None,
-                    Some(core_err.code),
-                );
-                return Err(core_err);
-            }
-            Err(err) => {
-                let core_err = CoreError::new(
-                    ErrorCode::PermissionDenied,
-                    format!("failed to create file `{normalized}`: {err}"),
-                )
-                .with_operation_id(req.operation_id)
-                .with_recoverable(true);
-                let _ = self.state_db.finish_operation(
-                    req.operation_id,
-                    "failed",
-                    None,
-                    Some(core_err.code),
-                );
-                return Err(core_err);
-            }
-        };
-
         if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
             drop(file);
-            let _ = std::fs::remove_file(&abs_path);
+            let _ = std::fs::remove_file(&chosen_abs);
             let core_err = CoreError::new(
                 ErrorCode::Internal,
-                format!("failed to write new document `{normalized}`: {err}"),
+                format!("failed to write new document `{chosen_rel}`: {err}"),
             )
             .with_operation_id(req.operation_id)
             .with_recoverable(true);
@@ -416,14 +614,14 @@ impl VaultStoragePort for LocalVaultStorage {
 
         let identity = self.state_db.get_or_create_source_identity(
             req.vault_id,
-            &normalized,
+            &chosen_rel,
             Some(&candidate_revision),
         )?;
         let decoded = decode_utf8_document(&bytes)?;
         let opened = OpenedDocument {
             vault_id: req.vault_id,
             source_id: identity.source_id,
-            relative_path: normalized,
+            relative_path: chosen_rel,
             revision: candidate_revision,
             content: decoded.editor_text,
             encoding: decoded.encoding,
@@ -590,10 +788,24 @@ impl VaultStoragePort for LocalVaultStorage {
         // Spec section 8.2: do not rewrite file bytes unnecessarily when content is identical.
         if candidate_revision == observed_revision {
             let _ = self.state_db.resolve_drafts_for_source(req.source_id);
+            let new_relative_path = if req.options.sync_filename_with_title {
+                self.try_sync_filename_with_heading(
+                    &vault.root_path,
+                    req.vault_id,
+                    req.source_id,
+                    &identity.relative_path,
+                    &abs_path,
+                    &req.content,
+                    &observed_revision,
+                )
+            } else {
+                None
+            };
             return Ok(SaveDocumentOutcome::Saved {
                 source_id: req.source_id,
                 new_revision: observed_revision,
                 index_state: IndexState::Unavailable,
+                new_relative_path,
             });
         }
 
@@ -755,10 +967,26 @@ impl VaultStoragePort for LocalVaultStorage {
             .update_source_revision(req.source_id, &candidate_revision);
         let _ = self.state_db.resolve_drafts_for_source(req.source_id);
 
+        // Step 9: Optionally synchronize filename on disk with the document's primary H1 heading.
+        let new_relative_path = if req.options.sync_filename_with_title {
+            self.try_sync_filename_with_heading(
+                &vault.root_path,
+                req.vault_id,
+                req.source_id,
+                &identity.relative_path,
+                &abs_path,
+                &req.content,
+                &candidate_revision,
+            )
+        } else {
+            None
+        };
+
         let outcome = SaveDocumentOutcome::Saved {
             source_id: req.source_id,
             new_revision: candidate_revision,
             index_state: IndexState::Unavailable,
+            new_relative_path,
         };
         let _ = self.state_db.finish_operation(
             req.operation_id,
@@ -1714,6 +1942,7 @@ mod tests {
                 relative_path: "中文笔记/新文档.md".to_string(),
                 content: "# 你好，笺织\n".to_string(),
                 operation_id: op_id,
+                auto_rename_on_conflict: false,
             })
             .unwrap();
 
@@ -1724,6 +1953,7 @@ mod tests {
                 relative_path: "中文笔记/新文档.md".to_string(),
                 content: "# 你好，笺织\n".to_string(),
                 operation_id: op_id,
+                auto_rename_on_conflict: false,
             })
             .unwrap();
         assert_eq!(retry.source_id, created.source_id);
@@ -1736,6 +1966,7 @@ mod tests {
                 relative_path: "中文笔记/新文档.md".to_string(),
                 content: "# 试图覆盖\n".to_string(),
                 operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::RevisionConflict);
@@ -2093,5 +2324,192 @@ mod tests {
             .open_file_preview(vault.vault_id, "../secret.png")
             .unwrap_err();
         assert_eq!(traversal_err.code, ErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn create_untitled_auto_numbers_without_overwriting_and_syncs_initial_heading() {
+        let (_tmp, storage, vault) = make_storage();
+        let root = PathBuf::from(&vault.root_path);
+
+        let d0 = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "未命名.md".to_string(),
+                content: "# 未命名\n\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        assert_eq!(d0.relative_path, "未命名.md");
+        assert_eq!(d0.content, "# 未命名\n\n");
+
+        let d1 = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "未命名.md".to_string(),
+                content: "# 未命名\n\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        assert_eq!(d1.relative_path, "未命名 1.md");
+        assert_eq!(d1.content, "# 未命名 1\n\n");
+
+        let d2 = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "未命名.md".to_string(),
+                content: "# 未命名\n\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        assert_eq!(d2.relative_path, "未命名 2.md");
+        assert_eq!(d2.content, "# 未命名 2\n\n");
+
+        // Deleting `未命名 1.md` lets the next untitled note reuse slot 1 cleanly.
+        std::fs::remove_file(root.join("未命名 1.md")).unwrap();
+        let d_reuse = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "未命名.md".to_string(),
+                content: "# 未命名\n\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        assert_eq!(d_reuse.relative_path, "未命名 1.md");
+        assert_eq!(d_reuse.content, "# 未命名 1\n\n");
+    }
+
+    #[test]
+    fn save_document_syncs_filename_with_primary_heading_and_avoids_collisions() {
+        let (_tmp, storage, vault) = make_storage();
+        let root = PathBuf::from(&vault.root_path);
+
+        let doc_a = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "sub/未命名.md".to_string(),
+                content: "# 未命名\n\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+
+        // Editing H1 renames `sub/未命名.md` -> `sub/自信息量.md` while preserving source_id.
+        let saved_a = storage
+            .save_document(SaveDocumentRequest {
+                vault_id: vault.vault_id,
+                source_id: doc_a.source_id,
+                expected_revision: doc_a.revision.clone(),
+                content: "# 自信息量\n\n$I(x) = -\\log p(x)$\n".to_string(),
+                encoding: doc_a.encoding,
+                operation_id: OperationId::new(),
+                options: weftleaf_core::DocumentWriteOptions {
+                    line_ending_override: None,
+                    sync_filename_with_title: true,
+                },
+            })
+            .unwrap();
+        let rev_a2 = match saved_a {
+            SaveDocumentOutcome::Saved {
+                source_id,
+                new_revision,
+                new_relative_path,
+                ..
+            } => {
+                assert_eq!(source_id, doc_a.source_id);
+                assert_eq!(new_relative_path.as_deref(), Some("sub/自信息量.md"));
+                new_revision
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        assert!(!root.join("sub/未命名.md").exists());
+        assert!(root.join("sub/自信息量.md").exists());
+
+        // Subsequent save with the same heading is a no-op rename (`new_relative_path == None`).
+        let saved_a_again = storage
+            .save_document(SaveDocumentRequest {
+                vault_id: vault.vault_id,
+                source_id: doc_a.source_id,
+                expected_revision: rev_a2,
+                content: "# 自信息量\n\n更新正文\n".to_string(),
+                encoding: doc_a.encoding,
+                operation_id: OperationId::new(),
+                options: weftleaf_core::DocumentWriteOptions {
+                    line_ending_override: None,
+                    sync_filename_with_title: true,
+                },
+            })
+            .unwrap();
+        match saved_a_again {
+            SaveDocumentOutcome::Saved {
+                new_relative_path, ..
+            } => assert_eq!(new_relative_path, None),
+            other => panic!("expected Saved, got {other:?}"),
+        }
+
+        // Second note with the same H1 heading auto-numbers to `sub/自信息量 1.md` without overwriting.
+        let doc_b = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "sub/未命名.md".to_string(),
+                content: "# 未命名\n\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        let saved_b = storage
+            .save_document(SaveDocumentRequest {
+                vault_id: vault.vault_id,
+                source_id: doc_b.source_id,
+                expected_revision: doc_b.revision.clone(),
+                content: "# 自信息量\n\n另一篇笔记\n".to_string(),
+                encoding: doc_b.encoding,
+                operation_id: OperationId::new(),
+                options: weftleaf_core::DocumentWriteOptions {
+                    line_ending_override: None,
+                    sync_filename_with_title: true,
+                },
+            })
+            .unwrap();
+        let rev_b2 = match saved_b {
+            SaveDocumentOutcome::Saved {
+                new_revision,
+                new_relative_path,
+                ..
+            } => {
+                assert_eq!(new_relative_path.as_deref(), Some("sub/自信息量 1.md"));
+                new_revision
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        };
+        assert!(root.join("sub/自信息量.md").exists());
+        assert!(root.join("sub/自信息量 1.md").exists());
+
+        // Saving `sub/自信息量 1.md` again with the same heading must NOT rename it to `2`.
+        let saved_b_again = storage
+            .save_document(SaveDocumentRequest {
+                vault_id: vault.vault_id,
+                source_id: doc_b.source_id,
+                expected_revision: rev_b2,
+                content: "# 自信息量\n\n继续编辑\n".to_string(),
+                encoding: doc_b.encoding,
+                operation_id: OperationId::new(),
+                options: weftleaf_core::DocumentWriteOptions {
+                    line_ending_override: None,
+                    sync_filename_with_title: true,
+                },
+            })
+            .unwrap();
+        match saved_b_again {
+            SaveDocumentOutcome::Saved {
+                new_relative_path, ..
+            } => assert_eq!(new_relative_path, None),
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        assert!(root.join("sub/自信息量 1.md").exists());
+        assert!(!root.join("sub/自信息量 2.md").exists());
     }
 }

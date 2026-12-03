@@ -363,6 +363,46 @@ impl StateDb {
         Ok(())
     }
 
+    /// Updates the relative path of an existing `source_id` after an in-vault rename, preserving
+    /// its stable `SourceId` identity and updating any active recovery records.
+    pub fn rename_source_path(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        new_relative_path: &str,
+        new_revision: &SourceRevision,
+    ) -> Result<(), CoreError> {
+        let now = now_unix_ms();
+        let vid = vault_id.to_string();
+        let sid = source_id.to_string();
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        // Remove any stale row previously occupying `(vault_id, new_relative_path)` so the UNIQUE
+        // constraint on `(vault_id, relative_path)` does not conflict when reusing a deleted path.
+        tx.execute(
+            "DELETE FROM source_identity
+             WHERE vault_id = ?1 AND relative_path = ?2 AND source_id != ?3",
+            params![&vid, new_relative_path, &sid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE source_identity
+             SET relative_path = ?1, last_known_revision = ?2, status = 'active', updated_at_ms = ?3
+             WHERE vault_id = ?4 AND source_id = ?5",
+            params![new_relative_path, new_revision.as_str(), now, &vid, &sid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE recovery_records
+             SET relative_path = ?1
+             WHERE vault_id = ?2 AND source_id = ?3 AND resolved = 0",
+            params![new_relative_path, &vid, &sid],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
     pub fn mark_source_deleted_by_path(
         &self,
         vault_id: VaultId,

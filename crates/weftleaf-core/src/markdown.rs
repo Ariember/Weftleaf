@@ -283,6 +283,107 @@ pub fn parse_markdown_with_base(text: &str, byte_base: usize) -> ParsedMarkdown 
     }
 }
 
+/// Extracts the plain text of the document's primary H1 heading (`# Title`), skipping any
+/// leading UTF-8 BOM, YAML frontmatter, and code blocks. Returns `None` if the document has
+/// no non-empty level-1 heading.
+pub fn extract_primary_heading(markdown: &str) -> Option<String> {
+    let stripped = markdown.strip_prefix('\u{FEFF}').unwrap_or(markdown);
+    let line_index = LineIndex::new(stripped);
+    let (_, body_offset) = extract_frontmatter(stripped, 0, &line_index);
+    let body = &stripped[body_offset..];
+
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_TASKLISTS);
+
+    let mut in_h1 = false;
+    let mut text = String::new();
+    for event in Parser::new_ext(body, opts) {
+        match event {
+            Event::Start(Tag::Heading {
+                level: HeadingLevel::H1,
+                ..
+            }) => {
+                in_h1 = true;
+                text.clear();
+            }
+            Event::End(TagEnd::Heading(HeadingLevel::H1)) if in_h1 => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+                in_h1 = false;
+            }
+            Event::Text(t) | Event::Code(t) if in_h1 => {
+                text.push_str(&t);
+            }
+            Event::SoftBreak | Event::HardBreak if in_h1 => {
+                text.push(' ');
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+const WINDOWS_RESERVED_FILENAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Maximum character count for a filename stem derived from a heading.
+const MAX_SYNCED_FILENAME_CHARS: usize = 120;
+
+/// Sanitizes a Markdown heading into a safe, cross-platform Windows-compatible filename stem.
+/// Returns `None` if the resulting stem would be empty, `.`/`..`, or a Windows reserved device name.
+pub fn sanitize_heading_for_filename(heading: &str) -> Option<String> {
+    let mut out = String::with_capacity(heading.len().min(MAX_SYNCED_FILENAME_CHARS * 4));
+    let mut prev_space = false;
+    let mut char_count = 0usize;
+
+    for ch in heading.trim().chars() {
+        let forbidden =
+            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (ch as u32) < 0x20;
+        let normalized = if forbidden || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if !prev_space && !out.is_empty() {
+                if char_count >= MAX_SYNCED_FILENAME_CHARS {
+                    break;
+                }
+                out.push(' ');
+                char_count += 1;
+                prev_space = true;
+            }
+        } else {
+            if char_count >= MAX_SYNCED_FILENAME_CHARS {
+                break;
+            }
+            out.push(normalized);
+            char_count += 1;
+            prev_space = false;
+        }
+    }
+
+    // Windows forbids trailing spaces and trailing dots on path components.
+    let trimmed = out.trim_end_matches([' ', '.']).trim_start_matches(' ');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    let before_dot = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = before_dot.to_ascii_uppercase();
+    if WINDOWS_RESERVED_FILENAMES.contains(&upper.as_str()) {
+        return None;
+    }
+
+    Some(trimmed.to_string())
+}
+
 /// Computes a URL/anchor-friendly heading slug matching both English and Chinese headings.
 pub fn slugify_heading(text: &str) -> String {
     let mut slug = String::new();
@@ -1692,5 +1793,32 @@ mod tests {
             _ => false,
         });
         assert!(has_remote_img);
+    }
+
+    #[test]
+    fn extracts_primary_h1_heading_and_sanitizes_for_filename() {
+        assert_eq!(
+            extract_primary_heading("# 自信息量\n\n正文内容").as_deref(),
+            Some("自信息量")
+        );
+        assert_eq!(
+            extract_primary_heading("---\ntitle: FM Title\n---\n\n# **粗体** `代码` 标题\n")
+                .as_deref(),
+            Some("粗体 代码 标题")
+        );
+        // Code blocks and H2 headings must not be treated as primary H1.
+        assert_eq!(
+            extract_primary_heading("```bash\n# not a heading\n```\n\n## 二级标题\n"),
+            None
+        );
+        assert_eq!(extract_primary_heading("#   \n\n正文"), None);
+
+        assert_eq!(
+            sanitize_heading_for_filename("  信息熵: A/B? *测试*...  ").as_deref(),
+            Some("信息熵 A B 测试")
+        );
+        assert_eq!(sanitize_heading_for_filename("CON"), None);
+        assert_eq!(sanitize_heading_for_filename("..."), None);
+        assert_eq!(sanitize_heading_for_filename("???"), None);
     }
 }

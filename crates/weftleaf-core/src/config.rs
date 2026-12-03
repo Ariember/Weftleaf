@@ -173,6 +173,7 @@ pub struct UserConfig {
     pub preview_code_line_numbers: bool,
     pub auto_save_file: bool,
     pub auto_save_delay_ms: u64,
+    pub sync_filename_with_title: bool,
     pub recovery_drafts_enabled: bool,
     pub idle_shutdown_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +206,7 @@ impl Default for UserConfig {
             preview_code_line_numbers: true,
             auto_save_file: true,
             auto_save_delay_ms: 200,
+            sync_filename_with_title: true,
             recovery_drafts_enabled: true,
             idle_shutdown_secs: 60,
             last_vault_path: None,

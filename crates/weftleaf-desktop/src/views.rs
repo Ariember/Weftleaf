@@ -39,7 +39,7 @@ use crate::overlays::filter_palette_commands;
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::theme::{ThemePreference, WeftleafPalette, apply_theme, radius};
-use crate::ui::{HoverFill, Segmented, elevation};
+use crate::ui::{HoverFill, Segmented};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
     FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
@@ -93,10 +93,6 @@ pub struct WeftleafApp {
     pub(crate) unresolved_recoveries: usize,
     nav_loading: bool,
     pub(crate) history: NavigationHistory,
-
-    // Inline new-note prompt state
-    new_note_open: bool,
-    new_note_input: Entity<InputState>,
 
     // Sidebar file-name filter (vault-wide, served by the daemon's index)
     sidebar_filter_input: Entity<InputState>,
@@ -216,8 +212,6 @@ impl WeftleafApp {
             },
         );
 
-        let new_note_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入笔记名称，如 架构笔记.md"));
         let sidebar_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入并开始搜索…"));
         let quick_open_input =
@@ -228,13 +222,6 @@ impl WeftleafApp {
         });
         let command_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令名称或快捷键筛选…"));
-
-        let new_note_sub =
-            cx.subscribe_in(&new_note_input, window, |view, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    view.submit_new_note(window, cx);
-                }
-            });
 
         let sidebar_filter_sub = cx.subscribe_in(
             &sidebar_filter_input,
@@ -369,8 +356,6 @@ impl WeftleafApp {
             unresolved_recoveries: 0,
             nav_loading: false,
             history: NavigationHistory::default(),
-            new_note_open: false,
-            new_note_input,
             sidebar_filter_input,
             sidebar_filter_items: Vec::new(),
             sidebar_filter_loading: false,
@@ -444,7 +429,6 @@ impl WeftleafApp {
             _link_task: None,
             _locate_task: None,
             _subscriptions: vec![
-                new_note_sub,
                 sidebar_filter_sub,
                 quick_open_sub,
                 search_sub,
@@ -1819,6 +1803,33 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_and_open_note_impl(relative_path, false, window, cx);
+    }
+
+    pub(crate) fn create_untitled_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault.is_none() {
+            self.info_notice = Some("请先打开一个本地 Markdown 目录，再新建笔记".to_string());
+            cx.notify();
+            return;
+        }
+        self.flush_active_document_if_dirty(window, cx);
+        let relative_path = if self.current_dir.is_empty() {
+            "未命名.md".to_string()
+        } else {
+            format!("{}/未命名.md", self.current_dir)
+        };
+        self.banner_error = None;
+        self.info_notice = None;
+        self.create_and_open_note_impl(relative_path, true, window, cx);
+    }
+
+    fn create_and_open_note_impl(
+        &mut self,
+        relative_path: String,
+        auto_rename_on_conflict: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
@@ -1838,6 +1849,7 @@ impl WeftleafApp {
                     relative_path,
                     content: initial_content,
                     operation_id: OperationId::new(),
+                    auto_rename_on_conflict,
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
@@ -1859,6 +1871,7 @@ impl WeftleafApp {
                         let buf_rev = view
                             .editor
                             .open_document(source_id, revision, &text, window, cx);
+                        view.editor.focus(window, cx);
                         let mut session = EditorSession::from_opened(doc);
                         session.buffer_revision = buf_rev;
                         view.session = Some(session);
@@ -2198,6 +2211,7 @@ impl WeftleafApp {
             operation_id: op_id,
             options: DocumentWriteOptions {
                 line_ending_override: session.explicit_eol_override,
+                sync_filename_with_title: self.user_config.sync_filename_with_title,
             },
         };
         let target_source = session.source_id;
@@ -2229,7 +2243,16 @@ impl WeftleafApp {
                 }
 
                 match save_res {
-                    Ok(SaveDocumentOutcome::Saved { new_revision, .. }) => {
+                    Ok(SaveDocumentOutcome::Saved {
+                        new_revision,
+                        new_relative_path,
+                        ..
+                    }) => {
+                        let renamed_paths = new_relative_path.map(|new_rel| {
+                            let old_rel =
+                                std::mem::replace(&mut session.relative_path, new_rel.clone());
+                            (old_rel, new_rel)
+                        });
                         session.base_revision = new_revision.clone();
                         if let Some(override_eol) = session.explicit_eol_override.take() {
                             session.encoding.line_ending = override_eol;
@@ -2254,6 +2277,11 @@ impl WeftleafApp {
 
                         view.editor
                             .update_cached_revision(target_source, new_revision);
+                        if let Some((old_rel, new_rel)) = renamed_paths {
+                            view.current_dir = parent_dir(&new_rel).to_string();
+                            view.history.rename_note(&old_rel, &new_rel);
+                            view.reveal_in_tree(&new_rel, true, window, cx);
+                        }
                         // Refresh derived metadata, tags, and index status shortly after commit.
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
 
@@ -2362,6 +2390,7 @@ impl WeftleafApp {
                     relative_path: copy_path.clone(),
                     content,
                     operation_id: OperationId::new(),
+                    auto_rename_on_conflict: true,
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
@@ -2511,47 +2540,6 @@ impl WeftleafApp {
             }
         });
         self._external_check_task = Some(task);
-    }
-
-    pub(crate) fn toggle_new_note_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vault.is_none() {
-            self.info_notice = Some("请先打开一个本地 Markdown 目录，再新建笔记".to_string());
-            cx.notify();
-            return;
-        }
-        self.sidebar_open = true;
-        self.sidebar_tab = SidebarTab::Files;
-        self.new_note_open = !self.new_note_open;
-        if self.new_note_open {
-            self.new_note_input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    fn submit_new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_name = self.new_note_input.read(cx).value().trim().to_string();
-        if raw_name.is_empty() {
-            return;
-        }
-        let with_ext = if raw_name.to_ascii_lowercase().ends_with(".md")
-            || raw_name.to_ascii_lowercase().ends_with(".markdown")
-        {
-            raw_name
-        } else {
-            format!("{raw_name}.md")
-        };
-
-        let relative_path = if self.current_dir.is_empty() {
-            with_ext
-        } else {
-            format!("{}/{with_ext}", self.current_dir)
-        };
-        self.new_note_open = false;
-        self.banner_error = None;
-        self.create_and_open_note_at_path(relative_path, window, cx);
     }
 
     fn execute_pending_navigation(
@@ -2929,7 +2917,7 @@ impl WeftleafApp {
                 ribbon_icon_button("rb-new-note", WeftleafIcon::FilePlus, "新建笔记 (Ctrl+N)")
                     .disabled(!has_vault)
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.toggle_new_note_panel(window, cx);
+                        view.create_untitled_note(window, cx);
                     })),
             )
             .child(
@@ -3016,7 +3004,7 @@ impl WeftleafApp {
                 toolbar_icon_button("sb-new-note", WeftleafIcon::SquarePen, "新建笔记 (Ctrl+N)")
                     .disabled(!has_vault)
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.toggle_new_note_panel(window, cx);
+                        view.create_untitled_note(window, cx);
                     })),
             )
             .child(
@@ -3235,60 +3223,6 @@ impl WeftleafApp {
             .gap(px(8.0))
             .child(toolbar)
             .child(search)
-            .when(self.new_note_open, |el| {
-                let target = if self.current_dir.is_empty() {
-                    "新建到：根目录".to_string()
-                } else {
-                    format!("新建到：/{}", self.current_dir)
-                };
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .p(px(10.0))
-                        .rounded(radius::LG)
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .shadow(elevation::raised(&p))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(p.text_secondary)
-                                .child(target),
-                        )
-                        .child(Input::new(&self.new_note_input))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .gap(px(6.0))
-                                .child(
-                                    Button::new("cancel-new-note")
-                                        .ghost()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.new_note_open = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("confirm-new-note")
-                                        .primary()
-                                        .small()
-                                        .label("创建")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.submit_new_note(window, cx);
-                                        })),
-                                ),
-                        ),
-                )
-            })
             .child(list_body)
             .when(show_alerts, |el| {
                 el.child(
@@ -4394,7 +4328,7 @@ impl Render for WeftleafApp {
                 view.save_active_document(false, window, cx);
             }))
             .on_action(cx.listener(|view, _: &NewDocument, window, cx| {
-                view.toggle_new_note_panel(window, cx);
+                view.create_untitled_note(window, cx);
             }))
             .on_action(cx.listener(|view, _: &OpenVaultDialog, window, cx| {
                 view.prompt_open_vault(window, cx);
@@ -4432,9 +4366,6 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &CloseOverlay, window, cx| {
                 if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
-                } else if view.new_note_open {
-                    view.new_note_open = false;
-                    cx.notify();
                 } else if view.graph_open && view.graph.settings_open {
                     view.graph.settings_open = false;
                     view.graph.active_color_picker = None;
@@ -4444,9 +4375,6 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
                 if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
-                } else if view.new_note_open {
-                    view.new_note_open = false;
-                    cx.notify();
                 } else if view.graph_open && view.graph.settings_open {
                     view.graph.settings_open = false;
                     view.graph.active_color_picker = None;

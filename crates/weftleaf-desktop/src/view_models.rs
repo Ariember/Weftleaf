@@ -349,9 +349,8 @@ impl FileSortOrder {
             return b_dir.cmp(&a_dir);
         }
         let by_name = || {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
+            natural_cmp_str(sort_display_name(a), sort_display_name(b))
+                .then_with(|| natural_cmp_str(&a.name, &b.name))
                 .then_with(|| a.name.cmp(&b.name))
         };
         match self {
@@ -370,6 +369,71 @@ impl FileSortOrder {
 
     pub fn sort(self, entries: &mut [DirectoryEntry]) {
         entries.sort_by(|a, b| self.compare(a, b));
+    }
+}
+
+fn sort_display_name(entry: &DirectoryEntry) -> &str {
+    if entry.kind == DirectoryEntryKind::MarkdownFile {
+        if let Some(dot) = entry.name.rfind('.') {
+            let ext = &entry.name[dot..];
+            if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".markdown") {
+                return &entry.name[..dot];
+            }
+        }
+    }
+    &entry.name
+}
+
+/// Case-insensitive natural string comparison so numbered siblings sort in human order:
+/// `未命名` < `未命名 1` < `未命名 2` < `未命名 10`.
+fn natural_cmp_str(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_digits = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_digits.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_digits = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_digits.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = a_digits.trim_start_matches('0');
+                let b_trim = b_digits.trim_start_matches('0');
+                let num_ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim))
+                    .then_with(|| a_digits.len().cmp(&b_digits.len()));
+                if num_ord != Ordering::Equal {
+                    return num_ord;
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let char_ord = ac.to_lowercase().cmp(bc.to_lowercase());
+                if char_ord != Ordering::Equal {
+                    return char_ord;
+                }
+            }
+        }
     }
 }
 
@@ -687,6 +751,16 @@ impl NavigationHistory {
         Some(target)
     }
 
+    pub fn rename_note(&mut self, old_path: &str, new_path: &str) {
+        for slot in self.back.iter_mut().chain(self.forward.iter_mut()) {
+            if let NavTarget::Note(path) = slot
+                && path == old_path
+            {
+                *path = new_path.to_string();
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.back.clear();
         self.forward.clear();
@@ -798,5 +872,26 @@ mod tests {
         tree.collapse_all();
         assert!(!tree.is_expanded("docs"));
         assert!(tree.is_loaded("docs"));
+    }
+
+    #[test]
+    fn natural_sort_orders_untitled_notes_numerically() {
+        let mut entries = vec![
+            entry("未命名 10.md", DirectoryEntryKind::MarkdownFile, None),
+            entry("未命名 2.md", DirectoryEntryKind::MarkdownFile, None),
+            entry("未命名.md", DirectoryEntryKind::MarkdownFile, None),
+            entry("未命名 1.md", DirectoryEntryKind::MarkdownFile, None),
+        ];
+        FileSortOrder::NameAsc.sort(&mut entries);
+        assert_eq!(
+            names(&entries),
+            ["未命名.md", "未命名 1.md", "未命名 2.md", "未命名 10.md"]
+        );
+
+        FileSortOrder::NameDesc.sort(&mut entries);
+        assert_eq!(
+            names(&entries),
+            ["未命名 10.md", "未命名 2.md", "未命名 1.md", "未命名.md"]
+        );
     }
 }

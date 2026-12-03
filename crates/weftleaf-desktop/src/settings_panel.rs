@@ -895,6 +895,7 @@ impl WeftleafApp {
     fn render_settings_files(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let cfg = &self.user_config;
         let auto_save_delay = cfg.auto_save_delay_ms;
+        let sync_filename = cfg.sync_filename_with_title;
         let recovery_enabled = cfg.recovery_drafts_enabled;
 
         let auto_save_badge = pill_badge("实时自动保存已开启", p.accent_soft, p.accent);
@@ -920,6 +921,16 @@ impl WeftleafApp {
                 )
             }),
         );
+
+        let sync_filename_switch = Switch::new("set-sync-filename-with-title")
+            .small()
+            .checked(sync_filename)
+            .color(p.accent)
+            .accessibility_label("文件名与主标题保持同步")
+            .on_change(cx.listener(|view, checked: &bool, window, cx| {
+                view.user_config.sync_filename_with_title = *checked;
+                view.apply_runtime_preferences(window, cx);
+            }));
 
         let recovery_switch = Switch::new("set-recovery-drafts")
             .small()
@@ -1032,6 +1043,13 @@ impl WeftleafApp {
                         "实时保存防抖延迟",
                         "连续键入时合并短时写盘；停止输入后立即落盘",
                         delay_control,
+                        p,
+                        true,
+                    ),
+                    setting_row(
+                        "文件名与主标题保持同步",
+                        "保存时自动将文件名同步为文档的第一个一级标题（# 标题），重名时自动编号",
+                        sync_filename_switch,
                         p,
                         true,
                     ),

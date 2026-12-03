@@ -131,3 +131,49 @@ fn replace_file_windows(
         .with_operation_id(operation_id)
         .with_recoverable(true))
 }
+
+/// Renames `from` to `to` without overwriting an existing unrelated file.
+///
+/// When `allow_case_only_same_file` is true, permits in-place case-only renames on
+/// case-insensitive filesystems such as Windows NTFS.
+pub fn rename_file_no_overwrite(
+    from: &Path,
+    to: &Path,
+    allow_case_only_same_file: bool,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        if allow_case_only_same_file {
+            return std::fs::rename(from, to);
+        }
+
+        let from_w: Vec<u16> = OsStr::new(from).encode_wide().chain(Some(0)).collect();
+        let to_w: Vec<u16> = OsStr::new(to).encode_wide().chain(Some(0)).collect();
+
+        // SAFETY: Both path buffers are NUL-terminated UTF-16 slices live for the duration of the call.
+        // Flags = 0 omits MOVEFILE_REPLACE_EXISTING so Windows fails with ERROR_ALREADY_EXISTS if `to` exists.
+        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let code = unsafe { GetLastError() };
+            Err(std::io::Error::from_raw_os_error(code as i32))
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if !allow_case_only_same_file && to.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "target path already exists",
+            ));
+        }
+        std::fs::rename(from, to)
+    }
+}

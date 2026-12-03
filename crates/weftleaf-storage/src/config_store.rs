@@ -20,6 +20,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "preview_code_line_numbers",
     "auto_save_file",
     "auto_save_delay_ms",
+    "sync_filename_with_title",
     "recovery_drafts_enabled",
     "idle_shutdown_secs",
     "last_vault_path",

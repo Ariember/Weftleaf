@@ -8,9 +8,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, img, px,
+    AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, div, img, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
@@ -35,7 +36,7 @@ use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, ribbon_icon_button,
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
-use crate::overlays::filter_palette_commands;
+use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{LocalImageCache, PreviewCache};
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius};
@@ -65,6 +66,7 @@ pub struct StartupOptions {
 }
 
 pub struct WeftleafApp {
+    pub(crate) focus_handle: FocusHandle,
     pub(crate) service_client: ServiceClientHandle,
     pub(crate) user_config: UserConfig,
     pub(crate) config_warnings: Vec<String>,
@@ -124,16 +126,21 @@ pub struct WeftleafApp {
     pub(crate) diagnostics_error: Option<CoreError>,
     pub(crate) quick_open_input: Entity<InputState>,
     pub(crate) quick_open_items: Vec<QuickOpenItem>,
+    pub(crate) quick_open_selected: usize,
     pub(crate) quick_open_loading: bool,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_tag_filter: Option<String>,
     pub(crate) search_hits: Vec<SearchHit>,
+    pub(crate) search_selected: usize,
+    search_last_query: String,
+    search_last_tag_filter: Option<String>,
     pub(crate) search_total_hits: u64,
     pub(crate) search_next_cursor: Option<String>,
     pub(crate) search_generation: Option<IndexGeneration>,
     pub(crate) search_freshness: Option<IndexState>,
     pub(crate) search_loading: bool,
     pub(crate) command_input: Entity<InputState>,
+    pub(crate) command_selected: usize,
 
     // Feedback, stale-locate banner, index & daemon status
     stale_locate_notice: Option<StaleLocateNotice>,
@@ -202,9 +209,10 @@ impl WeftleafApp {
             cx,
         );
 
+        let focus_handle = cx.focus_handle();
         let editor = EditorAdapter::new(
             "",
-            "请从左侧选择一个 Markdown 笔记，按 Ctrl+P 快速打开，或点击「新建笔记」开始编辑…",
+            "请从左侧选择一个 Markdown 笔记，按 Ctrl+P / Ctrl+K 快速打开，或点击「新建笔记」开始编辑…",
             window,
             cx,
             |view, source_id, window, cx| {
@@ -250,13 +258,21 @@ impl WeftleafApp {
             &quick_open_input,
             window,
             |view, _, event, window, cx| match event {
-                InputEvent::Change => view.run_quick_open(window, cx),
+                InputEvent::Change => {
+                    view.quick_open_selected = 0;
+                    view.run_quick_open(window, cx);
+                }
                 InputEvent::PressEnter { .. } => {
-                    if let Some(first) = view.quick_open_items.first().cloned() {
+                    if let Some(selected) = view
+                        .quick_open_items
+                        .get(view.quick_open_selected)
+                        .or_else(|| view.quick_open_items.first())
+                        .cloned()
+                    {
                         view.active_overlay = None;
                         view.request_open_document_at_line(
-                            first.relative_path,
-                            first.matched_line,
+                            selected.relative_path,
+                            selected.matched_line,
                             true,
                             window,
                             cx,
@@ -272,8 +288,40 @@ impl WeftleafApp {
                 &search_input,
                 window,
                 |view, _, event, window, cx| match event {
-                    InputEvent::Change => view.schedule_global_search(window, cx),
-                    InputEvent::PressEnter { .. } => view.run_global_search(None, window, cx),
+                    InputEvent::Change => {
+                        view.search_selected = 0;
+                        view.schedule_global_search(window, cx);
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let current_query = view.search_input.read(cx).value().to_string();
+                        let open_selected = should_open_selected_search_hit(
+                            &current_query,
+                            view.search_tag_filter.as_deref(),
+                            &view.search_last_query,
+                            view.search_last_tag_filter.as_deref(),
+                            view.search_loading,
+                            !view.search_hits.is_empty(),
+                        );
+                        if open_selected
+                            && let Some(hit) = view
+                                .search_hits
+                                .get(view.search_selected)
+                                .or_else(|| view.search_hits.first())
+                                .cloned()
+                        {
+                            view.active_overlay = None;
+                            view.verify_and_open_indexed_location(
+                                hit.source_id,
+                                hit.revision,
+                                hit.range,
+                                hit.heading_path.last().cloned(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            view.run_global_search(None, window, cx);
+                        }
+                    }
                     _ => {}
                 },
             );
@@ -283,11 +331,18 @@ impl WeftleafApp {
                 &command_input,
                 window,
                 |view, _, event, window, cx| match event {
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        view.command_selected = 0;
+                        cx.notify();
+                    }
                     InputEvent::PressEnter { .. } => {
                         let q = view.command_input.read(cx).value().to_string();
-                        if let Some(first) = filter_palette_commands(&q).first() {
-                            view.execute_palette_command(first.id, window, cx);
+                        let filtered = filter_palette_commands(&q);
+                        if let Some(selected) = filtered
+                            .get(view.command_selected)
+                            .or_else(|| filtered.first())
+                        {
+                            view.execute_palette_command(selected.id, window, cx);
                         }
                     }
                     _ => {}
@@ -308,6 +363,9 @@ impl WeftleafApp {
 
         let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
+                if window.focused(cx).is_none() {
+                    view.restore_focus(window, cx);
+                }
                 view.check_active_document_external_state(window, cx);
                 view.refresh_index_status(window, cx);
             } else {
@@ -336,6 +394,7 @@ impl WeftleafApp {
         let graph = GraphViewState::new(&defaults.graph, window, cx);
         let open_settings_on_start = startup.open_settings;
         let mut app = Self {
+            focus_handle,
             service_client,
             user_config: defaults,
             config_warnings: Vec::new(),
@@ -385,16 +444,21 @@ impl WeftleafApp {
             diagnostics_error: None,
             quick_open_input,
             quick_open_items: Vec::new(),
+            quick_open_selected: 0,
             quick_open_loading: false,
             search_input,
             search_tag_filter: None,
             search_hits: Vec::new(),
+            search_selected: 0,
+            search_last_query: String::new(),
+            search_last_tag_filter: None,
             search_total_hits: 0,
             search_next_cursor: None,
             search_generation: None,
             search_freshness: None,
             search_loading: false,
             command_input,
+            command_selected: 0,
             stale_locate_notice: None,
             banner_error: None,
             info_notice: None,
@@ -450,6 +514,7 @@ impl WeftleafApp {
         }
         app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
+        window.focus(&app.focus_handle, cx);
         app
     }
 
@@ -601,6 +666,21 @@ impl WeftleafApp {
         self._diagnostics_task = Some(task);
     }
 
+    /// Keeps focus inside `WeftleafApp` so global shortcuts (`Ctrl+P`, `Ctrl+K`,
+    /// `Ctrl+Shift+F`, `Esc`, etc.) continue to dispatch even when no text editor
+    /// is mounted (empty state, preview-only mode, graph view, or file preview).
+    pub(crate) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor_mounted = !self.graph_open
+            && self.active_overlay.is_none()
+            && self.session.is_some()
+            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
+        if editor_mounted {
+            self.editor.focus(window, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
     pub(crate) fn open_settings_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.active_overlay, Some(ActiveOverlay::Settings)) {
             self.close_active_overlay(window, cx);
@@ -608,6 +688,7 @@ impl WeftleafApp {
         }
         self.active_overlay = Some(ActiveOverlay::Settings);
         self.settings_reset_confirm = false;
+        window.focus(&self.focus_handle, cx);
         self.refresh_daemon_status(cx);
         self.refresh_diagnostics(cx);
         if self.vault.is_some() {
@@ -619,9 +700,7 @@ impl WeftleafApp {
     pub(crate) fn close_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_reset_confirm = false;
         if self.active_overlay.take().is_some() {
-            if self.session.is_some() {
-                self.editor.focus(window, cx);
-            }
+            self.restore_focus(window, cx);
             cx.notify();
         }
     }
@@ -1404,7 +1483,7 @@ impl WeftleafApp {
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client.open_file_preview(vault_id, relative_path).await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 if seq != view.latest_open_seq {
                     return;
                 }
@@ -1413,6 +1492,7 @@ impl WeftleafApp {
                     Ok(preview) => {
                         view.session = None;
                         view.file_preview = Some(FilePreviewSession::from_opened(preview));
+                        view.restore_focus(window, cx);
                     }
                     Err(err) => {
                         view.banner_error = Some(err);
@@ -1503,11 +1583,16 @@ impl WeftleafApp {
     }
 
     pub(crate) fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_overlay, Some(ActiveOverlay::QuickOpen)) {
+            self.close_active_overlay(window, cx);
+            return;
+        }
         if self.vault.is_none() {
             self.info_notice = Some("请先打开一个本地 Markdown 目录，再使用快速打开".to_string());
             cx.notify();
             return;
         }
+        self.quick_open_selected = 0;
         self.active_overlay = Some(ActiveOverlay::QuickOpen);
         self.quick_open_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -1542,7 +1627,10 @@ impl WeftleafApp {
                 }
                 view.quick_open_loading = false;
                 match res {
-                    Ok(items) => view.quick_open_items = items,
+                    Ok(items) => {
+                        view.quick_open_items = items;
+                        view.quick_open_selected = 0;
+                    }
                     Err(err) => view.banner_error = Some(err),
                 }
                 cx.notify();
@@ -1557,12 +1645,18 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tag_filter.is_none() && matches!(self.active_overlay, Some(ActiveOverlay::GlobalSearch))
+        {
+            self.close_active_overlay(window, cx);
+            return;
+        }
         if self.vault.is_none() {
             self.info_notice = Some("请先打开一个本地 Markdown 目录，再执行全库搜索".to_string());
             cx.notify();
             return;
         }
         self.search_tag_filter = tag_filter;
+        self.search_selected = 0;
         self.active_overlay = Some(ActiveOverlay::GlobalSearch);
         self.search_input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -1606,6 +1700,8 @@ impl WeftleafApp {
         };
         let query = self.search_input.read(cx).value().to_string();
         let tag_filter = self.search_tag_filter.clone();
+        let query_for_state = query.clone();
+        let tag_for_state = tag_filter.clone();
         let is_append = cursor.is_some();
 
         self.latest_search_seq = self.latest_search_seq.saturating_add(1);
@@ -1631,6 +1727,8 @@ impl WeftleafApp {
                 view.search_loading = false;
                 match res {
                     Ok(resp) => {
+                        view.search_last_query = query_for_state;
+                        view.search_last_tag_filter = tag_for_state;
                         view.search_total_hits = resp.total_hits;
                         view.search_next_cursor = resp.next_cursor;
                         view.search_generation = Some(resp.index_generation);
@@ -1639,6 +1737,7 @@ impl WeftleafApp {
                             view.search_hits.extend(resp.hits);
                         } else {
                             view.search_hits = resp.hits;
+                            view.search_selected = 0;
                         }
                     }
                     Err(err) => {
@@ -1652,6 +1751,11 @@ impl WeftleafApp {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_overlay, Some(ActiveOverlay::CommandPalette)) {
+            self.close_active_overlay(window, cx);
+            return;
+        }
+        self.command_selected = 0;
         self.active_overlay = Some(ActiveOverlay::CommandPalette);
         self.command_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -1726,6 +1830,7 @@ impl WeftleafApp {
                                 raw_target,
                                 candidates: resolved.candidates,
                             });
+                            window.focus(&view.focus_handle, cx);
                         }
                         LinkResolutionStatus::Unresolved => {
                             let clean = resolved.link.target_path.trim().replace('\\', "/");
@@ -1742,6 +1847,7 @@ impl WeftleafApp {
                                 raw_target,
                                 suggested_path: suggested,
                             });
+                            window.focus(&view.focus_handle, cx);
                         }
                         LinkResolutionStatus::Blocked => {
                             view.banner_error = Some(CoreError::new(
@@ -2638,13 +2744,19 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+    pub(crate) fn set_view_mode(
+        &mut self,
+        mode: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.graph_open {
             self.history.push_visit(NavTarget::Graph);
             self.graph_open = false;
             self.graph.interaction.reset();
         }
         self.view_mode = mode;
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -2752,8 +2864,7 @@ impl WeftleafApp {
         let left = div()
             .flex()
             .flex_row()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .items_center()
             .gap(px(4.0))
             .child(
@@ -2771,49 +2882,10 @@ impl WeftleafApp {
                     })),
             );
 
-        let center = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .id("quick-open-field")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .w(px(320.0))
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .rounded(radius::MD)
-                    .bg(p.sidebar_bg)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(px(12.5))
-                    .text_color(p.text_secondary)
-                    .when(has_vault, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.border_color(p.accent).bg(p.panel_bg))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_quick_open(window, cx);
-                            }))
-                    })
-                    .when(!has_vault, |el| el.opacity(0.55))
-                    .child(
-                        sized_icon(WeftleafIcon::FileText, icon_size::INLINE)
-                            .text_color(p.text_secondary),
-                    )
-                    .child(div().flex_1().truncate().child("跳转到笔记…"))
-                    .child(kbd_hint("Ctrl P", p)),
-            );
-
         let right = div()
             .flex()
             .flex_row()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .items_center()
             .justify_end()
             .gap(px(4.0))
@@ -2847,8 +2919,8 @@ impl WeftleafApp {
                     |seg, m| {
                         seg.item(
                             m.label(),
-                            cx.listener(move |view, _, _, cx| {
-                                view.set_view_mode(m, cx);
+                            cx.listener(move |view, _, window, cx| {
+                                view.set_view_mode(m, window, cx);
                             }),
                         )
                     },
@@ -2902,10 +2974,10 @@ impl WeftleafApp {
                     .flex_1()
                     .min_w_0()
                     .items_center()
+                    .justify_between()
                     .gap(px(12.0))
                     .px(px(10.0))
                     .child(left)
-                    .child(center)
                     .child(right),
             )
     }
@@ -2956,7 +3028,7 @@ impl WeftleafApp {
                 ribbon_icon_button(
                     "rb-quick-open",
                     WeftleafIcon::FileSearch,
-                    "快速打开 (Ctrl+P)",
+                    "快速打开 (Ctrl+P / Ctrl+K)",
                 )
                 .disabled(!has_vault)
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -4350,6 +4422,7 @@ impl Render for WeftleafApp {
 
         div()
             .id("weftleaf-root")
+            .track_focus(&self.focus_handle)
             .relative()
             .flex()
             .flex_col()
@@ -4377,8 +4450,8 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &CommandPalette, window, cx| {
                 view.open_command_palette(window, cx);
             }))
-            .on_action(cx.listener(|view, _: &TogglePreviewMode, _, cx| {
-                view.set_view_mode(view.view_mode.cycle(), cx);
+            .on_action(cx.listener(|view, _: &TogglePreviewMode, window, cx| {
+                view.set_view_mode(view.view_mode.cycle(), window, cx);
             }))
             .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| {
                 view.toggle_inspector(cx);
@@ -4695,7 +4768,7 @@ impl Render for WeftleafApp {
                                                         .text_size(px(12.0))
                                                         .text_color(p.text_secondary)
                                                         .child(shortcut_hint(
-                                                            "Ctrl P",
+                                                            "Ctrl P / K",
                                                             "快速打开",
                                                             p,
                                                         ))

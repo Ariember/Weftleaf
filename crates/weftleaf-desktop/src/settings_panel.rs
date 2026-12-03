@@ -44,7 +44,7 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         subtitle: "快速跳转、搜索与面板切换",
         items: &[
             ("Ctrl + ,", "打开 / 关闭管理面板"),
-            ("Ctrl + P", "快速打开笔记或标题"),
+            ("Ctrl + P / K", "快速打开笔记或标题"),
             ("Ctrl + Shift + F", "全库全文搜索"),
             ("Ctrl + Shift + P", "命令面板"),
             ("Alt + ← / →", "导航历史后退 / 前进"),

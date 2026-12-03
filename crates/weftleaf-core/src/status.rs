@@ -23,6 +23,12 @@ pub struct DaemonStatus {
     pub pending_operations: u32,
     pub idle_shutdown_secs: u64,
     pub index_state: IndexState,
+    #[serde(default)]
+    pub index_generation: u64,
+    #[serde(default)]
+    pub indexed_sources: u64,
+    #[serde(default)]
+    pub pending_index_jobs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,5 +42,11 @@ pub struct DiagnosticsReport {
     pub daemon_connected: bool,
     pub daemon_status: Option<DaemonStatus>,
     pub state_db_schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_db_schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_state: Option<IndexState>,
     pub recoverable_warnings: Vec<String>,
 }

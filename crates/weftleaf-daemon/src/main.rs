@@ -87,8 +87,11 @@ impl DaemonState {
             active_clients: self.active_clients.load(Ordering::SeqCst),
             pending_operations: self.pending_operations.load(Ordering::SeqCst),
             idle_shutdown_secs: self.idle_timeout_secs,
-            // Derived FTS5/link index lands in S2; honestly report Unavailable in S1.
+            // Derived FTS5/link index is wired in Phase S2.3; honestly report Unavailable until active.
             index_state: IndexState::Unavailable,
+            index_generation: 0,
+            indexed_sources: 0,
+            pending_index_jobs: 0,
         }
     }
 
@@ -113,6 +116,9 @@ impl DaemonState {
             daemon_connected: true,
             daemon_status: Some(self.status()),
             state_db_schema_version: Some(self.storage.state_db_schema_version()),
+            index_db_schema_version: None,
+            index_generation: None,
+            index_state: Some(IndexState::Unavailable),
             recoverable_warnings: warnings,
         }
     }

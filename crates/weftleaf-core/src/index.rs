@@ -1,0 +1,353 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{IndexState, SourceId, SourceRevision, VaultId};
+
+pub const DEFAULT_SEARCH_LIMIT: usize = 20;
+pub const MAX_SEARCH_LIMIT: usize = 50;
+pub const DEFAULT_QUICK_OPEN_LIMIT: usize = 30;
+pub const MAX_QUICK_OPEN_LIMIT: usize = 100;
+
+/// Monotonically increasing committed generation of the derived index (`index.sqlite`).
+/// Strictly separate from file `SourceRevision` (spec section 6.3).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct IndexGeneration(u64);
+
+impl IndexGeneration {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for IndexGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Exact UTF-8 byte range `[start_byte, end_byte)` and 1-based inclusive line span within a source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct SourceRange {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+/// Summary status of the derived index for a vault or daemon instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStatus {
+    pub state: IndexState,
+    pub generation: IndexGeneration,
+    pub index_schema_version: u32,
+    pub indexed_sources: u64,
+    pub total_chunks: u64,
+    pub total_links: u64,
+    pub total_tags: u64,
+    pub pending_jobs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_indexed_at_ms: Option<i64>,
+}
+
+impl Default for IndexStatus {
+    fn default() -> Self {
+        Self {
+            state: IndexState::Unavailable,
+            generation: IndexGeneration::new(0),
+            index_schema_version: 0,
+            indexed_sources: 0,
+            total_chunks: 0,
+            total_links: 0,
+            total_tags: 0,
+            pending_jobs: 0,
+            last_error: None,
+            last_indexed_at_ms: None,
+        }
+    }
+}
+
+/// Structured Markdown heading entry with hierarchical path and source range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadingEntry {
+    pub level: u8,
+    pub text: String,
+    pub slug: String,
+    pub heading_path: Vec<String>,
+    pub range: SourceRange,
+}
+
+/// Aggregated tag summary within an authorized vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSummary {
+    pub tag: String,
+    pub note_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    WikiLink,
+    WikiEmbed,
+    MarkdownLink,
+    MarkdownImage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkResolutionStatus {
+    Resolved,
+    Ambiguous,
+    Unresolved,
+    External,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedLink {
+    pub kind: LinkKind,
+    pub raw_target: String,
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub range: SourceRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLinkTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLink {
+    pub link: ExtractedLink,
+    pub status: LinkResolutionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<ResolvedLinkTarget>,
+    #[serde(default)]
+    pub candidates: Vec<ResolvedLinkTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklinkEntry {
+    pub source_id: SourceId,
+    pub source_relative_path: String,
+    pub source_title: String,
+    pub source_revision: SourceRevision,
+    pub kind: LinkKind,
+    pub raw_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_heading: Option<String>,
+    #[serde(default)]
+    pub heading_path: Vec<String>,
+    pub range: SourceRange,
+    pub snippet: String,
+}
+
+/// Complete indexed metadata for a single note: outline headings, tags, outgoing links, and backlinks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteMetadata {
+    pub vault_id: VaultId,
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub title: String,
+    pub revision: SourceRevision,
+    pub index_generation: IndexGeneration,
+    pub index_state: IndexState,
+    pub headings: Vec<HeadingEntry>,
+    pub tags: Vec<String>,
+    pub outgoing_links: Vec<ResolvedLink>,
+    pub backlinks: Vec<BacklinkEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchNotesRequest {
+    pub vault_id: VaultId,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl SearchNotesRequest {
+    pub fn effective_limit(&self) -> usize {
+        self.limit
+            .unwrap_or(DEFAULT_SEARCH_LIMIT)
+            .clamp(1, MAX_SEARCH_LIMIT)
+    }
+}
+
+/// Structured lexical search hit fulfilling spec section 12.4.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub source_id: SourceId,
+    pub source_kind: String,
+    pub title: String,
+    pub display_source: String,
+    pub relative_path: String,
+    pub revision: SourceRevision,
+    pub heading_path: Vec<String>,
+    pub range: SourceRange,
+    pub snippet: String,
+    /// UTF-8 byte ranges inside `snippet` corresponding to verified literal matches in original text.
+    #[serde(default)]
+    pub highlight_ranges: Vec<(usize, usize)>,
+    pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docpack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_version: Option<String>,
+    pub freshness: IndexState,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchNotesResponse {
+    pub vault_id: VaultId,
+    pub query: String,
+    pub index_generation: IndexGeneration,
+    pub freshness: IndexState,
+    pub total_hits: u64,
+    pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickOpenRequest {
+    pub vault_id: VaultId,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl QuickOpenRequest {
+    pub fn effective_limit(&self) -> usize {
+        self.limit
+            .unwrap_or(DEFAULT_QUICK_OPEN_LIMIT)
+            .clamp(1, MAX_QUICK_OPEN_LIMIT)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuickOpenItem {
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub title: String,
+    pub revision: SourceRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_line: Option<u32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveLinkRequest {
+    pub vault_id: VaultId,
+    pub from_relative_path: String,
+    pub kind: LinkKind,
+    pub raw_target: String,
+}
+
+/// Verifies a previously indexed source reference against the live file on disk (spec sections 10.3 & 11.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocateSourceRequest {
+    pub vault_id: VaultId,
+    pub source_id: SourceId,
+    pub expected_revision: SourceRevision,
+    pub range: SourceRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_heading: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LocateSourceResponse {
+    Current {
+        source_id: SourceId,
+        relative_path: String,
+        revision: SourceRevision,
+        range: SourceRange,
+        excerpt: String,
+    },
+    StaleRevision {
+        source_id: SourceId,
+        relative_path: String,
+        expected_revision: SourceRevision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_revision: Option<SourceRevision>,
+        deleted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relocated_range: Option<SourceRange>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Svg,
+}
+
+/// Authorized local image asset served by daemon for read-only native preview (spec section 10.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalImageAsset {
+    pub relative_path: String,
+    pub revision: SourceRevision,
+    pub format: LocalImageFormat,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexRebuildReport {
+    pub vault_id: VaultId,
+    pub generation: IndexGeneration,
+    pub indexed_files: u64,
+    pub skipped_files: u64,
+    pub failed_files: u64,
+    pub total_chunks: u64,
+    pub total_links: u64,
+    pub total_tags: u64,
+    pub elapsed_ms: u64,
+}

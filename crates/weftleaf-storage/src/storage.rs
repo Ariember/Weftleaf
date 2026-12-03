@@ -8,10 +8,11 @@ use std::time::UNIX_EPOCH;
 use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, DirectoryEntry, DirectoryEntryKind,
-    DirectoryListing, DocumentExternalState, ErrorCode, IndexState, LineEnding, OpenedDocument,
-    OperationId, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
-    SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, UserConfig, VaultId,
-    VaultStoragePort, VaultSummary, decode_utf8_document, encode_utf8_document,
+    DirectoryListing, DocumentExternalState, ErrorCode, IndexState, LineEnding, LocalImageAsset,
+    LocalImageFormat, OpenedDocument, OperationId, RecoveryDraftRequest, RecoveryDraftSummary,
+    RecoveryKind, SaveDocumentOutcome, SaveDocumentRequest, SourceId, SourceRevision,
+    TextEncodingInfo, UserConfig, VaultId, VaultStoragePort, VaultSummary, decode_utf8_document,
+    encode_utf8_document,
 };
 
 use crate::config_store;
@@ -114,6 +115,10 @@ impl VaultStoragePort for LocalVaultStorage {
     fn open_vault(&self, root_path: &Path) -> Result<VaultSummary, CoreError> {
         let canonical = canonicalize_vault_root(root_path)?;
         self.state_db.upsert_vault(&canonical)
+    }
+
+    fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError> {
+        self.state_db.list_vaults()
     }
 
     fn list_directory(
@@ -824,6 +829,94 @@ impl VaultStoragePort for LocalVaultStorage {
         self.state_db.list_unresolved_recoveries(vault_id)
     }
 
+    fn read_local_image(
+        &self,
+        vault_id: VaultId,
+        from_relative_path: &str,
+        raw_target: &str,
+    ) -> Result<LocalImageAsset, CoreError> {
+        const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+        let trimmed = raw_target.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+        {
+            return Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                "remote image loading is disabled by default",
+            ));
+        }
+
+        let vault = self.state_db.get_vault(vault_id)?;
+        let candidate_rel = resolve_relative_attachment_candidate(from_relative_path, trimmed)?;
+        let abs_path = match resolve_within_vault(&vault.root_path, &candidate_rel, true) {
+            Ok(p) if p.is_file() => p,
+            _ => {
+                // Fallback: try vault-root or `assets/` lookup for bare wiki embeds like `![[diagram.png]]`.
+                let direct_rel = validate_relative_path(trimmed, false)?;
+                match resolve_within_vault(&vault.root_path, &direct_rel, true) {
+                    Ok(p) if p.is_file() => p,
+                    _ => {
+                        let assets_rel =
+                            validate_relative_path(&format!("assets/{trimmed}"), false)?;
+                        let p = resolve_within_vault(&vault.root_path, &assets_rel, true)?;
+                        if !p.is_file() {
+                            return Err(CoreError::new(
+                                ErrorCode::NotFound,
+                                format!("local image not found: {trimmed}"),
+                            ));
+                        }
+                        p
+                    }
+                }
+            }
+        };
+
+        let format = detect_image_format(&abs_path).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::UnsupportedEncoding,
+                "attachment is not a supported preview image format",
+            )
+        })?;
+
+        let meta = std::fs::metadata(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("cannot inspect local image: {err}"),
+            )
+        })?;
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(CoreError::new(
+                ErrorCode::TooLarge,
+                format!(
+                    "image size ({} bytes) exceeds {} byte preview cap",
+                    meta.len(),
+                    MAX_IMAGE_BYTES
+                ),
+            ));
+        }
+
+        let bytes = std::fs::read(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("failed to read local image: {err}"),
+            )
+        })?;
+        let revision = SourceRevision::from_bytes(&bytes);
+        let rel_display = abs_path
+            .strip_prefix(&vault.root_path)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| candidate_rel);
+
+        Ok(LocalImageAsset {
+            relative_path: rel_display,
+            revision,
+            format,
+            bytes,
+        })
+    }
+
     fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError> {
         config_store::load_config(&self.config_path)
     }
@@ -862,6 +955,57 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 fn is_markdown_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+fn detect_image_format(path: &Path) -> Option<LocalImageFormat> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(LocalImageFormat::Png),
+        "jpg" | "jpeg" => Some(LocalImageFormat::Jpeg),
+        "gif" => Some(LocalImageFormat::Gif),
+        "webp" => Some(LocalImageFormat::Webp),
+        "bmp" => Some(LocalImageFormat::Bmp),
+        "svg" => Some(LocalImageFormat::Svg),
+        _ => None,
+    }
+}
+
+fn resolve_relative_attachment_candidate(
+    from_relative_path: &str,
+    raw_target: &str,
+) -> Result<String, CoreError> {
+    let normalized_target = raw_target.trim().replace('\\', "/");
+    if normalized_target.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            "empty attachment path",
+        ));
+    }
+    let clean_from = validate_relative_path(from_relative_path, true)?;
+    let mut parts: Vec<String> = clean_from
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    // Drop current filename to get source directory.
+    if !parts.is_empty() {
+        parts.pop();
+    }
+    for seg in normalized_target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        "relative attachment path escapes vault root",
+                    ));
+                }
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    validate_relative_path(&parts.join("/"), false)
 }
 
 #[cfg(test)]

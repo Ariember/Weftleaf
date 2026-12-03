@@ -149,6 +149,38 @@ impl StateDb {
         })
     }
 
+    pub fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT vault_id, root_path, display_name FROM vaults ORDER BY last_opened_at_ms DESC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_str, root_path, display_name) = row.map_err(map_sql_err)?;
+            let vault_id = VaultId::from_str(&id_str)?;
+            let available = Path::new(&root_path).is_dir();
+            out.push(VaultSummary {
+                vault_id,
+                root_path,
+                display_name,
+                available,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn get_or_create_source_identity(
         &self,
         vault_id: VaultId,

@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+markdown-parser = ["dep:pulldown-cmark"]
+
 [dependencies]
 blake3.workspace = true
+pulldown-cmark = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

@@ -190,6 +190,9 @@ fn offline_diagnostics(profile: &ProfilePaths, warnings: Vec<String>) -> Diagnos
         daemon_connected: false,
         daemon_status: None,
         state_db_schema_version: None,
+        index_db_schema_version: None,
+        index_generation: None,
+        index_state: None,
         recoverable_warnings: warnings,
     }
 }

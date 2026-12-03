@@ -52,8 +52,12 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let section = self.settings_section;
+        // GPUI's `overflow_hidden()` clips to a rectangular mask rather than a
+        // rounded rect, so child panes sitting flush against the modal's 1px
+        // outer border must carry the matching concentric inner corner radii.
+        let inner_radius = radius::XL - px(1.0);
 
-        let nav_column = self.render_settings_nav(section, p, cx);
+        let nav_column = self.render_settings_nav(section, inner_radius, p, cx);
         let content_body = match section {
             SettingsSection::Appearance => self.render_settings_appearance(p, cx),
             SettingsSection::Editor => self.render_settings_editor(p, cx),
@@ -73,6 +77,7 @@ impl WeftleafApp {
             .px(px(28.0))
             .pt(px(20.0))
             .pb(px(16.0))
+            .rounded_tr(inner_radius)
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border_subtle)
@@ -123,6 +128,7 @@ impl WeftleafApp {
             .min_w_0()
             .min_h_0()
             .h_full()
+            .rounded_r(inner_radius)
             .bg(p.canvas)
             .child(content_header)
             .child(
@@ -168,6 +174,7 @@ impl WeftleafApp {
     fn render_settings_nav(
         &self,
         active: SettingsSection,
+        inner_radius: gpui_kit::Pixels,
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -247,6 +254,7 @@ impl WeftleafApp {
             .flex_none()
             .w(px(204.0))
             .h_full()
+            .rounded_l(inner_radius)
             .bg(p.sidebar_bg)
             .border_r_1()
             .border_color(p.border_subtle)

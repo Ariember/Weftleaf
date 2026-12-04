@@ -354,6 +354,11 @@ quadrantChart
 ```
 "#,
     },
+    SampleDoc {
+        tab_label: "扩展 / HTML",
+        title: "扩展与原始 HTML",
+        markdown: include_str!("扩展与原始HTML.md"),
+    },
 ];
 
 struct ShowcaseApp {

@@ -1,6 +1,6 @@
 //! Weftleaf Desktop preview adapter built on the standalone [`weftleaf_markdown`] component kit.
 //!
-//! Strictly read-only and zero WebView. Raw HTML is rendered as literal text (never executed).
+//! Read-only native preview. Supported HTML maps to text styles; other tags display as source.
 //! Local images are fetched via daemon IPC; remote images are only fetched when the user opted in
 //! (settings switch) or explicitly loaded one image from its context menu. Both share one bounded
 //! 16 MiB decoded-bytes cache.

@@ -59,4 +59,4 @@ flowchart TB
   3. `notify 9.0.0` watcher 提示（220ms 去重防抖；遇到溢出、错误或目录级重命名时降级触发增量协调扫描）
   4. 全库增量扫描与显式重建（每批 64 篇解析后在单事务中批量同步 `state.sqlite` `source_identity` 并原子写入 `index.sqlite`，全量重建结束执行 FTS5 `optimize`，受 2 并发信号量与每库取消令牌约束，旧任务提交前经单路径 generation 复核防止覆盖新保存版本）
 - **无词典中文与代码符号检索（ADR-005）**：连续汉字生成单字与相邻双字 token，英文/代码保留完整标识符并切分 `snake_case`/`camelCase`/`PascalCase` 及常见运算符；所有查询逐词加引号转义，绝不拼装原始 FTS5 表达式；高亮范围直接在原始未预处理片段上计算 UTF-8 字节边界。
-- **原生只读预览与过期定位核对**：桌面端使用 `weftleaf_core::markdown`（与索引器共享同一解析器）在 GPUI 中原生绘制只读预览，零 WebView；远程图片默认不联网加载（仅在用户开启「自动加载远程图片」或右键单独加载时，由桌面端经系统 WinHTTP 在受限工作线程中拉取，不经过 daemon，CLI/MCP 也没有该能力），原始 HTML 仅按原文展示；点击搜索结果或反链时先调用 `locate_source(expected_revision)` 核对磁盘真实 BLAKE3 revision，若已变化则返回 `StaleRevision` 与可选标题重定位行号，绝不把旧片段套在新文件上。
+- **原生只读预览与过期定位核对**：桌面端使用 `weftleaf_markdown::MarkdownDocument` 在 GPUI 中原生绘制只读预览，零 WebView；远程图片默认不联网加载（仅在用户开启「自动加载远程图片」或右键单独加载时，由桌面端经系统 WinHTTP 在受限工作线程中拉取，不经过 daemon，CLI/MCP 也没有该能力），无属性的简单 HTML 排版映射为原生文字节点，其他 HTML 标签显示源码，HTML 属性无法触发脚本、导航或资源加载；点击搜索结果或反链时先调用 `locate_source(expected_revision)` 核对磁盘真实 BLAKE3 revision，若已变化则返回 `StaleRevision` 与可选标题重定位行号，绝不把旧片段套在新文件上。

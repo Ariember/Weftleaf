@@ -93,7 +93,7 @@
 - **原生 LaTeX 数学排版**：纯 Rust GPUI TeX 盒子引擎，支持行内/块级公式、分式、矩阵、`aligned` / `cases`、根式、上下限、`\boxed` 及公式内中文。
 - **原生 Mermaid 图表渲染**：纯 Rust 支持 **Flowchart、Sequence、State、Class、ER、Pie、Mindmap、Gantt** 8 类图表与语法高亮；支持单块 / 整篇「图表 · 源码」切换、自适应 / 手动缩放、一键复制，以及独立 `.mmd` / `.mermaid` 文件预览。
 - **常见非 Markdown 文件只读预览**：原生图片查看器（PNG / JPEG / GIF / WebP / BMP / SVG / ICO / TIFF）、CSV / TSV 表格、JSON / TOML 校验预览、代码与纯文本、ZIP 归档目录列表及 PDF / 办公文档 / 音视频元信息卡。
-- **默认保守安全策略**：默认不自动联网加载远程图片、不执行原始 HTML（按原文等宽块展示）；本地图片经 `weftleafd` 授权加载并受 16 MiB 缓存上限约束。
+- **安全预览**：无属性的常用 HTML 排版标签由 GPUI 绘制，其余标签显示源码。HTML 不执行脚本或加载资源。Markdown 远程图片默认按需加载，本地图片经 `weftleafd` 授权读取并受 16 MiB 缓存上限约束。
 
 ### 3. 双库隔离检索、双链与关系图谱（S2）
 
@@ -192,6 +192,7 @@ $WeftleafDemoVault  = Join-Path (Get-Location) "fixtures\demo-vault"
 > ```powershell
 > cargo run -p weftleaf-markdown --example showcase --locked
 > ```
+> 在示例命令末尾加上 `-- --sample 6` 可直接打开「扩展 / HTML」，查看上下标、键帽、高亮和脚本源码。桌面端的「S2-本地知识库演示」也可按 `Ctrl+Shift+V` 分栏对照。
 > 或以关系图谱视图直接启动示例库：`--mode graph`。
 
 <details>

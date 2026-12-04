@@ -8,8 +8,16 @@
 - **零新增第三方 crate**：`Cargo.lock` 仅新增本地工作区成员 `weftleaf-markdown`（仅依赖已锁定的 `gpui-kit = "=0.12.0"` 与 `pulldown-cmark = "0.13.6"`）；
 - **100% 独立可迁移**：`weftleaf-markdown` 不依赖 `weftleaf-core` / `weftleaf-storage` / `weftleaf-daemon` / `weftleaf-protocol`，内置全部 24×24 Line-Duotone SVG 矢量图标（经 `svg().data(...)` 内存直接渲染，宿主应用无需注册任何 `AssetSource`）；
 - **原生 GPUI 绘制、零 WebView**：全部排版、LaTeX 数学公式与代码高亮均基于 GPUI 文本整形与 GPU 矢量/四边形绘制；
-- **安全与只读边界**：不反向改写 Markdown 原文，原始 HTML 仅作安全源码展示绝不执行，远程图片默认绝不自动联网加载，桌面端本地图片继续经 `weftleafd` 授权读取并保持 16 MiB 缓存上限；
+- **安全与只读边界**：预览不回写 Markdown 原文；HTML 排版白名单及源码回退见下节。远程图片默认不自动联网加载，桌面端本地图片经 `weftleafd` 授权读取并保持 16 MiB 缓存上限；
 - **`weftleaf-cli` 依赖隔离**：继续零 GPUI / SQLite / `pulldown-cmark` / `notify` / `weftleaf-markdown` 依赖。
+
+## 扩展与原始 HTML 快捷预览
+
+桌面示例库中打开「S2-本地知识库演示」，按 `Ctrl+Shift+V` 对照源码和渲染结果。独立演示入口为 `cargo run -p weftleaf-markdown --example showcase --locked -- --sample 6`。
+
+- 原生解析测试覆盖键帽、高亮、上下标、换行和源码行号。HTML 文本中的笔记嵌入标记保持纯文本，转义后的尖括号不会被二次解释为标签。
+- 不支持的块保留完整源码。脚本、事件属性、图片、文件链接、iframe 和错配标签用例均未产生本地或远程图片目标。
+- 本轮运行 Markdown 与桌面端的 `--locked` 测试，另检查格式和两个 crate 的全目标 Clippy。桌面端原有的联网取图用例按默认设置跳过。
 
 ## 已实现的核心组件与设计
 

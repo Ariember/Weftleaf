@@ -55,4 +55,7 @@ let code = CodeBlockView::new("snippet", Some("rust".into()), "fn main() {}", &t
 ```bash
 cargo run -p weftleaf-markdown --example showcase -- --theme light --sample 0
 cargo run -p weftleaf-markdown --example showcase -- --theme dark --sample 2
+cargo run -p weftleaf-markdown --example showcase --locked -- --sample 6
 ```
+
+「扩展 / HTML」演示高亮、标签、Callout 与 HTML 排版。行内支持包住纯文本的 `b/strong`、`i/em`、`mark`、`kbd/code`、`sup/sub` 和换行 `br`。单个无属性的 `<p>` 块可以混排文字和这些标签；块中出现属性、其他元素或不匹配的闭合标签时，整块显示源码。HTML 属性不会生成链接、文件读取或网络请求。

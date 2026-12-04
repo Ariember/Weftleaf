@@ -25,6 +25,7 @@
 //! ```
 
 pub mod code_block;
+mod html;
 pub mod icons;
 pub mod inline_flow;
 pub mod latex;

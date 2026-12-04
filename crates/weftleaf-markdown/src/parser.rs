@@ -6,7 +6,7 @@
 //! - Inline LaTeX (`$...$`) and Display LaTeX (`$$...$$`, ```` ```math ```` / `latex` / `katex`)
 //! - GFM tables with column alignment, task lists, nested lists, footnotes
 //! - `[[wikilink]]`, `![[embed]]`, `#tag`, `==highlight==`, `^sup^`, `~sub~`, `~~strike~~`
-//! - Strict read-only safety: raw HTML is preserved as literal text and never executed.
+//! - Raw HTML: passive native text formatting with literal fallback for other markup.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -771,6 +771,21 @@ impl<'a> DocBuilder<'a> {
     }
 
     fn handle_event(&mut self, event: Event<'_>, start: usize, end: usize) {
+        // Consume the plain body before Markdown extensions can turn it into actions.
+        if let Event::InlineHtml(close) = &event
+            && close.starts_with("</")
+        {
+            let text = std::mem::take(&mut self.pending_text);
+            if let Some(last) = self.inline_buffer().and_then(|buf| buf.last_mut())
+                && let Inline::RawHtml(open) = last
+                && let Some(span) = crate::html::styled_text(open, &text, close)
+            {
+                *last = span;
+                self.append_heading_plain(&text);
+                return;
+            }
+            self.pending_text = text;
+        }
         if !matches!(event, Event::Text(_)) {
             self.flush_pending_text();
         }
@@ -1074,9 +1089,10 @@ impl<'a> DocBuilder<'a> {
                         raw,
                     }) = self.stack.pop()
                     {
-                        self.push_block(Block::RawHtml {
-                            raw,
-                            range: self.line_index.range(h_start, end),
+                        let range = self.line_index.range(h_start, end);
+                        self.push_block(match crate::html::paragraph(&raw) {
+                            Some(inlines) => Block::Paragraph { inlines, range },
+                            None => Block::RawHtml { raw, range },
                         });
                     }
                 }
@@ -1199,7 +1215,12 @@ impl<'a> DocBuilder<'a> {
                 }
             }
             Event::InlineHtml(html) => {
-                self.push_inline(Inline::RawHtml(html.to_string()));
+                if crate::html::is_break(&html) {
+                    self.append_heading_plain(" ");
+                    self.push_inline(Inline::HardBreak);
+                } else {
+                    self.push_inline(Inline::RawHtml(html.to_string()));
+                }
             }
             Event::SoftBreak => {
                 if !self.is_inside_code_or_html() {
@@ -1239,6 +1260,12 @@ impl<'a> DocBuilder<'a> {
     }
 
     fn push_inline(&mut self, inline: Inline) {
+        if let Some(buffer) = self.inline_buffer() {
+            buffer.push(inline);
+        }
+    }
+
+    fn inline_buffer(&mut self) -> Option<&mut Vec<Inline>> {
         match self.stack.last_mut() {
             Some(Container::Heading { inlines, .. })
             | Some(Container::Paragraph { inlines, .. })
@@ -1248,9 +1275,9 @@ impl<'a> DocBuilder<'a> {
             | Some(Container::Strikethrough(inlines))
             | Some(Container::Superscript(inlines))
             | Some(Container::Subscript(inlines))
-            | Some(Container::Link { inlines, .. }) => inlines.push(inline),
-            Some(Container::ListItem { inline_buf, .. }) => inline_buf.push(inline),
-            _ => {}
+            | Some(Container::Link { inlines, .. }) => Some(inlines),
+            Some(Container::ListItem { inline_buf, .. }) => Some(inline_buf),
+            _ => None,
         }
     }
 
@@ -1571,6 +1598,64 @@ fn parse_inline_tag(text: &str, hash_idx: usize) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_formatting_produces_passive_text_and_preserves_source_lines() {
+        let doc = MarkdownDocument::parse(
+            "# H<sub>2</sub>O<br/>键盘\n\n按 <KBD>Ctrl &amp; P</kbd>，<mark>![[ignore.png]]</mark>。\n\n<p><strong>&lt;img&gt; &amp;lt;</strong><BR />m<sup>2</sup></p>",
+        );
+        assert_eq!(doc.headings[0].text, "H2O 键盘");
+        let Block::Paragraph { inlines, .. } = &doc.blocks[1] else {
+            panic!("expected inline HTML in a paragraph");
+        };
+        assert!(inlines.contains(&Inline::InlineCode("Ctrl & P".into())));
+        assert!(inlines.contains(&Inline::Highlight(vec![Inline::Text(
+            "![[ignore.png]]".into()
+        )])));
+        assert!(doc.collect_local_image_targets().is_empty());
+        assert_eq!(
+            doc.blocks[2],
+            Block::Paragraph {
+                inlines: vec![
+                    Inline::Strong(vec![Inline::Text("<img> &lt;".into())]),
+                    Inline::HardBreak,
+                    Inline::Text("m".into()),
+                    Inline::Superscript(vec![Inline::Text("2".into())])
+                ],
+                range: LineRange {
+                    start_line: 5,
+                    end_line: 5
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn unsupported_html_preserves_source_and_registers_no_resources() {
+        for raw in [
+            "<p><b>ok</b><img src='https://example.invalid/a.png'></p>",
+            "<p><b onclick='action()'>click</b></p>",
+            "<p><em>mixed</strong></p>",
+            "<p><a href='file:///note'>note</a></p>",
+            "<script>const label = 'sample';</script>",
+            "<iframe src='local.html'></iframe>",
+        ] {
+            let doc = MarkdownDocument::parse(raw);
+            assert!(
+                matches!(&doc.blocks[..], [Block::RawHtml { raw: source, .. }] if source == raw)
+            );
+            assert!(doc.collect_remote_image_targets().is_empty());
+            assert!(doc.collect_local_image_targets().is_empty());
+        }
+        let doc =
+            MarkdownDocument::parse("前 <br title='换行'><img src='local.png'> 后 `<b>x</b>`");
+        let Block::Paragraph { inlines, .. } = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(inlines.contains(&Inline::RawHtml("<br title='换行'>".into())));
+        assert!(inlines.contains(&Inline::RawHtml("<img src='local.png'>".into())));
+        assert!(inlines.contains(&Inline::InlineCode("<b>x</b>".into())));
+    }
 
     #[test]
     fn splits_local_and_remote_image_targets_without_duplicates() {

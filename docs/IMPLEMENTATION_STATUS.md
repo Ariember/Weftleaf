@@ -35,6 +35,8 @@
 
 ## S2：可用的本地笔记库
 
+扩展与原始 HTML 的快捷演示已接入桌面分栏及独立 showcase。支持的标签只生成原生文字样式，安全回退范围与验证记录见 [Markdown 预览验证](verification/markdown-latex-highlight-verification.md#扩展与原始-html-快捷预览)。
+
 | 交付项 | 状态 | 说明与证据 |
 | --- | --- | --- |
 | 独立派生索引库 `profile/index.sqlite`（FTS5 建表/写入/查询/删除/重建）与双库隔离 | 已验证 | `schema_version = 2`（`content='', contentless_delete=1, detail=column`，`rowid = chunk_id` 精确删除），独立 1 writer + 2 read-only 连接池（每连接 4 MiB cache 上限）；实测物理删除 `index.sqlite` 并重建后 `state.sqlite` 与恢复记录 100% 保留 |

@@ -1,0 +1,1818 @@
+//! Workspace tab strip (`TabBar::folder()`), multi-tab lifecycle management,
+//! per-tab navigation header, and context menus for tabs and sidebar notes.
+
+use std::path::{Component, Path, PathBuf};
+
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    Window, div, px, transparent_black,
+};
+use weftleaf_core::{CreateDocumentRequest, FilePreviewCategory, OperationId, is_markdown_path};
+use weftleaf_markdown::MermaidDisplayMode;
+
+use crate::file_preview_view::category_icon;
+use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, sized_icon};
+use crate::tabs::{TabId, TabTarget};
+use crate::theme::radius;
+use crate::ui::Segmented;
+use crate::view_models::{
+    EditorSession, NavigationHistory, PendingNavigation, SaveState, SidebarTab, ViewMode,
+    parent_dir,
+};
+use crate::views::{WeftleafApp, display_note_name};
+
+/// Resolves a vault-relative path safely to an absolute OS path inside `vault_root`.
+/// Rejects parent traversal (`..`), prefixes, and root components as defense-in-depth.
+pub(crate) fn resolve_vault_absolute_path(
+    vault_root: &str,
+    relative_path: &str,
+) -> Option<PathBuf> {
+    if vault_root.is_empty() {
+        return None;
+    }
+    let mut full = PathBuf::from(vault_root);
+    let cleaned = relative_path.replace('\\', "/");
+    for seg in cleaned.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return None;
+        }
+        let p = Path::new(seg);
+        let mut comps = p.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(part)), None) => full.push(part),
+            _ => return None,
+        }
+    }
+    Some(full)
+}
+
+/// Builds a vault-relative sibling copy path (e.g. `dir/笔记.md` -> `dir/笔记 副本.md`).
+/// Daemon `auto_rename_on_conflict` handles numbering if `笔记 副本.md` already exists.
+pub(crate) fn build_note_copy_path(relative_path: &str) -> String {
+    let (dir, name) = match relative_path.rsplit_once('/') {
+        Some((d, n)) => (Some(d), n),
+        None => (None, relative_path),
+    };
+    let lower = name.to_ascii_lowercase();
+    let (stem, ext) = if lower.ends_with(".markdown") {
+        (
+            &name[..name.len() - ".markdown".len()],
+            &name[name.len() - ".markdown".len()..],
+        )
+    } else if lower.ends_with(".md") {
+        (
+            &name[..name.len() - ".md".len()],
+            &name[name.len() - ".md".len()..],
+        )
+    } else {
+        (name, ".md")
+    };
+    let stem = if stem.is_empty() { "未命名" } else { stem };
+    let copy_name = format!("{stem} 副本{ext}");
+    match dir {
+        Some(d) if !d.is_empty() => format!("{d}/{copy_name}"),
+        _ => copy_name,
+    }
+}
+
+/// Formats a Markdown wikilink target (`[[stem]]`) for quick clipboard copy.
+pub(crate) fn build_wikilink_text(relative_path: &str) -> String {
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    format!("[[{}]]", display_note_name(file_name))
+}
+
+impl WeftleafApp {
+    /// Saves the currently active workspace fields back into the active [`WorkspaceTab`].
+    pub(crate) fn stash_active_tab(&mut self) {
+        let Some(active_id) = self.tabs.active_id() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(active_id) {
+            tab.view_mode = self.view_mode;
+            tab.mermaid_preview_mode = self.mermaid_preview_mode;
+            tab.history = self.history.clone();
+            if self.graph_open {
+                tab.target = TabTarget::Graph;
+                tab.session = None;
+                tab.file_preview = None;
+                tab.note_metadata = None;
+            } else if let Some(session) = &self.session {
+                tab.target = TabTarget::Note {
+                    relative_path: session.relative_path.clone(),
+                };
+                tab.session = Some(session.clone());
+                tab.file_preview = None;
+                tab.note_metadata = self.note_metadata.clone();
+            } else if let Some(fp) = &self.file_preview {
+                tab.target = TabTarget::FilePreview {
+                    relative_path: fp.preview.relative_path.clone(),
+                };
+                tab.session = None;
+                tab.file_preview = Some(fp.clone());
+                tab.note_metadata = None;
+            } else if tab.target.is_empty() {
+                tab.session = None;
+                tab.file_preview = None;
+                tab.note_metadata = None;
+            }
+        }
+    }
+
+    /// Ensures the active tab's target & cached session mirror a freshly opened/saved document.
+    pub(crate) fn sync_active_tab_document(&mut self, session: &EditorSession) {
+        let tab_id = self
+            .tabs
+            .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.target = TabTarget::Note {
+                relative_path: session.relative_path.clone(),
+            };
+            tab.view_mode = self.view_mode;
+            tab.mermaid_preview_mode = self.mermaid_preview_mode;
+            tab.history = self.history.clone();
+            tab.session = Some(session.clone());
+            tab.file_preview = None;
+        }
+        self.scroll_active_tab_into_view();
+    }
+
+    /// Ensures the active tab mirrors a freshly opened non-Markdown file preview.
+    pub(crate) fn sync_active_tab_file_preview(&mut self, relative_path: &str) {
+        let tab_id = self
+            .tabs
+            .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.target = TabTarget::FilePreview {
+                relative_path: relative_path.to_string(),
+            };
+            tab.history = self.history.clone();
+            tab.session = None;
+            tab.file_preview = self.file_preview.clone();
+            tab.note_metadata = None;
+        }
+        self.scroll_active_tab_into_view();
+    }
+
+    /// Discards an unsaveable dirty active buffer (only called when the user explicitly chooses
+    /// "放弃修改" on the confirmation banner), evicting it from `EditorAdapter` if unshared.
+    pub(crate) fn discard_active_dirty_session(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let source_id = session.source_id;
+        session.dirty = false;
+        session.save_state = SaveState::Saved;
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.session = None;
+        }
+        let shared = self.tabs.tabs().iter().any(|t| {
+            Some(t.id) != self.tabs.active_id()
+                && t.session.as_ref().is_some_and(|s| s.source_id == source_id)
+        });
+        if !shared {
+            self.editor.evict_document(source_id);
+        }
+    }
+
+    pub(crate) fn scroll_active_tab_into_view(&self) {
+        if let Some(ix) = self.tabs.active_index() {
+            self.tab_bar_scroll.scroll_to_item(ix);
+        }
+    }
+
+    fn active_session_needs_flush(&self) -> bool {
+        !self.graph_open
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.dirty || matches!(s.save_state, SaveState::Saving))
+    }
+
+    // ── Public tab actions (safe with real-time save & conflict guards) ────────
+
+    pub(crate) fn request_switch_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.active_id() == Some(tab_id) || self.tabs.get(tab_id).is_none() {
+            return;
+        }
+        if self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(PendingNavigation::SwitchTab(tab_id), window, cx);
+            return;
+        }
+        self.switch_to_tab_now(tab_id, window, cx);
+    }
+
+    pub(crate) fn switch_to_tab_now(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.get(tab_id).is_none() {
+            return;
+        }
+        if self.tabs.active_id() == Some(tab_id) {
+            self.scroll_active_tab_into_view();
+            cx.notify();
+            return;
+        }
+        self.dismiss_inline_block_edit();
+        self.stash_active_tab();
+        self.tabs.set_active(tab_id);
+        self.load_active_tab_into_workspace(window, cx);
+    }
+
+    /// Loads `self.tabs.active()` into `WeftleafApp`'s live workspace fields.
+    /// Does NOT stash the previous tab — call `stash_active_tab()` beforehand when switching.
+    pub(crate) fn load_active_tab_into_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.latest_open_seq = self.latest_open_seq.saturating_add(1);
+        self.pending_navigation = None;
+        self.banner_error = None;
+        self.info_notice = None;
+        self.stale_locate_notice = None;
+        self._auto_save_task = None;
+        self._recovery_task = None;
+
+        let Some(tab) = self.tabs.active().cloned() else {
+            self.graph_open = false;
+            self.graph.interaction.reset();
+            self.session = None;
+            self.file_preview = None;
+            self.note_metadata = None;
+            self.preview_loading = false;
+            self.history.clear();
+            self.restore_focus(window, cx);
+            cx.notify();
+            return;
+        };
+
+        self.view_mode = tab.view_mode;
+        self.mermaid_preview_mode = tab.mermaid_preview_mode;
+        self.mermaid_mode_generation = self.mermaid_mode_generation.wrapping_add(1);
+        self.history = tab.history.clone();
+
+        match tab.target {
+            TabTarget::Empty => {
+                self.graph_open = false;
+                self.graph.interaction.reset();
+                self.session = None;
+                self.file_preview = None;
+                self.note_metadata = None;
+                self.preview_loading = false;
+                self.restore_focus(window, cx);
+            }
+            TabTarget::Graph => {
+                self.graph_open = true;
+                self.session = None;
+                self.file_preview = None;
+                self.note_metadata = None;
+                self.preview_loading = false;
+                let needs_load = self.graph.sim.vault_id != self.vault.as_ref().map(|v| v.vault_id)
+                    || self.graph.sim.index_generation
+                        != self.index_status.as_ref().map(|s| s.generation)
+                    || (self.graph.raw_graph.is_none() && !self.graph.loading);
+                if needs_load {
+                    self.refresh_vault_graph(true, window, cx);
+                } else {
+                    self.schedule_graph_frame_if_needed(window, cx);
+                }
+                self.restore_focus(window, cx);
+            }
+            TabTarget::Note { relative_path } => {
+                self.graph_open = false;
+                self.graph.interaction.reset();
+                self.file_preview = None;
+                self.preview_loading = false;
+                let reusable = tab
+                    .session
+                    .or_else(|| self.tabs.cached_session_for_path(&relative_path).cloned());
+                if let Some(mut session) = reusable
+                    && self.editor.has_cached_document(session.source_id)
+                {
+                    if let Some(buf_rev) = self.editor.activate_cached_document(session.source_id) {
+                        session.buffer_revision = buf_rev;
+                    }
+                    self.session = Some(session);
+                    self.note_metadata = tab.note_metadata;
+                    self.check_active_document_external_state(window, cx);
+                    self.refresh_active_note_metadata(window, cx);
+                    self.restore_focus(window, cx);
+                } else {
+                    self.session = None;
+                    self.note_metadata = None;
+                    self.open_document_now(relative_path, None, false, window, cx);
+                }
+            }
+            TabTarget::FilePreview { relative_path } => {
+                self.graph_open = false;
+                self.graph.interaction.reset();
+                self.session = None;
+                self.note_metadata = None;
+                if let Some(fp) = tab.file_preview {
+                    self.file_preview = Some(fp);
+                    self.preview_loading = false;
+                    self.restore_focus(window, cx);
+                } else {
+                    self.file_preview = None;
+                    self.open_file_preview_now(relative_path, false, window, cx);
+                }
+            }
+        }
+        self.scroll_active_tab_into_view();
+        cx.notify();
+    }
+
+    pub(crate) fn request_open_path_in_new_tab(
+        &mut self,
+        relative_path: String,
+        target_line: Option<u32>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !activate {
+            let was_empty = self.tabs.is_empty();
+            let target = TabTarget::from_relative_path(relative_path.clone());
+            let new_id =
+                self.tabs
+                    .open_new_tab(target, self.view_mode, self.mermaid_preview_mode, false);
+            if was_empty {
+                // First tab ever opened becomes active immediately.
+                self.tabs.set_active(new_id);
+                self.load_active_tab_into_workspace(window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(
+                PendingNavigation::OpenPathInNewTab {
+                    relative_path,
+                    target_line,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        self.open_path_in_new_tab_now(relative_path, target_line, window, cx);
+    }
+
+    pub(crate) fn open_path_in_new_tab_now(
+        &mut self,
+        relative_path: String,
+        target_line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_inline_block_edit();
+        self.stash_active_tab();
+        let target = TabTarget::from_relative_path(relative_path.clone());
+        let cached = if is_markdown_path(&relative_path) {
+            self.tabs.cached_session_for_path(&relative_path).cloned()
+        } else {
+            None
+        };
+        let new_id =
+            self.tabs
+                .open_new_tab(target, self.view_mode, self.mermaid_preview_mode, true);
+        if let Some(session) = cached
+            && self.editor.has_cached_document(session.source_id)
+        {
+            if let Some(tab) = self.tabs.get_mut(new_id) {
+                tab.session = Some(session);
+            }
+            self.load_active_tab_into_workspace(window, cx);
+            if let Some(line) = target_line {
+                self.jump_editor_to_line(line, window, cx);
+            }
+            return;
+        }
+        self.graph_open = false;
+        self.graph.interaction.reset();
+        self.session = None;
+        self.file_preview = None;
+        self.note_metadata = None;
+        self.history = NavigationHistory::default();
+        self.open_path_now(relative_path, target_line, false, window, cx);
+        self.scroll_active_tab_into_view();
+    }
+
+    pub(crate) fn request_new_empty_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(PendingNavigation::NewEmptyTab, window, cx);
+            return;
+        }
+        self.new_empty_tab_now(window, cx);
+    }
+
+    pub(crate) fn new_empty_tab_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_inline_block_edit();
+        self.stash_active_tab();
+        self.tabs.open_new_tab(
+            TabTarget::Empty,
+            self.view_mode,
+            self.mermaid_preview_mode,
+            true,
+        );
+        self.load_active_tab_into_workspace(window, cx);
+    }
+
+    pub(crate) fn request_close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_id) = self.tabs.active_id() else {
+            return;
+        };
+        self.request_close_tab(active_id, window, cx);
+    }
+
+    pub(crate) fn request_close_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return;
+        };
+        if tab.pinned {
+            self.info_notice = Some("该标签页已锁定，请先取消锁定后再关闭".to_string());
+            cx.notify();
+            return;
+        }
+        if self.tabs.active_id() == Some(tab_id) && self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(PendingNavigation::CloseTab(tab_id), window, cx);
+            return;
+        }
+        self.close_tab_now(tab_id, window, cx);
+    }
+
+    pub(crate) fn close_tab_now(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = self.tabs.active_id() == Some(tab_id);
+        if was_active {
+            self.dismiss_inline_block_edit();
+        }
+        if !self.tabs.close_tab(tab_id) {
+            return;
+        }
+        if was_active {
+            self.load_active_tab_into_workspace(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_close_other_tabs(
+        &mut self,
+        keep_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tabs.has_closable_other_tabs(keep_id) {
+            return;
+        }
+        if self.tabs.close_others_affects_active(keep_id) && self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(
+                PendingNavigation::CloseOtherTabs(keep_id),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.close_other_tabs_now(keep_id, window, cx);
+    }
+
+    pub(crate) fn close_other_tabs_now(
+        &mut self,
+        keep_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_removed = self.tabs.close_others_affects_active(keep_id);
+        if active_removed {
+            self.dismiss_inline_block_edit();
+        } else {
+            self.stash_active_tab();
+        }
+        if self.tabs.close_other_tabs(keep_id) == 0 {
+            return;
+        }
+        if active_removed {
+            self.load_active_tab_into_workspace(window, cx);
+        } else {
+            self.scroll_active_tab_into_view();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_close_tabs_to_right(
+        &mut self,
+        anchor_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tabs.has_closable_tabs_to_right(anchor_id) {
+            return;
+        }
+        if self.tabs.close_right_affects_active(anchor_id) && self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(
+                PendingNavigation::CloseTabsToRight(anchor_id),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.close_tabs_to_right_now(anchor_id, window, cx);
+    }
+
+    pub(crate) fn close_tabs_to_right_now(
+        &mut self,
+        anchor_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_removed = self.tabs.close_right_affects_active(anchor_id);
+        if active_removed {
+            self.dismiss_inline_block_edit();
+        } else {
+            self.stash_active_tab();
+        }
+        if self.tabs.close_tabs_to_right(anchor_id) == 0 {
+            return;
+        }
+        if active_removed {
+            self.load_active_tab_into_workspace(window, cx);
+        } else {
+            self.scroll_active_tab_into_view();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn request_close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.has_any_closable_tabs() {
+            return;
+        }
+        if self.tabs.close_all_affects_active() && self.active_session_needs_flush() {
+            self.flush_or_confirm_navigation(PendingNavigation::CloseAllTabs, window, cx);
+            return;
+        }
+        self.close_all_tabs_now(window, cx);
+    }
+
+    pub(crate) fn close_all_tabs_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_removed = self.tabs.close_all_affects_active();
+        if active_removed {
+            self.dismiss_inline_block_edit();
+        } else {
+            self.stash_active_tab();
+        }
+        if self.tabs.close_all_unpinned() == 0 {
+            return;
+        }
+        if active_removed {
+            self.load_active_tab_into_workspace(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_pin_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if self.tabs.toggle_pin(tab_id).is_some() {
+            self.scroll_active_tab_into_view();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn duplicate_tab_action(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.get(tab_id).is_none() {
+            return;
+        }
+        let is_active = self.tabs.active_id() == Some(tab_id);
+        if is_active {
+            self.stash_active_tab();
+            if let Some(dup_id) = self.tabs.duplicate_tab(tab_id, true) {
+                self.tabs.set_active(dup_id);
+                self.scroll_active_tab_into_view();
+                cx.notify();
+            }
+            return;
+        }
+        // Duplicating an inactive tab into the foreground switches tabs safely.
+        if let Some(dup_id) = self.tabs.duplicate_tab(tab_id, false) {
+            self.request_switch_tab(dup_id, window, cx);
+        }
+    }
+
+    pub(crate) fn set_tab_view_mode(
+        &mut self,
+        tab_id: TabId,
+        mode: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.active_id() == Some(tab_id) {
+            self.set_view_mode(mode, window, cx);
+        } else if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.view_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next_id) = self.tabs.step_active_id(delta) {
+            self.request_switch_tab(next_id, window, cx);
+        }
+    }
+
+    pub(crate) fn reload_tab_from_disk(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.tabs.get(tab_id).map(|t| t.target.clone()) else {
+            return;
+        };
+        if self.tabs.active_id() != Some(tab_id) {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.session = None;
+                tab.file_preview = None;
+                tab.note_metadata = None;
+            }
+            self.request_switch_tab(tab_id, window, cx);
+            return;
+        }
+        match target {
+            TabTarget::Note { relative_path } => {
+                if let Some(session) = &self.session {
+                    self.editor.evict_document(session.source_id);
+                }
+                self.open_document_now(relative_path, None, false, window, cx);
+            }
+            TabTarget::FilePreview { relative_path } => {
+                self.open_file_preview_now(relative_path, false, window, cx);
+            }
+            TabTarget::Graph => {
+                self.refresh_vault_graph(false, window, cx);
+            }
+            TabTarget::Empty => {}
+        }
+    }
+
+    pub(crate) fn reveal_path_in_sidebar(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.user_config.sidebar_open = true;
+            self.persist_user_config(cx);
+        }
+        self.sidebar_tab = SidebarTab::Files;
+        self.current_dir = parent_dir(&relative_path).to_string();
+        self.reveal_in_tree(&relative_path, false, window, cx);
+    }
+
+    /// Creates a real sibling copy of a Markdown note through `weftleafd` IPC.
+    pub(crate) fn duplicate_note_file(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_markdown_path(&relative_path) {
+            return;
+        }
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let copy_path = build_note_copy_path(&relative_path);
+        let client = self.service_client.clone();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let content = match client.open_document(vault_id, relative_path).await {
+                Ok(doc) => doc.content,
+                Err(err) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.banner_error = Some(err);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let res = client
+                .create_document(CreateDocumentRequest {
+                    vault_id,
+                    relative_path: copy_path,
+                    content,
+                    operation_id: OperationId::new(),
+                    auto_rename_on_conflict: true,
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(doc) => {
+                        let created = doc.relative_path.clone();
+                        let name = created.rsplit('/').next().unwrap_or(&created);
+                        view.info_notice = Some(format!("已创建副本：{}", display_note_name(name)));
+                        view.reveal_in_tree(&created, true, window, cx);
+                        view.refresh_index_status(window, cx);
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._doc_task = Some(task);
+    }
+
+    pub(crate) fn copy_text_with_notice(
+        &mut self,
+        text: String,
+        notice: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.info_notice = Some(notice.to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn reveal_vault_path_in_os(&self, relative_path: &str, cx: &gpui_kit::App) {
+        if let Some(vault) = &self.vault
+            && let Some(full) = resolve_vault_absolute_path(&vault.root_path, relative_path)
+        {
+            cx.reveal_path(&full);
+        }
+    }
+
+    pub(crate) fn open_vault_path_with_system(&self, relative_path: &str, cx: &gpui_kit::App) {
+        if FilePreviewCategory::from_path(relative_path) == FilePreviewCategory::Executable {
+            return;
+        }
+        if let Some(vault) = &self.vault
+            && let Some(full) = resolve_vault_absolute_path(&vault.root_path, relative_path)
+        {
+            cx.open_with_system(&full);
+        }
+    }
+
+    // ── Context menu builders ─────────────────────────────────────────────────
+
+    /// Right-click context menu for a file row in the sidebar tree or filter list.
+    pub(crate) fn build_sidebar_file_menu(
+        app: WeakEntity<Self>,
+        relative_path: String,
+        vault_root: Option<String>,
+        mut popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let is_md = is_markdown_path(&relative_path);
+        let allow_system_open =
+            FilePreviewCategory::from_path(&relative_path) != FilePreviewCategory::Executable;
+
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在新标签页中打开")
+                    .icon(sized_icon(WeftleafIcon::FilePlus, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.current_dir = parent_dir(&rel).to_string();
+                            view.request_open_path_in_new_tab(rel.clone(), None, true, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在后台标签页中打开")
+                    .icon(sized_icon(WeftleafIcon::Plus, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.current_dir = parent_dir(&rel).to_string();
+                            view.request_open_path_in_new_tab(rel.clone(), None, false, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在当前标签页中打开")
+                    .icon(sized_icon(WeftleafIcon::FileText, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.current_dir = parent_dir(&rel).to_string();
+                            view.request_open_path(rel.clone(), None, true, window, cx);
+                        });
+                    }),
+            );
+        }
+
+        popup = popup.separator();
+
+        if is_md {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("创建副本")
+                    .icon(sized_icon(WeftleafIcon::Copy, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.duplicate_note_file(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
+
+        popup = build_copy_path_submenu(
+            popup,
+            app.clone(),
+            relative_path.clone(),
+            vault_root.clone(),
+            is_md,
+            window,
+            cx,
+        );
+
+        if vault_root.is_some() {
+            popup = popup.separator();
+            if allow_system_open {
+                let app = app.clone();
+                let rel = relative_path.clone();
+                popup = popup.item(
+                    PopupMenuItem::new("使用默认应用打开")
+                        .icon(sized_icon(WeftleafIcon::ExternalLink, 14.0))
+                        .on_click(move |_, _, cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.open_vault_path_with_system(&rel, cx);
+                            });
+                        }),
+                );
+            }
+            let app = app.clone();
+            let rel = relative_path;
+            popup = popup.item(
+                PopupMenuItem::new("在系统资源管理器中显示")
+                    .icon(sized_icon(WeftleafIcon::FolderSearch, 14.0))
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.reveal_vault_path_in_os(&rel, cx);
+                        });
+                    }),
+            );
+        }
+
+        popup
+    }
+
+    /// Right-click context menu for a folder row in the sidebar file tree.
+    pub(crate) fn build_sidebar_folder_menu(
+        app: WeakEntity<Self>,
+        folder_rel: String,
+        expanded: bool,
+        vault_root: Option<String>,
+        mut popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        {
+            let app = app.clone();
+            let dir = folder_rel.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在此文件夹新建笔记")
+                    .icon(sized_icon(WeftleafIcon::SquarePen, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.current_dir = dir.clone();
+                            view.create_untitled_note(window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let dir = folder_rel.clone();
+            popup = popup.item(
+                PopupMenuItem::new(if expanded {
+                    "折叠文件夹"
+                } else {
+                    "展开文件夹"
+                })
+                .icon(sized_icon(
+                    if expanded {
+                        WeftleafIcon::ChevronDown
+                    } else {
+                        WeftleafIcon::ChevronRight
+                    },
+                    14.0,
+                ))
+                .on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |view, cx| {
+                        view.toggle_tree_folder(dir.clone(), window, cx);
+                    });
+                }),
+            );
+        }
+        popup = popup.separator();
+        popup = build_copy_path_submenu(
+            popup,
+            app.clone(),
+            folder_rel.clone(),
+            vault_root.clone(),
+            false,
+            window,
+            cx,
+        );
+        if vault_root.is_some() {
+            popup = popup.separator().item(
+                PopupMenuItem::new("在系统资源管理器中显示")
+                    .icon(sized_icon(WeftleafIcon::FolderSearch, 14.0))
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.reveal_vault_path_in_os(&folder_rel, cx);
+                        });
+                    }),
+            );
+        }
+        popup
+    }
+
+    /// Right-click context menu for a workspace tab in the top TabBar.
+    pub(crate) fn build_tab_context_menu(
+        app: WeakEntity<Self>,
+        tab_index: usize,
+        mut popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let Some(entity) = app.upgrade() else {
+            return popup;
+        };
+        let snapshot = {
+            let view = entity.read(cx);
+            let Some(tab) = view.tabs.get_by_index(tab_index) else {
+                return popup;
+            };
+            let is_active = view.tabs.active_id() == Some(tab.id);
+            let view_mode = if is_active {
+                view.view_mode
+            } else {
+                tab.view_mode
+            };
+            (
+                tab.id,
+                tab.target.clone(),
+                tab.pinned,
+                view_mode,
+                view.tabs.has_closable_other_tabs(tab.id),
+                view.tabs.has_closable_tabs_to_right(tab.id),
+                view.tabs.has_any_closable_tabs(),
+                view.vault.as_ref().map(|v| v.root_path.clone()),
+            )
+        };
+
+        let (
+            tab_id,
+            target,
+            pinned,
+            view_mode,
+            has_other_closable,
+            has_right_closable,
+            has_any_closable,
+            vault_root,
+        ) = snapshot;
+
+        // ── Section 1: Close controls ──
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new(if pinned {
+                    "关闭（已锁定）"
+                } else {
+                    "关闭"
+                })
+                .icon(sized_icon(WeftleafIcon::Close, 14.0))
+                .disabled(pinned)
+                .on_click(move |_, window, cx| {
+                    let _ = app.update(cx, |view, cx| {
+                        view.request_close_tab(tab_id, window, cx);
+                    });
+                }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("关闭其他标签页")
+                    .disabled(!has_other_closable)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.request_close_other_tabs(tab_id, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("关闭右侧标签页")
+                    .disabled(!has_right_closable)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.request_close_tabs_to_right(tab_id, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("关闭全部标签页")
+                    .disabled(!has_any_closable)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.request_close_all_tabs(window, cx);
+                        });
+                    }),
+            );
+        }
+
+        // ── Section 2: Pin & Duplicate ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new(if pinned { "取消锁定" } else { "锁定" })
+                    .icon(sized_icon(
+                        if pinned {
+                            WeftleafIcon::PinOff
+                        } else {
+                            WeftleafIcon::Pin
+                        },
+                        14.0,
+                    ))
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.toggle_pin_tab(tab_id, cx);
+                        });
+                    }),
+            );
+        }
+        if !target.is_empty() && !target.is_graph() {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("复制标签页")
+                    .icon(sized_icon(WeftleafIcon::FilePlus, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.duplicate_tab_action(tab_id, window, cx);
+                        });
+                    }),
+            );
+        }
+
+        // ── Section 3: Note view mode switch (Obsidian-style) ──
+        if target.is_note() {
+            popup = popup.separator();
+            for (mode, label) in [
+                (ViewMode::Preview, "阅读视图（预览）"),
+                (ViewMode::Split, "分栏视图"),
+                (ViewMode::Source, "源码模式"),
+            ] {
+                let app = app.clone();
+                popup = popup.item(
+                    PopupMenuItem::new(label)
+                        .icon(sized_icon(mode.icon(), 14.0))
+                        .checked(view_mode == mode)
+                        .on_click(move |_, window, cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.set_tab_view_mode(tab_id, mode, window, cx);
+                            });
+                        }),
+                );
+            }
+        }
+
+        // ── Section 4: File location, copy path, reload & OS actions ──
+        if let Some(rel) = target.relative_path().map(str::to_string) {
+            let is_md = target.is_note();
+            let allow_system_open =
+                FilePreviewCategory::from_path(&rel) != FilePreviewCategory::Executable;
+
+            popup = popup.separator();
+            {
+                let app = app.clone();
+                let rel_reveal = rel.clone();
+                popup = popup.item(
+                    PopupMenuItem::new("在文件列表中显示当前文件")
+                        .icon(sized_icon(WeftleafIcon::LocateFixed, 14.0))
+                        .on_click(move |_, window, cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.reveal_path_in_sidebar(rel_reveal.clone(), window, cx);
+                            });
+                        }),
+                );
+            }
+            popup = build_copy_path_submenu(
+                popup,
+                app.clone(),
+                rel.clone(),
+                vault_root.clone(),
+                is_md,
+                window,
+                cx,
+            );
+            {
+                let app = app.clone();
+                popup = popup.item(
+                    PopupMenuItem::new("重新加载")
+                        .icon(sized_icon(WeftleafIcon::RefreshCw, 14.0))
+                        .on_click(move |_, window, cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.reload_tab_from_disk(tab_id, window, cx);
+                            });
+                        }),
+                );
+            }
+            if vault_root.is_some() {
+                popup = popup.separator();
+                if allow_system_open {
+                    let app = app.clone();
+                    let rel_open = rel.clone();
+                    popup = popup.item(
+                        PopupMenuItem::new("使用默认应用打开")
+                            .icon(sized_icon(WeftleafIcon::ExternalLink, 14.0))
+                            .on_click(move |_, _, cx| {
+                                let _ = app.update(cx, |view, cx| {
+                                    view.open_vault_path_with_system(&rel_open, cx);
+                                });
+                            }),
+                    );
+                }
+                let app = app.clone();
+                popup = popup.item(
+                    PopupMenuItem::new("在系统资源管理器中显示")
+                        .icon(sized_icon(WeftleafIcon::FolderSearch, 14.0))
+                        .on_click(move |_, _, cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.reveal_vault_path_in_os(&rel, cx);
+                            });
+                        }),
+                );
+            }
+        }
+
+        popup
+    }
+
+    /// Attaches the right-click context menu to a sidebar file row element.
+    pub(crate) fn wrap_sidebar_file_row(
+        &self,
+        id: SharedString,
+        relative_path: String,
+        row: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        let vault_root = self.vault.as_ref().map(|v| v.root_path.clone());
+        div()
+            .id(id)
+            .child(row)
+            .context_menu(move |popup, window, cx| {
+                Self::build_sidebar_file_menu(
+                    app.clone(),
+                    relative_path.clone(),
+                    vault_root.clone(),
+                    popup,
+                    window,
+                    cx,
+                )
+            })
+    }
+
+    /// Attaches the right-click context menu to a sidebar folder row element.
+    pub(crate) fn wrap_sidebar_folder_row(
+        &self,
+        id: SharedString,
+        folder_rel: String,
+        expanded: bool,
+        row: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        let vault_root = self.vault.as_ref().map(|v| v.root_path.clone());
+        div()
+            .id(id)
+            .child(row)
+            .context_menu(move |popup, window, cx| {
+                Self::build_sidebar_folder_menu(
+                    app.clone(),
+                    folder_rel.clone(),
+                    expanded,
+                    vault_root.clone(),
+                    popup,
+                    window,
+                    cx,
+                )
+            })
+    }
+
+    // ── Folder TabBar + Per-Tab Navigation Header ─────────────────────────────
+
+    /// Renders the right segment of the top bar: Obsidian/Chrome-style folder tab strip,
+    /// `+` new-tab button, all-tabs dropdown menu, and right inspector toggle.
+    pub(crate) fn render_workspace_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let tab_bar_bg = p.tab_bar_bg();
+        let active_id = self.tabs.active_id();
+        let active_index = self.tabs.active_index();
+        let app_weak = cx.entity().downgrade();
+
+        let new_tab_btn = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .pb(px(4.0))
+            .pl(px(4.0))
+            .child(
+                compact_icon_button("tab-bar-new-tab", WeftleafIcon::Plus, "新建标签页 (Ctrl+T)")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.request_new_empty_tab(window, cx);
+                    })),
+            );
+
+        let right_controls = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .pr(px(8.0))
+            .gap(px(2.0))
+            .child(
+                compact_icon_button(
+                    "toggle-inspector-btn",
+                    if self.inspector_open {
+                        WeftleafIcon::PanelRightClose
+                    } else {
+                        WeftleafIcon::PanelRightOpen
+                    },
+                    "大纲 / 反链 (Ctrl+Shift+O)",
+                )
+                .disabled(self.session.is_none() || self.graph_open)
+                .selected(self.inspector_open && self.session.is_some() && !self.graph_open)
+                .when(
+                    self.inspector_open && self.session.is_some() && !self.graph_open,
+                    |b| b.text_color(p.icon_active),
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.toggle_inspector(cx);
+                })),
+            );
+
+        if self.tabs.is_empty() {
+            return div()
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_between()
+                .bg(tab_bar_bg)
+                .border_b_1()
+                .border_color(p.border)
+                .pl(px(6.0))
+                .child(
+                    compact_icon_button(
+                        "tab-bar-new-tab-empty",
+                        WeftleafIcon::Plus,
+                        "新建标签页 (Ctrl+T)",
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.request_new_empty_tab(window, cx);
+                    })),
+                )
+                .child(right_controls)
+                .into_any_element();
+        }
+
+        let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
+        let tab_elements: Vec<Tab> = self
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| {
+                let tab_id = tab.id;
+                let is_active = active_id == Some(tab_id);
+                let is_dirty = if is_active {
+                    self.session.as_ref().is_some_and(|s| s.dirty)
+                } else {
+                    tab.is_dirty()
+                };
+                let title = if is_active {
+                    if self.graph_open {
+                        "关系图谱".to_string()
+                    } else if let Some(s) = &self.session {
+                        let name = s
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&s.relative_path);
+                        display_note_name(name).to_string()
+                    } else if let Some(fp) = &self.file_preview {
+                        fp.preview
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&fp.preview.relative_path)
+                            .to_string()
+                    } else {
+                        tab.title()
+                    }
+                } else {
+                    tab.title()
+                };
+
+                let (lead_icon, lead_color) = match &tab.target {
+                    TabTarget::Empty => (WeftleafIcon::File, p.icon),
+                    TabTarget::Graph => (
+                        WeftleafIcon::GitFork,
+                        if is_active { p.accent } else { p.icon },
+                    ),
+                    TabTarget::Note { .. } => (
+                        WeftleafIcon::FileText,
+                        if is_active { p.icon_hover } else { p.icon },
+                    ),
+                    TabTarget::FilePreview { relative_path } => {
+                        let (icon, color) =
+                            category_icon(FilePreviewCategory::from_path(relative_path), p);
+                        (icon, if is_active { color } else { p.icon })
+                    }
+                };
+
+                let suffix_el = if tab.pinned {
+                    div()
+                        .id(("tab-unpin", tab_id.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.0))
+                        .rounded(radius::XS)
+                        .cursor_pointer()
+                        .text_color(p.accent)
+                        .hover(|s| s.bg(p.hover_bg))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("已锁定标签页（点击取消锁定）").build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.toggle_pin_tab(tab_id, cx);
+                        }))
+                        .child(sized_icon(WeftleafIcon::Pin, 12.0))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(is_dirty, |el| {
+                            el.child(div().size(px(6.0)).rounded_full().bg(p.status_warn))
+                        })
+                        .child(
+                            div()
+                                .id(("tab-close", tab_id.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.0))
+                                .rounded(radius::XS)
+                                .cursor_pointer()
+                                .text_color(p.icon)
+                                .hover(|s| s.bg(p.hover_bg).text_color(p.text_primary))
+                                .tooltip(|window, cx| Tooltip::new("关闭标签页").build(window, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.request_close_tab(tab_id, window, cx);
+                                }))
+                                .child(sized_icon(WeftleafIcon::Close, 12.0)),
+                        )
+                        .into_any_element()
+                };
+
+                Tab::new()
+                    .label(title)
+                    .prefix(sized_icon(lead_icon, 13.5).text_color(lead_color))
+                    .suffix(suffix_el)
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.request_close_tab(tab_id, window, cx);
+                        }),
+                    )
+            })
+            .collect();
+
+        let mut bar = TabBar::new("workspace-tabs")
+            .folder()
+            .bg(transparent_black())
+            .flex_1()
+            .min_w_0()
+            .max_width(px(210.0))
+            .track_scroll(&self.tab_bar_scroll)
+            .menu(true)
+            .last_empty_space(new_tab_btn)
+            .suffix(right_controls)
+            .children(tab_elements)
+            .on_click(cx.listener(move |view, ix: &usize, window, cx| {
+                if let Some(&tab_id) = tab_ids.get(*ix) {
+                    view.request_switch_tab(tab_id, window, cx);
+                }
+            }))
+            .context_menu(move |ix, popup, window, cx| {
+                Self::build_tab_context_menu(app_weak.clone(), ix, popup, window, cx)
+            });
+
+        if let Some(ix) = active_index {
+            bar = bar.selected_index(ix);
+        }
+
+        // Outer bar owns the recessed background and the 1px bottom hairline; the active
+        // folder tab paints its opaque `panel_bg` shape over the hairline to merge cleanly
+        // with the content surface directly below.
+        div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_end()
+            .bg(tab_bar_bg)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.0))
+                    .bg(p.border),
+            )
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// Compact back/forward buttons placed at the start of per-tab content headers.
+    pub(crate) fn render_history_nav_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                compact_icon_button("nav-back", WeftleafIcon::ChevronLeft, "后退 (Alt+←)")
+                    .disabled(!self.history.can_go_back())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.navigate_back(window, cx);
+                    })),
+            )
+            .child(
+                compact_icon_button("nav-forward", WeftleafIcon::ChevronRight, "前进 (Alt+→)")
+                    .disabled(!self.history.can_go_forward())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.navigate_forward(window, cx);
+                    })),
+            )
+    }
+
+    /// Renders the per-tab Markdown note header bar (Obsidian-style breadcrumb + save badge +
+    /// Mermaid mode toggle + view mode segmented switch).
+    pub(crate) fn render_note_tab_header(
+        &self,
+        session: &EditorSession,
+        doc_has_mermaid: bool,
+        mermaid_mode: MermaidDisplayMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
+        let mode = self.view_mode;
+        let selected_mode = ViewMode::ALL.iter().position(|m| *m == mode);
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .pb(px(8.0))
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .child(self.render_history_nav_buttons(cx))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(p.border))
+                    .child(sized_icon(WeftleafIcon::FileText, icon_size::INLINE).text_color(p.icon))
+                    .when_some(
+                        session
+                            .relative_path
+                            .rsplit_once('/')
+                            .map(|(dir, _)| dir.replace('/', " / ")),
+                        |el, dir| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{dir} /")),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(
+                                display_note_name(
+                                    session
+                                        .relative_path
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&session.relative_path),
+                                )
+                                .to_string(),
+                            ),
+                    )
+                    .when(session.dirty, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(p.status_warn),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(save_badge, |el, state| {
+                        let (bg, fg) = match state {
+                            SaveState::Saved => (p.accent_soft, p.status_ok),
+                            SaveState::Unsaved | SaveState::Saving => {
+                                (p.status_warn_bg, p.status_warn)
+                            }
+                            SaveState::Conflict { .. }
+                            | SaveState::CommittedWithConflict { .. }
+                            | SaveState::Error { .. } => (p.status_err_bg, p.status_err),
+                        };
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(bg)
+                                .text_color(fg)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(state.badge_label()),
+                        )
+                    })
+                    .when(doc_has_mermaid, |el| {
+                        let selected = if mermaid_mode == MermaidDisplayMode::Diagram {
+                            Some(0)
+                        } else if mermaid_mode == MermaidDisplayMode::Source {
+                            Some(1)
+                        } else {
+                            None
+                        };
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child("Mermaid"),
+                                )
+                                .child(
+                                    Segmented::new("note-mermaid-mode", p)
+                                        .compact()
+                                        .selected(selected)
+                                        .item(
+                                            "图表",
+                                            cx.listener(|view, _, _, cx| {
+                                                view.set_mermaid_preview_mode(
+                                                    MermaidDisplayMode::Diagram,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .item(
+                                            "源码",
+                                            cx.listener(|view, _, _, cx| {
+                                                view.set_mermaid_preview_mode(
+                                                    MermaidDisplayMode::Source,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(session.is_readonly(), |el| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.status_warn_bg)
+                                .text_size(px(11.0))
+                                .text_color(p.status_warn)
+                                .child("只读"),
+                        )
+                    })
+                    .child(
+                        ViewMode::ALL.iter().copied().fold(
+                            Segmented::new("note-view-mode", p)
+                                .compact()
+                                .selected(selected_mode),
+                            |seg, m| {
+                                seg.icon_item(
+                                    m.icon(),
+                                    format!("{} (Ctrl+Shift+V)", m.label()),
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.set_view_mode(m, window, cx);
+                                    }),
+                                )
+                            },
+                        ),
+                    ),
+            )
+    }
+
+    pub(crate) fn set_mermaid_preview_mode(
+        &mut self,
+        mode: MermaidDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.mermaid_preview_mode = mode;
+        self.mermaid_mode_generation = self.mermaid_mode_generation.wrapping_add(1);
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.mermaid_preview_mode = mode;
+        }
+        cx.notify();
+    }
+}
+
+fn build_copy_path_submenu(
+    popup: PopupMenu,
+    app: WeakEntity<WeftleafApp>,
+    relative_path: String,
+    vault_root: Option<String>,
+    include_wikilink: bool,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    popup.submenu_with_icon(
+        Some(sized_icon(WeftleafIcon::Copy, 14.0)),
+        "复制路径",
+        window,
+        cx,
+        move |mut sub, _, _| {
+            {
+                let app = app.clone();
+                let rel = relative_path.clone();
+                sub = sub.item(
+                    PopupMenuItem::new("复制库内相对路径").on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.copy_text_with_notice(rel.clone(), "已复制库内相对路径", cx);
+                        });
+                    }),
+                );
+            }
+            if let Some(root) = vault_root.as_deref()
+                && let Some(abs) = resolve_vault_absolute_path(root, &relative_path)
+            {
+                let abs_str = abs.to_string_lossy().into_owned();
+                let app = app.clone();
+                sub = sub.item(
+                    PopupMenuItem::new("复制绝对路径").on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.copy_text_with_notice(abs_str.clone(), "已复制绝对路径", cx);
+                        });
+                    }),
+                );
+            }
+            if include_wikilink {
+                let wiki = build_wikilink_text(&relative_path);
+                let app = app.clone();
+                sub = sub.item(PopupMenuItem::new(format!("复制双链 {wiki}")).on_click(
+                    move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.copy_text_with_notice(wiki.clone(), "已复制笔记双链", cx);
+                        });
+                    },
+                ));
+            }
+            sub
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_vault_absolute_path_rejects_traversal_and_joins_unicode() {
+        let root = r"C:\Users\Demo\Vault";
+        let ok = resolve_vault_absolute_path(root, "信息论与编码/二元对称信道.md").unwrap();
+        assert!(ok.ends_with(Path::new("信息论与编码").join("二元对称信道.md")));
+
+        assert!(resolve_vault_absolute_path(root, "../escape.md").is_none());
+        assert!(resolve_vault_absolute_path(root, "a/../../escape.md").is_none());
+        assert!(resolve_vault_absolute_path(root, "C:/Windows/win.ini").is_none());
+        assert!(resolve_vault_absolute_path("", "note.md").is_none());
+    }
+
+    #[test]
+    fn build_note_copy_path_preserves_folder_and_extension() {
+        assert_eq!(build_note_copy_path("note.md"), "note 副本.md");
+        assert_eq!(
+            build_note_copy_path("信息论/信息熵.md"),
+            "信息论/信息熵 副本.md"
+        );
+        assert_eq!(
+            build_note_copy_path("docs/guide.markdown"),
+            "docs/guide 副本.markdown"
+        );
+    }
+
+    #[test]
+    fn build_wikilink_text_strips_markdown_extension() {
+        assert_eq!(
+            build_wikilink_text("信息论与编码/贝叶斯公式.md"),
+            "[[贝叶斯公式]]"
+        );
+    }
+}

@@ -9,9 +9,9 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, div, img, px,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, img, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
@@ -25,9 +25,9 @@ use weftleaf_core::{
 use weftleaf_markdown::MermaidDisplayMode;
 
 use crate::commands::{
-    CloseOverlay, CommandPalette, GlobalSearch, NavigateBack, NavigateForward, NewDocument,
-    OpenSettings, OpenVaultDialog, QuickOpen, SaveDocument, ToggleGraph, ToggleInspector,
-    TogglePreviewMode, ToggleSidebar,
+    CloseOverlay, CloseTab, CommandPalette, GlobalSearch, NavigateBack, NavigateForward,
+    NewDocument, NewTab, NextTab, OpenSettings, OpenVaultDialog, PrevTab, QuickOpen, SaveDocument,
+    ToggleGraph, ToggleInspector, TogglePreviewMode, ToggleSidebar,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -41,8 +41,9 @@ use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
+use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius};
-use crate::ui::{HoverFill, Segmented};
+use crate::ui::HoverFill;
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
     FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
@@ -58,7 +59,7 @@ const MAX_TREE_DEPTH: usize = 32;
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
     pub vault: Option<String>,
-    pub file: Option<String>,
+    pub files: Vec<String>,
     pub mode: Option<ViewMode>,
     pub open_graph: bool,
     pub theme_override: Option<ThemePreference>,
@@ -79,22 +80,26 @@ pub struct WeftleafApp {
     startup_inspector_override: bool,
     pub(crate) palette: WeftleafPalette,
     pub(crate) sidebar_open: bool,
-    sidebar_tab: SidebarTab,
+    pub(crate) sidebar_tab: SidebarTab,
     pub(crate) view_mode: ViewMode,
     pub(crate) graph_open: bool,
     pub(crate) graph: GraphViewState,
     pub(crate) inspector_open: bool,
     pub(crate) inspector_tab: InspectorTab,
 
+    // Multi-tab workspace state
+    pub(crate) tabs: TabManager,
+    pub(crate) tab_bar_scroll: ScrollHandle,
+
     // Vault & directory navigation state
     pub(crate) vault: Option<VaultSummary>,
-    pending_startup_file: Option<String>,
+    pending_startup_files: Vec<String>,
     /// Folder new notes are created in: the last folder clicked in the tree,
     /// or the folder of the last file opened from it.
-    current_dir: String,
-    file_tree: FileTree,
+    pub(crate) current_dir: String,
+    pub(crate) file_tree: FileTree,
     sort_order: FileSortOrder,
-    vault_tags: Vec<TagSummary>,
+    pub(crate) vault_tags: Vec<TagSummary>,
     pub(crate) unresolved_recoveries: usize,
     nav_loading: bool,
     pub(crate) history: NavigationHistory,
@@ -109,7 +114,7 @@ pub struct WeftleafApp {
     pub(crate) inline_edit: Option<InlineBlockEdit>,
     pub(crate) session: Option<EditorSession>,
     pub(crate) file_preview: Option<FilePreviewSession>,
-    preview_loading: bool,
+    pub(crate) preview_loading: bool,
     pub(crate) preview_cache: PreviewCache,
     pub(crate) image_cache: ImageCache,
     pub(crate) remote_images: RemoteImageFetcher,
@@ -117,7 +122,7 @@ pub struct WeftleafApp {
     pub(crate) mermaid_mode_generation: u64,
     pub(crate) note_metadata: Option<NoteMetadata>,
     pub(crate) metadata_loading: bool,
-    pending_navigation: Option<PendingNavigation>,
+    pub(crate) pending_navigation: Option<PendingNavigation>,
     save_in_flight_continue_nav: bool,
     pending_window_close: bool,
 
@@ -147,8 +152,8 @@ pub struct WeftleafApp {
     pub(crate) command_selected: usize,
 
     // Feedback, stale-locate banner, index & daemon status
-    stale_locate_notice: Option<StaleLocateNotice>,
-    banner_error: Option<CoreError>,
+    pub(crate) stale_locate_notice: Option<StaleLocateNotice>,
+    pub(crate) banner_error: Option<CoreError>,
     pub(crate) info_notice: Option<String>,
     pub(crate) daemon_loading: bool,
     pub(crate) daemon_capabilities: Vec<String>,
@@ -160,7 +165,7 @@ pub struct WeftleafApp {
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
     latest_diagnostics_seq: u64,
-    latest_open_seq: u64,
+    pub(crate) latest_open_seq: u64,
     latest_sidebar_filter_seq: u64,
     latest_quick_open_seq: u64,
     latest_search_seq: u64,
@@ -177,10 +182,10 @@ pub struct WeftleafApp {
     _tree_tasks: HashMap<String, Task<()>>,
     _sidebar_filter_task: Option<Task<()>>,
     _tags_task: Option<Task<()>>,
-    _doc_task: Option<Task<()>>,
+    pub(crate) _doc_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
-    _auto_save_task: Option<Task<()>>,
-    _recovery_task: Option<Task<()>>,
+    pub(crate) _auto_save_task: Option<Task<()>>,
+    pub(crate) _recovery_task: Option<Task<()>>,
     _external_check_task: Option<Task<()>>,
     _external_poll_task: Option<Task<()>>,
     _picker_task: Option<Task<()>>,
@@ -400,6 +405,12 @@ impl WeftleafApp {
 
         let graph = GraphViewState::new(&defaults.graph, window, cx);
         let open_settings_on_start = startup.open_settings;
+        let initial_view_mode = startup.mode.unwrap_or(ViewMode::Source);
+        let initial_mermaid = startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram);
+        let mut initial_tabs = TabManager::new();
+        if startup.open_graph {
+            initial_tabs.open_new_tab(TabTarget::Graph, initial_view_mode, initial_mermaid, true);
+        }
         let mut app = Self {
             focus_handle,
             service_client,
@@ -413,13 +424,15 @@ impl WeftleafApp {
             palette,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
-            view_mode: startup.mode.unwrap_or(ViewMode::Source),
+            view_mode: initial_view_mode,
             graph_open: startup.open_graph,
             graph,
             inspector_open: startup.inspector_open,
             inspector_tab: InspectorTab::Outline,
+            tabs: initial_tabs,
+            tab_bar_scroll: ScrollHandle::new(),
             vault: None,
-            pending_startup_file: startup.file,
+            pending_startup_files: startup.files,
             current_dir: String::new(),
             file_tree: FileTree::default(),
             sort_order: FileSortOrder::default(),
@@ -438,7 +451,7 @@ impl WeftleafApp {
             preview_cache: PreviewCache::default(),
             image_cache: ImageCache::default(),
             remote_images: RemoteImageFetcher::default(),
-            mermaid_preview_mode: startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram),
+            mermaid_preview_mode: initial_mermaid,
             mermaid_mode_generation: 0,
             note_metadata: None,
             metadata_loading: false,
@@ -565,6 +578,9 @@ impl WeftleafApp {
                         if !view.startup_mode_override {
                             view.view_mode =
                                 ViewMode::from_config_str(&loaded.config.default_view_mode);
+                            if let Some(tab) = view.tabs.active_mut() {
+                                tab.view_mode = view.view_mode;
+                            }
                         }
                         if !view.startup_inspector_override {
                             view.inspector_open = loaded.config.inspector_open;
@@ -855,7 +871,7 @@ impl WeftleafApp {
         self._status_task = Some(task);
     }
 
-    fn refresh_index_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_index_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vault_id = self.vault.as_ref().map(|v| v.vault_id);
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -1013,6 +1029,15 @@ impl WeftleafApp {
                             input.set_value("", window, cx);
                         });
                         view.dismiss_inline_block_edit();
+                        view.tabs.clear();
+                        if view.graph_open {
+                            view.tabs.open_new_tab(
+                                TabTarget::Graph,
+                                view.view_mode,
+                                view.mermaid_preview_mode,
+                                true,
+                            );
+                        }
                         view.session = None;
                         view.file_preview = None;
                         view.preview_loading = false;
@@ -1074,37 +1099,47 @@ impl WeftleafApp {
                         let from_startup = view.session.is_none()
                             && view.file_preview.is_none()
                             && relative_dir.is_empty()
-                            && view.pending_startup_file.is_some();
-                        let auto_open = if view.session.is_none()
+                            && !view.pending_startup_files.is_empty();
+                        let startup_files: Vec<String> = if view.session.is_none()
                             && view.file_preview.is_none()
                             && relative_dir.is_empty()
                         {
-                            view.pending_startup_file.take().or_else(|| {
-                                if view.graph_open {
-                                    None
-                                } else {
-                                    listing
-                                        .entries
-                                        .iter()
-                                        .find(|e| e.kind == DirectoryEntryKind::MarkdownFile)
-                                        .map(|e| e.relative_path.clone())
-                                }
-                            })
+                            let explicit = std::mem::take(&mut view.pending_startup_files);
+                            if !explicit.is_empty() {
+                                explicit
+                            } else if view.graph_open {
+                                Vec::new()
+                            } else {
+                                listing
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.kind == DirectoryEntryKind::MarkdownFile)
+                                    .map(|e| vec![e.relative_path.clone()])
+                                    .unwrap_or_default()
+                            }
                         } else {
-                            None
+                            Vec::new()
                         };
                         view.file_tree.insert_listing(
                             relative_dir.clone(),
                             listing.entries,
                             view.sort_order,
                         );
-                        if let Some(initial_path) = auto_open {
+                        if let Some((first_path, extra_paths)) = startup_files.split_first() {
                             // A file named explicitly at startup is revealed in the tree.
                             if from_startup {
-                                view.current_dir = parent_dir(&initial_path).to_string();
-                                view.reveal_in_tree(&initial_path, false, window, cx);
+                                view.current_dir = parent_dir(first_path).to_string();
+                                view.reveal_in_tree(first_path, false, window, cx);
                             }
-                            view.open_path_now(initial_path, None, false, window, cx);
+                            view.open_path_now(first_path.clone(), None, false, window, cx);
+                            for extra in extra_paths {
+                                view.tabs.open_new_tab(
+                                    TabTarget::from_relative_path(extra.clone()),
+                                    view.view_mode,
+                                    view.mermaid_preview_mode,
+                                    false,
+                                );
+                            }
                         }
                     }
                     Err(err) => {
@@ -1129,7 +1164,12 @@ impl WeftleafApp {
         }
     }
 
-    fn toggle_tree_folder(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_tree_folder(
+        &mut self,
+        dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
@@ -1144,7 +1184,7 @@ impl WeftleafApp {
 
     /// Expands every ancestor folder of `relative_path` (loading listings that
     /// are missing) and optionally re-lists its own folder, e.g. after a create.
-    fn reveal_in_tree(
+    pub(crate) fn reveal_in_tree(
         &mut self,
         relative_path: &str,
         reload_parent: bool,
@@ -1257,7 +1297,11 @@ impl WeftleafApp {
         self._tags_task = Some(task);
     }
 
-    fn refresh_active_note_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_active_note_metadata(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = &self.session else {
             self.note_metadata = None;
             return;
@@ -1308,6 +1352,25 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A pinned active tab stays locked on its own file; clicking another note opens or
+        // switches in an unpinned tab instead of overwriting the pinned tab.
+        match self.tabs.plan_default_navigation(&relative_path) {
+            DefaultNavPlan::ReuseActive => {}
+            DefaultNavPlan::SwitchExisting(existing) => {
+                self.request_switch_tab(existing, window, cx);
+                if let Some(line) = target_line
+                    && self.tabs.active_id() == Some(existing)
+                    && self.session.is_some()
+                {
+                    self.jump_editor_to_line(line, window, cx);
+                }
+                return;
+            }
+            DefaultNavPlan::OpenNewTab => {
+                self.request_open_path_in_new_tab(relative_path, target_line, true, window, cx);
+                return;
+            }
+        }
         if is_markdown_path(&relative_path) {
             self.request_open_document_at_line(
                 relative_path,
@@ -1367,6 +1430,23 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match self.tabs.plan_default_navigation(&relative_path) {
+            DefaultNavPlan::ReuseActive => {}
+            DefaultNavPlan::SwitchExisting(existing) => {
+                self.request_switch_tab(existing, window, cx);
+                if let Some(line) = target_line
+                    && self.tabs.active_id() == Some(existing)
+                    && self.session.is_some()
+                {
+                    self.jump_editor_to_line(line, window, cx);
+                }
+                return;
+            }
+            DefaultNavPlan::OpenNewTab => {
+                self.request_open_path_in_new_tab(relative_path, target_line, true, window, cx);
+                return;
+            }
+        }
         if let Some(session) = &self.session {
             if session.relative_path.eq_ignore_ascii_case(&relative_path) {
                 if self.graph_open {
@@ -1422,6 +1502,16 @@ impl WeftleafApp {
         self.dismiss_inline_block_edit();
         self.graph_open = false;
         self.graph.interaction.reset();
+        let tab_id = self
+            .tabs
+            .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
+        if let Some(tab) = self.tabs.get_mut(tab_id)
+            && tab.target.is_empty()
+        {
+            tab.target = TabTarget::Note {
+                relative_path: relative_path.clone(),
+            };
+        }
 
         self.latest_open_seq = self.latest_open_seq.saturating_add(1);
         let seq = self.latest_open_seq;
@@ -1452,6 +1542,7 @@ impl WeftleafApp {
                         view.file_preview = None;
                         let mut session = EditorSession::from_opened(doc);
                         session.buffer_revision = buf_rev;
+                        view.sync_active_tab_document(&session);
                         view.session = Some(session);
                         if let Some(line) = target_line {
                             view.jump_editor_to_line(line, window, cx);
@@ -1490,6 +1581,16 @@ impl WeftleafApp {
         self.dismiss_inline_block_edit();
         self.graph_open = false;
         self.graph.interaction.reset();
+        let tab_id = self
+            .tabs
+            .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
+        if let Some(tab) = self.tabs.get_mut(tab_id)
+            && tab.target.is_empty()
+        {
+            tab.target = TabTarget::FilePreview {
+                relative_path: relative_path.clone(),
+            };
+        }
 
         self.latest_open_seq = self.latest_open_seq.saturating_add(1);
         let seq = self.latest_open_seq;
@@ -1513,8 +1614,10 @@ impl WeftleafApp {
                 view.preview_loading = false;
                 match res {
                     Ok(preview) => {
+                        let preview_rel = preview.relative_path.clone();
                         view.session = None;
                         view.file_preview = Some(FilePreviewSession::from_opened(preview));
+                        view.sync_active_tab_file_preview(&preview_rel);
                         view.restore_focus(window, cx);
                     }
                     Err(err) => {
@@ -1536,6 +1639,9 @@ impl WeftleafApp {
         self.dismiss_inline_block_edit();
         if self.view_mode == ViewMode::Preview {
             self.view_mode = ViewMode::Split;
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.view_mode = ViewMode::Split;
+            }
         }
         self.editor.jump_to_line(line_1based.max(1), window, cx);
         cx.notify();
@@ -1574,7 +1680,7 @@ impl WeftleafApp {
         }
     }
 
-    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.graph_open
             && self
                 .session
@@ -1590,7 +1696,7 @@ impl WeftleafApp {
         }
     }
 
-    fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.graph_open
             && self
                 .session
@@ -2024,7 +2130,20 @@ impl WeftleafApp {
                         let source_id = doc.source_id;
                         let revision = doc.revision.clone();
                         let created_path = doc.relative_path.clone();
-                        if view.graph_open {
+                        if view.tabs.active().is_some_and(|t| t.pinned) {
+                            view.stash_active_tab();
+                            view.tabs.open_new_tab(
+                                TabTarget::Note {
+                                    relative_path: created_path.clone(),
+                                },
+                                view.view_mode,
+                                view.mermaid_preview_mode,
+                                true,
+                            );
+                            view.history.clear();
+                            view.graph_open = false;
+                            view.graph.interaction.reset();
+                        } else if view.graph_open {
                             view.history.push_visit(NavTarget::Graph);
                             view.graph_open = false;
                             view.graph.interaction.reset();
@@ -2040,6 +2159,7 @@ impl WeftleafApp {
                         view.editor.focus(window, cx);
                         let mut session = EditorSession::from_opened(doc);
                         session.buffer_revision = buf_rev;
+                        view.sync_active_tab_document(&session);
                         view.session = Some(session);
                         view.reveal_in_tree(&created_path, true, window, cx);
                         view.refresh_index_status(window, cx);
@@ -2084,7 +2204,7 @@ impl WeftleafApp {
         }
     }
 
-    fn flush_or_confirm_navigation(
+    pub(crate) fn flush_or_confirm_navigation(
         &mut self,
         nav: PendingNavigation,
         window: &mut Window,
@@ -2447,11 +2567,20 @@ impl WeftleafApp {
                         let want_close = view.pending_window_close;
 
                         view.editor
-                            .update_cached_revision(target_source, new_revision);
+                            .update_cached_revision(target_source, new_revision.clone());
+                        view.tabs.sync_saved_source(
+                            target_source,
+                            &new_revision,
+                            renamed_paths.as_ref().map(|(_, n)| n.as_str()),
+                        );
                         if let Some((old_rel, new_rel)) = renamed_paths {
                             view.current_dir = parent_dir(&new_rel).to_string();
                             view.history.rename_note(&old_rel, &new_rel);
+                            view.tabs.rename_note(&old_rel, &new_rel);
                             view.reveal_in_tree(&new_rel, true, window, cx);
+                        }
+                        if let Some(active_session) = view.session.clone() {
+                            view.sync_active_tab_document(&active_session);
                         }
                         // Refresh derived metadata, tags, and index status shortly after commit.
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
@@ -2581,6 +2710,7 @@ impl WeftleafApp {
                             .open_document(source_id, revision, &text, window, cx);
                         let mut session = EditorSession::from_opened(doc);
                         session.buffer_revision = buf_rev;
+                        view.sync_active_tab_document(&session);
                         view.session = Some(session);
                         view.reveal_in_tree(&created_path, true, window, cx);
                         view.refresh_active_note_metadata(window, cx);
@@ -2606,7 +2736,7 @@ impl WeftleafApp {
         self.open_document_now(rel_path, None, false, window, cx);
     }
 
-    fn check_active_document_external_state(
+    pub(crate) fn check_active_document_external_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2664,7 +2794,10 @@ impl WeftleafApp {
                                         let text = reloaded.content.clone();
                                         let new_rev = reloaded.revision.clone();
                                         view.dismiss_inline_block_edit();
-                                        view.session = Some(EditorSession::from_opened(reloaded));
+                                        let reloaded_session = EditorSession::from_opened(reloaded);
+                                        view.sync_active_tab_document(&reloaded_session);
+                                        view.tabs.sync_saved_source(source_id, &new_rev, None);
+                                        view.session = Some(reloaded_session);
                                         view.editor.reload_preserving_cursor(
                                             source_id, new_rev, &text, window, cx,
                                         );
@@ -2733,6 +2866,20 @@ impl WeftleafApp {
                 relative_path,
                 record_history,
             } => self.open_file_preview_now(relative_path, record_history, window, cx),
+            PendingNavigation::OpenPathInNewTab {
+                relative_path,
+                target_line,
+            } => self.open_path_in_new_tab_now(relative_path, target_line, window, cx),
+            PendingNavigation::SwitchTab(tab_id) => self.switch_to_tab_now(tab_id, window, cx),
+            PendingNavigation::NewEmptyTab => self.new_empty_tab_now(window, cx),
+            PendingNavigation::CloseTab(tab_id) => self.close_tab_now(tab_id, window, cx),
+            PendingNavigation::CloseOtherTabs(keep_id) => {
+                self.close_other_tabs_now(keep_id, window, cx)
+            }
+            PendingNavigation::CloseTabsToRight(anchor_id) => {
+                self.close_tabs_to_right_now(anchor_id, window, cx)
+            }
+            PendingNavigation::CloseAllTabs => self.close_all_tabs_now(window, cx),
             PendingNavigation::OpenVault(path) => self.open_vault_path(path, window, cx),
             PendingNavigation::HistoryBack => {
                 let cur = self.current_nav_target();
@@ -2794,6 +2941,9 @@ impl WeftleafApp {
         }
         self.dismiss_inline_block_edit();
         self.view_mode = mode;
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.view_mode = mode;
+        }
         self.restore_focus(window, cx);
         cx.notify();
     }
@@ -2801,13 +2951,6 @@ impl WeftleafApp {
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let has_vault = self.vault.is_some();
-        // A persistent "已保存" pill is noise; only surface states that need attention.
-        let save_badge = self
-            .session
-            .as_ref()
-            .map(|s| &s.save_state)
-            .filter(|s| !matches!(s, SaveState::Saved));
-        let mode = self.view_mode;
         let on_tags = self.sidebar_tab == SidebarTab::Tags;
         let tags_tip = if self.vault_tags.is_empty() {
             "标签".to_string()
@@ -2830,6 +2973,7 @@ impl WeftleafApp {
             .w(px(header_width))
             .bg(p.sidebar_bg)
             .border_r_1()
+            .border_b_1()
             .border_color(p.border)
             .child(
                 div()
@@ -2896,111 +3040,14 @@ impl WeftleafApp {
                 )
             });
 
-        let left = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                toolbar_icon_button("nav-back", WeftleafIcon::ChevronLeft, "后退 (Alt+←)")
-                    .disabled(!self.history.can_go_back())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.navigate_back(window, cx);
-                    })),
-            )
-            .child(
-                toolbar_icon_button("nav-forward", WeftleafIcon::ChevronRight, "前进 (Alt+→)")
-                    .disabled(!self.history.can_go_forward())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.navigate_forward(window, cx);
-                    })),
-            );
-
-        let right = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .justify_end()
-            .gap(px(4.0))
-            .when_some(save_badge, |el, state| {
-                let (bg, fg) = match state {
-                    SaveState::Saved => (p.accent_soft, p.status_ok),
-                    SaveState::Unsaved | SaveState::Saving => (p.status_warn_bg, p.status_warn),
-                    SaveState::Conflict { .. }
-                    | SaveState::CommittedWithConflict { .. }
-                    | SaveState::Error { .. } => (p.status_err_bg, p.status_err),
-                };
-                el.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .mr(px(4.0))
-                        .rounded_full()
-                        .bg(bg)
-                        .text_color(fg)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(state.badge_label()),
-                )
-            })
-            .when(self.session.is_some(), |el| {
-                let selected_mode = (!self.graph_open)
-                    .then(|| ViewMode::ALL.iter().position(|m| *m == mode))
-                    .flatten();
-                el.child(ViewMode::ALL.iter().copied().fold(
-                    Segmented::new("top-view-mode", p).selected(selected_mode),
-                    |seg, m| {
-                        seg.icon_item(
-                            m.icon(),
-                            format!("{} (Ctrl+Shift+V)", m.label()),
-                            cx.listener(move |view, _, window, cx| {
-                                view.set_view_mode(m, window, cx);
-                            }),
-                        )
-                    },
-                ))
-                .child(
-                    toolbar_icon_button(
-                        "toggle-inspector-btn",
-                        if self.inspector_open {
-                            WeftleafIcon::PanelRightClose
-                        } else {
-                            WeftleafIcon::PanelRightOpen
-                        },
-                        "大纲 / 反链 (Ctrl+Shift+O)",
-                    )
-                    .selected(self.inspector_open)
-                    .when(self.inspector_open, |b| b.text_color(p.icon_active))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_inspector(cx);
-                    })),
-                )
-            });
-
         div()
             .flex()
             .flex_row()
             .items_center()
-            .h(px(48.0))
-            .bg(p.window_bg)
-            .border_b_1()
-            .border_color(p.border)
+            .h(px(42.0))
+            .bg(p.tab_bar_bg())
             .child(sidebar_header)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .px(px(10.0))
-                    .child(left)
-                    .child(right),
-            )
+            .child(self.render_workspace_tab_bar(cx))
     }
 
     /// Leftmost vertical icon column (ribbon) with global actions.
@@ -3180,9 +3227,7 @@ impl WeftleafApp {
             Input::new(&self.sidebar_filter_input)
                 .cleanable(true)
                 .disabled(!has_vault)
-                .prefix(
-                    sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
-                ),
+                .prefix(sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon)),
         );
 
         // ── Body ──
@@ -3237,11 +3282,13 @@ impl WeftleafApp {
             let active_path = self.active_path();
             for (idx, item) in self.sidebar_filter_items.iter().enumerate() {
                 let rel = item.relative_path.clone();
+                let rel_mid = rel.clone();
+                let rel_ctx = rel.clone();
                 let is_selected = active_path == Some(rel.as_str());
                 let file_name = rel.rsplit('/').next().unwrap_or(&rel);
                 let label = display_note_name(file_name).to_string();
                 let folder = parent_dir(&rel).to_string();
-                list_body = list_body.child(row_fill(
+                let row = row_fill(
                     ("sb-filter-hit-fill", idx),
                     div()
                         .id(("sb-filter-hit", idx))
@@ -3252,10 +3299,36 @@ impl WeftleafApp {
                         .py(px(6.0))
                         .rounded(radius::SM)
                         .cursor_pointer()
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.current_dir = parent_dir(&rel).to_string();
-                            view.request_open_path(rel.clone(), None, true, window, cx);
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.current_dir = parent_dir(&rel_mid).to_string();
+                                view.request_open_path_in_new_tab(
+                                    rel_mid.clone(),
+                                    None,
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(
+                            move |view, event: &gpui_kit::ClickEvent, window, cx| {
+                                view.current_dir = parent_dir(&rel).to_string();
+                                if event.modifiers().control {
+                                    view.request_open_path_in_new_tab(
+                                        rel.clone(),
+                                        None,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    view.request_open_path(rel.clone(), None, true, window, cx);
+                                }
+                            },
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -3276,6 +3349,12 @@ impl WeftleafApp {
                         }),
                     p,
                     is_selected,
+                );
+                list_body = list_body.child(self.wrap_sidebar_file_row(
+                    SharedString::from(format!("sb-filter-ctx:{idx}:{rel_ctx}")),
+                    rel_ctx,
+                    row,
+                    cx,
                 ));
             }
         } else if on_tags {
@@ -3469,7 +3548,7 @@ impl WeftleafApp {
                 DirectoryEntryKind::Directory => {
                     let expanded = self.file_tree.is_expanded(&rel);
                     let click_rel = rel.clone();
-                    level = level.child(row_fill(
+                    let folder_row = row_fill(
                         row_id.clone(),
                         tree_row(row_id, p, false)
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -3491,6 +3570,13 @@ impl WeftleafApp {
                             .child(div().min_w_0().truncate().child(entry.name.clone())),
                         p,
                         false,
+                    );
+                    level = level.child(self.wrap_sidebar_folder_row(
+                        SharedString::from(format!("tree-dir-ctx:{rel}")),
+                        rel.clone(),
+                        expanded,
+                        folder_row,
+                        cx,
                     ));
                     if expanded && depth < MAX_TREE_DEPTH {
                         level = level.child(
@@ -3524,20 +3610,54 @@ impl WeftleafApp {
                             }),
                         )
                     };
-                    level = level.child(row_fill(
+                    let rel_mid = rel.clone();
+                    let rel_ctx = rel.clone();
+                    let file_row = row_fill(
                         row_id.clone(),
                         tree_row(row_id, p, is_selected)
                             .when(!is_markdown && !is_selected, |el| {
                                 el.text_color(p.text_secondary)
                             })
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.current_dir = parent_dir(&rel).to_string();
-                                view.request_open_path(rel.clone(), None, true, window, cx);
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.current_dir = parent_dir(&rel_mid).to_string();
+                                    view.request_open_path_in_new_tab(
+                                        rel_mid.clone(),
+                                        None,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(cx.listener(
+                                move |view, event: &gpui_kit::ClickEvent, window, cx| {
+                                    view.current_dir = parent_dir(&rel).to_string();
+                                    if event.modifiers().control {
+                                        view.request_open_path_in_new_tab(
+                                            rel.clone(),
+                                            None,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        view.request_open_path(rel.clone(), None, true, window, cx);
+                                    }
+                                },
+                            ))
                             .child(leading)
                             .child(div().min_w_0().truncate().child(label)),
                         p,
                         is_selected,
+                    );
+                    level = level.child(self.wrap_sidebar_file_row(
+                        SharedString::from(format!("tree-file-ctx:{rel_ctx}")),
+                        rel_ctx,
+                        file_row,
+                        cx,
                     ));
                 }
             }
@@ -3700,6 +3820,15 @@ impl WeftleafApp {
                 PendingNavigation::OpenFilePreview { relative_path, .. } => {
                     format!("预览文件 `{relative_path}`")
                 }
+                PendingNavigation::OpenPathInNewTab { relative_path, .. } => {
+                    format!("在新标签页打开 `{relative_path}`")
+                }
+                PendingNavigation::SwitchTab(_) => "切换到另一个标签页".to_string(),
+                PendingNavigation::NewEmptyTab => "打开新标签页".to_string(),
+                PendingNavigation::CloseTab(_) => "关闭当前标签页".to_string(),
+                PendingNavigation::CloseOtherTabs(_) => "关闭其他标签页".to_string(),
+                PendingNavigation::CloseTabsToRight(_) => "关闭右侧标签页".to_string(),
+                PendingNavigation::CloseAllTabs => "关闭全部标签页".to_string(),
                 PendingNavigation::OpenVault(p) => format!("切换到目录 `{p}`"),
                 PendingNavigation::HistoryBack => "返回上一条历史记录".to_string(),
                 PendingNavigation::HistoryForward => "前往下一条历史记录".to_string(),
@@ -3743,6 +3872,7 @@ impl WeftleafApp {
                                     .label("放弃修改")
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.pending_navigation = None;
+                                        view.discard_active_dirty_session();
                                         view.execute_pending_navigation(
                                             pending.clone(),
                                             window,
@@ -4351,7 +4481,7 @@ fn shortcut_hint(keys: &'static str, label: &'static str, p: WeftleafPalette) ->
 }
 
 /// Note names are shown without their Markdown extension; other files keep theirs.
-fn display_note_name(name: &str) -> &str {
+pub(crate) fn display_note_name(name: &str) -> &str {
     name.strip_suffix(".md")
         .or_else(|| name.strip_suffix(".markdown"))
         .filter(|stem| !stem.is_empty())
@@ -4463,6 +4593,18 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &NewDocument, window, cx| {
                 view.create_untitled_note(window, cx);
             }))
+            .on_action(cx.listener(|view, _: &NewTab, window, cx| {
+                view.request_new_empty_tab(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CloseTab, window, cx| {
+                view.request_close_active_tab(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &NextTab, window, cx| {
+                view.cycle_tab(1, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &PrevTab, window, cx| {
+                view.cycle_tab(-1, window, cx);
+            }))
             .on_action(cx.listener(|view, _: &OpenVaultDialog, window, cx| {
                 view.prompt_open_vault(window, cx);
             }))
@@ -4543,147 +4685,12 @@ impl Render for WeftleafApp {
                             .when_some(graph_pane, |el, graph| el.child(graph))
                             .when(!self.graph_open, |el| {
                                 el.when_some(self.session.as_ref(), |el, session| {
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .pb(px(8.0))
-                                            .border_b_1()
-                                            .border_color(p.border)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .min_w_0()
-                                                    .child(
-                                                        sized_icon(
-                                                            WeftleafIcon::FileText,
-                                                            icon_size::INLINE,
-                                                        )
-                                                        .text_color(p.icon),
-                                                    )
-                                                    .when_some(
-                                                        session.relative_path.rsplit_once('/').map(
-                                                            |(dir, _)| dir.replace('/', " / "),
-                                                        ),
-                                                        |el, dir| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_size(px(12.5))
-                                                                    .text_color(p.text_secondary)
-                                                                    .child(format!("{dir} /")),
-                                                            )
-                                                        },
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.text_primary)
-                                                            .child(
-                                                                display_note_name(
-                                                                    session
-                                                                        .relative_path
-                                                                        .rsplit('/')
-                                                                        .next()
-                                                                        .unwrap_or(
-                                                                            &session.relative_path,
-                                                                        ),
-                                                                )
-                                                                .to_string(),
-                                                            ),
-                                                    )
-                                                    .when(session.dirty, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .size(px(7.0))
-                                                                .rounded_full()
-                                                                .bg(p.status_warn),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .when(doc_has_mermaid, |el| {
-                                                        let selected = if mermaid_mode
-                                                            == MermaidDisplayMode::Diagram
-                                                        {
-                                                            Some(0)
-                                                        } else if mermaid_mode
-                                                            == MermaidDisplayMode::Source
-                                                        {
-                                                            Some(1)
-                                                        } else {
-                                                            None
-                                                        };
-                                                        el.child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap(px(6.0))
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(11.0))
-                                                                        .text_color(p.text_secondary)
-                                                                        .child("Mermaid"),
-                                                                )
-                                                                .child(
-                                                                    Segmented::new(
-                                                                        "note-mermaid-mode",
-                                                                        p,
-                                                                    )
-                                                                    .compact()
-                                                                    .selected(selected)
-                                                                    .item(
-                                                                        "图表",
-                                                                        cx.listener(|view, _, _, cx| {
-                                                                            view.mermaid_preview_mode =
-                                                                                MermaidDisplayMode::Diagram;
-                                                                            view.mermaid_mode_generation = view
-                                                                                .mermaid_mode_generation
-                                                                                .wrapping_add(1);
-                                                                            cx.notify();
-                                                                        }),
-                                                                    )
-                                                                    .item(
-                                                                        "源码",
-                                                                        cx.listener(|view, _, _, cx| {
-                                                                            view.mermaid_preview_mode =
-                                                                                MermaidDisplayMode::Source;
-                                                                            view.mermaid_mode_generation = view
-                                                                                .mermaid_mode_generation
-                                                                                .wrapping_add(1);
-                                                                            cx.notify();
-                                                                        }),
-                                                                    ),
-                                                                ),
-                                                        )
-                                                    })
-                                                    .when(session.is_readonly(), |el| {
-                                                        el.child(
-                                                            div()
-                                                                .px(px(7.0))
-                                                                .py(px(1.0))
-                                                                .rounded_full()
-                                                                .bg(p.status_warn_bg)
-                                                                .text_size(px(11.0))
-                                                                .text_color(p.status_warn)
-                                                                .child("只读"),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
+                                    el.child(self.render_note_tab_header(
+                                        session,
+                                        doc_has_mermaid,
+                                        mermaid_mode,
+                                        cx,
+                                    ))
                                     .child(
                                         div()
                                             .flex()
@@ -4760,18 +4767,83 @@ impl Render for WeftleafApp {
                                                         .text_size(px(20.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text_primary)
-                                                        .child("笺织 Weftleaf"),
+                                                        .child(if self.tabs.active().is_some_and(|t| t.target.is_empty()) {
+                                                            "新标签页"
+                                                        } else {
+                                                            "笺织 Weftleaf"
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(13.0))
                                                         .text_color(p.text_secondary)
                                                         .child(if self.vault.is_some() {
-                                                            "从左侧选择一篇笔记，或新建一篇开始写作"
+                                                            "从左侧单击笔记在此标签页打开，或右键笔记在新标签页打开"
                                                         } else {
                                                             "本地 Markdown 笔记，安静、可靠、属于你"
                                                         }),
                                                 )
+                                                .when(self.vault.is_some(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .mt(px(6.0))
+                                                            .child(
+                                                                labeled_icon_button(
+                                                                    "empty-new-note",
+                                                                    WeftleafIcon::FilePlus,
+                                                                    "新建笔记",
+                                                                    icon_size::BUTTON_LABEL,
+                                                                    false,
+                                                                )
+                                                                .primary()
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.create_untitled_note(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                labeled_icon_button(
+                                                                    "empty-quick-open",
+                                                                    WeftleafIcon::FileSearch,
+                                                                    "快速打开",
+                                                                    icon_size::BUTTON_LABEL,
+                                                                    false,
+                                                                )
+                                                                .outline()
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.open_quick_open(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                labeled_icon_button(
+                                                                    "empty-open-graph",
+                                                                    WeftleafIcon::GitFork,
+                                                                    "关系图谱",
+                                                                    icon_size::BUTTON_LABEL,
+                                                                    false,
+                                                                )
+                                                                .outline()
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.open_graph_view(
+                                                                            true, window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                })
                                                 .when(self.vault.is_none(), |el| {
                                                     el.child(
                                                         labeled_icon_button(

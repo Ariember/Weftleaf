@@ -11,6 +11,7 @@ use weftleaf_core::{
 };
 
 use crate::icons::WeftleafIcon;
+use crate::tabs::TabId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveState {
@@ -128,6 +129,16 @@ pub enum PendingNavigation {
         relative_path: String,
         record_history: bool,
     },
+    OpenPathInNewTab {
+        relative_path: String,
+        target_line: Option<u32>,
+    },
+    SwitchTab(TabId),
+    NewEmptyTab,
+    CloseTab(TabId),
+    CloseOtherTabs(TabId),
+    CloseTabsToRight(TabId),
+    CloseAllTabs,
     OpenVault(String),
     HistoryBack,
     HistoryForward,
@@ -711,7 +722,7 @@ pub enum NavTarget {
 }
 
 /// Bounded in-session navigation history for Back (`Alt+Left`) / Forward (`Alt+Right`).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct NavigationHistory {
     back: Vec<NavTarget>,
     forward: Vec<NavTarget>,

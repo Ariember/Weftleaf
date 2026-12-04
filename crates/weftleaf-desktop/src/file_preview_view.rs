@@ -40,16 +40,12 @@ pub(crate) fn category_icon(
         FilePreviewCategory::Json | FilePreviewCategory::Toml | FilePreviewCategory::Yaml => {
             (WeftleafIcon::FileBraces, p.status_warn)
         }
-        FilePreviewCategory::Code | FilePreviewCategory::Markup => {
-            (WeftleafIcon::FileCode, p.icon)
-        }
+        FilePreviewCategory::Code | FilePreviewCategory::Markup => (WeftleafIcon::FileCode, p.icon),
         FilePreviewCategory::Archive => (WeftleafIcon::FileArchive, p.status_warn),
         FilePreviewCategory::Audio => (WeftleafIcon::FileMusic, p.accent),
         FilePreviewCategory::Video => (WeftleafIcon::FileVideoCamera, p.accent),
         FilePreviewCategory::Database => (WeftleafIcon::Database, p.icon),
-        FilePreviewCategory::Pdf | FilePreviewCategory::Office => {
-            (WeftleafIcon::FileText, p.icon)
-        }
+        FilePreviewCategory::Pdf | FilePreviewCategory::Office => (WeftleafIcon::FileText, p.icon),
         FilePreviewCategory::PlainText
         | FilePreviewCategory::Executable
         | FilePreviewCategory::Binary => (WeftleafIcon::File, p.icon),
@@ -292,6 +288,8 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
+                    .child(self.render_history_nav_buttons(cx))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(p.border))
                     .child(sized_icon(cat_icon, icon_size::INLINE).text_color(cat_color))
                     .when_some(dir_prefix, |el, dir| {
                         el.child(
@@ -1005,11 +1003,7 @@ fn render_archive_preview_body(
             } else {
                 WeftleafIcon::File
             };
-            let icon_color = if entry.is_dir {
-                p.accent
-            } else {
-                p.icon
-            };
+            let icon_color = if entry.is_dir { p.accent } else { p.icon };
             list = list.child(
                 div()
                     .flex()

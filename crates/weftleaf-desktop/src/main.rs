@@ -12,6 +12,8 @@ mod preview;
 mod remote_image;
 mod service_client;
 mod settings_panel;
+mod tabs;
+mod tabs_ui;
 mod theme;
 mod ui;
 mod view_models;
@@ -97,9 +99,9 @@ struct Args {
     #[arg(long)]
     vault: Option<PathBuf>,
 
-    /// Optional vault-relative Markdown file to open immediately on startup.
+    /// Optional vault-relative files to open immediately on startup (repeatable for multiple tabs).
     #[arg(long)]
-    file: Option<String>,
+    file: Vec<String>,
 
     /// Optional initial workspace view mode (source, split, preview, graph).
     #[arg(long, value_enum)]
@@ -153,10 +155,12 @@ fn main() {
     let open_graph = matches!(args.mode, Some(CliViewMode::Graph));
     let startup_options = StartupOptions {
         vault: args.vault.map(|p| p.to_string_lossy().into_owned()),
-        file: args
+        files: args
             .file
+            .into_iter()
             .map(|f| f.trim().replace('\\', "/"))
-            .filter(|f| !f.is_empty()),
+            .filter(|f| !f.is_empty())
+            .collect(),
         mode: args
             .mode
             .filter(|m| !matches!(m, CliViewMode::Graph))

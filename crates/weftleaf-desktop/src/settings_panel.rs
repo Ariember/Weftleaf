@@ -306,7 +306,7 @@ impl WeftleafApp {
 
                 let selected = sec == active;
                 let icon = section_icon(sec);
-                let icon_color = if selected { p.accent } else { p.text_secondary };
+                let icon_color = if selected { p.icon_active } else { p.icon };
                 let text_color = if selected {
                     p.text_primary
                 } else {

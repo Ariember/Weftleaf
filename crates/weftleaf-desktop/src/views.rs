@@ -2826,6 +2826,7 @@ impl WeftleafApp {
                         .child(
                             toolbar_icon_button("sb-tab-files", WeftleafIcon::Folder, "文件")
                                 .selected(!on_tags)
+                                .when(!on_tags, |b| b.text_color(p.icon_active))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.sidebar_tab = SidebarTab::Files;
                                     cx.notify();
@@ -2847,6 +2848,7 @@ impl WeftleafApp {
                         .child(
                             toolbar_icon_button("sb-tab-tags", WeftleafIcon::Tags, tags_tip)
                                 .selected(on_tags)
+                                .when(on_tags, |b| b.text_color(p.icon_active))
                                 .disabled(!has_vault)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.sidebar_tab = SidebarTab::Tags;
@@ -2935,6 +2937,7 @@ impl WeftleafApp {
                         "大纲 / 反链 (Ctrl+Shift+O)",
                     )
                     .selected(self.inspector_open)
+                    .when(self.inspector_open, |b| b.text_color(p.icon_active))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_inspector(cx);
                     })),
@@ -3022,6 +3025,7 @@ impl WeftleafApp {
                 ribbon_icon_button("toggle-graph", WeftleafIcon::GitFork, "关系图谱 (Ctrl+G)")
                     .disabled(!has_vault)
                     .selected(self.graph_open)
+                    .when(self.graph_open, |b| b.text_color(p.icon_active))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_graph_view(window, cx);
                     })),
@@ -3057,6 +3061,10 @@ impl WeftleafApp {
                     "管理面板与设置 (Ctrl+,)",
                 )
                 .selected(matches!(self.active_overlay, Some(ActiveOverlay::Settings)))
+                .when(
+                    matches!(self.active_overlay, Some(ActiveOverlay::Settings)),
+                    |b| b.text_color(p.icon_active),
+                )
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.open_settings_panel(window, cx);
                 })),
@@ -3138,8 +3146,7 @@ impl WeftleafApp {
                 .cleanable(true)
                 .disabled(!has_vault)
                 .prefix(
-                    sized_icon(WeftleafIcon::Search, icon_size::INLINE)
-                        .text_color(p.text_secondary),
+                    sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
                 ),
         );
 
@@ -3443,7 +3450,7 @@ impl WeftleafApp {
                                         },
                                         icon_size::LIST,
                                     )
-                                    .text_color(p.text_secondary),
+                                    .text_color(p.icon),
                                 ),
                             )
                             .child(div().min_w_0().truncate().child(entry.name.clone())),
@@ -4515,7 +4522,7 @@ impl Render for WeftleafApp {
                                                             WeftleafIcon::FileText,
                                                             icon_size::INLINE,
                                                         )
-                                                        .text_color(p.text_secondary),
+                                                        .text_color(p.icon),
                                                     )
                                                     .when_some(
                                                         session.relative_path.rsplit_once('/').map(

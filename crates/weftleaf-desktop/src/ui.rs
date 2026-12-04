@@ -389,6 +389,7 @@ impl RenderOnce for Segmented {
                 .rounded(radius::SM)
                 .text_size(px(font_size))
                 .whitespace_nowrap();
+            let is_icon = matches!(item.content, SegmentedContent::Icon(_));
             seg = match item.content {
                 SegmentedContent::Text(label) => seg.child(label),
                 SegmentedContent::Icon(icon) => seg.child(sized_icon(icon, icon_px)),
@@ -397,14 +398,25 @@ impl RenderOnce for Segmented {
                 seg = seg.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
             }
             seg = if selected {
-                seg.text_color(p.text_primary)
-                    .font_weight(FontWeight::MEDIUM)
+                seg.text_color(if is_icon {
+                    p.icon_active
+                } else {
+                    p.text_primary
+                })
+                .font_weight(FontWeight::MEDIUM)
             } else if item.disabled {
-                seg.text_color(p.text_secondary).opacity(0.45)
+                seg.text_color(if is_icon { p.icon } else { p.text_secondary })
+                    .opacity(0.45)
             } else {
-                seg.text_color(p.text_secondary)
+                let rest_color = if is_icon { p.icon } else { p.text_secondary };
+                let hover_color = if is_icon {
+                    p.icon_hover
+                } else {
+                    p.text_primary
+                };
+                seg.text_color(rest_color)
                     .cursor_pointer()
-                    .hover(move |s| s.text_color(p.text_primary))
+                    .hover(move |s| s.text_color(hover_color))
                     .active(move |s| s.bg(p.text_primary.opacity(0.05)))
             };
             if let Some(handler) = item.on_click.filter(|_| !item.disabled) {

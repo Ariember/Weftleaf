@@ -987,7 +987,7 @@ impl WeftleafApp {
                 .gap(px(10.0))
                 .child(
                     sized_icon(WeftleafIcon::Network, icon_size::HERO_EMPTY)
-                        .text_color(p.text_secondary),
+                        .text_color(p.icon),
                 )
                 .child(
                     div()
@@ -1304,7 +1304,7 @@ impl WeftleafApp {
                             },
                             15.0,
                         )
-                        .text_color(p.text_secondary),
+                        .text_color(p.icon),
                     )
                     .child(
                         div()
@@ -1356,9 +1356,7 @@ impl WeftleafApp {
                     Input::new(&self.graph.search_input)
                         .small()
                         .cleanable(true)
-                        .prefix(
-                            sized_icon(WeftleafIcon::Search, 15.0).text_color(p.text_secondary),
-                        ),
+                        .prefix(sized_icon(WeftleafIcon::Search, 15.0).text_color(p.icon)),
                 )
                 .child(graph_toggle_row(
                     "graph-filter-tags",
@@ -1743,7 +1741,7 @@ fn graph_section_header(
                 },
                 15.0,
             )
-            .text_color(p.text_secondary),
+            .text_color(p.icon),
         )
         .child(
             div()

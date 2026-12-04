@@ -132,6 +132,12 @@ pub struct WeftleafPalette {
     pub sidebar_bg: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
+    /// Default resting color for monochrome UI icons (soft light gray in light mode).
+    pub icon: Hsla,
+    /// Emphasized icon color on pointer hover.
+    pub icon_hover: Hsla,
+    /// Active / selected icon color harmonized with the theme accent.
+    pub icon_active: Hsla,
     pub border: Hsla,
     pub accent: Hsla,
     pub accent_soft: Hsla,
@@ -164,6 +170,9 @@ impl WeftleafPalette {
             sidebar_bg: rgb(0xF0F2F5).into(),
             text_primary: rgb(0x1F2937).into(),
             text_secondary: rgb(0x657083).into(),
+            icon: rgb(0x8D96A8).into(),
+            icon_hover: rgb(0x4B5568).into(),
+            icon_active: rgb(0x4F5FD5).into(),
             border: rgb(0xE2E6EC).into(),
             accent: rgb(0x4F5FD5).into(),
             accent_soft: rgb(0xEEF0FC).into(),
@@ -191,6 +200,9 @@ impl WeftleafPalette {
             sidebar_bg: rgb(0x171B21).into(),
             text_primary: rgb(0xE4E8EF).into(),
             text_secondary: rgb(0x9BA6B5).into(),
+            icon: rgb(0x8C96A8).into(),
+            icon_hover: rgb(0xCDD5E2).into(),
+            icon_active: rgb(0x8B9CF7).into(),
             border: rgb(0x2B323C).into(),
             accent: rgb(0x8B9CF7).into(),
             accent_soft: rgb(0x242B42).into(),
@@ -221,6 +233,9 @@ impl WeftleafPalette {
                 sidebar_bg: rgb(0xEFEAE0).into(),
                 text_primary: rgb(0x29241E).into(),
                 text_secondary: rgb(0x73685A).into(),
+                icon: rgb(0x9C9284).into(),
+                icon_hover: rgb(0x574E42).into(),
+                icon_active: rgb(0xB85D19).into(),
                 border: rgb(0xE2DBC9).into(),
                 accent: rgb(0xB85D19).into(),
                 accent_soft: rgb(0xF9EDE0).into(),
@@ -245,6 +260,9 @@ impl WeftleafPalette {
                 sidebar_bg: rgb(0x1A1714).into(),
                 text_primary: rgb(0xECE5DA).into(),
                 text_secondary: rgb(0xA69B8C).into(),
+                icon: rgb(0x9A8F81).into(),
+                icon_hover: rgb(0xDDD4C6).into(),
+                icon_active: rgb(0xE2944B).into(),
                 border: rgb(0x342E28).into(),
                 accent: rgb(0xE2944B).into(),
                 accent_soft: rgb(0x33261A).into(),
@@ -269,6 +287,9 @@ impl WeftleafPalette {
                 sidebar_bg: rgb(0xEAF1EE).into(),
                 text_primary: rgb(0x1A2A25).into(),
                 text_secondary: rgb(0x596D67).into(),
+                icon: rgb(0x849790).into(),
+                icon_hover: rgb(0x3E524C).into(),
+                icon_active: rgb(0x1D7A62).into(),
                 border: rgb(0xD8E4DF).into(),
                 accent: rgb(0x1D7A62).into(),
                 accent_soft: rgb(0xE4F4EE).into(),
@@ -293,6 +314,9 @@ impl WeftleafPalette {
                 sidebar_bg: rgb(0x141B19).into(),
                 text_primary: rgb(0xE2EDE9).into(),
                 text_secondary: rgb(0x91A8A0).into(),
+                icon: rgb(0x7E968E).into(),
+                icon_hover: rgb(0xC8DCD5).into(),
+                icon_active: rgb(0x4CC4A2).into(),
                 border: rgb(0x293632).into(),
                 accent: rgb(0x4CC4A2).into(),
                 accent_soft: rgb(0x1A332B).into(),
@@ -317,6 +341,9 @@ impl WeftleafPalette {
                 sidebar_bg: rgb(0xEFEFF2).into(),
                 text_primary: rgb(0x18181B).into(),
                 text_secondary: rgb(0x676772).into(),
+                icon: rgb(0x8E8E98).into(),
+                icon_hover: rgb(0x46464F).into(),
+                icon_active: rgb(0x2563EB).into(),
                 border: rgb(0xE3E4E8).into(),
                 accent: rgb(0x2563EB).into(),
                 accent_soft: rgb(0xEAF2FF).into(),
@@ -341,6 +368,9 @@ impl WeftleafPalette {
                 sidebar_bg: rgb(0x161618).into(),
                 text_primary: rgb(0xEBEBF0).into(),
                 text_secondary: rgb(0x9696A1).into(),
+                icon: rgb(0x8A8A96).into(),
+                icon_hover: rgb(0xD4D4DC).into(),
+                icon_active: rgb(0x60A5FA).into(),
                 border: rgb(0x2C2C33).into(),
                 accent: rgb(0x60A5FA).into(),
                 accent_soft: rgb(0x1C2B44).into(),
@@ -400,6 +430,17 @@ pub fn apply_theme(
     theme.colors.border = palette.border;
     theme.colors.primary = palette.accent;
     theme.colors.sidebar = palette.sidebar_bg;
+    // Harmonize ghost icon buttons (ribbon, toolbars, internal input/editor icons)
+    // with soft light-gray resting icons while keeping labeled buttons crisp.
+    theme.colors.secondary_foreground = palette.icon;
+    theme.colors.accent_foreground = palette.icon_hover;
+    theme.colors.button_foreground = palette.text_primary;
+    theme.colors.button_secondary_foreground = palette.text_primary;
+    theme.colors.secondary_hover = palette.hover_bg;
+    theme.colors.secondary_active = palette.selected_bg;
+    theme.tokens.secondary_hover = palette.hover_bg.into();
+    theme.tokens.secondary_active = palette.selected_bg.into();
+    theme.tokens.button_active = palette.selected_bg.into();
     Theme::sync_base(cx);
 
     palette
@@ -471,6 +512,30 @@ mod tests {
             for j in (i + 1)..accents.len() {
                 assert_ne!(accents[i], accents[j]);
             }
+        }
+    }
+
+    #[test]
+    fn light_theme_icons_use_soft_light_gray_and_harmonized_states() {
+        for &preset in ThemePreset::ALL {
+            let light = WeftleafPalette::for_preset(preset, false);
+            assert!(
+                light.icon.l > light.text_secondary.l && light.icon.l >= 0.54 && light.icon.l <= 0.68,
+                "{preset:?} light icon lightness should be a soft light gray, got {:.3}",
+                light.icon.l
+            );
+            assert!(
+                light.icon_hover.l < light.icon.l && light.icon_hover.l > light.text_primary.l,
+                "{preset:?} light icon_hover should sit between icon and text_primary"
+            );
+            assert_eq!(light.icon_active, light.accent);
+
+            let dark = WeftleafPalette::for_preset(preset, true);
+            assert!(
+                dark.icon_hover.l > dark.icon.l,
+                "{preset:?} dark icon_hover should brighten on hover"
+            );
+            assert_eq!(dark.icon_active, dark.accent);
         }
     }
 }

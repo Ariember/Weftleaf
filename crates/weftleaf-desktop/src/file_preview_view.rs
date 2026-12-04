@@ -41,18 +41,18 @@ pub(crate) fn category_icon(
             (WeftleafIcon::FileBraces, p.status_warn)
         }
         FilePreviewCategory::Code | FilePreviewCategory::Markup => {
-            (WeftleafIcon::FileCode, p.text_secondary)
+            (WeftleafIcon::FileCode, p.icon)
         }
         FilePreviewCategory::Archive => (WeftleafIcon::FileArchive, p.status_warn),
         FilePreviewCategory::Audio => (WeftleafIcon::FileMusic, p.accent),
         FilePreviewCategory::Video => (WeftleafIcon::FileVideoCamera, p.accent),
-        FilePreviewCategory::Database => (WeftleafIcon::Database, p.text_secondary),
+        FilePreviewCategory::Database => (WeftleafIcon::Database, p.icon),
         FilePreviewCategory::Pdf | FilePreviewCategory::Office => {
-            (WeftleafIcon::FileText, p.text_secondary)
+            (WeftleafIcon::FileText, p.icon)
         }
         FilePreviewCategory::PlainText
         | FilePreviewCategory::Executable
-        | FilePreviewCategory::Binary => (WeftleafIcon::File, p.text_secondary),
+        | FilePreviewCategory::Binary => (WeftleafIcon::File, p.icon),
     }
 }
 
@@ -1012,7 +1012,7 @@ fn render_archive_preview_body(
             let icon_color = if entry.is_dir {
                 p.accent
             } else {
-                p.text_secondary
+                p.icon
             };
             list = list.child(
                 div()

@@ -68,6 +68,9 @@ pub use update::{
     format_transfer_bytes,
 };
 pub use vault::{
-    CreateVaultRequest, DirectoryEntry, DirectoryEntryKind, DirectoryListing, VAULT_MANIFEST_FILE,
-    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultManifest, VaultSummary,
+    CreateVaultRequest, DirectoryEntry, DirectoryEntryKind, DirectoryListing, ImportFilesRequest,
+    ImportFilesResponse, ImportedFileEntry, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
+    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, SkippedImportEntry,
+    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultManifest,
+    VaultSummary,
 };

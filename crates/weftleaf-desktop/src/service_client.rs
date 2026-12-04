@@ -5,17 +5,17 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DaemonStatus,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, IndexRebuildReport,
-    IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
-    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultSummary,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
+    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig,
+    VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
-    CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT,
+    CAPABILITY_IMPORT, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT,
     CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
     ServiceRequest, ServiceResponse, ensure_daemon,
 };
@@ -30,6 +30,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_LINKS,
     CAPABILITY_FILE_PREVIEW,
     CAPABILITY_ATTACHMENTS,
+    CAPABILITY_IMPORT,
     CAPABILITY_GRAPH,
 ];
 
@@ -490,6 +491,16 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn import_files(
+        &self,
+        req: ImportFilesRequest,
+    ) -> Result<ImportFilesResponse, CoreError> {
+        match self.await_call(ServiceRequest::ImportFiles(req)).await? {
+            ServiceResponse::FilesImported(res) => Ok(res),
+            other => Err(protocol_mismatch("FilesImported", other)),
+        }
+    }
+
     pub async fn open_file_preview(
         &self,
         vault_id: VaultId,
@@ -593,6 +604,7 @@ async fn send_request_with_reconnect(
 ) -> Result<ServiceResponse, CoreError> {
     let req_timeout = match &request {
         ServiceRequest::RebuildIndex { .. } => Duration::from_secs(300),
+        ServiceRequest::ImportFiles(_) => Duration::from_secs(60),
         _ => Duration::from_secs(10),
     };
     let required_cap = request.required_capability();
@@ -685,6 +697,7 @@ mod tests {
                 CAPABILITY_VAULT_MANAGE,
                 CAPABILITY_FILE_PREVIEW,
                 CAPABILITY_ATTACHMENTS,
+                CAPABILITY_IMPORT,
                 CAPABILITY_GRAPH
             ]
         );

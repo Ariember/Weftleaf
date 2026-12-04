@@ -6,12 +6,12 @@ use tracing::{debug, warn};
 use weftleaf_core::{
     BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest,
     DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode,
-    HealthInfo, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
-    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
-    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig,
-    VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SourceId,
+    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -545,6 +545,22 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected LocalImageSaved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn import_files(
+        &mut self,
+        req: ImportFilesRequest,
+    ) -> Result<ImportFilesResponse, CoreError> {
+        match self
+            .send_request_with_timeout(ServiceRequest::ImportFiles(req), Duration::from_secs(60))
+            .await?
+        {
+            ServiceResponse::FilesImported(res) => Ok(res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected FilesImported response, got {other:?}"),
             )),
         }
     }

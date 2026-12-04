@@ -926,6 +926,26 @@ fn dispatch_storage_request(
             let saved = storage.save_local_image(image_req)?;
             Ok(ServiceResponse::LocalImageSaved(saved))
         }
+        ServiceRequest::ImportFiles(import_req) => {
+            let vault_id = import_req.vault_id;
+            let outcome = storage.import_files(import_req)?;
+            if let Some(coord) = &state.indexer {
+                let md_paths: Vec<&str> = outcome
+                    .imported
+                    .iter()
+                    .filter(|entry| entry.is_markdown)
+                    .map(|entry| entry.relative_path.as_str())
+                    .collect();
+                if md_paths.len() > 32 {
+                    coord.trigger_scan(vault_id);
+                } else {
+                    for path in md_paths {
+                        coord.enqueue_high_priority_path(vault_id, path.to_string());
+                    }
+                }
+            }
+            Ok(ServiceResponse::FilesImported(outcome))
+        }
         ServiceRequest::OpenFilePreview {
             vault_id,
             relative_path,

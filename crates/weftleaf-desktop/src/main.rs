@@ -7,6 +7,7 @@ mod graph_sim;
 mod graph_view;
 mod icons;
 mod inline_edit;
+mod outline;
 mod overlays;
 mod preview;
 mod remote_image;
@@ -109,7 +110,7 @@ struct Args {
     #[arg(long, value_enum)]
     theme: Option<CliTheme>,
 
-    /// Open the right outline/backlinks inspector panel on startup.
+    /// Open the right outline preview sidebar on startup.
     #[arg(long)]
     inspector: bool,
 

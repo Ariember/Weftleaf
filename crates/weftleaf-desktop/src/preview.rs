@@ -520,6 +520,7 @@ impl WeftleafApp {
 
         let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
             .compact_padding(compact)
+            .scroll_controller(self.preview_scroll.clone())
             .mermaid_scope(mermaid_scope)
             .mermaid_default_mode(self.mermaid_preview_mode)
             .mermaid_mode_generation(self.mermaid_mode_generation)

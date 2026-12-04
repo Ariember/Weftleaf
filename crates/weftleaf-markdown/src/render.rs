@@ -14,7 +14,7 @@ use std::rc::Rc;
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px, relative,
+    Window, canvas, div, px, relative,
 };
 
 use crate::code_block::{CodeBlockView, CodeClickCallback, CodeCopyCallback};
@@ -26,6 +26,7 @@ use crate::parser::{
     Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, SourceSpan,
     TableAlign,
 };
+use crate::scroll::MarkdownScrollController;
 use crate::theme::{CalloutKind, MarkdownTheme, radius};
 
 /// Request passed to a host application's custom image/embed renderer.
@@ -78,6 +79,7 @@ pub struct MarkdownView<'a> {
     active_edit: Option<(SourceSpan, AnyElement)>,
     on_copy_code: Option<CodeCopyCallback>,
     image_renderer: Option<ImageRenderer>,
+    scroll_controller: Option<MarkdownScrollController>,
 }
 
 impl<'a> MarkdownView<'a> {
@@ -105,6 +107,7 @@ impl<'a> MarkdownView<'a> {
             active_edit: None,
             on_copy_code: None,
             image_renderer: None,
+            scroll_controller: None,
         }
     }
 
@@ -201,6 +204,13 @@ impl<'a> MarkdownView<'a> {
         f: impl Fn(ImageRenderRequest, &MarkdownTheme) -> AnyElement + 'static,
     ) -> Self {
         self.image_renderer = Some(Rc::new(f));
+        self
+    }
+
+    /// Attaches a [`MarkdownScrollController`] for programmatic heading/line jumps and live active
+    /// heading tracking.
+    pub fn scroll_controller(mut self, controller: MarkdownScrollController) -> Self {
+        self.scroll_controller = Some(controller);
         self
     }
 
@@ -466,6 +476,7 @@ impl<'a> MarkdownView<'a> {
         list_depth: usize,
         top_level: bool,
         id_counter: &mut usize,
+        mut heading_counter: Option<&mut usize>,
         inline_handler: &Option<InlineClickHandler>,
     ) -> AnyElement {
         *id_counter += 1;
@@ -483,7 +494,17 @@ impl<'a> MarkdownView<'a> {
         };
 
         match block {
-            Block::Heading { level, inlines, .. } => {
+            Block::Heading {
+                level,
+                inlines,
+                range,
+                ..
+            } => {
+                let heading_index = heading_counter.as_deref_mut().map(|c| {
+                    let idx = *c;
+                    *c += 1;
+                    idx
+                });
                 let h1_scale = if self.compact_padding { 1.46 } else { 1.56 };
                 let (font_px, mt_px, mb_px, weight) = match level {
                     1 => (t.base_font_size * h1_scale, 18.0, 8.0, FontWeight::BOLD),
@@ -512,10 +533,29 @@ impl<'a> MarkdownView<'a> {
 
                 let mut el = div()
                     .id(("md-h", block_id))
+                    .relative()
                     .w_full()
                     .mt(px(mt_px))
                     .mb(px(mb_px))
                     .child(flow);
+
+                if let (Some(ctrl), Some(h_idx)) = (&self.scroll_controller, heading_index) {
+                    let ctrl = ctrl.clone();
+                    let line = range.start_line;
+                    el = el.child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let unscrolled_top = bounds.origin.y - window.element_offset().y;
+                                ctrl.record_heading(h_idx, line, unscrolled_top);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_0(),
+                    );
+                }
 
                 if let Some(cb) = top_click {
                     el = el
@@ -697,6 +737,7 @@ impl<'a> MarkdownView<'a> {
                             list_depth,
                             false,
                             id_counter,
+                            heading_counter.as_deref_mut(),
                             inline_handler,
                         ));
                     }
@@ -724,6 +765,7 @@ impl<'a> MarkdownView<'a> {
                         t.blockquote_text,
                         list_depth,
                         id_counter,
+                        heading_counter.as_deref_mut(),
                         inline_handler,
                     ));
                 }
@@ -776,6 +818,7 @@ impl<'a> MarkdownView<'a> {
                         ordered_start.map(|s| s + idx as u64),
                         list_depth,
                         id_counter,
+                        heading_counter.as_deref_mut(),
                         inline_handler,
                     ));
                 }
@@ -967,6 +1010,7 @@ impl<'a> MarkdownView<'a> {
         tint: Hsla,
         list_depth: usize,
         id_counter: &mut usize,
+        heading_counter: Option<&mut usize>,
         inline_handler: &Option<InlineClickHandler>,
     ) -> AnyElement {
         if let Block::Paragraph { inlines, .. } = block {
@@ -984,7 +1028,14 @@ impl<'a> MarkdownView<'a> {
             .with_inline_math_click(self.inline_math_click_enabled())
             .into_any_element();
         }
-        self.render_block(block, list_depth, false, id_counter, inline_handler)
+        self.render_block(
+            block,
+            list_depth,
+            false,
+            id_counter,
+            heading_counter,
+            inline_handler,
+        )
     }
 
     fn render_list_item(
@@ -993,6 +1044,7 @@ impl<'a> MarkdownView<'a> {
         ordered_num: Option<u64>,
         list_depth: usize,
         id_counter: &mut usize,
+        mut heading_counter: Option<&mut usize>,
         inline_handler: &Option<InlineClickHandler>,
     ) -> AnyElement {
         let t = &self.theme;
@@ -1051,6 +1103,7 @@ impl<'a> MarkdownView<'a> {
                 list_depth + 1,
                 false,
                 id_counter,
+                heading_counter.as_deref_mut(),
                 inline_handler,
             ));
         }
@@ -1176,6 +1229,11 @@ impl<'a> IntoElement for MarkdownView<'a> {
 
         let t = &self.theme;
         let mut id_counter = 0usize;
+        let mut heading_counter = 0usize;
+
+        if let Some(ctrl) = &self.scroll_controller {
+            ctrl.prepare_frame(self.document.headings.len(), self.document.blocks.len());
+        }
 
         let (pad_x, pad_top, pad_bottom) = if self.compact_padding {
             (20.0, 18.0, 36.0)
@@ -1222,12 +1280,13 @@ impl<'a> IntoElement for MarkdownView<'a> {
 
         // Main document blocks (replacing any block(s) overlapping `active_span`, or inserting the
         // inline editor at `active_span.start` if the user cleared a block to empty text)
-        for block in &self.document.blocks {
+        for (block_idx, block) in self.document.blocks.iter().enumerate() {
             let b_span = block.span();
             if let Some(span) = active_span
                 && !active_targets_footnote
             {
                 if b_span.overlaps(span) {
+                    heading_counter += count_headings_in_block(block);
                     if let Some((_, editor_el)) = active_edit.take() {
                         column = column.child(editor_el);
                     }
@@ -1246,13 +1305,35 @@ impl<'a> IntoElement for MarkdownView<'a> {
                 block.range().start_line,
                 block.is_display_math(),
             )));
-            column = column.child(self.render_block(
+            let rendered_block = self.render_block(
                 block,
                 0,
                 true,
                 &mut id_counter,
+                Some(&mut heading_counter),
                 &block_inline_handler,
-            ));
+            );
+            if let Some(ctrl) = &self.scroll_controller {
+                let ctrl = ctrl.clone();
+                let line = block.range().start_line;
+                column = column.child(
+                    div().relative().w_full().child(rendered_block).child(
+                        canvas(
+                            move |bounds, window, _| {
+                                let unscrolled_top = bounds.origin.y - window.element_offset().y;
+                                ctrl.record_block(block_idx, line, unscrolled_top);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_0(),
+                    ),
+                );
+            } else {
+                column = column.child(rendered_block);
+            }
         }
 
         // If the inline editor targets a position past all body blocks (or an emptied document),
@@ -1322,6 +1403,7 @@ impl<'a> IntoElement for MarkdownView<'a> {
                         0,
                         false,
                         &mut id_counter,
+                        None,
                         &fn_inline_handler,
                     ));
                 }
@@ -1365,6 +1447,22 @@ impl<'a> IntoElement for MarkdownView<'a> {
             column = column.child(editor_el);
         }
 
+        if let Some(ctrl) = &self.scroll_controller {
+            let ctrl = ctrl.clone();
+            column = column.child(
+                canvas(
+                    move |_, window, _| {
+                        if ctrl.resolve_pending_after_prepaint() {
+                            window.refresh();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h(px(0.0)),
+            );
+        }
+
         let mut root = div()
             .id(self.id)
             .flex()
@@ -1382,6 +1480,10 @@ impl<'a> IntoElement for MarkdownView<'a> {
             .pb(px(pad_bottom))
             .child(column);
 
+        if let Some(ctrl) = &self.scroll_controller {
+            root = root.track_scroll(ctrl.scroll_handle());
+        }
+
         if let Some(bg_cb) = bg_mouse_down {
             root = root.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 bg_cb(window, cx);
@@ -1389,6 +1491,21 @@ impl<'a> IntoElement for MarkdownView<'a> {
         }
 
         root.into_any_element()
+    }
+}
+
+fn count_headings_in_block(block: &Block) -> usize {
+    match block {
+        Block::Heading { .. } => 1,
+        Block::Callout { blocks, .. } | Block::BlockQuote { blocks, .. } => {
+            blocks.iter().map(count_headings_in_block).sum()
+        }
+        Block::List { items, .. } => items
+            .iter()
+            .flat_map(|item| item.blocks.iter())
+            .map(count_headings_in_block)
+            .sum(),
+        _ => 0,
     }
 }
 

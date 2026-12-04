@@ -775,7 +775,7 @@ impl WeftleafApp {
             .small()
             .checked(self.inspector_open)
             .color(p.accent)
-            .accessibility_label("显示右侧大纲与反链栏")
+            .accessibility_label("显示右侧大纲预览栏")
             .on_change(cx.listener(|view, checked: &bool, _, cx| {
                 if view.inspector_open != *checked {
                     view.toggle_inspector(cx);
@@ -811,8 +811,8 @@ impl WeftleafApp {
                         false,
                     ),
                     setting_row(
-                        "显示右侧大纲 / 反链栏",
-                        "在打开笔记时显示文档大纲、反向链接与出链上下文（Ctrl+Shift+O）",
+                        "显示右侧大纲预览栏",
+                        "在打开笔记时在右侧显示文档标题大纲，支持目录折叠与点击跳转（Ctrl+Shift+O）",
                         inspector_switch,
                         p,
                         true,

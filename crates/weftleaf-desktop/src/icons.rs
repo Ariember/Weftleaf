@@ -223,6 +223,8 @@ define_weftleaf_icons! {
     ChevronRight => "chevron-right.svg",
     ChevronDown => "chevron-down.svg",
     ChevronsDownUp => "chevrons-down-up.svg",
+    ChevronsUpDown => "chevrons-up-down.svg",
+    EllipsisVertical => "ellipsis-vertical.svg",
     Close => "close.svg",
 
     // 2. Actions & Creation
@@ -243,6 +245,7 @@ define_weftleaf_icons! {
     RotateCw => "rotate-cw.svg",
     RotateCcw => "rotate-ccw.svg",
     Copy => "copy.svg",
+    Trash2 => "trash-2.svg",
     ExternalLink => "external-link.svg",
 
     // 3. Status, Theme, View & Inspector Controls
@@ -270,6 +273,7 @@ define_weftleaf_icons! {
     Network => "network.svg",
     GitFork => "git-fork.svg",
     BookOpen => "book-open.svg",
+    Vault => "vault.svg",
     Tag => "tag.svg",
     Tags => "tags.svg",
     SquareTerminal => "square-terminal.svg",

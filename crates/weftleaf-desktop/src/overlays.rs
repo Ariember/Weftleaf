@@ -12,6 +12,7 @@ use weftleaf_core::{ResolvedLinkTarget, SearchHit};
 
 use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::ui::{HoverFill, elevation, motion};
+use crate::vault_manager::VaultManagerPage;
 use crate::view_models::{ActiveOverlay, ViewMode};
 use crate::views::WeftleafApp;
 
@@ -28,6 +29,7 @@ pub enum PaletteCommandId {
     PrevTab,
     SaveNote,
     OpenVault,
+    ManageVaults,
     ToggleSidebar,
     ToggleInspector,
     ToggleGraph,
@@ -115,6 +117,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         label: "打开笔记目录",
         shortcut: "Ctrl+O",
         keywords: "open vault folder directory 打开 目录 笔记库",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::ManageVaults,
+        label: "管理笔记库 / 切换仓库",
+        shortcut: "",
+        keywords: "vault switcher manage create local vault 笔记库 仓库 管理 切换 新建",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleSidebar,
@@ -233,6 +241,9 @@ impl WeftleafApp {
             PaletteCommandId::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
+            PaletteCommandId::ManageVaults => {
+                self.open_vault_manager(VaultManagerPage::Home, window, cx);
+            }
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommandId::ToggleInspector => self.toggle_inspector(cx),
             PaletteCommandId::ToggleGraph => self.toggle_graph_view(window, cx),
@@ -257,13 +268,17 @@ impl WeftleafApp {
         let overlay = self.active_overlay.as_ref()?;
         let p = self.palette;
 
-        let is_centered_modal = matches!(overlay, ActiveOverlay::Settings);
+        let is_centered_modal = matches!(
+            overlay,
+            ActiveOverlay::Settings | ActiveOverlay::VaultManager
+        );
         // Re-key the entrance per overlay kind so switching surfaces replays it.
         let enter_key: &'static str = match overlay {
             ActiveOverlay::QuickOpen => "overlay-enter-quick-open",
             ActiveOverlay::GlobalSearch => "overlay-enter-search",
             ActiveOverlay::CommandPalette => "overlay-enter-palette",
             ActiveOverlay::Settings => "overlay-enter-settings",
+            ActiveOverlay::VaultManager => "overlay-enter-vault-manager",
             ActiveOverlay::AmbiguousLink { .. } => "overlay-enter-ambiguous",
             ActiveOverlay::UnresolvedLink { .. } => "overlay-enter-unresolved",
         };
@@ -272,6 +287,7 @@ impl WeftleafApp {
             ActiveOverlay::GlobalSearch => self.render_global_search_card(p, cx),
             ActiveOverlay::CommandPalette => self.render_command_palette_card(p, cx),
             ActiveOverlay::Settings => self.render_settings_modal_card(p, cx),
+            ActiveOverlay::VaultManager => self.render_vault_manager_modal_card(p, cx),
             ActiveOverlay::AmbiguousLink {
                 raw_target,
                 candidates,

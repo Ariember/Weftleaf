@@ -4,13 +4,14 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 use weftleaf_core::{
-    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, HealthInfo,
-    IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink,
-    SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest,
+    DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode,
+    HealthInfo, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
+    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
+    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -147,6 +148,32 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected VaultOpened response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn create_vault(
+        &mut self,
+        req: CreateVaultRequest,
+    ) -> Result<VaultSummary, CoreError> {
+        match self.send_request(ServiceRequest::CreateVault(req)).await? {
+            ServiceResponse::VaultCreated(vault) => Ok(vault),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultCreated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn remove_vault(&mut self, vault_id: VaultId) -> Result<VaultId, CoreError> {
+        match self
+            .send_request(ServiceRequest::RemoveVault { vault_id })
+            .await?
+        {
+            ServiceResponse::VaultRemoved { vault_id } => Ok(vault_id),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultRemoved response, got {other:?}"),
             )),
         }
     }

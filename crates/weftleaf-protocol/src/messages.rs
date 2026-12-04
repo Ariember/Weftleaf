@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonInstanceId,
-    DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState, HealthInfo,
-    IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink,
-    SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest,
+    DaemonInstanceId, DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState,
+    HealthInfo, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
+    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
+    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -15,6 +16,7 @@ pub const CAPABILITY_HEALTH: &str = "health";
 pub const CAPABILITY_STATUS: &str = "status";
 pub const CAPABILITY_DIAGNOSTICS: &str = "diagnostics";
 pub const CAPABILITY_VAULT: &str = "vault";
+pub const CAPABILITY_VAULT_MANAGE: &str = "vault_manage";
 pub const CAPABILITY_DOCUMENTS: &str = "documents";
 pub const CAPABILITY_RECOVERY: &str = "recovery";
 pub const CAPABILITY_CONFIG: &str = "config";
@@ -31,6 +33,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_STATUS,
     CAPABILITY_DIAGNOSTICS,
     CAPABILITY_VAULT,
+    CAPABILITY_VAULT_MANAGE,
     CAPABILITY_DOCUMENTS,
     CAPABILITY_RECOVERY,
     CAPABILITY_CONFIG,
@@ -86,6 +89,10 @@ pub enum ServiceRequest {
     GetDiagnostics,
     OpenVault {
         root_path: String,
+    },
+    CreateVault(CreateVaultRequest),
+    RemoveVault {
+        vault_id: VaultId,
     },
     ListVaults,
     ListDirectory {
@@ -165,6 +172,7 @@ impl ServiceRequest {
             Self::OpenVault { .. } | Self::ListVaults | Self::ListDirectory { .. } => {
                 CAPABILITY_VAULT
             }
+            Self::CreateVault(_) | Self::RemoveVault { .. } => CAPABILITY_VAULT_MANAGE,
             Self::OpenDocument { .. }
             | Self::CreateDocument(_)
             | Self::SaveDocument(_)
@@ -195,6 +203,8 @@ pub enum ServiceResponse {
     Status(Box<DaemonStatus>),
     Diagnostics(Box<DiagnosticsReport>),
     VaultOpened(VaultSummary),
+    VaultCreated(VaultSummary),
+    VaultRemoved { vault_id: VaultId },
     VaultsListed(Vec<VaultSummary>),
     DirectoryListed(DirectoryListing),
     DocumentOpened(Box<OpenedDocument>),
@@ -321,10 +331,19 @@ mod tests {
                 include_unresolved: true,
                 max_nodes: None,
             }),
+            ServiceRequest::CreateVault(CreateVaultRequest {
+                parent_dir: ".".to_string(),
+                name: "demo".to_string(),
+            }),
+            ServiceRequest::RemoveVault {
+                vault_id: VaultId::new(),
+            },
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
         assert_eq!(requests[12].required_capability(), CAPABILITY_GRAPH);
+        assert_eq!(requests[13].required_capability(), CAPABILITY_VAULT_MANAGE);
+        assert_eq!(requests[14].required_capability(), CAPABILITY_VAULT_MANAGE);
         for req in &requests {
             let cap = req.required_capability();
             assert!(

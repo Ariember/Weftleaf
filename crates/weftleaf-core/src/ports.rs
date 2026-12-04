@@ -15,7 +15,7 @@ use crate::index::{
     VaultGraphRequest,
 };
 use crate::model::{SourceId, SourceRevision, VaultId};
-use crate::vault::{DirectoryListing, VaultSummary};
+use crate::vault::{CreateVaultRequest, DirectoryListing, VaultSummary};
 
 /// Core storage port implemented by `weftleaf-storage` and invoked exclusively by `weftleaf-daemon`.
 pub trait VaultStoragePort: Send + Sync {
@@ -23,6 +23,8 @@ pub trait VaultStoragePort: Send + Sync {
     fn startup_warnings(&self) -> Vec<String>;
 
     fn open_vault(&self, root_path: &Path) -> Result<VaultSummary, CoreError>;
+    fn create_vault(&self, req: &CreateVaultRequest) -> Result<VaultSummary, CoreError>;
+    fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError>;
     fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError>;
     fn list_directory(
         &self,

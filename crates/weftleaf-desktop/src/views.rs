@@ -37,8 +37,8 @@ use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
 use crate::graph_view::GraphViewState;
 use crate::icons::{
-    WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, ribbon_icon_button,
-    sized_icon, status_bar_icon_button, toolbar_icon_button,
+    WeftleafIcon, icon_size, labeled_icon_button, ribbon_icon_button, sized_icon,
+    status_bar_icon_button, toolbar_icon_button,
 };
 use crate::inline_edit::InlineBlockEdit;
 use crate::outline::{ancestor_indices_of, build_outline_tree, first_matching_heading};
@@ -52,6 +52,7 @@ use crate::theme::{
     ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius, resolve_text_font, ui_rem,
 };
 use crate::ui::HoverFill;
+use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
     FileTree, NavTarget, NavigationHistory, PendingNavigation, SaveState, SettingsSection,
@@ -105,6 +106,10 @@ pub struct WeftleafApp {
 
     // Vault & directory navigation state
     pub(crate) vault: Option<VaultSummary>,
+    pub(crate) known_vaults: Vec<VaultSummary>,
+    pub(crate) known_vaults_loading: bool,
+    pub(crate) vault_switcher_open: bool,
+    pub(crate) vault_manager: VaultManagerState,
     pending_startup_files: Vec<String>,
     /// Folder new notes are created in: the last folder clicked in the tree,
     /// or the folder of the last file opened from it.
@@ -190,6 +195,8 @@ pub struct WeftleafApp {
     _diagnostics_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
+    pub(crate) _vault_list_task: Option<Task<()>>,
+    pub(crate) _vault_manage_task: Option<Task<()>>,
     /// One in-flight listing per directory; a newer request for the same
     /// directory replaces (and thereby cancels) the older one.
     _tree_tasks: HashMap<String, Task<()>>,
@@ -201,7 +208,7 @@ pub struct WeftleafApp {
     pub(crate) _recovery_task: Option<Task<()>>,
     _external_check_task: Option<Task<()>>,
     _external_poll_task: Option<Task<()>>,
-    _picker_task: Option<Task<()>>,
+    pub(crate) _picker_task: Option<Task<()>>,
     _config_save_task: Option<Task<()>>,
     _quick_open_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
@@ -434,6 +441,7 @@ impl WeftleafApp {
 
         let graph = GraphViewState::new(&defaults.graph, window, cx);
         let settings = SettingsViewState::new(&defaults, window, cx);
+        let vault_manager = VaultManagerState::new(window, cx);
         let open_settings_on_start = startup.open_settings;
         let initial_view_mode = startup.mode.unwrap_or(ViewMode::Source);
         let initial_mermaid = startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram);
@@ -466,6 +474,10 @@ impl WeftleafApp {
             tabs: initial_tabs,
             tab_bar_scroll: ScrollHandle::new(),
             vault: None,
+            known_vaults: Vec::new(),
+            known_vaults_loading: false,
+            vault_switcher_open: false,
+            vault_manager,
             pending_startup_files: startup.files,
             current_dir: String::new(),
             file_tree: FileTree::default(),
@@ -537,6 +549,8 @@ impl WeftleafApp {
             _diagnostics_task: None,
             _startup_task: None,
             _vault_task: None,
+            _vault_list_task: None,
+            _vault_manage_task: None,
             _tree_tasks: HashMap::new(),
             _sidebar_filter_task: None,
             _tags_task: None,
@@ -645,6 +659,7 @@ impl WeftleafApp {
                 if let Some(path) = vault_to_open {
                     view.open_vault_path(path, window, cx);
                 }
+                view.refresh_known_vaults(window, cx);
                 cx.notify();
             });
         });
@@ -776,6 +791,9 @@ impl WeftleafApp {
     pub(crate) fn close_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.active_font_picker = None;
         self.settings_reset_confirm = false;
+        self.vault_manager.page = VaultManagerPage::Home;
+        self.vault_manager.error_message = None;
+        self.vault_manager.menu_vault_id = None;
         if self.active_overlay.take().is_some() {
             self.restore_focus(window, cx);
             cx.notify();
@@ -1070,14 +1088,47 @@ impl WeftleafApp {
         self._picker_task = Some(task);
     }
 
-    fn request_open_vault(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn request_open_vault(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_or_confirm_navigation(PendingNavigation::OpenVault(path), window, cx);
+    }
+
+    pub(crate) fn clear_active_vault_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault = None;
+        self.current_dir.clear();
+        self.file_tree.reset();
+        self._tree_tasks.clear();
+        self.sidebar_filter_items.clear();
+        self.sidebar_filter_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.dismiss_inline_block_edit();
+        self.reset_outline_for_document_switch(window, cx);
+        self.tabs.clear();
+        self.graph_open = false;
+        self.session = None;
+        self.file_preview = None;
+        self.preview_loading = false;
+        self.note_metadata = None;
+        self.vault_tags.clear();
+        self.unresolved_recoveries = 0;
+        self.history.clear();
+        self.graph.reset_for_vault_switch();
+        self.preview_cache.clear();
+        self.image_cache.clear();
+        self.index_status = None;
+        self.editor.clear_document_cache(window, cx);
     }
 
     fn open_vault_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.nav_loading = true;
         self.banner_error = None;
         self.pending_navigation = None;
+        self.vault_switcher_open = false;
         if !matches!(self.active_overlay, Some(ActiveOverlay::Settings)) {
             self.active_overlay = None;
         }
@@ -1128,6 +1179,7 @@ impl WeftleafApp {
                         view.load_directory_listing(vault_id, String::new(), window, cx);
                         view.load_vault_tags(vault_id, window, cx);
                         view.refresh_index_status(window, cx);
+                        view.refresh_known_vaults(window, cx);
                         if view.graph_open {
                             view.refresh_vault_graph(false, window, cx);
                         }
@@ -1357,7 +1409,12 @@ impl WeftleafApp {
         self._sidebar_filter_task = Some(task);
     }
 
-    fn load_vault_tags(&mut self, vault_id: VaultId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_vault_tags(
+        &mut self,
+        vault_id: VaultId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(tags) = client.list_tags(vault_id).await {
@@ -3293,9 +3350,17 @@ impl WeftleafApp {
             )
             .child(div().flex_1())
             .child(
-                ribbon_icon_button("open-vault", WeftleafIcon::Folders, "打开笔记目录 (Ctrl+O)")
+                ribbon_icon_button("open-vault", WeftleafIcon::Folders, "管理笔记库 / 切换仓库")
+                    .selected(matches!(
+                        self.active_overlay,
+                        Some(ActiveOverlay::VaultManager)
+                    ))
+                    .when(
+                        matches!(self.active_overlay, Some(ActiveOverlay::VaultManager)),
+                        |b| b.text_color(p.icon_active),
+                    )
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.prompt_open_vault(window, cx);
+                        view.open_vault_manager(VaultManagerPage::Home, window, cx);
                     })),
             )
             .child(
@@ -3641,56 +3706,7 @@ impl WeftleafApp {
                         }),
                 )
             })
-            .when_some(self.vault.as_ref(), |el, vault| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .pt(px(6.0))
-                        .px(px(4.0))
-                        .border_t_1()
-                        .border_color(p.border)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .child(
-                                    sized_icon(WeftleafIcon::BookOpen, icon_size::INLINE)
-                                        .text_color(p.accent),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(ui_rem(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_secondary)
-                                        .child(vault.display_name.clone()),
-                                ),
-                        )
-                        .child(
-                            compact_icon_button(
-                                "refresh-dir",
-                                WeftleafIcon::RefreshCw,
-                                "刷新文件树",
-                            )
-                            .on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.refresh_file_tree(window, cx);
-                                    if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
-                                        view.load_vault_tags(vid, window, cx);
-                                    }
-                                },
-                            )),
-                        ),
-                )
-            })
+            .child(self.render_sidebar_vault_footer(cx))
     }
 
     /// One level of the collapsible file tree. Expanded folders nest their
@@ -4711,9 +4727,9 @@ impl Drop for WeftleafApp {
 }
 
 /// Width of the leftmost icon ribbon.
-const RIBBON_WIDTH: f32 = 48.0;
+pub(crate) const RIBBON_WIDTH: f32 = 48.0;
 /// Width of the file/tag sidebar panel.
-const SIDEBAR_WIDTH: f32 = 256.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 256.0;
 
 impl Render for WeftleafApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4750,6 +4766,7 @@ impl Render for WeftleafApp {
             } else {
                 None
             };
+        let vault_switcher = self.render_vault_switcher_popover(cx);
         let overlay = self.render_active_overlay(cx);
 
         div()
@@ -4813,10 +4830,16 @@ impl Render for WeftleafApp {
                 view.open_settings_panel(window, cx);
             }))
             .on_action(cx.listener(|view, _: &CloseOverlay, window, cx| {
-                if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
+                if view.vault_switcher_open {
+                    view.close_vault_switcher(cx);
+                } else if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
                     && view.settings.active_font_picker.is_some()
                 {
                     view.close_font_picker(window, cx);
+                } else if matches!(view.active_overlay, Some(ActiveOverlay::VaultManager))
+                    && view.vault_manager.page == VaultManagerPage::Create
+                {
+                    view.back_to_vault_manager_home(window, cx);
                 } else if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
                 } else if view.graph_open && view.graph.settings_open {
@@ -4830,10 +4853,16 @@ impl Render for WeftleafApp {
                 }
             }))
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
-                if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
+                if view.vault_switcher_open {
+                    view.close_vault_switcher(cx);
+                } else if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
                     && view.settings.active_font_picker.is_some()
                 {
                     view.close_font_picker(window, cx);
+                } else if matches!(view.active_overlay, Some(ActiveOverlay::VaultManager))
+                    && view.vault_manager.page == VaultManagerPage::Create
+                {
+                    view.back_to_vault_manager_home(window, cx);
                 } else if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
                 } else if view.graph_open && view.graph.settings_open {
@@ -5130,21 +5159,50 @@ impl Render for WeftleafApp {
                                                 })
                                                 .when(self.vault.is_none(), |el| {
                                                     el.child(
-                                                        labeled_icon_button(
-                                                            "empty-open-vault",
-                                                            WeftleafIcon::FolderOpen,
-                                                            "打开笔记目录",
-                                                            icon_size::BUTTON_HERO,
-                                                            false,
-                                                        )
-                                                        .primary()
-                                                        .h(px(34.0))
-                                                        .mt(px(6.0))
-                                                        .on_click(cx.listener(
-                                                            |view, _, window, cx| {
-                                                                view.prompt_open_vault(window, cx);
-                                                            },
-                                                        )),
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(10.0))
+                                                            .mt(px(6.0))
+                                                            .child(
+                                                                labeled_icon_button(
+                                                                    "empty-manage-vaults",
+                                                                    WeftleafIcon::Vault,
+                                                                    "管理 / 新建仓库",
+                                                                    icon_size::BUTTON_HERO,
+                                                                    false,
+                                                                )
+                                                                .primary()
+                                                                .h(px(34.0))
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.open_vault_manager(
+                                                                            VaultManagerPage::Home,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                labeled_icon_button(
+                                                                    "empty-open-vault",
+                                                                    WeftleafIcon::FolderOpen,
+                                                                    "打开本地文件夹",
+                                                                    icon_size::BUTTON_HERO,
+                                                                    false,
+                                                                )
+                                                                .outline()
+                                                                .h(px(34.0))
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.prompt_open_vault(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            ),
                                                     )
                                                 })
                                                 .child(
@@ -5189,6 +5247,7 @@ impl Render for WeftleafApp {
                     .when_some(inspector_pane, |el, insp| el.child(insp)),
             )
             .child(self.render_status_bar(cx))
+            .when_some(vault_switcher, |el, popover| el.child(popover))
             .when_some(overlay, |el, modal| el.child(modal))
     }
 }

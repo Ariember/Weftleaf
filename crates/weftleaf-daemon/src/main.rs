@@ -744,6 +744,23 @@ fn dispatch_storage_request(
             }
             Ok(ServiceResponse::VaultOpened(summary))
         }
+        ServiceRequest::CreateVault(create_req) => {
+            let summary = storage.create_vault(&create_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.ensure_vault_watched_and_scanned(
+                    summary.vault_id,
+                    Path::new(&summary.root_path),
+                );
+            }
+            Ok(ServiceResponse::VaultCreated(summary))
+        }
+        ServiceRequest::RemoveVault { vault_id } => {
+            if let Some(coord) = &state.indexer {
+                coord.unwatch_and_clear_vault(vault_id);
+            }
+            storage.remove_vault(vault_id)?;
+            Ok(ServiceResponse::VaultRemoved { vault_id })
+        }
         ServiceRequest::ListVaults => {
             let vaults = storage.list_vaults()?;
             Ok(ServiceResponse::VaultsListed(vaults))

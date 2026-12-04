@@ -60,4 +60,7 @@ pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,
     READ_ONLY_HARD_MAX_BYTES, decode_utf8_document, encode_utf8_document,
 };
-pub use vault::{DirectoryEntry, DirectoryEntryKind, DirectoryListing, VaultSummary};
+pub use vault::{
+    CreateVaultRequest, DirectoryEntry, DirectoryEntryKind, DirectoryListing, VAULT_MANIFEST_FILE,
+    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultManifest, VaultSummary,
+};

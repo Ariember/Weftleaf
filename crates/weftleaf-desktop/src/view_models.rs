@@ -638,6 +638,7 @@ pub enum ActiveOverlay {
     GlobalSearch,
     CommandPalette,
     Settings,
+    VaultManager,
     AmbiguousLink {
         raw_target: String,
         candidates: Vec<ResolvedLinkTarget>,

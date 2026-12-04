@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 use weftleaf_core::{
     BufferRevision, CoreError, ErrorCode, OperationId, RecoveryDraftSummary, RecoveryKind,
-    SourceId, SourceRevision, VaultId, VaultSummary,
+    SourceId, SourceRevision, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId, VaultSummary,
 };
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
@@ -100,11 +100,16 @@ impl StateDb {
             )
             .map_err(map_sql_err)?;
             let vault_id = VaultId::from_str(&existing_id)?;
+            let has_marker = canonical_root
+                .join(VAULT_MARKER_DIR)
+                .join(VAULT_MANIFEST_FILE)
+                .is_file();
             return Ok(VaultSummary {
                 vault_id,
                 root_path: root_str,
                 display_name: existing_name,
                 available: true,
+                has_marker,
             });
         }
 
@@ -116,12 +121,58 @@ impl StateDb {
         )
         .map_err(map_sql_err)?;
 
+        let has_marker = canonical_root
+            .join(VAULT_MARKER_DIR)
+            .join(VAULT_MANIFEST_FILE)
+            .is_file();
         Ok(VaultSummary {
             vault_id,
             root_path: root_str,
             display_name,
             available: true,
+            has_marker,
         })
+    }
+
+    /// Unregisters a vault from persistent `state.sqlite` without touching any files on disk.
+    pub fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError> {
+        let vid = vault_id.to_string();
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT vault_id FROM vaults WHERE vault_id = ?1",
+                params![&vid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if exists.is_none() {
+            return Err(CoreError::new(
+                ErrorCode::NotFound,
+                format!("unknown vault_id: {vault_id}"),
+            ));
+        }
+
+        tx.execute(
+            "DELETE FROM recovery_records WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM operation_journal WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM source_identity WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute("DELETE FROM vaults WHERE vault_id = ?1", params![&vid])
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
     }
 
     pub fn get_vault(&self, vault_id: VaultId) -> Result<VaultRecord, CoreError> {
@@ -171,11 +222,17 @@ impl StateDb {
             let (id_str, root_path, display_name) = row.map_err(map_sql_err)?;
             let vault_id = VaultId::from_str(&id_str)?;
             let available = Path::new(&root_path).is_dir();
+            let has_marker = available
+                && Path::new(&root_path)
+                    .join(VAULT_MARKER_DIR)
+                    .join(VAULT_MANIFEST_FILE)
+                    .is_file();
             out.push(VaultSummary {
                 vault_id,
                 root_path,
                 display_name,
                 available,
+                has_marker,
             });
         }
         Ok(out)

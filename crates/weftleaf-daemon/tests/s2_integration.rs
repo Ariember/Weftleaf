@@ -937,3 +937,78 @@ async fn s2_vault_graph_ipc_live_update_and_vault_boundary() {
         conn.handshake.missing_capabilities(DAEMON_CAPABILITIES)
     );
 }
+
+#[tokio::test]
+async fn daemon_create_list_and_remove_vault_preserves_files_and_writes_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile_dir = tmp.path().join("profile");
+    let parent_dir = tmp.path().join("vaults");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    assert!(
+        conn.handshake
+            .has_capability(weftleaf_protocol::CAPABILITY_VAULT_MANAGE)
+    );
+
+    // Create a new local vault via daemon IPC.
+    let created = conn
+        .client
+        .create_vault(weftleaf_core::CreateVaultRequest {
+            parent_dir: parent_dir.to_string_lossy().into_owned(),
+            name: "嵌入式笔记".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.display_name, "嵌入式笔记");
+    assert!(created.available);
+    assert!(created.has_marker);
+
+    let vault_root = parent_dir.join("嵌入式笔记");
+    let marker = vault_root
+        .join(weftleaf_core::VAULT_MARKER_DIR)
+        .join(weftleaf_core::VAULT_MANIFEST_FILE);
+    assert!(marker.is_file(), "expected .weftleaf/vault.json to exist");
+
+    // Create a note inside the new vault and verify it is indexed & searchable.
+    let _note = conn
+        .client
+        .create_document(CreateDocumentRequest {
+            vault_id: created.vault_id,
+            relative_path: "stm32.md".to_string(),
+            content: "# STM32 笔记\n\n时钟树配置说明。\n".to_string(),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
+        })
+        .await
+        .unwrap();
+
+    wait_until!(Duration::from_secs(5), {
+        conn.client
+            .search_notes(SearchNotesRequest {
+                vault_id: created.vault_id,
+                query: "时钟树".to_string(),
+                tag_filter: None,
+                limit: Some(10),
+                cursor: None,
+            })
+            .await
+            .map(|res| !res.hits.is_empty())
+            .unwrap_or(false)
+    });
+
+    // List vaults reports the vault with `has_marker = true`.
+    let listed = conn.client.list_vaults().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].vault_id, created.vault_id);
+    assert!(listed[0].has_marker);
+
+    // Removing the vault unregisters it from daemon state without touching files on disk.
+    let removed_id = conn.client.remove_vault(created.vault_id).await.unwrap();
+    assert_eq!(removed_id, created.vault_id);
+    assert!(conn.client.list_vaults().await.unwrap().is_empty());
+    assert!(vault_root.join("stm32.md").is_file());
+    assert!(marker.is_file());
+}

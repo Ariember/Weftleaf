@@ -4,23 +4,25 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport,
-    DirectoryListing, DocumentExternalState, ErrorCode, IndexRebuildReport, IndexStatus,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument,
-    OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
-    ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultSummary,
+    ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DaemonStatus,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, IndexRebuildReport,
+    IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
+    SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
+    TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_INDEX,
-    CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT, ClientKind, ConnectedClient,
-    HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon,
+    CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind,
+    ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
+    ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
 pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_VAULT,
+    CAPABILITY_VAULT_MANAGE,
     CAPABILITY_DOCUMENTS,
     CAPABILITY_INDEX,
     CAPABILITY_SEARCH,
@@ -197,6 +199,30 @@ impl ServiceClientHandle {
         {
             ServiceResponse::VaultOpened(vault) => Ok(vault),
             other => Err(protocol_mismatch("VaultOpened", other)),
+        }
+    }
+
+    pub async fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError> {
+        match self.await_call(ServiceRequest::ListVaults).await? {
+            ServiceResponse::VaultsListed(vaults) => Ok(vaults),
+            other => Err(protocol_mismatch("VaultsListed", other)),
+        }
+    }
+
+    pub async fn create_vault(&self, req: CreateVaultRequest) -> Result<VaultSummary, CoreError> {
+        match self.await_call(ServiceRequest::CreateVault(req)).await? {
+            ServiceResponse::VaultCreated(vault) => Ok(vault),
+            other => Err(protocol_mismatch("VaultCreated", other)),
+        }
+    }
+
+    pub async fn remove_vault(&self, vault_id: VaultId) -> Result<VaultId, CoreError> {
+        match self
+            .await_call(ServiceRequest::RemoveVault { vault_id })
+            .await?
+        {
+            ServiceResponse::VaultRemoved { vault_id } => Ok(vault_id),
+            other => Err(protocol_mismatch("VaultRemoved", other)),
         }
     }
 
@@ -639,7 +665,11 @@ mod tests {
         ];
         assert_eq!(
             missing_desktop_capabilities(&stale),
-            vec![CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH]
+            vec![
+                CAPABILITY_VAULT_MANAGE,
+                CAPABILITY_FILE_PREVIEW,
+                CAPABILITY_GRAPH
+            ]
         );
 
         let current: Vec<String> = DAEMON_CAPABILITIES

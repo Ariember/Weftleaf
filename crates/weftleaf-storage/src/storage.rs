@@ -7,22 +7,26 @@ use std::time::UNIX_EPOCH;
 
 use tracing::{info, warn};
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, DirectoryEntry, DirectoryEntryKind,
-    DirectoryListing, DocumentExternalState, ErrorCode, FULL_INTERACTIVE_MAX_BYTES,
-    FilePreviewCategory, FilePreviewContent, IndexState, LineEnding, LocalImageAsset,
-    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
-    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, OpenedDocument,
-    OpenedFilePreview, OperationId, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
-    SaveDocumentOutcome, SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo,
-    UserConfig, VaultId, VaultStoragePort, VaultSummary, can_open_with_system,
-    decode_preview_text_bytes, decode_utf8_document, detect_image_format_from_bytes_and_path,
-    encode_utf8_document, extension_lower, format_file_size, inspect_image_dimensions,
-    inspect_pdf_version, language_label_for_path, mime_hint_for_path, parse_delimited_table,
+    ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DirectoryEntry,
+    DirectoryEntryKind, DirectoryListing, DocumentExternalState, ErrorCode,
+    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, IndexState, LineEnding,
+    LocalImageAsset, LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_PREVIEW_HASH_BYTES,
+    MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
+    MAX_PREVIEW_TEXT_SLICE_BYTES, OpenedDocument, OpenedFilePreview, OperationId,
+    RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
+    SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, UserConfig,
+    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultManifest,
+    VaultStoragePort, VaultSummary, can_open_with_system, decode_preview_text_bytes,
+    decode_utf8_document, detect_image_format_from_bytes_and_path, encode_utf8_document,
+    extension_lower, format_file_size, inspect_image_dimensions, inspect_pdf_version,
+    language_label_for_path, mime_hint_for_path, parse_delimited_table,
     parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
 };
 
 use crate::config_store;
-use crate::path_security::{canonicalize_vault_root, resolve_within_vault, validate_relative_path};
+use crate::path_security::{
+    canonicalize_vault_root, resolve_within_vault, validate_relative_path, validate_vault_name,
+};
 use crate::state_db::{StateDb, now_unix_ms};
 use crate::win_replace::{rename_file_no_overwrite, replace_existing_file_with_backup};
 
@@ -76,7 +80,7 @@ impl LocalVaultStorage {
     }
 
     fn ensure_recovery_dir(vault_root: &Path) -> Result<PathBuf, CoreError> {
-        let dir = vault_root.join(".weftleaf").join("recovery");
+        let dir = vault_root.join(VAULT_MARKER_DIR).join("recovery");
         std::fs::create_dir_all(&dir).map_err(|err| {
             CoreError::new(
                 ErrorCode::PermissionDenied,
@@ -84,6 +88,76 @@ impl LocalVaultStorage {
             )
         })?;
         Ok(dir)
+    }
+
+    /// Ensures `<vault_root>/.weftleaf/vault.json` exists and records this folder as a Weftleaf
+    /// vault without rewriting user Markdown files or placing SQLite databases inside the vault.
+    fn ensure_vault_marker(vault_root: &Path, summary: &VaultSummary) -> Result<(), CoreError> {
+        let marker_dir = vault_root.join(VAULT_MARKER_DIR);
+        std::fs::create_dir_all(&marker_dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("无法创建笔记库标记目录 `{VAULT_MARKER_DIR}`: {err}"),
+            )
+        })?;
+
+        let manifest_path = marker_dir.join(VAULT_MANIFEST_FILE);
+        let existing: Option<VaultManifest> = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+
+        if let Some(ref cur) = existing
+            && cur.schema_version == VAULT_MANIFEST_SCHEMA_VERSION
+            && cur.app == "weftleaf"
+            && cur.vault_id == summary.vault_id
+            && cur.display_name == summary.display_name
+        {
+            return Ok(());
+        }
+
+        let now = now_unix_ms();
+        let manifest = VaultManifest {
+            schema_version: VAULT_MANIFEST_SCHEMA_VERSION,
+            app: "weftleaf".to_string(),
+            vault_id: summary.vault_id,
+            display_name: summary.display_name.clone(),
+            created_at_ms: existing.map(|m| m.created_at_ms).unwrap_or(now),
+            updated_at_ms: now,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+            CoreError::new(
+                ErrorCode::Internal,
+                format!("failed to serialize vault manifest: {err}"),
+            )
+        })?;
+        bytes.push(b'\n');
+
+        let tmp = marker_dir.join(format!(
+            ".{VAULT_MANIFEST_FILE}.{}.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        write_and_sync(&tmp, &bytes)?;
+        if manifest_path.exists() {
+            let bak = marker_dir.join(format!(
+                ".{VAULT_MANIFEST_FILE}.{}.bak",
+                uuid::Uuid::new_v4()
+            ));
+            if let Err(err) =
+                replace_existing_file_with_backup(&manifest_path, &tmp, &bak, OperationId::new())
+            {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&bak);
+                return Err(err);
+            }
+            let _ = std::fs::remove_file(&bak);
+        } else if let Err(err) = std::fs::rename(&tmp, &manifest_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("无法写入笔记库标记文件 `{VAULT_MANIFEST_FILE}`: {err}"),
+            ));
+        }
+        Ok(())
     }
 
     fn write_recovery_file(
@@ -255,7 +329,36 @@ impl VaultStoragePort for LocalVaultStorage {
 
     fn open_vault(&self, root_path: &Path) -> Result<VaultSummary, CoreError> {
         let canonical = canonicalize_vault_root(root_path)?;
-        self.state_db.upsert_vault(&canonical)
+        let mut summary = self.state_db.upsert_vault(&canonical)?;
+        Self::ensure_vault_marker(&canonical, &summary)?;
+        summary.has_marker = true;
+        Ok(summary)
+    }
+
+    fn create_vault(&self, req: &CreateVaultRequest) -> Result<VaultSummary, CoreError> {
+        let clean_name = validate_vault_name(&req.name)?;
+        let canonical_parent = canonicalize_vault_root(Path::new(&req.parent_dir))?;
+        let target = canonical_parent.join(&clean_name);
+        if target.exists() || target.symlink_metadata().is_ok() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                format!(
+                    "目标目录 `{}` 已存在，请更换名称或使用「打开本地仓库」",
+                    target.display()
+                ),
+            ));
+        }
+        std::fs::create_dir(&target).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("无法创建笔记库目录 `{}`: {err}", target.display()),
+            )
+        })?;
+        self.open_vault(&target)
+    }
+
+    fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError> {
+        self.state_db.remove_vault(vault_id)
     }
 
     fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError> {
@@ -2516,5 +2619,81 @@ mod tests {
         }
         assert!(root.join("sub/自信息量 1.md").exists());
         assert!(!root.join("sub/自信息量 2.md").exists());
+    }
+
+    #[test]
+    fn open_create_and_remove_vault_manage_weftleaf_marker_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let parent = tmp.path().join("workspace");
+        let existing_dir = parent.join("已有笔记");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(existing_dir.join("hello.md"), "# 你好\n").unwrap();
+
+        let storage =
+            LocalVaultStorage::open(&profile.join("state.sqlite"), profile.join("config.toml"))
+                .unwrap();
+
+        // 1. Opening an existing local folder creates `.weftleaf/vault.json` and excludes `.weftleaf` from browsing.
+        let opened = storage.open_vault(&existing_dir).unwrap();
+        assert!(opened.available);
+        assert!(opened.has_marker);
+        let marker_path = existing_dir
+            .join(VAULT_MARKER_DIR)
+            .join(VAULT_MANIFEST_FILE);
+        assert!(marker_path.is_file());
+        let manifest: VaultManifest =
+            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+        assert_eq!(manifest.schema_version, VAULT_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.app, "weftleaf");
+        assert_eq!(manifest.vault_id, opened.vault_id);
+        assert_eq!(manifest.display_name, "已有笔记");
+
+        let listing = storage.list_directory(opened.vault_id, "", 0, 50).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "hello.md");
+
+        // 2. Creating a brand-new local vault initializes the folder and `.weftleaf/vault.json`.
+        let created = storage
+            .create_vault(&CreateVaultRequest {
+                parent_dir: parent.to_string_lossy().into_owned(),
+                name: "新建研究库".to_string(),
+            })
+            .unwrap();
+        assert_eq!(created.display_name, "新建研究库");
+        assert!(created.has_marker);
+        let created_dir = parent.join("新建研究库");
+        assert!(
+            created_dir
+                .join(VAULT_MARKER_DIR)
+                .join(VAULT_MANIFEST_FILE)
+                .is_file()
+        );
+
+        // Creating a duplicate vault at the same path fails cleanly.
+        let dup_err = storage
+            .create_vault(&CreateVaultRequest {
+                parent_dir: parent.to_string_lossy().into_owned(),
+                name: "新建研究库".to_string(),
+            })
+            .unwrap_err();
+        assert_eq!(dup_err.code, ErrorCode::InvalidPath);
+
+        // 3. Removing a vault unregisters it from `list_vaults` without deleting local files or `.weftleaf`.
+        let _doc = storage.open_document(opened.vault_id, "hello.md").unwrap();
+        storage.remove_vault(opened.vault_id).unwrap();
+        let remaining = storage.list_vaults().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].vault_id, created.vault_id);
+        assert!(existing_dir.join("hello.md").is_file());
+        assert!(marker_path.is_file());
+
+        // Re-opening the removed folder works cleanly and preserves `created_at_ms`.
+        let reopened = storage.open_vault(&existing_dir).unwrap();
+        assert!(reopened.has_marker);
+        let manifest_after: VaultManifest =
+            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+        assert_eq!(manifest_after.created_at_ms, manifest.created_at_ms);
+        assert_eq!(manifest_after.vault_id, reopened.vault_id);
     }
 }

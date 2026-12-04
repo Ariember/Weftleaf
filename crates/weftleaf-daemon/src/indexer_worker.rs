@@ -102,6 +102,25 @@ impl IndexerCoordinator {
         self.trigger_scan(vault_id);
     }
 
+    /// Cancels in-flight scans, detaches the filesystem watcher, and clears derived index rows
+    /// for a vault being unregistered from Weftleaf.
+    pub fn unwatch_and_clear_vault(&self, vault_id: VaultId) {
+        if let Ok(mut map) = self.vault_cancels.lock()
+            && let Some(flag) = map.remove(&vault_id)
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(watcher) = &self.watcher {
+            watcher.unwatch_vault(vault_id);
+        }
+        if let Ok(mut set) = self.watched_vaults.lock() {
+            set.remove(&vault_id);
+        }
+        if let Err(err) = self.index.clear_vault_index(vault_id) {
+            warn!(vault_id = %vault_id, error = %err, "failed to clear derived index for removed vault");
+        }
+    }
+
     /// Immediately schedules a single saved/created path ahead of lower-priority background work.
     pub fn enqueue_high_priority_path(&self, vault_id: VaultId, relative_path: String) {
         self.index.mark_vault_stale(vault_id);

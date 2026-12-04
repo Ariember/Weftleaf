@@ -95,6 +95,18 @@ impl LocalVaultIndex {
         }
     }
 
+    /// Removes derived index entries and runtime state for a vault being unregistered.
+    pub fn clear_vault_index(&self, vault_id: VaultId) -> Result<(), CoreError> {
+        let _ = self.index_db.clear_vault(vault_id)?;
+        if let Ok(mut guard) = self.runtime.write() {
+            guard.remove(&vault_id);
+        }
+        if let Ok(mut guard) = self.path_latest_gen.lock() {
+            guard.retain(|(vid, _), _| *vid != vault_id);
+        }
+        Ok(())
+    }
+
     fn begin_job(&self, vault_id: VaultId) {
         if let Ok(mut guard) = self.runtime.write() {
             let entry = guard.entry(vault_id).or_default();

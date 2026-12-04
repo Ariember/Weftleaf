@@ -38,6 +38,61 @@ pub fn canonicalize_vault_root(path: &Path) -> Result<PathBuf, CoreError> {
     Ok(strip_verbatim_prefix(canonical))
 }
 
+/// Validates a single folder name used when creating a new local vault inside a parent directory.
+pub fn validate_vault_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::new(ErrorCode::InvalidPath, "仓库名称不能为空"));
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            "仓库名称不能包含路径分隔符或冒号",
+        ));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            "仓库名称不能为 `.` 或 `..`",
+        ));
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            "仓库名称不能以点或空格结尾",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            "仓库名称包含 Windows 不支持的字符",
+        ));
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    if WINDOWS_RESERVED_NAMES.contains(&upper.as_str()) {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            format!("`{trimmed}` 是 Windows 系统保留名称"),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if INTERNAL_RESERVED_DIRS.contains(&lower.as_str()) {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPath,
+            format!("仓库名称不能使用内部保留目录名 `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Validates and normalizes a vault-relative path (`/`-separated) against Windows/cross-platform traversal rules.
 pub fn validate_relative_path(raw: &str, allow_empty: bool) -> Result<String, CoreError> {
     if raw.contains('\0') {
@@ -340,5 +395,37 @@ mod tests {
         let child = Path::new(r"C:\Users\Alice\Vault\notes\ok.md");
         assert!(!path_is_within_root(sibling, root));
         assert!(path_is_within_root(child, root));
+    }
+
+    #[test]
+    fn validate_vault_name_accepts_unicode_and_rejects_unsafe_names() {
+        assert_eq!(validate_vault_name("我的笔记库").unwrap(), "我的笔记库");
+        assert_eq!(
+            validate_vault_name("  stm32 notes  ").unwrap(),
+            "stm32 notes"
+        );
+
+        let bad = [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            r"a\b",
+            "C:notes",
+            "CON",
+            "nul.txt",
+            "bad:name",
+            "bad*name",
+            "trailing.",
+            ".weftleaf",
+            ".git",
+        ];
+        for name in bad {
+            assert!(
+                validate_vault_name(name).is_err(),
+                "expected vault name `{name}` to be rejected"
+            );
+        }
     }
 }

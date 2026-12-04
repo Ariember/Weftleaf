@@ -14,7 +14,7 @@ pub use framing::{read_frame, write_frame};
 pub use messages::{
     CAPABILITY_CONFIG, CAPABILITY_DIAGNOSTICS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW,
     CAPABILITY_GRAPH, CAPABILITY_HEALTH, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_RECOVERY,
-    CAPABILITY_SEARCH, CAPABILITY_STATUS, CAPABILITY_VAULT, CAPABILITY_WATCHER, ClientKind,
-    DAEMON_CAPABILITIES, Envelope, HandshakeRequest, HandshakeResponse, MessagePayload,
-    ServiceRequest, ServiceResponse,
+    CAPABILITY_SEARCH, CAPABILITY_STATUS, CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE,
+    CAPABILITY_WATCHER, ClientKind, DAEMON_CAPABILITIES, Envelope, HandshakeRequest,
+    HandshakeResponse, MessagePayload, ServiceRequest, ServiceResponse,
 };

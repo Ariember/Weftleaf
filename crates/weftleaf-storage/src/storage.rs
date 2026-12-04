@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,24 +9,27 @@ use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DirectoryEntry,
     DirectoryEntryKind, DirectoryListing, DocumentExternalState, ErrorCode,
-    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, IndexState, LineEnding,
-    LocalImageAsset, LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_PREVIEW_HASH_BYTES,
+    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, ImportFilesRequest,
+    ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding, LocalImageAsset,
+    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
+    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MAX_PREVIEW_HASH_BYTES,
     MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
     MAX_PREVIEW_TEXT_SLICE_BYTES, OpenedDocument, OpenedFilePreview, OperationId,
     RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SourceId, SourceRevision,
-    TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION,
-    VAULT_MARKER_DIR, VaultId, VaultManifest, VaultStoragePort, VaultSummary, can_open_with_system,
-    decode_preview_text_bytes, decode_utf8_document, detect_image_format_from_bytes_and_path,
-    detect_image_format_strict, encode_utf8_document, extension_lower, format_file_size,
-    inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
-    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
-    validate_image_dimensions,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SourceId,
+    SourceRevision, TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE,
+    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultManifest, VaultStoragePort,
+    VaultSummary, can_open_with_system, decode_preview_text_bytes, decode_utf8_document,
+    detect_image_format_from_bytes_and_path, detect_image_format_strict, encode_utf8_document,
+    extension_lower, format_file_size, inspect_image_dimensions, inspect_pdf_version,
+    language_label_for_path, mime_hint_for_path, parse_delimited_table,
+    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
 };
 
 use crate::config_store;
 use crate::path_security::{
-    canonicalize_vault_root, resolve_within_vault, validate_relative_path, validate_vault_name,
+    canonicalize_vault_root, is_reparse_or_symlink, path_is_within_root, resolve_within_vault,
+    strip_verbatim_prefix, validate_relative_path, validate_vault_name,
 };
 use crate::state_db::{StateDb, now_unix_ms};
 use crate::win_replace::{rename_file_no_overwrite, replace_existing_file_with_backup};
@@ -1423,6 +1426,116 @@ impl VaultStoragePort for LocalVaultStorage {
         })
     }
 
+    fn import_files(&self, req: ImportFilesRequest) -> Result<ImportFilesResponse, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        if req.source_paths.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "没有可导入的文件或文件夹",
+            ));
+        }
+        if req.source_paths.len() > MAX_IMPORT_SOURCES {
+            return Err(CoreError::new(
+                ErrorCode::TooLarge,
+                format!("单次最多拖入 {MAX_IMPORT_SOURCES} 个顶层项目"),
+            ));
+        }
+
+        let target_dir_rel = validate_relative_path(&req.target_relative_dir, true)?;
+        let target_dir_abs = resolve_within_vault(&vault.root_path, &target_dir_rel, true)?;
+        if !target_dir_abs.is_dir() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                format!(
+                    "导入目标不是有效目录：{}",
+                    if target_dir_rel.is_empty() {
+                        "/"
+                    } else {
+                        &target_dir_rel
+                    }
+                ),
+            ));
+        }
+
+        let mut ctx = ImportExecution {
+            vault_root: &vault.root_path,
+            imported: Vec::new(),
+            created_dirs: Vec::new(),
+            skipped: Vec::new(),
+            total_bytes: 0,
+            seen_sources: HashSet::new(),
+        };
+
+        for raw_src in &req.source_paths {
+            let trimmed = raw_src.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let src_path = PathBuf::from(trimmed);
+            let display_name = import_display_name(&src_path);
+            let meta = match std::fs::symlink_metadata(&src_path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    ctx.skipped.push(SkippedImportEntry {
+                        source_name: display_name,
+                        reason: format!("无法访问源文件：{err}"),
+                    });
+                    continue;
+                }
+            };
+            if is_reparse_or_symlink(&meta) {
+                ctx.skipped.push(SkippedImportEntry {
+                    source_name: display_name,
+                    reason: "安全起见已跳过符号链接或联接点".to_string(),
+                });
+                continue;
+            }
+            let canon = match std::fs::canonicalize(&src_path) {
+                Ok(p) => strip_verbatim_prefix(p),
+                Err(err) => {
+                    ctx.skipped.push(SkippedImportEntry {
+                        source_name: display_name,
+                        reason: format!("无法解析源路径：{err}"),
+                    });
+                    continue;
+                }
+            };
+            let dedup_key = canonical_dedup_key(&canon);
+            if !ctx.seen_sources.insert(dedup_key) {
+                continue;
+            }
+
+            if meta.is_dir() {
+                ctx.import_dir_recursive(&canon, &target_dir_rel, &target_dir_abs, 0);
+            } else if meta.is_file() {
+                ctx.import_single_file(&canon, meta.len(), &target_dir_rel, &target_dir_abs);
+            } else {
+                ctx.skipped.push(SkippedImportEntry {
+                    source_name: display_name,
+                    reason: "仅支持导入普通文件或文件夹".to_string(),
+                });
+            }
+        }
+
+        info!(
+            vault_id = %req.vault_id,
+            target_dir = %target_dir_rel,
+            imported_count = ctx.imported.len(),
+            created_dirs = ctx.created_dirs.len(),
+            skipped_count = ctx.skipped.len(),
+            total_bytes = ctx.total_bytes,
+            "completed external drag-and-drop import"
+        );
+
+        Ok(ImportFilesResponse {
+            vault_id: req.vault_id,
+            target_relative_dir: target_dir_rel,
+            imported: ctx.imported,
+            created_dirs: ctx.created_dirs,
+            skipped: ctx.skipped,
+        })
+    }
+
     fn open_file_preview(
         &self,
         vault_id: VaultId,
@@ -1844,6 +1957,424 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 fn is_markdown_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    path_is_within_root(a, b) && path_is_within_root(b, a)
+}
+
+fn canonical_dedup_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn import_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn is_reserved_internal_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".weftleaf" || lower == ".git"
+}
+
+fn join_relative(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn candidate_collision_filename(original: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        return original.to_string();
+    }
+    match split_filename_stem_ext(original) {
+        Some((stem, ext)) => format!("{stem}-{attempt}{ext}"),
+        None => format!("{original}-{attempt}"),
+    }
+}
+
+struct ImportExecution<'a> {
+    vault_root: &'a Path,
+    imported: Vec<ImportedFileEntry>,
+    created_dirs: Vec<String>,
+    skipped: Vec<SkippedImportEntry>,
+    total_bytes: u64,
+    seen_sources: HashSet<String>,
+}
+
+impl ImportExecution<'_> {
+    fn import_single_file(
+        &mut self,
+        src_canon: &Path,
+        announced_len: u64,
+        dest_dir_rel: &str,
+        dest_dir_abs: &Path,
+    ) {
+        let name = import_display_name(src_canon);
+        if self.imported.len() >= MAX_IMPORT_TOTAL_FILES {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: format!("已达到单次最多导入 {MAX_IMPORT_TOTAL_FILES} 个文件的上限"),
+            });
+            return;
+        }
+        if announced_len > MAX_IMPORT_FILE_BYTES {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: format!(
+                    "文件体积（{}）超过单文件 {} 上限",
+                    format_file_size(announced_len),
+                    format_file_size(MAX_IMPORT_FILE_BYTES),
+                ),
+            });
+            return;
+        }
+        if self.total_bytes.saturating_add(announced_len) > MAX_IMPORT_TOTAL_BYTES {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: format!(
+                    "超过单次总大小 {} 上限",
+                    format_file_size(MAX_IMPORT_TOTAL_BYTES)
+                ),
+            });
+            return;
+        }
+        if src_canon
+            .parent()
+            .is_some_and(|parent| paths_equal(parent, dest_dir_abs))
+        {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "文件已在目标目录中".to_string(),
+            });
+            return;
+        }
+        if is_reserved_internal_name(&name) {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "跳过内部保留名称".to_string(),
+            });
+            return;
+        }
+
+        let initial_rel = join_relative(dest_dir_rel, &name);
+        if let Err(err) = validate_relative_path(&initial_rel, false) {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: format!("文件名不符合规范：{}", err.message),
+            });
+            return;
+        }
+
+        let mut src_file = match File::open(src_canon) {
+            Ok(file) => file,
+            Err(err) => {
+                self.skipped.push(SkippedImportEntry {
+                    source_name: name,
+                    reason: format!("无法读取源文件：{err}"),
+                });
+                return;
+            }
+        };
+
+        const MAX_COLLISION_ATTEMPTS: u32 = 1000;
+        let mut allocated: Option<(String, String, PathBuf, File, bool)> = None;
+        for attempt in 0..=MAX_COLLISION_ATTEMPTS {
+            let candidate_name = candidate_collision_filename(&name, attempt);
+            let candidate_rel = match validate_relative_path(
+                &join_relative(dest_dir_rel, &candidate_name),
+                false,
+            ) {
+                Ok(rel) => rel,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: name,
+                        reason: format!("目标文件名无效：{}", err.message),
+                    });
+                    return;
+                }
+            };
+            let candidate_abs = match resolve_within_vault(self.vault_root, &candidate_rel, false) {
+                Ok(abs) => abs,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: name,
+                        reason: format!("目标路径校验失败：{}", err.message),
+                    });
+                    return;
+                }
+            };
+
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate_abs)
+            {
+                Ok(dest_file) => {
+                    allocated = Some((
+                        candidate_rel,
+                        candidate_name,
+                        candidate_abs,
+                        dest_file,
+                        attempt > 0,
+                    ));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: name,
+                        reason: format!("无法创建目标文件：{err}"),
+                    });
+                    return;
+                }
+            }
+        }
+
+        let Some((dest_rel, final_name, dest_abs, mut dest_file, renamed)) = allocated else {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "多次尝试后仍无法分配唯一文件名".to_string(),
+            });
+            return;
+        };
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut written: u64 = 0;
+        let copy_res: Result<(), String> = (|| {
+            loop {
+                let n = src_file
+                    .read(&mut buf)
+                    .map_err(|err| format!("读取源文件失败：{err}"))?;
+                if n == 0 {
+                    break;
+                }
+                let next_written = written.saturating_add(n as u64);
+                if next_written > MAX_IMPORT_FILE_BYTES {
+                    return Err(format!(
+                        "文件体积超过单文件 {} 上限",
+                        format_file_size(MAX_IMPORT_FILE_BYTES)
+                    ));
+                }
+                if self.total_bytes.saturating_add(next_written) > MAX_IMPORT_TOTAL_BYTES {
+                    return Err(format!(
+                        "超过单次总大小 {} 上限",
+                        format_file_size(MAX_IMPORT_TOTAL_BYTES)
+                    ));
+                }
+                dest_file
+                    .write_all(&buf[..n])
+                    .map_err(|err| format!("写入目标文件失败：{err}"))?;
+                written = next_written;
+            }
+            dest_file
+                .sync_all()
+                .map_err(|err| format!("刷新目标文件失败：{err}"))?;
+            Ok(())
+        })();
+
+        if let Err(reason) = copy_res {
+            drop(dest_file);
+            let _ = std::fs::remove_file(&dest_abs);
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason,
+            });
+            return;
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(written);
+        self.imported.push(ImportedFileEntry {
+            relative_path: dest_rel,
+            byte_len: written,
+            renamed,
+            is_markdown: is_markdown_filename(&final_name),
+        });
+    }
+
+    fn import_dir_recursive(
+        &mut self,
+        src_canon: &Path,
+        dest_parent_rel: &str,
+        dest_parent_abs: &Path,
+        depth: usize,
+    ) {
+        let name = import_display_name(src_canon);
+        if depth > MAX_IMPORT_DEPTH {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: format!("文件夹嵌套超过 {MAX_IMPORT_DEPTH} 层上限"),
+            });
+            return;
+        }
+        if is_reserved_internal_name(&name) {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "跳过内部保留目录".to_string(),
+            });
+            return;
+        }
+        if path_is_within_root(dest_parent_abs, src_canon) {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "不能将目录导入到其自身或子目录中".to_string(),
+            });
+            return;
+        }
+        if src_canon
+            .parent()
+            .is_some_and(|parent| paths_equal(parent, dest_parent_abs))
+        {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "文件夹已在目标目录中".to_string(),
+            });
+            return;
+        }
+
+        let initial_rel = join_relative(dest_parent_rel, &name);
+        if let Err(err) = validate_relative_path(&initial_rel, false) {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: format!("文件夹名不符合规范：{}", err.message),
+            });
+            return;
+        }
+
+        let mut entries: Vec<PathBuf> = match std::fs::read_dir(src_canon) {
+            Ok(iter) => iter
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .collect(),
+            Err(err) => {
+                self.skipped.push(SkippedImportEntry {
+                    source_name: name,
+                    reason: format!("无法读取源文件夹：{err}"),
+                });
+                return;
+            }
+        };
+        entries.sort();
+
+        const MAX_COLLISION_ATTEMPTS: u32 = 1000;
+        let mut created_dir: Option<(String, PathBuf)> = None;
+        for attempt in 0..=MAX_COLLISION_ATTEMPTS {
+            let candidate_name = if attempt == 0 {
+                name.clone()
+            } else {
+                format!("{name}-{attempt}")
+            };
+            let candidate_rel = match validate_relative_path(
+                &join_relative(dest_parent_rel, &candidate_name),
+                false,
+            ) {
+                Ok(rel) => rel,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: name,
+                        reason: format!("目标文件夹名无效：{}", err.message),
+                    });
+                    return;
+                }
+            };
+            let candidate_abs = match resolve_within_vault(self.vault_root, &candidate_rel, false) {
+                Ok(abs) => abs,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: name,
+                        reason: format!("目标目录校验失败：{}", err.message),
+                    });
+                    return;
+                }
+            };
+            match std::fs::create_dir(&candidate_abs) {
+                Ok(()) => {
+                    let verified = match resolve_within_vault(self.vault_root, &candidate_rel, true)
+                    {
+                        Ok(abs) => abs,
+                        Err(err) => {
+                            let _ = std::fs::remove_dir(&candidate_abs);
+                            self.skipped.push(SkippedImportEntry {
+                                source_name: name,
+                                reason: format!("无法验证新建目录：{}", err.message),
+                            });
+                            return;
+                        }
+                    };
+                    created_dir = Some((candidate_rel, verified));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: name,
+                        reason: format!("无法创建目标文件夹：{err}"),
+                    });
+                    return;
+                }
+            }
+        }
+
+        let Some((dest_dir_rel, dest_dir_abs)) = created_dir else {
+            self.skipped.push(SkippedImportEntry {
+                source_name: name,
+                reason: "多次尝试后仍无法分配唯一文件夹名".to_string(),
+            });
+            return;
+        };
+        self.created_dirs.push(dest_dir_rel.clone());
+
+        for child in entries {
+            let child_name = import_display_name(&child);
+            if is_reserved_internal_name(&child_name) {
+                self.skipped.push(SkippedImportEntry {
+                    source_name: child_name,
+                    reason: "跳过内部保留目录".to_string(),
+                });
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(&child) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: child_name,
+                        reason: format!("无法访问子项：{err}"),
+                    });
+                    continue;
+                }
+            };
+            if is_reparse_or_symlink(&meta) {
+                self.skipped.push(SkippedImportEntry {
+                    source_name: child_name,
+                    reason: "安全起见已跳过符号链接或联接点".to_string(),
+                });
+                continue;
+            }
+            let child_canon = match std::fs::canonicalize(&child) {
+                Ok(p) => strip_verbatim_prefix(p),
+                Err(err) => {
+                    self.skipped.push(SkippedImportEntry {
+                        source_name: child_name,
+                        reason: format!("无法解析子项路径：{err}"),
+                    });
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                self.import_dir_recursive(&child_canon, &dest_dir_rel, &dest_dir_abs, depth + 1);
+            } else if meta.is_file() {
+                self.import_single_file(&child_canon, meta.len(), &dest_dir_rel, &dest_dir_abs);
+            }
+        }
+    }
 }
 
 fn read_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
@@ -3072,5 +3603,145 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reserved.markdown_relative_path, "assets/img-CON.png");
+    }
+
+    #[test]
+    fn import_files_handles_unicode_folders_collisions_and_security_guards() {
+        let (_tmp, storage, vault) = make_storage();
+        let vault_root = PathBuf::from(&vault.root_path);
+        let target_notes = vault_root.join("notes");
+        std::fs::create_dir_all(&target_notes).unwrap();
+        std::fs::write(target_notes.join("冲突笔记.md"), "existing content").unwrap();
+        std::fs::write(target_notes.join("README"), "existing readme").unwrap();
+
+        // External staging directory outside the vault.
+        let external = tempfile::tempdir().unwrap();
+        let ext_note = external.path().join("冲突笔记.md");
+        let ext_readme = external.path().join("README");
+        let ext_folder = external.path().join("资料夹");
+        std::fs::create_dir_all(ext_folder.join("子目录")).unwrap();
+        std::fs::create_dir_all(ext_folder.join(".git")).unwrap();
+        std::fs::write(&ext_note, "# 外部笔记\n\n测试拖拽导入内容。\n").unwrap();
+        std::fs::write(&ext_readme, "new readme body").unwrap();
+        std::fs::write(ext_folder.join("子目录").join("图谱说明.md"), "# 子笔记\n").unwrap();
+        std::fs::write(
+            ext_folder.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+
+        // 1. Import conflicting file, extensionless file, and recursive folder with nested `.git`.
+        let res = storage
+            .import_files(ImportFilesRequest {
+                vault_id: vault.vault_id,
+                target_relative_dir: "notes".to_string(),
+                source_paths: vec![
+                    ext_note.to_string_lossy().into_owned(),
+                    ext_readme.to_string_lossy().into_owned(),
+                    ext_folder.to_string_lossy().into_owned(),
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(res.target_relative_dir, "notes");
+        assert_eq!(res.imported.len(), 3);
+        assert!(res.imported.iter().any(|e| {
+            e.relative_path == "notes/冲突笔记-1.md" && e.renamed && e.is_markdown
+        }));
+        assert!(
+            res.imported
+                .iter()
+                .any(|e| { e.relative_path == "notes/README-1" && e.renamed && !e.is_markdown })
+        );
+        assert!(res.imported.iter().any(|e| {
+            e.relative_path == "notes/资料夹/子目录/图谱说明.md" && !e.renamed && e.is_markdown
+        }));
+        assert!(res.created_dirs.contains(&"notes/资料夹".to_string()));
+        assert!(
+            res.created_dirs
+                .contains(&"notes/资料夹/子目录".to_string())
+        );
+        // Nested `.git` must be skipped and never copied into the vault.
+        assert!(!target_notes.join("资料夹").join(".git").exists());
+        assert!(res.skipped.iter().any(|s| s.source_name == ".git"));
+        // Originals must never be overwritten.
+        assert_eq!(
+            std::fs::read_to_string(target_notes.join("冲突笔记.md")).unwrap(),
+            "existing content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_notes.join("README")).unwrap(),
+            "existing readme"
+        );
+
+        // 2. Importing a file already directly inside target dir or importing vault/ancestor into itself is skipped safely.
+        let guard_res = storage
+            .import_files(ImportFilesRequest {
+                vault_id: vault.vault_id,
+                target_relative_dir: "notes".to_string(),
+                source_paths: vec![
+                    target_notes
+                        .join("冲突笔记.md")
+                        .to_string_lossy()
+                        .into_owned(),
+                    vault_root.to_string_lossy().into_owned(),
+                    target_notes.to_string_lossy().into_owned(),
+                ],
+            })
+            .unwrap();
+        assert!(guard_res.imported.is_empty());
+        assert!(guard_res.created_dirs.is_empty());
+        assert_eq!(guard_res.skipped.len(), 3);
+
+        // 3. Rejects traversal target directory and empty source list.
+        let trav_err = storage
+            .import_files(ImportFilesRequest {
+                vault_id: vault.vault_id,
+                target_relative_dir: "../outside".to_string(),
+                source_paths: vec![ext_note.to_string_lossy().into_owned()],
+            })
+            .unwrap_err();
+        assert_eq!(trav_err.code, ErrorCode::InvalidPath);
+
+        let empty_err = storage
+            .import_files(ImportFilesRequest {
+                vault_id: vault.vault_id,
+                target_relative_dir: String::new(),
+                source_paths: vec![],
+            })
+            .unwrap_err();
+        assert_eq!(empty_err.code, ErrorCode::InvalidPath);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_files_skips_windows_junction_reparse_points() {
+        let (_tmp, storage, vault) = make_storage();
+        let external = tempfile::tempdir().unwrap();
+        let secret_dir = external.path().join("secret_target");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("secret.md"), "top secret").unwrap();
+
+        let junction = external.path().join("linked_dir");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&secret_dir)
+            .status()
+            .expect("invoke mklink /J");
+        assert!(status.success(), "mklink /J should succeed");
+
+        let res = storage
+            .import_files(ImportFilesRequest {
+                vault_id: vault.vault_id,
+                target_relative_dir: String::new(),
+                source_paths: vec![junction.to_string_lossy().into_owned()],
+            })
+            .unwrap();
+        assert!(res.imported.is_empty());
+        assert!(res.created_dirs.is_empty());
+        assert_eq!(res.skipped.len(), 1);
+        assert_eq!(res.skipped[0].source_name, "linked_dir");
+        assert!(!PathBuf::from(&vault.root_path).join("linked_dir").exists());
     }
 }

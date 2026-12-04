@@ -11,11 +11,12 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Selectable as _, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, Entity, FocusHandle,
-    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathPromptOptions, PinchEvent, Point, Render, ScrollDelta, ScrollEvent,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, canvas, div, img, px,
+    Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
+    ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent, Point, Render,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, img, px,
+    rgb,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
@@ -49,6 +50,7 @@ use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::settings_panel::SettingsViewState;
+use crate::sidebar_import::SidebarDropHover;
 use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::theme::{
     ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius, resolve_text_font, ui_rem,
@@ -128,9 +130,10 @@ pub struct WeftleafApp {
     pub(crate) history: NavigationHistory,
 
     // Sidebar file-name filter (vault-wide, served by the daemon's index)
-    sidebar_filter_input: Entity<InputState>,
+    pub(crate) sidebar_filter_input: Entity<InputState>,
     sidebar_filter_items: Vec<QuickOpenItem>,
     sidebar_filter_loading: bool,
+    pub(crate) sidebar_drop_hover: Option<SidebarDropHover>,
 
     // Active editing session & preview/metadata state
     pub(crate) editor: EditorAdapter<Self>,
@@ -186,6 +189,7 @@ pub struct WeftleafApp {
     pub(crate) index_status: Option<IndexStatus>,
     pub(crate) index_rebuilding: bool,
     pub(crate) active_image_pastes: usize,
+    pub(crate) active_file_imports: usize,
 
     // Software updater state
     pub(crate) update_state: UpdateState,
@@ -505,6 +509,7 @@ impl WeftleafApp {
             sidebar_filter_input,
             sidebar_filter_items: Vec::new(),
             sidebar_filter_loading: false,
+            sidebar_drop_hover: None,
             editor,
             inline_edit: None,
             session: None,
@@ -554,6 +559,7 @@ impl WeftleafApp {
             index_status: None,
             index_rebuilding: false,
             active_image_pastes: 0,
+            active_file_imports: 0,
             update_state: UpdateState::Idle,
             update_request_seq: 0,
             pending_update_relaunch: false,
@@ -1129,6 +1135,7 @@ impl WeftleafApp {
         self.current_dir.clear();
         self.file_tree.reset();
         self._tree_tasks.clear();
+        self.sidebar_drop_hover = None;
         self.sidebar_filter_items.clear();
         self.sidebar_filter_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -1176,6 +1183,7 @@ impl WeftleafApp {
                         view.current_dir.clear();
                         view.file_tree.reset();
                         view._tree_tasks.clear();
+                        view.sidebar_drop_hover = None;
                         view.sidebar_filter_items.clear();
                         view.sidebar_filter_input.update(cx, |input, cx| {
                             input.set_value("", window, cx);
@@ -1406,7 +1414,7 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    fn run_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.latest_sidebar_filter_seq = self.latest_sidebar_filter_seq.saturating_add(1);
         let seq = self.latest_sidebar_filter_seq;
         let query = self
@@ -3585,6 +3593,13 @@ impl WeftleafApp {
                 .prefix(sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon)),
         );
 
+        let active_drop = if !on_tags && cx.has_active_drag() {
+            self.sidebar_drop_hover.clone()
+        } else {
+            None
+        };
+        let is_empty_tree = has_vault && self.file_tree.children("").is_some_and(|c| c.is_empty());
+
         // ── Body ──
         let mut list_body = div()
             .id("vault-sidebar-scroll")
@@ -3762,9 +3777,47 @@ impl WeftleafApp {
         } else if !self.file_tree.is_loaded("") {
             list_body = list_body.child(tree_hint("正在读取目录…", p));
         } else if self.file_tree.children("").is_some_and(|c| c.is_empty()) {
-            list_body = list_body.child(tree_hint("这里还没有笔记，点击上方按钮新建", p));
+            list_body = list_body.child(tree_hint("这里还没有笔记，点击上方按钮新建或拖入文件", p));
         } else {
-            list_body = list_body.child(self.render_tree_level("", 0, cx));
+            list_body = list_body.child(self.render_tree_level("", 0, active_drop.as_ref(), cx));
+        }
+
+        let mut list_drop_container = div()
+            .id("sidebar-file-drop-zone")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .rounded(radius::MD)
+            .child(list_body);
+
+        if !on_tags {
+            list_drop_container = list_drop_container
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |view, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        let inside = event.bounds.contains(&event.event.position);
+                        let item_count = event.drag(cx).paths().len();
+                        let next = if inside && item_count > 0 {
+                            Some(SidebarDropHover {
+                                target_dir: String::new(),
+                                item_count,
+                            })
+                        } else {
+                            None
+                        };
+                        view.update_sidebar_drop_hover(next, cx);
+                    },
+                ))
+                .on_file_drop_exit(cx.listener(|view, _, _, cx| {
+                    view.clear_sidebar_drop_hover(cx);
+                }))
+                .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                    view.handle_sidebar_external_drop(paths, String::new(), window, cx);
+                }))
+                .when_some(active_drop.as_ref(), |el, hover| {
+                    el.child(self.render_sidebar_drop_overlay(hover, is_empty_tree))
+                });
         }
 
         // Only surface background-service state when the user must act on it;
@@ -3786,7 +3839,7 @@ impl WeftleafApp {
             .gap(px(8.0))
             .child(toolbar)
             .child(search)
-            .child(list_body)
+            .child(list_drop_container)
             .when(show_alerts, |el| {
                 el.child(
                     div()
@@ -3832,7 +3885,13 @@ impl WeftleafApp {
 
     /// One level of the collapsible file tree. Expanded folders nest their
     /// children inside a container whose left border acts as the indent guide.
-    fn render_tree_level(&self, dir: &str, depth: usize, cx: &mut Context<Self>) -> Div {
+    fn render_tree_level(
+        &self,
+        dir: &str,
+        depth: usize,
+        active_drop: Option<&SidebarDropHover>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = self.palette;
         let active_path = self.active_path();
         let mut level = div().flex().flex_col().gap(px(1.0));
@@ -3853,10 +3912,13 @@ impl WeftleafApp {
             match entry.kind {
                 DirectoryEntryKind::Directory => {
                     let expanded = self.file_tree.is_expanded(&rel);
+                    let is_drop_target = active_drop.is_some_and(|hover| hover.target_dir == rel);
                     let click_rel = rel.clone();
-                    let folder_row = row_fill(
-                        row_id.clone(),
-                        tree_row(row_id, p, false)
+                    let folder_inner =
+                        tree_row(row_id.clone(), p, is_drop_target)
+                            .when(is_drop_target, |el| {
+                                el.border_1().border_color(p.accent).text_color(p.accent)
+                            })
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.toggle_tree_folder(click_rel.clone(), window, cx);
                             }))
@@ -3870,30 +3932,100 @@ impl WeftleafApp {
                                         },
                                         icon_size::LIST,
                                     )
-                                    .text_color(p.icon),
+                                    .text_color(if is_drop_target { p.accent } else { p.icon }),
                                 ),
                             )
-                            .child(div().min_w_0().truncate().child(entry.name.clone())),
-                        p,
-                        false,
-                    );
-                    level = level.child(self.wrap_sidebar_folder_row(
-                        SharedString::from(format!("tree-dir-ctx:{rel}")),
-                        rel.clone(),
-                        expanded,
-                        folder_row,
-                        cx,
-                    ));
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            )
+                            .when(is_drop_target, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(radius::XS)
+                                        .bg(p.accent)
+                                        .text_size(ui_rem(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if p.is_dark {
+                                            p.window_bg
+                                        } else {
+                                            rgb(0xFFFFFF).into()
+                                        })
+                                        .child("导入"),
+                                )
+                            });
+                    let folder_row = if is_drop_target {
+                        HoverFill::new(row_id, folder_inner, p.accent_soft, p.accent_soft)
+                    } else {
+                        row_fill(row_id, folder_inner, p, false)
+                    };
+                    let move_rel = rel.clone();
+                    let drop_rel = rel.clone();
+                    let mut folder_group = div()
+                        .id(SharedString::from(format!("tree-dir-drop:{rel}")))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .on_drag_move::<ExternalPaths>(cx.listener(
+                            move |view, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                                if view.vault.is_some()
+                                    && view.sidebar_drop_hover.is_some()
+                                    && event.bounds.contains(&event.event.position)
+                                {
+                                    let item_count = event.drag(cx).paths().len();
+                                    view.update_sidebar_drop_hover(
+                                        Some(SidebarDropHover {
+                                            target_dir: move_rel.clone(),
+                                            item_count,
+                                        }),
+                                        cx,
+                                    );
+                                }
+                            },
+                        ))
+                        .on_drop::<ExternalPaths>(cx.listener(
+                            move |view, paths: &ExternalPaths, window, cx| {
+                                view.handle_sidebar_external_drop(
+                                    paths,
+                                    drop_rel.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(self.wrap_sidebar_folder_row(
+                            SharedString::from(format!("tree-dir-ctx:{rel}")),
+                            rel.clone(),
+                            expanded,
+                            folder_row,
+                            cx,
+                        ));
                     if expanded && depth < MAX_TREE_DEPTH {
-                        level = level.child(
+                        folder_group = folder_group.child(
                             div()
                                 .ml(px(16.0))
                                 .pl(px(4.0))
-                                .border_l_1()
-                                .border_color(p.border)
-                                .child(self.render_tree_level(&rel, depth + 1, cx)),
+                                .when(is_drop_target, |el| {
+                                    el.border_l_2()
+                                        .border_color(p.accent)
+                                        .bg(p.accent_soft.opacity(if p.is_dark {
+                                            0.24
+                                        } else {
+                                            0.28
+                                        }))
+                                        .rounded(radius::SM)
+                                })
+                                .when(!is_drop_target, |el| el.border_l_1().border_color(p.border))
+                                .child(self.render_tree_level(&rel, depth + 1, active_drop, cx)),
                         );
                     }
+                    level = level.child(folder_group);
                 }
                 DirectoryEntryKind::MarkdownFile | DirectoryEntryKind::OtherFile => {
                     let is_selected = active_path == Some(rel.as_str());

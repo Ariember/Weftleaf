@@ -2,12 +2,12 @@ use serde::{Deserialize, Serialize};
 use weftleaf_core::{
     BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest,
     DaemonInstanceId, DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    HealthInfo, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
-    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
-    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig,
-    VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SourceId,
+    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -27,6 +27,7 @@ pub const CAPABILITY_GRAPH: &str = "graph";
 pub const CAPABILITY_WATCHER: &str = "watcher";
 pub const CAPABILITY_FILE_PREVIEW: &str = "file_preview";
 pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
+pub const CAPABILITY_IMPORT: &str = "import";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -45,6 +46,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_WATCHER,
     CAPABILITY_FILE_PREVIEW,
     CAPABILITY_ATTACHMENTS,
+    CAPABILITY_IMPORT,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +160,7 @@ pub enum ServiceRequest {
         raw_target: String,
     },
     SaveLocalImage(SaveLocalImageRequest),
+    ImportFiles(ImportFilesRequest),
     OpenFilePreview {
         vault_id: VaultId,
         relative_path: String,
@@ -195,6 +198,7 @@ impl ServiceRequest {
             Self::GetBacklinks { .. } | Self::ResolveLink(_) => CAPABILITY_LINKS,
             Self::OpenFilePreview { .. } => CAPABILITY_FILE_PREVIEW,
             Self::SaveLocalImage(_) => CAPABILITY_ATTACHMENTS,
+            Self::ImportFiles(_) => CAPABILITY_IMPORT,
             Self::GetVaultGraph(_) => CAPABILITY_GRAPH,
         }
     }
@@ -232,6 +236,7 @@ pub enum ServiceResponse {
     SourceLocated(LocateSourceResponse),
     LocalImageLoaded(LocalImageAsset),
     LocalImageSaved(SavedLocalImage),
+    FilesImported(ImportFilesResponse),
     FilePreviewOpened(Box<OpenedFilePreview>),
     VaultGraphLoaded(Box<VaultGraph>),
 }
@@ -350,6 +355,11 @@ mod tests {
                 format_hint: None,
                 bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
             }),
+            ServiceRequest::ImportFiles(ImportFilesRequest {
+                vault_id: VaultId::new(),
+                target_relative_dir: String::new(),
+                source_paths: vec![r"C:\tmp\hello.md".to_string()],
+            }),
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
@@ -357,6 +367,7 @@ mod tests {
         assert_eq!(requests[13].required_capability(), CAPABILITY_VAULT_MANAGE);
         assert_eq!(requests[14].required_capability(), CAPABILITY_VAULT_MANAGE);
         assert_eq!(requests[15].required_capability(), CAPABILITY_ATTACHMENTS);
+        assert_eq!(requests[16].required_capability(), CAPABILITY_IMPORT);
         for req in &requests {
             let cap = req.required_capability();
             assert!(

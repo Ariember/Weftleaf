@@ -14,6 +14,7 @@ mod preview;
 mod remote_image;
 mod service_client;
 mod settings_panel;
+mod sidebar_import;
 mod tabs;
 mod tabs_ui;
 mod theme;

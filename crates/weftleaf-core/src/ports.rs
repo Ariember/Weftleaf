@@ -15,7 +15,9 @@ use crate::index::{
     TagSummary, VaultGraph, VaultGraphRequest,
 };
 use crate::model::{SourceId, SourceRevision, VaultId};
-use crate::vault::{CreateVaultRequest, DirectoryListing, VaultSummary};
+use crate::vault::{
+    CreateVaultRequest, DirectoryListing, ImportFilesRequest, ImportFilesResponse, VaultSummary,
+};
 
 /// Core storage port implemented by `weftleaf-storage` and invoked exclusively by `weftleaf-daemon`.
 pub trait VaultStoragePort: Send + Sync {
@@ -64,6 +66,7 @@ pub trait VaultStoragePort: Send + Sync {
         raw_target: &str,
     ) -> Result<LocalImageAsset, CoreError>;
     fn save_local_image(&self, req: SaveLocalImageRequest) -> Result<SavedLocalImage, CoreError>;
+    fn import_files(&self, req: ImportFilesRequest) -> Result<ImportFilesResponse, CoreError>;
     fn open_file_preview(
         &self,
         vault_id: VaultId,

@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 
 use weftleaf_core::{
     BufferRevision, CreateDocumentRequest, DocumentWriteOptions, ErrorCode, FilePreviewCategory,
-    FilePreviewContent, GraphNodeKind, ImageDimensions, LinkKind, LinkResolutionStatus,
-    LocalImageFormat, LocateSourceRequest, LocateSourceResponse, OperationId, QuickOpenRequest,
-    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest,
-    SaveLocalImageRequest, SearchNotesRequest, SourceRange, VaultGraphRequest,
+    FilePreviewContent, GraphNodeKind, ImageDimensions, ImportFilesRequest, LinkKind,
+    LinkResolutionStatus, LocalImageFormat, LocateSourceRequest, LocateSourceResponse, OperationId,
+    QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SearchNotesRequest, SourceRange, VaultGraphRequest,
 };
 use weftleaf_protocol::{
-    CAPABILITY_ATTACHMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, ClientKind,
-    DAEMON_CAPABILITIES, ProfilePaths, try_connect_existing,
+    CAPABILITY_ATTACHMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT,
+    ClientKind, DAEMON_CAPABILITIES, ProfilePaths, try_connect_existing,
 };
 
 struct DaemonProcessGuard(Option<Child>);
@@ -1066,4 +1066,73 @@ async fn daemon_save_local_image_creates_sibling_assets_and_serves_preview() {
         .unwrap();
     assert_eq!(loaded.relative_path, "notes/sub/assets/screenshot.png");
     assert_eq!(loaded.bytes, png_bytes);
+}
+
+#[tokio::test]
+async fn daemon_import_files_copies_into_target_folder_and_indexes_markdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile_dir = tmp.path().join("profile");
+    let vault_dir = tmp.path().join("vault");
+    let external_dir = tmp.path().join("external");
+    std::fs::create_dir_all(vault_dir.join("notes")).unwrap();
+    std::fs::create_dir_all(external_dir.join("拖拽目录")).unwrap();
+
+    let ext_md = external_dir.join("拖拽导入测试.md");
+    let ext_nested = external_dir.join("拖拽目录").join("附件说明.txt");
+    std::fs::write(&ext_md, "# 拖拽导入测试\n\n青岚松烟索引验证词。\n").unwrap();
+    std::fs::write(&ext_nested, "plain attachment").unwrap();
+
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    assert!(conn.handshake.has_capability(CAPABILITY_IMPORT));
+
+    let vault = conn
+        .client
+        .open_vault(vault_dir.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    let imported = conn
+        .client
+        .import_files(ImportFilesRequest {
+            vault_id: vault.vault_id,
+            target_relative_dir: "notes".to_string(),
+            source_paths: vec![
+                ext_md.to_string_lossy().into_owned(),
+                external_dir.join("拖拽目录").to_string_lossy().into_owned(),
+            ],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(imported.target_relative_dir, "notes");
+    assert_eq!(imported.imported.len(), 2);
+    assert!(vault_dir.join("notes").join("拖拽导入测试.md").is_file());
+    assert!(
+        vault_dir
+            .join("notes")
+            .join("拖拽目录")
+            .join("附件说明.txt")
+            .is_file()
+    );
+
+    // Imported Markdown file is queued for immediate high-priority indexing.
+    wait_until!(Duration::from_secs(5), {
+        conn.client
+            .search_notes(SearchNotesRequest {
+                vault_id: vault.vault_id,
+                query: "青岚松烟".to_string(),
+                tag_filter: None,
+                limit: Some(10),
+                cursor: None,
+            })
+            .await
+            .map(|res| {
+                res.hits
+                    .iter()
+                    .any(|hit| hit.relative_path == "notes/拖拽导入测试.md")
+            })
+            .unwrap_or(false)
+    });
 }

@@ -69,3 +69,50 @@ pub struct DirectoryListing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
 }
+
+/// Maximum top-level external paths accepted in a single drag-and-drop import request.
+pub const MAX_IMPORT_SOURCES: usize = 64;
+/// Maximum total files copied in a single import request (including recursive folders).
+pub const MAX_IMPORT_TOTAL_FILES: usize = 256;
+/// Maximum directory nesting depth when recursively importing dropped folders.
+pub const MAX_IMPORT_DEPTH: usize = 16;
+/// Maximum size in bytes for a single imported file (100 MiB).
+pub const MAX_IMPORT_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum aggregate bytes copied in a single import request (256 MiB).
+pub const MAX_IMPORT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Request to copy external local files or folders into a vault directory via `weftleafd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportFilesRequest {
+    pub vault_id: VaultId,
+    /// Destination folder relative to the vault root (`""` for the vault root).
+    pub target_relative_dir: String,
+    /// Absolute local filesystem paths from an OS drag-and-drop payload.
+    pub source_paths: Vec<String>,
+}
+
+/// Metadata for a single file successfully copied into the vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedFileEntry {
+    pub relative_path: String,
+    pub byte_len: u64,
+    pub renamed: bool,
+    pub is_markdown: bool,
+}
+
+/// An external item skipped during import along with a user-facing reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedImportEntry {
+    pub source_name: String,
+    pub reason: String,
+}
+
+/// Outcome of a daemon-side drag-and-drop import operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportFilesResponse {
+    pub vault_id: VaultId,
+    pub target_relative_dir: String,
+    pub imported: Vec<ImportedFileEntry>,
+    pub created_dirs: Vec<String>,
+    pub skipped: Vec<SkippedImportEntry>,
+}

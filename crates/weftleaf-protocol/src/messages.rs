@@ -5,9 +5,9 @@ use weftleaf_core::{
     HealthInfo, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
     LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
     QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
-    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultSummary,
+    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig,
+    VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -26,6 +26,7 @@ pub const CAPABILITY_LINKS: &str = "links";
 pub const CAPABILITY_GRAPH: &str = "graph";
 pub const CAPABILITY_WATCHER: &str = "watcher";
 pub const CAPABILITY_FILE_PREVIEW: &str = "file_preview";
+pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -43,6 +44,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_GRAPH,
     CAPABILITY_WATCHER,
     CAPABILITY_FILE_PREVIEW,
+    CAPABILITY_ATTACHMENTS,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +157,7 @@ pub enum ServiceRequest {
         from_relative_path: String,
         raw_target: String,
     },
+    SaveLocalImage(SaveLocalImageRequest),
     OpenFilePreview {
         vault_id: VaultId,
         relative_path: String,
@@ -191,6 +194,7 @@ impl ServiceRequest {
             Self::SearchNotes(_) | Self::QuickOpen(_) => CAPABILITY_SEARCH,
             Self::GetBacklinks { .. } | Self::ResolveLink(_) => CAPABILITY_LINKS,
             Self::OpenFilePreview { .. } => CAPABILITY_FILE_PREVIEW,
+            Self::SaveLocalImage(_) => CAPABILITY_ATTACHMENTS,
             Self::GetVaultGraph(_) => CAPABILITY_GRAPH,
         }
     }
@@ -227,6 +231,7 @@ pub enum ServiceResponse {
     LinkResolved(ResolvedLink),
     SourceLocated(LocateSourceResponse),
     LocalImageLoaded(LocalImageAsset),
+    LocalImageSaved(SavedLocalImage),
     FilePreviewOpened(Box<OpenedFilePreview>),
     VaultGraphLoaded(Box<VaultGraph>),
 }
@@ -338,12 +343,20 @@ mod tests {
             ServiceRequest::RemoveVault {
                 vault_id: VaultId::new(),
             },
+            ServiceRequest::SaveLocalImage(SaveLocalImageRequest {
+                vault_id: VaultId::new(),
+                from_relative_path: "notes/demo.md".to_string(),
+                suggested_name: Some("diagram.png".to_string()),
+                format_hint: None,
+                bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            }),
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
         assert_eq!(requests[12].required_capability(), CAPABILITY_GRAPH);
         assert_eq!(requests[13].required_capability(), CAPABILITY_VAULT_MANAGE);
         assert_eq!(requests[14].required_capability(), CAPABILITY_VAULT_MANAGE);
+        assert_eq!(requests[15].required_capability(), CAPABILITY_ATTACHMENTS);
         for req in &requests {
             let cap = req.required_capability();
             assert!(

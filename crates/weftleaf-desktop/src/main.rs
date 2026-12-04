@@ -6,6 +6,7 @@ mod file_preview_view;
 mod graph_sim;
 mod graph_view;
 mod icons;
+mod image_paste;
 mod inline_edit;
 mod outline;
 mod overlays;

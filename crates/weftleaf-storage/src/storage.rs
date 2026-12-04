@@ -3,7 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
 use weftleaf_core::{
@@ -14,13 +14,14 @@ use weftleaf_core::{
     MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
     MAX_PREVIEW_TEXT_SLICE_BYTES, OpenedDocument, OpenedFilePreview, OperationId,
     RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
-    SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, UserConfig,
-    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultManifest,
-    VaultStoragePort, VaultSummary, can_open_with_system, decode_preview_text_bytes,
-    decode_utf8_document, detect_image_format_from_bytes_and_path, encode_utf8_document,
-    extension_lower, format_file_size, inspect_image_dimensions, inspect_pdf_version,
-    language_label_for_path, mime_hint_for_path, parse_delimited_table,
-    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SourceId, SourceRevision,
+    TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION,
+    VAULT_MARKER_DIR, VaultId, VaultManifest, VaultStoragePort, VaultSummary, can_open_with_system,
+    decode_preview_text_bytes, decode_utf8_document, detect_image_format_from_bytes_and_path,
+    detect_image_format_strict, encode_utf8_document, extension_lower, format_file_size,
+    inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
+    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
+    validate_image_dimensions,
 };
 
 use crate::config_store;
@@ -1275,6 +1276,147 @@ impl VaultStoragePort for LocalVaultStorage {
         })
     }
 
+    fn save_local_image(&self, req: SaveLocalImageRequest) -> Result<SavedLocalImage, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        if req.bytes.is_empty() {
+            return Err(CoreError::new(ErrorCode::InvalidPath, "粘贴的图片内容为空"));
+        }
+        if req.bytes.len() as u64 > MAX_PREVIEW_IMAGE_BYTES {
+            return Err(CoreError::new(
+                ErrorCode::TooLarge,
+                format!(
+                    "粘贴的图片体积（{}）超过 {} 上限",
+                    format_file_size(req.bytes.len() as u64),
+                    format_file_size(MAX_PREVIEW_IMAGE_BYTES),
+                ),
+            ));
+        }
+
+        let allow_svg = req.format_hint == Some(LocalImageFormat::Svg)
+            || req
+                .suggested_name
+                .as_deref()
+                .and_then(extension_lower)
+                .as_deref()
+                == Some("svg");
+        let format = detect_image_format_strict(&req.bytes, allow_svg).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::UnsupportedEncoding,
+                "不支持的图片格式或图片数据已损坏",
+            )
+        })?;
+        let dims = inspect_image_dimensions(format, &req.bytes);
+        if let Err(reason) = validate_image_dimensions(dims) {
+            return Err(CoreError::new(ErrorCode::TooLarge, reason));
+        }
+
+        let clean_from = validate_relative_path(&req.from_relative_path, false)?;
+        let parent_dir = clean_from
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("");
+        let assets_dir_rel = if parent_dir.is_empty() {
+            "assets".to_string()
+        } else {
+            format!("{parent_dir}/assets")
+        };
+
+        let assets_dir_abs = resolve_within_vault(&vault.root_path, &assets_dir_rel, false)?;
+        if assets_dir_abs.exists() {
+            if !assets_dir_abs.is_dir() {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    format!("无法创建图片目录：同路径已存在非目录文件 `{assets_dir_rel}`"),
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&assets_dir_abs).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("无法创建图片目录 `{assets_dir_rel}`: {err}"),
+                )
+            })?;
+        }
+        let verified_assets_dir = resolve_within_vault(&vault.root_path, &assets_dir_rel, true)?;
+        if !verified_assets_dir.is_dir() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                format!("图片保存目标 `{assets_dir_rel}` 不是有效目录"),
+            ));
+        }
+
+        let stem = sanitize_pasted_image_stem(req.suggested_name.as_deref())
+            .unwrap_or_else(|| format_utc_timestamp_for_filename(SystemTime::now()));
+        let ext = format.extension();
+        let revision = SourceRevision::from_bytes(&req.bytes);
+        let rev_hex = revision.as_str().trim_start_matches("b3:");
+        let short_hash = &rev_hex[..rev_hex.len().min(8)];
+
+        const MAX_COLLISION_ATTEMPTS: u32 = 1000;
+        let mut created: Option<(String, String)> = None;
+        for attempt in 0..=MAX_COLLISION_ATTEMPTS {
+            let file_name = match attempt {
+                0 => format!("{stem}.{ext}"),
+                1..=999 => format!("{stem}-{attempt}.{ext}"),
+                _ => {
+                    let unique = &uuid::Uuid::new_v4().simple().to_string()[..6];
+                    format!("{stem}-{short_hash}-{unique}.{ext}")
+                }
+            };
+            let candidate_rel =
+                validate_relative_path(&format!("{assets_dir_rel}/{file_name}"), false)?;
+            let candidate_abs = resolve_within_vault(&vault.root_path, &candidate_rel, false)?;
+
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate_abs)
+            {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(&req.bytes).and_then(|()| file.sync_all()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate_abs);
+                        return Err(CoreError::new(
+                            ErrorCode::Internal,
+                            format!("写入图片文件失败: {err}"),
+                        ));
+                    }
+                    created = Some((candidate_rel, file_name));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("无法创建图片文件 `{candidate_rel}`: {err}"),
+                    ));
+                }
+            }
+        }
+
+        let (vault_relative_path, file_name) = created.ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::Internal,
+                "多次尝试后仍无法为粘贴图片分配唯一文件名",
+            )
+        })?;
+        let markdown_relative_path = format!("assets/{file_name}");
+        info!(
+            vault_id = %req.vault_id,
+            vault_relative_path = %vault_relative_path,
+            byte_len = req.bytes.len(),
+            "saved pasted local image"
+        );
+
+        Ok(SavedLocalImage {
+            vault_relative_path,
+            markdown_relative_path,
+            format,
+            revision,
+            byte_len: req.bytes.len() as u64,
+        })
+    }
+
     fn open_file_preview(
         &self,
         vault_id: VaultId,
@@ -1881,6 +2023,104 @@ fn resolve_relative_attachment_candidate(
         }
     }
     validate_relative_path(&parts.join("/"), false)
+}
+
+fn format_utc_timestamp_for_filename(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days conversion (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("paste-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn sanitize_pasted_image_stem(suggested: Option<&str>) -> Option<String> {
+    const WINDOWS_RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    const IMAGE_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "tif", "tiff",
+    ];
+
+    let raw = suggested?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let stem = match base.rsplit_once('.') {
+        Some((s, ext))
+            if !s.is_empty() && IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) =>
+        {
+            s
+        }
+        _ => base,
+    };
+
+    let mut cleaned = String::with_capacity(stem.len().min(64));
+    let mut prev_dash = false;
+    for ch in stem.chars() {
+        let is_bad = ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '<' | '>'
+                    | ':'
+                    | '"'
+                    | '/'
+                    | '\\'
+                    | '|'
+                    | '?'
+                    | '*'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '#'
+                    | '%'
+            );
+        if is_bad {
+            if !cleaned.is_empty() && !prev_dash {
+                cleaned.push('-');
+                prev_dash = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_dash = false;
+        }
+        if cleaned.chars().count() >= 64 {
+            break;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '.' || c == ' ');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    let first_seg = trimmed.split('.').next().unwrap_or(trimmed);
+    if WINDOWS_RESERVED.contains(&first_seg.to_ascii_uppercase().as_str()) {
+        return Some(format!("img-{trimmed}"));
+    }
+
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -2695,5 +2935,128 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
         assert_eq!(manifest_after.created_at_ms, manifest.created_at_ms);
         assert_eq!(manifest_after.vault_id, reopened.vault_id);
+    }
+
+    #[test]
+    fn save_local_image_creates_sibling_assets_dir_handles_collisions_and_reads_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        let sub_dir = vault_dir.join("notes").join("design");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(vault_dir.join("root.md"), "# Root\n").unwrap();
+        std::fs::write(sub_dir.join("arch.md"), "# Arch\n").unwrap();
+
+        let storage = LocalVaultStorage::open(
+            &tmp.path().join("state.sqlite"),
+            tmp.path().join("config.toml"),
+        )
+        .unwrap();
+        let vault = storage.open_vault(&vault_dir).unwrap();
+
+        // Minimal valid 1x1 PNG header + bytes.
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+
+        // 1. Nested note: creates `notes/design/assets/` automatically and returns relative `assets/...`.
+        let saved1 = storage
+            .save_local_image(SaveLocalImageRequest {
+                vault_id: vault.vault_id,
+                from_relative_path: "notes/design/arch.md".to_string(),
+                suggested_name: Some("架构 图 (1).png".to_string()),
+                format_hint: None,
+                bytes: png_bytes.clone(),
+            })
+            .unwrap();
+        assert_eq!(saved1.markdown_relative_path, "assets/架构-图-1.png");
+        assert_eq!(
+            saved1.vault_relative_path,
+            "notes/design/assets/架构-图-1.png"
+        );
+        assert_eq!(saved1.format, LocalImageFormat::Png);
+        assert!(sub_dir.join("assets").join("架构-图-1.png").is_file());
+
+        // 2. Same suggested name does not overwrite existing file; appends `-1`.
+        let saved2 = storage
+            .save_local_image(SaveLocalImageRequest {
+                vault_id: vault.vault_id,
+                from_relative_path: "notes/design/arch.md".to_string(),
+                suggested_name: Some("架构 图 (1).png".to_string()),
+                format_hint: None,
+                bytes: png_bytes.clone(),
+            })
+            .unwrap();
+        assert_eq!(saved2.markdown_relative_path, "assets/架构-图-1-1.png");
+        assert!(sub_dir.join("assets").join("架构-图-1-1.png").is_file());
+
+        // 3. Round-trip via `read_local_image` resolves cleanly relative to the note.
+        let loaded = storage
+            .read_local_image(
+                vault.vault_id,
+                "notes/design/arch.md",
+                &saved1.markdown_relative_path,
+            )
+            .unwrap();
+        assert_eq!(loaded.relative_path, saved1.vault_relative_path);
+        assert_eq!(loaded.bytes, png_bytes);
+
+        // 4. Root note without suggested_name creates `assets/paste-YYYYMMDD-HHMMSS.png`.
+        let root_saved = storage
+            .save_local_image(SaveLocalImageRequest {
+                vault_id: vault.vault_id,
+                from_relative_path: "root.md".to_string(),
+                suggested_name: None,
+                format_hint: None,
+                bytes: png_bytes.clone(),
+            })
+            .unwrap();
+        assert!(
+            root_saved
+                .markdown_relative_path
+                .starts_with("assets/paste-")
+        );
+        assert!(root_saved.markdown_relative_path.ends_with(".png"));
+        assert_eq!(
+            root_saved.vault_relative_path,
+            root_saved.markdown_relative_path
+        );
+
+        // 5. Security: rejects non-image payload even if suggested_name ends with `.png`.
+        let fake_err = storage
+            .save_local_image(SaveLocalImageRequest {
+                vault_id: vault.vault_id,
+                from_relative_path: "root.md".to_string(),
+                suggested_name: Some("fake.png".to_string()),
+                format_hint: None,
+                bytes: b"not an image".to_vec(),
+            })
+            .unwrap_err();
+        assert_eq!(fake_err.code, ErrorCode::UnsupportedEncoding);
+
+        // 6. Security: rejects path traversal in `from_relative_path`.
+        let trav_err = storage
+            .save_local_image(SaveLocalImageRequest {
+                vault_id: vault.vault_id,
+                from_relative_path: "../outside.md".to_string(),
+                suggested_name: None,
+                format_hint: None,
+                bytes: png_bytes.clone(),
+            })
+            .unwrap_err();
+        assert_eq!(trav_err.code, ErrorCode::InvalidPath);
+
+        // 7. Security: Windows reserved device names in `suggested_name` are safely prefixed.
+        let reserved = storage
+            .save_local_image(SaveLocalImageRequest {
+                vault_id: vault.vault_id,
+                from_relative_path: "root.md".to_string(),
+                suggested_name: Some("CON.png".to_string()),
+                format_hint: None,
+                bytes: png_bytes,
+            })
+            .unwrap();
+        assert_eq!(reserved.markdown_relative_path, "assets/img-CON.png");
     }
 }

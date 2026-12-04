@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, TabSize};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, SharedString, Styled as _, Subscription, Window, px,
-    relative,
+    App, AppContext as _, Context, Entity, Focusable as _, SharedString, Styled as _, Subscription,
+    Window, px, relative,
 };
 use weftleaf_core::{
     BufferRevision, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, SourceId, SourceRevision,
@@ -259,6 +259,22 @@ impl<V: 'static> EditorAdapter<V> {
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.active_state().update(cx, |state, cx| {
             state.focus(window, cx);
+        });
+    }
+
+    /// Returns true iff the active editor text area itself (not a nested search input) has focus.
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.active_state()
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// Replaces the current selection (or inserts at cursor) as one atomic undo step.
+    pub fn replace_selection(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let owned = text.to_string();
+        self.active_state().update(cx, |state, cx| {
+            state.replace(owned, window, cx);
         });
     }
 

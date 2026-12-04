@@ -40,6 +40,7 @@ use crate::icons::{
     WeftleafIcon, icon_size, labeled_icon_button, ribbon_icon_button, sized_icon,
     status_bar_icon_button, toolbar_icon_button,
 };
+use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::InlineBlockEdit;
 use crate::outline::{ancestor_indices_of, build_outline_tree, first_matching_heading};
 use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
@@ -180,6 +181,7 @@ pub struct WeftleafApp {
     pub(crate) daemon_error: Option<CoreError>,
     pub(crate) index_status: Option<IndexStatus>,
     pub(crate) index_rebuilding: bool,
+    pub(crate) active_image_pastes: usize,
 
     // Software updater state
     pub(crate) update_state: UpdateState,
@@ -547,6 +549,7 @@ impl WeftleafApp {
             daemon_error: None,
             index_status: None,
             index_rebuilding: false,
+            active_image_pastes: 0,
             update_state: UpdateState::Idle,
             update_request_seq: 0,
             pending_update_relaunch: false,
@@ -5022,19 +5025,41 @@ impl Render for WeftleafApp {
                                                 ))
                                             })
                                             .when(show_editor, |row| {
+                                                let weak_for_paste = cx.entity().downgrade();
                                                 row.child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .min_h_0()
                                                         .h_full()
-                                                        .child(self.editor.render_editor(
-                                                            &p,
-                                                            readonly,
-                                                            editor_font_family,
-                                                            editor_font_size,
-                                                            self.user_config.editor_line_height,
-                                                        )),
+                                                        .child(
+                                                            self.editor
+                                                                .render_editor(
+                                                                    &p,
+                                                                    readonly,
+                                                                    editor_font_family,
+                                                                    editor_font_size,
+                                                                    self.user_config
+                                                                        .editor_line_height,
+                                                                )
+                                                                .on_paste(
+                                                                    move |clipboard, window, cx| {
+                                                                        weak_for_paste
+                                                                            .update(
+                                                                                cx,
+                                                                                |view, cx| {
+                                                                                    view.handle_editor_paste(
+                                                                                        clipboard,
+                                                                                        PasteInsertTarget::MainEditor,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .unwrap_or(false)
+                                                                    },
+                                                                ),
+                                                        ),
                                                 )
                                             })
                                             .when_some(preview_pane, |row, prev| {

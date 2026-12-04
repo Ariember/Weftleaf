@@ -21,6 +21,7 @@ use weftleaf_markdown::{
     display_math_initial_cursor_offset, extract_live_math_preview, find_inline_math_cursor_offset,
 };
 
+use crate::image_paste::PasteInsertTarget;
 use crate::theme::radius;
 use crate::views::WeftleafApp;
 
@@ -350,6 +351,7 @@ impl WeftleafApp {
         source_id: SourceId,
         md_theme: &MarkdownTheme,
         readonly: bool,
+        cx: &Context<Self>,
     ) -> Option<(SourceSpan, AnyElement)> {
         let edit = self.inline_edit.as_ref()?;
         if edit.source_id != source_id {
@@ -374,6 +376,8 @@ impl WeftleafApp {
             "源码编辑"
         };
 
+        let weak_for_paste = cx.entity().downgrade();
+        let input_for_paste = edit.input.clone();
         let textarea = Textarea::new(&edit.input)
             .appearance(false)
             .bordered(false)
@@ -382,7 +386,19 @@ impl WeftleafApp {
             .font_family(md_theme.mono_font_family.clone())
             .text_size(px(source_font_size))
             .line_height(relative(source_line_height))
-            .text_color(p.text_primary);
+            .text_color(p.text_primary)
+            .on_paste(move |clipboard, window, cx| {
+                weak_for_paste
+                    .update(cx, |view, cx| {
+                        view.handle_editor_paste(
+                            clipboard,
+                            PasteInsertTarget::InlineBlock(input_for_paste.clone()),
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap_or(false)
+            });
 
         let source_section = div()
             .flex()

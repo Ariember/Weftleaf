@@ -37,10 +37,11 @@ pub use file_preview::{
     MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
     MAX_PREVIEW_TEXT_SLICE_BYTES, MAX_TABLE_PREVIEW_COLS, MAX_TABLE_PREVIEW_ROWS,
     OpenedFilePreview, TablePreviewData, ZipEocdInfo, can_open_with_system,
-    decode_preview_text_bytes, detect_image_format_from_bytes_and_path, extension_lower,
-    format_file_size, inspect_image_dimensions, inspect_pdf_version, is_image_path,
-    is_markdown_path, language_label_for_path, mime_hint_for_path, parse_delimited_table,
-    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
+    decode_preview_text_bytes, detect_image_format_from_bytes_and_path, detect_image_format_strict,
+    extension_lower, format_file_size, inspect_image_dimensions, inspect_pdf_version,
+    is_image_path, is_markdown_path, language_label_for_path, mime_hint_for_path,
+    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
+    validate_image_dimensions,
 };
 pub use index::{
     BacklinkEntry, DEFAULT_GRAPH_MAX_NODES, DEFAULT_QUICK_OPEN_LIMIT, DEFAULT_SEARCH_LIMIT,
@@ -48,8 +49,9 @@ pub use index::{
     IndexRebuildReport, IndexStatus, LinkKind, LinkResolutionStatus, LocalImageAsset,
     LocalImageFormat, LocateSourceRequest, LocateSourceResponse, MAX_GRAPH_MAX_NODES,
     MAX_QUICK_OPEN_LIMIT, MAX_SEARCH_LIMIT, NoteMetadata, QuickOpenItem, QuickOpenRequest,
-    ResolveLinkRequest, ResolvedLink, ResolvedLinkTarget, SearchHit, SearchNotesRequest,
-    SearchNotesResponse, SourceRange, TagSummary, VaultGraph, VaultGraphRequest,
+    ResolveLinkRequest, ResolvedLink, ResolvedLinkTarget, SaveLocalImageRequest, SavedLocalImage,
+    SearchHit, SearchNotesRequest, SearchNotesResponse, SourceRange, TagSummary, VaultGraph,
+    VaultGraphRequest,
 };
 pub use model::{
     BufferRevision, DaemonInstanceId, IndexState, LineEnding, OperationId, RequestId, SourceId,

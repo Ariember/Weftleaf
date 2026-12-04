@@ -541,12 +541,10 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Detects supported GPUI image format using magic bytes first (handles renamed files cleanly),
-/// falling back to file extension.
-pub fn detect_image_format_from_bytes_and_path(
-    bytes: &[u8],
-    path: &str,
-) -> Option<LocalImageFormat> {
+/// Detects supported GPUI image format strictly from file content magic bytes (never trusting
+/// filename extensions for raster formats). SVG is accepted only when `allow_svg` is `true` and
+/// the UTF-8 header contains an `<svg` element.
+pub fn detect_image_format_strict(bytes: &[u8], allow_svg: bool) -> Option<LocalImageFormat> {
     if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some(LocalImageFormat::Png);
     }
@@ -571,17 +569,29 @@ pub fn detect_image_format_from_bytes_and_path(
     {
         return Some(LocalImageFormat::Tiff);
     }
+    if allow_svg {
+        let head = &bytes[..bytes.len().min(4096)];
+        if let Ok(text) = std::str::from_utf8(head)
+            && text.to_ascii_lowercase().contains("<svg")
+        {
+            return Some(LocalImageFormat::Svg);
+        }
+    }
+    None
+}
+
+/// Detects supported GPUI image format using magic bytes first (handles renamed files cleanly),
+/// falling back to file extension.
+pub fn detect_image_format_from_bytes_and_path(
+    bytes: &[u8],
+    path: &str,
+) -> Option<LocalImageFormat> {
+    if let Some(fmt) = detect_image_format_strict(bytes, false) {
+        return Some(fmt);
+    }
 
     match extension_lower(path).as_deref() {
-        Some("svg") => {
-            let head = &bytes[..bytes.len().min(4096)];
-            if let Ok(text) = std::str::from_utf8(head)
-                && text.to_ascii_lowercase().contains("<svg")
-            {
-                return Some(LocalImageFormat::Svg);
-            }
-            None
-        }
+        Some("svg") => detect_image_format_strict(bytes, true),
         Some("png") => Some(LocalImageFormat::Png),
         Some("jpg" | "jpeg") => Some(LocalImageFormat::Jpeg),
         Some("gif") => Some(LocalImageFormat::Gif),

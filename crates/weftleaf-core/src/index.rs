@@ -347,6 +347,20 @@ impl LocalImageFormat {
             Self::Tiff => "TIFF",
         }
     }
+
+    /// Canonical lowercase filename extension for saved image attachments.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+            Self::Bmp => "bmp",
+            Self::Svg => "svg",
+            Self::Ico => "ico",
+            Self::Tiff => "tiff",
+        }
+    }
 }
 
 /// Authorized local image asset served by daemon for read-only native preview (spec section 10.3).
@@ -357,6 +371,35 @@ pub struct LocalImageAsset {
     pub format: LocalImageFormat,
     #[serde(with = "crate::file_preview::serde_base64")]
     pub bytes: Vec<u8>,
+}
+
+/// Request to persist a pasted image into the sibling `assets/` directory of `from_relative_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveLocalImageRequest {
+    pub vault_id: VaultId,
+    /// Vault-relative path of the referencing note (e.g. `notes/plan.md` or `README.md`).
+    pub from_relative_path: String,
+    /// Optional suggested filename or stem (sanitized server-side; extension normalized to detected format).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_name: Option<String>,
+    /// Optional format hint (used to allow text-based SVG verification alongside magic-byte checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_hint: Option<LocalImageFormat>,
+    /// Raw image bytes validated server-side for magic header, byte cap, and dimension bomb safety.
+    #[serde(with = "crate::file_preview::serde_base64")]
+    pub bytes: Vec<u8>,
+}
+
+/// Outcome returned after daemon safely persists a pasted image in the note's sibling `assets/` folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLocalImage {
+    /// Vault-relative path of the created image (e.g. `notes/assets/paste-20261204-224501.png`).
+    pub vault_relative_path: String,
+    /// Path relative to the referencing note's directory (e.g. `assets/paste-20261204-224501.png`).
+    pub markdown_relative_path: String,
+    pub format: LocalImageFormat,
+    pub revision: SourceRevision,
+    pub byte_len: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

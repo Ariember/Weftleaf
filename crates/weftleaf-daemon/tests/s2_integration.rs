@@ -9,11 +9,11 @@ use weftleaf_core::{
     FilePreviewContent, GraphNodeKind, ImageDimensions, LinkKind, LinkResolutionStatus,
     LocalImageFormat, LocateSourceRequest, LocateSourceResponse, OperationId, QuickOpenRequest,
     RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SaveDocumentRequest,
-    SearchNotesRequest, SourceRange, VaultGraphRequest,
+    SaveLocalImageRequest, SearchNotesRequest, SourceRange, VaultGraphRequest,
 };
 use weftleaf_protocol::{
-    CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, ClientKind, DAEMON_CAPABILITIES, ProfilePaths,
-    try_connect_existing,
+    CAPABILITY_ATTACHMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, ClientKind,
+    DAEMON_CAPABILITIES, ProfilePaths, try_connect_existing,
 };
 
 struct DaemonProcessGuard(Option<Child>);
@@ -926,9 +926,10 @@ async fn s2_vault_graph_ipc_live_update_and_vault_boundary() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 
-    // Handshake must advertise every canonical daemon capability including file_preview & graph.
+    // Handshake must advertise every canonical daemon capability including file_preview, graph & attachments.
     assert!(conn.handshake.has_capability(CAPABILITY_FILE_PREVIEW));
     assert!(conn.handshake.has_capability(CAPABILITY_GRAPH));
+    assert!(conn.handshake.has_capability(CAPABILITY_ATTACHMENTS));
     assert!(
         conn.handshake
             .missing_capabilities(DAEMON_CAPABILITIES)
@@ -1011,4 +1012,58 @@ async fn daemon_create_list_and_remove_vault_preserves_files_and_writes_marker()
     assert!(conn.client.list_vaults().await.unwrap().is_empty());
     assert!(vault_root.join("stm32.md").is_file());
     assert!(marker.is_file());
+}
+
+#[tokio::test]
+async fn daemon_save_local_image_creates_sibling_assets_and_serves_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile_dir = tmp.path().join("profile");
+    let vault_dir = tmp.path().join("vault");
+    let nested_dir = vault_dir.join("notes").join("sub");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(nested_dir.join("guide.md"), "# 指南\n").unwrap();
+
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    assert!(conn.handshake.has_capability(CAPABILITY_ATTACHMENTS));
+
+    let vault = conn
+        .client
+        .open_vault(vault_dir.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+
+    let saved = conn
+        .client
+        .save_local_image(SaveLocalImageRequest {
+            vault_id: vault.vault_id,
+            from_relative_path: "notes/sub/guide.md".to_string(),
+            suggested_name: Some("screenshot.png".to_string()),
+            format_hint: Some(LocalImageFormat::Png),
+            bytes: png_bytes.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.markdown_relative_path, "assets/screenshot.png");
+    assert_eq!(saved.vault_relative_path, "notes/sub/assets/screenshot.png");
+    assert!(nested_dir.join("assets").join("screenshot.png").is_file());
+
+    let loaded = conn
+        .client
+        .read_local_image(
+            vault.vault_id,
+            "notes/sub/guide.md".to_string(),
+            saved.markdown_relative_path.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(loaded.relative_path, "notes/sub/assets/screenshot.png");
+    assert_eq!(loaded.bytes, png_bytes);
 }

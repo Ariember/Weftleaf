@@ -11,8 +11,8 @@ use crate::file_preview::OpenedFilePreview;
 use crate::index::{
     BacklinkEntry, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
     LocateSourceResponse, NoteMetadata, QuickOpenItem, QuickOpenRequest, ResolveLinkRequest,
-    ResolvedLink, SearchNotesRequest, SearchNotesResponse, TagSummary, VaultGraph,
-    VaultGraphRequest,
+    ResolvedLink, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse,
+    TagSummary, VaultGraph, VaultGraphRequest,
 };
 use crate::model::{SourceId, SourceRevision, VaultId};
 use crate::vault::{CreateVaultRequest, DirectoryListing, VaultSummary};
@@ -63,6 +63,7 @@ pub trait VaultStoragePort: Send + Sync {
         from_relative_path: &str,
         raw_target: &str,
     ) -> Result<LocalImageAsset, CoreError>;
+    fn save_local_image(&self, req: SaveLocalImageRequest) -> Result<SavedLocalImage, CoreError>;
     fn open_file_preview(
         &self,
         vault_id: VaultId,

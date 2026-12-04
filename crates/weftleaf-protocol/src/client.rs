@@ -9,9 +9,9 @@ use weftleaf_core::{
     HealthInfo, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
     LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
     QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
-    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultSummary,
+    ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig,
+    VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -529,6 +529,22 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected LocalImageLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn save_local_image(
+        &mut self,
+        req: SaveLocalImageRequest,
+    ) -> Result<SavedLocalImage, CoreError> {
+        match self
+            .send_request(ServiceRequest::SaveLocalImage(req))
+            .await?
+        {
+            ServiceResponse::LocalImageSaved(saved) => Ok(saved),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected LocalImageSaved response, got {other:?}"),
             )),
         }
     }

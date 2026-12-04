@@ -922,6 +922,10 @@ fn dispatch_storage_request(
             let asset = storage.read_local_image(vault_id, &from_relative_path, &raw_target)?;
             Ok(ServiceResponse::LocalImageLoaded(asset))
         }
+        ServiceRequest::SaveLocalImage(image_req) => {
+            let saved = storage.save_local_image(image_req)?;
+            Ok(ServiceResponse::LocalImageSaved(saved))
+        }
         ServiceRequest::OpenFilePreview {
             vault_id,
             relative_path,

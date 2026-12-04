@@ -186,6 +186,20 @@ impl ImageCache {
         }
     }
 
+    /// Pre-populates the cache with freshly saved image bytes so preview renders immediately.
+    pub fn insert_loaded(
+        &mut self,
+        key: ImageKey,
+        format: LocalImageFormat,
+        bytes: Vec<u8>,
+        relative_path: Option<String>,
+        dimensions: Option<ImageDimensions>,
+    ) {
+        self.remove_entry(&key);
+        let token = self.begin_load(key.clone());
+        self.finish_loaded(&key, token, format, bytes, relative_path, dimensions);
+    }
+
     /// Drops an in-flight marker without recording a failure (e.g. fetch queue busy).
     pub fn cancel(&mut self, key: &ImageKey, token: u64) {
         if self.is_current(key, token) {
@@ -521,7 +535,8 @@ impl WeftleafApp {
             app: cx.entity().downgrade(),
         };
 
-        let active_inline_editor = self.render_inline_block_editor(source_id, &md_theme, readonly);
+        let active_inline_editor =
+            self.render_inline_block_editor(source_id, &md_theme, readonly, cx);
 
         let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
             .compact_padding(compact)

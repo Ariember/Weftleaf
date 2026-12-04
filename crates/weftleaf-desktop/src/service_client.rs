@@ -9,14 +9,15 @@ use weftleaf_core::{
     IndexStatus, LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata,
     OpenedDocument, OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
     RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome,
-    SaveDocumentRequest, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
-    TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultSummary,
 };
 use weftleaf_protocol::{
-    CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_INDEX,
-    CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind,
-    ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
-    ensure_daemon,
+    CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
+    CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT,
+    CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
+    ServiceRequest, ServiceResponse, ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
@@ -28,6 +29,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_SEARCH,
     CAPABILITY_LINKS,
     CAPABILITY_FILE_PREVIEW,
+    CAPABILITY_ATTACHMENTS,
     CAPABILITY_GRAPH,
 ];
 
@@ -478,6 +480,16 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn save_local_image(
+        &self,
+        req: SaveLocalImageRequest,
+    ) -> Result<SavedLocalImage, CoreError> {
+        match self.await_call(ServiceRequest::SaveLocalImage(req)).await? {
+            ServiceResponse::LocalImageSaved(saved) => Ok(saved),
+            other => Err(protocol_mismatch("LocalImageSaved", other)),
+        }
+    }
+
     pub async fn open_file_preview(
         &self,
         vault_id: VaultId,
@@ -672,6 +684,7 @@ mod tests {
             vec![
                 CAPABILITY_VAULT_MANAGE,
                 CAPABILITY_FILE_PREVIEW,
+                CAPABILITY_ATTACHMENTS,
                 CAPABILITY_GRAPH
             ]
         );

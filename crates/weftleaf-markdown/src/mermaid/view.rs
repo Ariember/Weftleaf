@@ -1,9 +1,7 @@
-//! Interactive GPUI components for rendering Mermaid diagrams with free
-//! Diagram / Source-code switching:
-//! - [`MermaidDiagramView`]: standalone diagram canvas element (reusable anywhere)
-//! - [`MermaidBlockView`]: full card with per-block `图表 | 源码` segmented toggle,
-//!   auto-fit / manual zoom controls, copy button, syntax-highlighted source fallback,
-//!   and honest error banner.
+//! Interactive GPUI components for rendering Mermaid diagrams:
+//! - [`MermaidDiagramView`]: standalone frameless diagram canvas element (reusable anywhere)
+//! - [`MermaidBlockView`]: renders purely as a frameless diagram in Diagram mode, and
+//!   falls back to a syntax-highlighted source card in Source mode or on parse errors.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -43,61 +41,6 @@ impl MermaidDisplayMode {
         match self {
             Self::Diagram => Self::Source,
             Self::Source => Self::Diagram,
-        }
-    }
-}
-
-/// Zoom mode for a rendered Mermaid diagram card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum MermaidZoom {
-    /// Automatically fits wide diagrams inside the card width (never scales above 100%).
-    #[default]
-    Fit,
-    /// Fixed zoom percentage (50%–200%) with horizontal scrolling when wider than the card.
-    Percent(u16),
-}
-
-const ZOOM_STEPS: &[u16] = &[50, 75, 100, 125, 150, 175, 200];
-
-impl MermaidZoom {
-    fn zoom_in(self) -> Self {
-        let cur = match self {
-            Self::Fit => 100,
-            Self::Percent(p) => p,
-        };
-        let next = ZOOM_STEPS
-            .iter()
-            .copied()
-            .find(|&s| s > cur)
-            .unwrap_or(*ZOOM_STEPS.last().unwrap_or(&200));
-        Self::Percent(next)
-    }
-
-    fn zoom_out(self) -> Self {
-        let cur = match self {
-            Self::Fit => 100,
-            Self::Percent(p) => p,
-        };
-        let prev = ZOOM_STEPS
-            .iter()
-            .rev()
-            .copied()
-            .find(|&s| s < cur)
-            .unwrap_or(ZOOM_STEPS[0]);
-        Self::Percent(prev)
-    }
-
-    fn toggle_fit_100(self) -> Self {
-        match self {
-            Self::Fit => Self::Percent(100),
-            Self::Percent(_) => Self::Fit,
-        }
-    }
-
-    fn label(self) -> String {
-        match self {
-            Self::Fit => "适应".to_string(),
-            Self::Percent(p) => format!("{p}%"),
         }
     }
 }
@@ -323,7 +266,6 @@ impl RenderOnce for MermaidDiagramView {
                 .flex_row()
                 .w_full()
                 .p(px(12.0))
-                .bg(self.theme.canvas_bg)
                 .child(MermaidCanvasElement {
                     source_hash,
                     diagram,
@@ -363,16 +305,16 @@ impl IntoElement for MermaidDiagramView {
 
 struct MermaidBlockState {
     mode: MermaidDisplayMode,
-    zoom: MermaidZoom,
     synced_generation: u64,
     source_hash: u64,
     parsed: Result<Arc<MermaidDiagram>, MermaidParseError>,
-    cached_canvas: Option<(bool, u16, Rc<MermaidCanvas>)>,
+    cached_canvas: Option<(bool, Rc<MermaidCanvas>)>,
     fit_cache: Rc<RefCell<FittedCanvasCache>>,
 }
 
-/// Interactive GPUI Mermaid card with per-block `图表 | 源码` toggle, auto-fit / manual zoom
-/// controls, one-click copy, syntax-highlighted Mermaid source code, and honest parse-error fallback.
+/// GPUI Mermaid block view: renders purely as a frameless diagram in [`MermaidDisplayMode::Diagram`]
+/// mode, and renders a syntax-highlighted Mermaid source card in [`MermaidDisplayMode::Source`]
+/// mode or when parsing fails.
 pub struct MermaidBlockView {
     id: ElementId,
     state_scope: u64,
@@ -450,7 +392,6 @@ impl RenderOnce for MermaidBlockView {
 
         let state = window.use_keyed_state(state_key, cx, |_, _| MermaidBlockState {
             mode: default_mode,
-            zoom: MermaidZoom::Fit,
             synced_generation: mode_gen,
             source_hash,
             parsed: parse_mermaid(&code_for_init).map(Arc::new),
@@ -482,9 +423,9 @@ impl RenderOnce for MermaidBlockView {
             });
         }
 
-        let (selected_mode, zoom, parsed_res, fit_cache) = {
+        let (selected_mode, parsed_res, fit_cache) = {
             let s = state.read(cx);
-            (s.mode, s.zoom, s.parsed.clone(), Rc::clone(&s.fit_cache))
+            (s.mode, s.parsed.clone(), Rc::clone(&s.fit_cache))
         };
 
         let diagram_kind_label = parsed_res.as_ref().ok().map(|d| d.kind().label_zh());
@@ -496,38 +437,61 @@ impl RenderOnce for MermaidBlockView {
             MermaidDisplayMode::Source
         };
 
-        let base_zoom_pct = match zoom {
-            MermaidZoom::Fit => 100,
-            MermaidZoom::Percent(p) => p,
-        };
-
-        // Ensure base laid-out canvas is cached for current (theme.is_dark, base_zoom_pct).
-        let ready_diagram: Option<(Arc<MermaidDiagram>, Rc<MermaidCanvas>)> = if effective_mode
-            == MermaidDisplayMode::Diagram
+        // Diagram mode: render purely as a frameless diagram without code-block chrome.
+        if effective_mode == MermaidDisplayMode::Diagram
             && let Ok(ref diag) = parsed_res
         {
-            let existing = state.read(cx).cached_canvas.as_ref().and_then(|(d, z, c)| {
-                if *d == t.mermaid.is_dark && *z == base_zoom_pct {
+            let existing = state.read(cx).cached_canvas.as_ref().and_then(|(d, c)| {
+                if *d == t.mermaid.is_dark {
                     Some(Rc::clone(c))
                 } else {
                     None
                 }
             });
-            let canvas = if let Some(c) = existing {
+            let natural_canvas = if let Some(c) = existing {
                 c
             } else {
-                let scale = base_zoom_pct as f32 / 100.0;
-                let laid_out = Rc::new(layout_mermaid(diag, &t.mermaid, scale, window));
+                let laid_out = Rc::new(layout_mermaid(diag, &t.mermaid, 1.0, window));
                 state.update(cx, |s, _| {
-                    s.cached_canvas =
-                        Some((t.mermaid.is_dark, base_zoom_pct, Rc::clone(&laid_out)));
+                    s.cached_canvas = Some((t.mermaid.is_dark, Rc::clone(&laid_out)));
                 });
                 laid_out
             };
-            Some((Arc::clone(diag), canvas))
-        } else {
-            None
-        };
+
+            let canvas_el = MermaidCanvasElement {
+                source_hash,
+                diagram: Arc::clone(diag),
+                theme: t.mermaid.clone(),
+                natural_canvas,
+                auto_fit: true,
+                shared_fit_cache: fit_cache,
+                active_canvas: Rc::new(RefCell::new(None)),
+            };
+
+            let hover_bg = t.surface_subtle;
+            let mut container = div()
+                .id(self.id.clone())
+                .w_full()
+                .my(px(8.0))
+                .py(px(6.0))
+                .rounded(radius::MD)
+                .child(canvas_el);
+
+            if let Some(click_cb) = self.on_click {
+                container = container
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        click_cb(window, cx);
+                    });
+            }
+
+            return container;
+        }
 
         let line_count = self
             .code
@@ -684,7 +648,7 @@ impl RenderOnce for MermaidBlockView {
             .child(diag_tab)
             .child(src_tab);
 
-        // Right-side header actions: optional zoom controls + [ 图表 | 源码 ] + Copy
+        // Right-side header actions: [ 图表 | 源码 ] + Copy
         let mut right_actions = div()
             .flex()
             .flex_row()
@@ -692,85 +656,6 @@ impl RenderOnce for MermaidBlockView {
             .items_center()
             .gap(px(6.0))
             .whitespace_nowrap();
-
-        if is_diag_active {
-            let z_out_id = ElementId::Name(SharedString::from(format!("{}-zout", self.id)));
-            let z_rst_id = ElementId::Name(SharedString::from(format!("{}-zrst", self.id)));
-            let z_in_id = ElementId::Name(SharedString::from(format!("{}-zin", self.id)));
-            let st_out = state.clone();
-            let st_rst = state.clone();
-            let st_in = state.clone();
-
-            right_actions = right_actions
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .id(z_out_id)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .px(px(5.0))
-                                .py(px(3.0))
-                                .rounded(radius::SM)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    st_out.update(cx, |s, cx| {
-                                        s.zoom = s.zoom.zoom_out();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(MdIcon::ZoomOut.render(15.5, t.text_secondary)),
-                        )
-                        .child(
-                            div()
-                                .id(z_rst_id)
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(radius::SM)
-                                .cursor_pointer()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_secondary)
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    st_rst.update(cx, |s, cx| {
-                                        s.zoom = s.zoom.toggle_fit_100();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(zoom.label()),
-                        )
-                        .child(
-                            div()
-                                .id(z_in_id)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .px(px(5.0))
-                                .py(px(3.0))
-                                .rounded(radius::SM)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    st_in.update(cx, |s, cx| {
-                                        s.zoom = s.zoom.zoom_in();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(MdIcon::ZoomIn.render(15.5, t.text_secondary)),
-                        ),
-                )
-                .child(div().w(px(1.0)).h(px(14.0)).bg(t.code_border));
-        }
 
         let copy_payload = self.code.trim_end_matches(['\r', '\n']).to_string();
         let copy_cb = self.on_copy.clone();
@@ -854,11 +739,7 @@ impl RenderOnce for MermaidBlockView {
             .w_full()
             .my(px(8.0))
             .rounded(radius::LG)
-            .bg(if is_diag_active {
-                t.mermaid.canvas_bg
-            } else {
-                t.code_bg
-            })
+            .bg(t.code_bg)
             .border_1()
             .border_color(t.code_border)
             .overflow_hidden()
@@ -881,105 +762,63 @@ impl RenderOnce for MermaidBlockView {
 
         let scroll_id = ElementId::Name(SharedString::from(format!("{}-scroll", self.id)));
 
-        if let Some((diagram, natural_canvas)) = ready_diagram {
-            let canvas_el = MermaidCanvasElement {
-                source_hash,
-                diagram,
-                theme: t.mermaid.clone(),
-                natural_canvas,
-                auto_fit: zoom == MermaidZoom::Fit,
-                shared_fit_cache: fit_cache,
-                active_canvas: Rc::new(RefCell::new(None)),
+        // Syntax-highlighted Mermaid source view
+        let lines = highlight_code(Some("mermaid"), &self.code);
+        let show_gutter = self.show_line_numbers && lines.len() > 1;
+        let gutter_digits = lines.len().to_string().len().max(2);
+        let gutter_width = (gutter_digits as f32 * 8.2) + 14.0;
+
+        let mut code_rows = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_w_full()
+            .py(px(10.0))
+            .px(px(12.0))
+            .gap(px(1.0))
+            .font_family(t.mono_font_family.clone())
+            .text_size(px((t.base_font_size - 2.0).max(12.5)))
+            .line_height(relative(1.58))
+            .text_color(t.syntax.plain);
+
+        for (idx, hl_line) in lines.iter().enumerate() {
+            let line_text = if hl_line.text.is_empty() {
+                SharedString::from(" ")
+            } else {
+                SharedString::from(hl_line.text.clone())
+            };
+            let gpui_hl = hl_line.to_gpui_highlights(&t.syntax);
+            let styled = if gpui_hl.is_empty() {
+                StyledText::new(line_text)
+            } else {
+                StyledText::new(line_text).with_highlights(gpui_hl)
             };
 
-            if zoom == MermaidZoom::Fit {
-                card = card.child(
+            let mut row = div().flex().flex_row().items_start().whitespace_nowrap();
+            if show_gutter {
+                row = row.child(
                     div()
-                        .w_full()
-                        .bg(t.mermaid.canvas_bg)
-                        .py(px(10.0))
-                        .px(px(10.0))
-                        .child(canvas_el),
-                );
-            } else {
-                // Manual zoom uses `mx_auto()` inside scroll wrapper so wide diagrams start at
-                // x = 0 and scroll cleanly left-to-right without negative-left clipping.
-                card = card.child(
-                    div()
-                        .id(scroll_id)
-                        .w_full()
-                        .overflow_x_scroll()
-                        .bg(t.mermaid.canvas_bg)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .min_w_full()
-                                .py(px(10.0))
-                                .px(px(10.0))
-                                .child(div().mx_auto().flex_none().child(canvas_el)),
-                        ),
+                        .w(px(gutter_width))
+                        .flex_shrink_0()
+                        .pr(px(12.0))
+                        .text_right()
+                        .text_size(px((t.base_font_size - 3.0).max(11.5)))
+                        .text_color(t.code_gutter)
+                        .child(format!("{}", idx + 1)),
                 );
             }
-        } else {
-            // Syntax-highlighted Mermaid source view
-            let lines = highlight_code(Some("mermaid"), &self.code);
-            let show_gutter = self.show_line_numbers && lines.len() > 1;
-            let gutter_digits = lines.len().to_string().len().max(2);
-            let gutter_width = (gutter_digits as f32 * 8.2) + 14.0;
-
-            let mut code_rows = div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .min_w_full()
-                .py(px(10.0))
-                .px(px(12.0))
-                .gap(px(1.0))
-                .font_family(t.mono_font_family.clone())
-                .text_size(px((t.base_font_size - 2.0).max(12.5)))
-                .line_height(relative(1.58))
-                .text_color(t.syntax.plain);
-
-            for (idx, hl_line) in lines.iter().enumerate() {
-                let line_text = if hl_line.text.is_empty() {
-                    SharedString::from(" ")
-                } else {
-                    SharedString::from(hl_line.text.clone())
-                };
-                let gpui_hl = hl_line.to_gpui_highlights(&t.syntax);
-                let styled = if gpui_hl.is_empty() {
-                    StyledText::new(line_text)
-                } else {
-                    StyledText::new(line_text).with_highlights(gpui_hl)
-                };
-
-                let mut row = div().flex().flex_row().items_start().whitespace_nowrap();
-                if show_gutter {
-                    row = row.child(
-                        div()
-                            .w(px(gutter_width))
-                            .flex_shrink_0()
-                            .pr(px(12.0))
-                            .text_right()
-                            .text_size(px((t.base_font_size - 3.0).max(11.5)))
-                            .text_color(t.code_gutter)
-                            .child(format!("{}", idx + 1)),
-                    );
-                }
-                row = row.child(div().flex_shrink_0().child(styled));
-                code_rows = code_rows.child(row);
-            }
-
-            card = card.child(
-                div()
-                    .id(scroll_id)
-                    .w_full()
-                    .overflow_x_scroll()
-                    .bg(t.code_bg)
-                    .child(code_rows),
-            );
+            row = row.child(div().flex_shrink_0().child(styled));
+            code_rows = code_rows.child(row);
         }
+
+        card = card.child(
+            div()
+                .id(scroll_id)
+                .w_full()
+                .overflow_x_scroll()
+                .bg(t.code_bg)
+                .child(code_rows),
+        );
 
         if let Some(click_cb) = self.on_click {
             card = card

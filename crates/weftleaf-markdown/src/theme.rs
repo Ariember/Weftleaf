@@ -217,7 +217,7 @@ impl MermaidTheme {
             is_dark: false,
             font_family: SharedString::from("Microsoft YaHei UI"),
             mono_font_family: SharedString::from("Cascadia Mono"),
-            canvas_bg: rgb(0xFCFDFE).into(),
+            canvas_bg: rgb(0xFFFFFF).into(),
             title_text: rgb(0x141821).into(),
             node_bg: rgb(0xF5F4FF).into(),
             node_border: rgb(0x7C71E8).into(),
@@ -264,7 +264,7 @@ impl MermaidTheme {
             is_dark: true,
             font_family: SharedString::from("Microsoft YaHei UI"),
             mono_font_family: SharedString::from("Cascadia Mono"),
-            canvas_bg: rgb(0x161A22).into(),
+            canvas_bg: rgb(0x1B1F26).into(),
             title_text: rgb(0xF3F6FB).into(),
             node_bg: rgb(0x222736).into(),
             node_border: rgb(0x847AF0).into(),
@@ -558,6 +558,7 @@ impl MarkdownTheme {
 
     pub fn with_bg(mut self, bg: Hsla) -> Self {
         self.bg = bg;
+        self.mermaid.canvas_bg = bg;
         self
     }
 

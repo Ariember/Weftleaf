@@ -388,17 +388,13 @@ impl WeftleafApp {
                         p,
                     )
                 } else if language_label == "Mermaid" && fp.sub_mode == PreviewSubMode::Visual {
-                    let md_theme = MarkdownTheme::for_dark(p.is_dark);
+                    let md_theme = MarkdownTheme::for_dark(p.is_dark).with_bg(p.panel_bg);
                     div()
                         .id("fp-mermaid-scroll")
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .overflow_scroll()
-                        .rounded(radius::LG)
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(md_theme.mermaid.canvas_bg)
                         .child(
                             div()
                                 .flex()

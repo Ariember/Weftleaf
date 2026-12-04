@@ -21,6 +21,10 @@ jobs:
       - name: Build CLI for daemon integration tests
         run: cargo build -p weftleaf-cli --locked
       - name: Test workspace
+        env:
+          # Use the runner's full temp path for consistent daemon IPC profile names.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: cargo test --workspace --locked
 
   release:

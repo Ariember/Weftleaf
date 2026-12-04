@@ -22,7 +22,7 @@ use weftleaf_core::{
 use weftleaf_markdown::{MarkdownTheme, MermaidDiagramView, highlight_code};
 
 use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
-use crate::theme::{WeftleafPalette, radius};
+use crate::theme::{WeftleafPalette, radius, resolve_mono_font, resolve_text_font};
 use crate::ui::Segmented;
 use crate::view_models::{FilePreviewSession, ImageBackdrop, ImageZoomMode, PreviewSubMode};
 use crate::views::WeftleafApp;
@@ -347,6 +347,8 @@ impl WeftleafApp {
                     && let Some(src) = svg_source
                 {
                     let total_lines = src.lines().count().max(1);
+                    let mono_font = resolve_mono_font(&self.user_config, cx);
+                    let zoom = self.user_config.ui_zoom;
                     render_code_preview_body(
                         src,
                         "SVG",
@@ -356,6 +358,8 @@ impl WeftleafApp {
                         *svg_truncated,
                         Some("SVG 矢量图源码（只读）"),
                         None,
+                        mono_font,
+                        zoom,
                         p,
                     )
                 } else {
@@ -386,7 +390,10 @@ impl WeftleafApp {
                         p,
                     )
                 } else if language_label == "Mermaid" && fp.sub_mode == PreviewSubMode::Visual {
-                    let md_theme = MarkdownTheme::for_dark(p.is_dark).with_bg(p.panel_bg);
+                    let md_theme = MarkdownTheme::for_dark(p.is_dark)
+                        .with_bg(p.panel_bg)
+                        .with_body_font_family(resolve_text_font(&self.user_config, cx))
+                        .with_mono_font_family(resolve_mono_font(&self.user_config, cx));
                     div()
                         .id("fp-mermaid-scroll")
                         .flex_1()
@@ -415,6 +422,8 @@ impl WeftleafApp {
                     } else {
                         text.as_str()
                     };
+                    let mono_font = resolve_mono_font(&self.user_config, cx);
+                    let zoom = self.user_config.ui_zoom;
                     render_code_preview_body(
                         display_text,
                         language_label,
@@ -424,6 +433,8 @@ impl WeftleafApp {
                         *truncated,
                         structured_summary.as_deref(),
                         parse_warning.as_deref(),
+                        mono_font,
+                        zoom,
                         p,
                     )
                 }
@@ -829,9 +840,11 @@ fn render_code_preview_body(
     truncated: bool,
     structured_summary: Option<&str>,
     parse_warning: Option<&str>,
+    mono_font: SharedString,
+    zoom: f32,
     p: WeftleafPalette,
 ) -> AnyElement {
-    let md_theme = MarkdownTheme::for_dark(p.is_dark);
+    let md_theme = MarkdownTheme::for_dark(p.is_dark).with_mono_font_family(mono_font);
     let fence_hint = match language_label {
         "INI / 配置" | "ENV" => Some("toml"),
         other => Some(other),
@@ -853,7 +866,7 @@ fn render_code_preview_body(
         .border_1()
         .border_color(md_theme.code_border)
         .font_family(md_theme.mono_font_family.clone())
-        .text_size(px(13.0))
+        .text_size(px((13.0 * zoom).clamp(10.0, 24.0)))
         .line_height(relative(1.55))
         .text_color(md_theme.syntax.plain);
 

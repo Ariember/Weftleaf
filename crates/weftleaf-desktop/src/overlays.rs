@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use weftleaf_core::{ResolvedLinkTarget, SearchHit};
 
-use crate::theme::{WeftleafPalette, radius};
+use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::ui::{HoverFill, elevation, motion};
 use crate::view_models::{ActiveOverlay, ViewMode};
 use crate::views::WeftleafApp;
@@ -350,7 +350,7 @@ impl WeftleafApp {
                 div()
                     .px(px(10.0))
                     .py(px(12.0))
-                    .text_size(px(12.5))
+                    .text_size(ui_rem(12.5))
                     .text_color(p.text_secondary)
                     .child("正在检索笔记与标题…"),
             );
@@ -359,7 +359,7 @@ impl WeftleafApp {
                 div()
                     .px(px(10.0))
                     .py(px(12.0))
-                    .text_size(px(12.5))
+                    .text_size(ui_rem(12.5))
                     .text_color(p.text_secondary)
                     .child("未找到匹配的笔记或标题"),
             );
@@ -398,14 +398,14 @@ impl WeftleafApp {
                         }))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(ui_rem(13.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
                                 .child(format!("{}{}", item.title, heading_note)),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(ui_rem(11.0))
                                 .text_color(p.text_secondary)
                                 .child(format!("{}{}", item.relative_path, tags_str)),
                         ),
@@ -468,14 +468,14 @@ impl WeftleafApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(ui_rem(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child("快速打开"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
                                     .child("↑↓ 选择 · Enter 打开"),
                             ),
@@ -513,7 +513,7 @@ impl WeftleafApp {
                 div()
                     .px(px(10.0))
                     .py(px(12.0))
-                    .text_size(px(12.5))
+                    .text_size(ui_rem(12.5))
                     .text_color(p.text_secondary)
                     .child("正在执行本地 FTS5 词法检索…"),
             );
@@ -522,7 +522,7 @@ impl WeftleafApp {
                 div()
                     .px(px(10.0))
                     .py(px(12.0))
-                    .text_size(px(12.5))
+                    .text_size(ui_rem(12.5))
                     .text_color(p.text_secondary)
                     .child(
                         "输入中文词、英文词或代码符号（如 SourceRevision / 笺织 / C++）开始检索",
@@ -614,14 +614,14 @@ impl WeftleafApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(ui_rem(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child("全库搜索"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
                                     .child("↑↓ 选择 · Enter 打开"),
                             ),
@@ -658,7 +658,7 @@ impl WeftleafApp {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(ui_rem(11.0))
                     .text_color(p.text_secondary)
                     .child(summary_line),
             )
@@ -719,14 +719,14 @@ impl WeftleafApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(ui_rem(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child(hit.title.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(ui_rem(11.0))
                             .text_color(p.text_secondary)
                             .child(format!(
                                 "L{}-L{} · {}",
@@ -738,7 +738,7 @@ impl WeftleafApp {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(ui_rem(11.0))
                     .text_color(p.text_secondary)
                     .child(format!("{}{heading_bread}", hit.relative_path)),
             )
@@ -770,7 +770,7 @@ impl WeftleafApp {
                 div()
                     .px(px(10.0))
                     .py(px(10.0))
-                    .text_size(px(12.5))
+                    .text_size(ui_rem(12.5))
                     .text_color(p.text_secondary)
                     .child("无匹配命令"),
             );
@@ -794,7 +794,7 @@ impl WeftleafApp {
                         }))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(ui_rem(13.0))
                                 .text_color(p.text_primary)
                                 .child(cmd.label),
                         )
@@ -807,7 +807,7 @@ impl WeftleafApp {
                                     .bg(p.canvas)
                                     .border_1()
                                     .border_color(p.border_subtle)
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
                                     .child(cmd.shortcut),
                             )
@@ -870,14 +870,14 @@ impl WeftleafApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(ui_rem(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child("命令面板"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
                                     .child("↑↓ 选择 · Enter 执行"),
                             ),
@@ -928,14 +928,14 @@ impl WeftleafApp {
                     }))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(ui_rem(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_primary)
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(ui_rem(11.0))
                             .text_color(p.text_secondary)
                             .child(cand.relative_path.clone()),
                     ),
@@ -960,14 +960,14 @@ impl WeftleafApp {
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(ui_rem(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.status_warn)
                     .child(format!("存在多个同名候选：[[{raw_target}]]")),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(ui_rem(12.0))
                     .text_color(p.text_secondary)
                     .child("Weftleaf 不会随机选择同名笔记，请明确选择目标路径："),
             )
@@ -1010,14 +1010,14 @@ impl WeftleafApp {
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(ui_rem(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
                     .child(format!("目标笔记尚未存在：[[{raw_target}]]")),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(ui_rem(12.0))
                     .text_color(p.text_secondary)
                     .child(format!("是否立即在当前库中创建 `{suggested_path}`？")),
             )
@@ -1083,7 +1083,7 @@ fn render_highlighted_snippet(
     let clean = snippet.replace('\n', " ");
     if highlights.is_empty() {
         return div()
-            .text_size(px(12.0))
+            .text_size(ui_rem(12.0))
             .text_color(p.text_primary)
             .child(clean)
             .into_any_element();
@@ -1094,7 +1094,7 @@ fn render_highlighted_snippet(
         .flex_row()
         .flex_wrap()
         .items_baseline()
-        .text_size(px(12.0))
+        .text_size(ui_rem(12.0))
         .text_color(p.text_primary);
     let mut cursor = 0usize;
     for &(s, e) in highlights {

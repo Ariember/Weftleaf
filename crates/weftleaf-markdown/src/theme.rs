@@ -573,6 +573,22 @@ impl MarkdownTheme {
         self
     }
 
+    pub fn with_body_font_family(mut self, family: impl Into<SharedString>) -> Self {
+        let family = family.into();
+        self.body_font_family = family.clone();
+        self.math.text_font_family = family.clone();
+        self.mermaid.font_family = family;
+        self
+    }
+
+    pub fn with_mono_font_family(mut self, family: impl Into<SharedString>) -> Self {
+        let family = family.into();
+        self.mono_font_family = family.clone();
+        self.math.mono_font_family = family.clone();
+        self.mermaid.mono_font_family = family;
+        self
+    }
+
     pub fn with_code_line_numbers(mut self, show: bool) -> Self {
         self.show_code_line_numbers = show;
         self

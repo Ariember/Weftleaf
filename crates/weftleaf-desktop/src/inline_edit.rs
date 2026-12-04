@@ -359,7 +359,8 @@ impl WeftleafApp {
         let p = self.palette;
         let source_bg = p.accent_soft.opacity(if p.is_dark { 0.44 } else { 0.56 });
         let outer_border = p.accent.opacity(if p.is_dark { 0.36 } else { 0.26 });
-        let source_font_size = self.user_config.editor_font_size.clamp(12.5, 22.0);
+        let zoom = self.user_config.ui_zoom;
+        let source_font_size = (self.user_config.editor_font_size * zoom).clamp(11.0, 32.0);
         let source_line_height = self.user_config.editor_line_height.clamp(1.35, 1.85);
         let live_math = edit.live_math.clone();
 

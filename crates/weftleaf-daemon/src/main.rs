@@ -843,7 +843,7 @@ fn dispatch_storage_request(
         }
         ServiceRequest::LoadUserConfig => {
             let loaded = storage.load_user_config()?;
-            Ok(ServiceResponse::UserConfigLoaded(loaded))
+            Ok(ServiceResponse::UserConfigLoaded(Box::new(loaded)))
         }
         ServiceRequest::SaveUserConfig(config) => {
             let clean = config.sanitized();

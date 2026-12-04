@@ -320,14 +320,14 @@ impl ServiceClientHandle {
 
     pub async fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError> {
         match self.await_call(ServiceRequest::LoadUserConfig).await? {
-            ServiceResponse::UserConfigLoaded(outcome) => Ok(outcome),
+            ServiceResponse::UserConfigLoaded(outcome) => Ok(*outcome),
             other => Err(protocol_mismatch("UserConfigLoaded", other)),
         }
     }
 
     pub async fn save_user_config(&self, config: UserConfig) -> Result<(), CoreError> {
         match self
-            .await_call(ServiceRequest::SaveUserConfig(config))
+            .await_call(ServiceRequest::SaveUserConfig(Box::new(config)))
             .await?
         {
             ServiceResponse::UserConfigSaved => Ok(()),

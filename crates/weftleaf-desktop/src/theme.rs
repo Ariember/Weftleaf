@@ -1,9 +1,155 @@
+use std::sync::OnceLock;
+
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, WindowAppearance, px, rgb};
+use gpui_kit::{App, Hsla, Rems, SharedString, WindowAppearance, px, rems, rgb};
+use weftleaf_core::UserConfig;
 
 /// The one corner-radius scale used by every Weftleaf surface (shared with the
 /// Markdown kit so preview blocks and shell chrome stay on the same geometry).
 pub use weftleaf_markdown::theme::radius;
+
+/// Converts a design-time pixel size (authored at the default 14px UI rem base)
+/// into `Rems` so it scales seamlessly with [`UserConfig::ui_zoom`].
+#[inline]
+pub fn ui_rem(px_at_default: f32) -> Rems {
+    rems(px_at_default / 14.0)
+}
+
+/// Sorted, deduplicated list of system font families available to GPUI (cached once per process).
+pub fn installed_font_names(cx: &App) -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names = cx.text_system().all_font_names();
+        names.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        names.dedup();
+        names
+    })
+}
+
+/// Matches a configured font family name against installed system fonts (exact first, then ASCII
+/// case-insensitive). Never returns an uninstalled family so GPUI text layout never panics.
+pub fn match_installed_font(requested: &str, installed: &[String]) -> Option<SharedString> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = installed.iter().find(|name| name.as_str() == trimmed) {
+        return Some(SharedString::from(exact.clone()));
+    }
+    installed
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(trimmed))
+        .map(|name| SharedString::from(name.clone()))
+}
+
+/// Resolves a font family with safe cascade (`primary` -> `secondary` -> `default_candidates` -> `fallback`).
+pub fn resolve_font_cascade(
+    primary: Option<&str>,
+    secondary: Option<&str>,
+    default_candidates: &[&str],
+    fallback: &SharedString,
+    installed: &[String],
+) -> SharedString {
+    if let Some(name) = primary.and_then(|req| match_installed_font(req, installed)) {
+        return name;
+    }
+    if let Some(name) = secondary.and_then(|req| match_installed_font(req, installed)) {
+        return name;
+    }
+    for &candidate in default_candidates {
+        if let Some(name) = match_installed_font(candidate, installed) {
+            return name;
+        }
+    }
+    fallback.clone()
+}
+
+/// Captures GPUI Kit's initial default UI font family once before Weftleaf applies user overrides.
+pub fn default_ui_font_family(cx: &App) -> SharedString {
+    static DEFAULT_UI: OnceLock<SharedString> = OnceLock::new();
+    DEFAULT_UI
+        .get_or_init(|| Theme::global(cx).font_family.clone())
+        .clone()
+}
+
+/// Captures GPUI Kit's initial default monospace font family once before Weftleaf applies overrides.
+pub fn default_mono_font_family(cx: &App) -> SharedString {
+    static DEFAULT_MONO: OnceLock<SharedString> = OnceLock::new();
+    DEFAULT_MONO
+        .get_or_init(|| {
+            let installed = installed_font_names(cx);
+            let fallback = Theme::global(cx).mono_font_family.clone();
+            resolve_font_cascade(
+                None,
+                None,
+                &["Cascadia Mono", "Consolas", "JetBrains Mono", "Courier New"],
+                &fallback,
+                installed,
+            )
+        })
+        .clone()
+}
+
+/// Default note body font family when neither `text_font_family` nor `ui_font_family` is specified.
+pub fn default_text_font_family(cx: &App) -> SharedString {
+    let installed = installed_font_names(cx);
+    let fallback = default_ui_font_family(cx);
+    resolve_font_cascade(
+        None,
+        None,
+        &[
+            "Microsoft YaHei UI",
+            "Segoe UI",
+            "PingFang SC",
+            "Noto Sans SC",
+        ],
+        &fallback,
+        installed,
+    )
+}
+
+/// Resolved interface font family (falls back safely to the platform default UI font).
+pub fn resolve_ui_font(cfg: &UserConfig, cx: &App) -> SharedString {
+    let installed = installed_font_names(cx);
+    let fallback = default_ui_font_family(cx);
+    resolve_font_cascade(
+        cfg.ui_font_family.as_deref(),
+        None,
+        &[],
+        &fallback,
+        installed,
+    )
+}
+
+/// Resolved note body font family (explicit text font -> interface font -> default text font).
+pub fn resolve_text_font(cfg: &UserConfig, cx: &App) -> SharedString {
+    let installed = installed_font_names(cx);
+    let fallback = default_text_font_family(cx);
+    resolve_font_cascade(
+        cfg.text_font_family.as_deref(),
+        cfg.ui_font_family.as_deref(),
+        &[],
+        &fallback,
+        installed,
+    )
+}
+
+/// Resolved monospace font family for code blocks, inline code, and frontmatter source.
+pub fn resolve_mono_font(cfg: &UserConfig, cx: &App) -> SharedString {
+    let installed = installed_font_names(cx);
+    let fallback = default_mono_font_family(cx);
+    resolve_font_cascade(
+        cfg.mono_font_family.as_deref(),
+        None,
+        &[],
+        &fallback,
+        installed,
+    )
+}
 
 /// User-facing theme mode preference (default: follow OS appearance per spec section 21.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -409,15 +555,23 @@ impl WeftleafPalette {
     }
 }
 
-/// Applies Weftleaf theme mode, color preset, and typography settings onto GPUI Kit's global Theme.
+/// Applies Weftleaf theme mode, color preset, typography, and zoom settings onto GPUI Kit's global Theme.
 pub fn apply_theme(
     pref: ThemePreference,
     preset: ThemePreset,
     appearance: WindowAppearance,
-    ui_font_size: f32,
-    editor_font_size: f32,
+    cfg: &UserConfig,
     cx: &mut App,
 ) -> WeftleafPalette {
+    // Capture platform defaults before any override mutates `Theme::global`.
+    let _ = default_ui_font_family(cx);
+    let _ = default_mono_font_family(cx);
+
+    let ui_font = resolve_ui_font(cfg, cx);
+    let mono_font = resolve_mono_font(cfg, cx);
+    let effective_ui_size = (cfg.ui_font_size * cfg.ui_zoom).clamp(9.0, 28.0);
+    let effective_mono_size = (cfg.editor_font_size * cfg.ui_zoom).clamp(9.0, 42.0);
+
     let palette = WeftleafPalette::for_mode(pref, preset, appearance);
     let mode = if palette.is_dark {
         ThemeMode::Dark
@@ -427,10 +581,12 @@ pub fn apply_theme(
     Theme::change(mode, None, cx);
 
     let theme = Theme::global_mut(cx);
-    theme.font_size = px(ui_font_size);
-    theme.mono_font_size = px(editor_font_size);
-    // gpui-component controls (buttons, inputs, switches, dialogs) follow the
-    // same scale as Weftleaf's own surfaces.
+    theme.font_family = ui_font;
+    theme.mono_font_family = mono_font;
+    theme.font_size = px(effective_ui_size);
+    theme.mono_font_size = px(effective_mono_size);
+    // gpui-component controls (buttons, inputs, switches, sliders, dialogs) follow
+    // the same geometry and visual tokens as Weftleaf's own surfaces.
     theme.radius = radius::SM;
     theme.radius_lg = radius::LG;
     theme.colors.background = palette.panel_bg;
@@ -460,7 +616,17 @@ pub fn apply_theme(
     theme.tokens.secondary_hover = palette.hover_bg.into();
     theme.tokens.secondary_active = palette.selected_bg.into();
     theme.tokens.button_active = palette.selected_bg.into();
+    theme.tokens.slider_bar = palette.accent.into();
+    theme.tokens.slider_thumb = Hsla::from(rgb(0xFFFFFF)).into();
+    theme.tokens.switch = Hsla::from(if palette.is_dark {
+        rgb(0x3A4250)
+    } else {
+        rgb(0xD5DAE3)
+    })
+    .into();
+    theme.tokens.switch_thumb = Hsla::from(rgb(0xFFFFFF)).into();
     Theme::sync_base(cx);
+    cx.refresh_windows();
 
     palette
 }
@@ -558,5 +724,55 @@ mod tests {
             );
             assert_eq!(dark.icon_active, dark.accent);
         }
+    }
+
+    #[test]
+    fn font_cascade_resolves_installed_matches_and_falls_back_safely() {
+        let installed = vec![
+            "Cascadia Mono".to_string(),
+            "Microsoft YaHei UI".to_string(),
+            "Segoe UI".to_string(),
+        ];
+        let fallback = SharedString::from(".SystemUIFont");
+
+        // Primary match wins (case-insensitive normalization to installed spelling).
+        assert_eq!(
+            resolve_font_cascade(
+                Some("segoe ui"),
+                Some("Microsoft YaHei UI"),
+                &[],
+                &fallback,
+                &installed,
+            ),
+            SharedString::from("Segoe UI")
+        );
+
+        // Missing primary cascades cleanly to installed secondary (e.g. text -> UI font).
+        assert_eq!(
+            resolve_font_cascade(
+                Some("NonExistentFont"),
+                Some("Microsoft YaHei UI"),
+                &[],
+                &fallback,
+                &installed,
+            ),
+            SharedString::from("Microsoft YaHei UI")
+        );
+
+        // Missing primary and secondary never pass an uninstalled name to GPUI.
+        assert_eq!(
+            resolve_font_cascade(
+                Some("GhostFont"),
+                Some("AnotherGhost"),
+                &["Cascadia Mono"],
+                &fallback,
+                &installed,
+            ),
+            SharedString::from("Cascadia Mono")
+        );
+        assert_eq!(
+            resolve_font_cascade(Some("GhostFont"), None, &[], &fallback, &installed),
+            fallback
+        );
     }
 }

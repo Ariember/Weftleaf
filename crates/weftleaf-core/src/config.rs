@@ -2,12 +2,16 @@ use serde::{Deserialize, Serialize};
 
 pub const UI_FONT_SIZE_MIN: f32 = 12.0;
 pub const UI_FONT_SIZE_MAX: f32 = 16.0;
+pub const UI_ZOOM_MIN: f32 = 0.75;
+pub const UI_ZOOM_MAX: f32 = 1.50;
 pub const EDITOR_FONT_SIZE_MIN: f32 = 12.0;
 pub const EDITOR_FONT_SIZE_MAX: f32 = 26.0;
 pub const EDITOR_LINE_HEIGHT_MIN: f32 = 1.2;
 pub const EDITOR_LINE_HEIGHT_MAX: f32 = 2.2;
+pub const EDITOR_TAB_SIZE_MIN: u8 = 2;
+pub const EDITOR_TAB_SIZE_MAX: u8 = 8;
 pub const PREVIEW_FONT_SIZE_MIN: f32 = 12.0;
-pub const PREVIEW_FONT_SIZE_MAX: f32 = 24.0;
+pub const PREVIEW_FONT_SIZE_MAX: f32 = 26.0;
 pub const PREVIEW_LINE_HEIGHT_MIN: f32 = 1.3;
 pub const PREVIEW_LINE_HEIGHT_MAX: f32 = 2.2;
 pub const PREVIEW_MAX_WIDTH_MIN: f32 = 560.0;
@@ -161,6 +165,14 @@ pub struct UserConfig {
     pub theme: String,
     pub theme_preset: String,
     pub ui_font_size: f32,
+    pub ui_zoom: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono_font_family: Option<String>,
+    pub quick_font_size_adjustment: bool,
     pub default_view_mode: String,
     pub inspector_open: bool,
     pub editor_font_size: f32,
@@ -198,6 +210,11 @@ impl Default for UserConfig {
             theme: "system".to_string(),
             theme_preset: "weftleaf".to_string(),
             ui_font_size: 14.0,
+            ui_zoom: 1.0,
+            ui_font_family: None,
+            text_font_family: None,
+            mono_font_family: None,
+            quick_font_size_adjustment: false,
             default_view_mode: "source".to_string(),
             inspector_open: false,
             editor_font_size: 16.0,
@@ -259,6 +276,10 @@ impl UserConfig {
             UI_FONT_SIZE_MAX,
             defaults.ui_font_size,
         );
+        self.ui_zoom = clamp_finite(self.ui_zoom, UI_ZOOM_MIN, UI_ZOOM_MAX, defaults.ui_zoom);
+        self.ui_font_family = normalize_optional_font(self.ui_font_family.take());
+        self.text_font_family = normalize_optional_font(self.text_font_family.take());
+        self.mono_font_family = normalize_optional_font(self.mono_font_family.take());
         self.editor_font_size = clamp_finite(
             self.editor_font_size,
             EDITOR_FONT_SIZE_MIN,
@@ -271,7 +292,9 @@ impl UserConfig {
             EDITOR_LINE_HEIGHT_MAX,
             defaults.editor_line_height,
         );
-        self.editor_tab_size = if self.editor_tab_size <= 2 { 2 } else { 4 };
+        self.editor_tab_size = self
+            .editor_tab_size
+            .clamp(EDITOR_TAB_SIZE_MIN, EDITOR_TAB_SIZE_MAX);
         self.preview_font_size = clamp_finite(
             self.preview_font_size,
             PREVIEW_FONT_SIZE_MIN,
@@ -337,6 +360,15 @@ fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+fn normalize_optional_font(value: Option<String>) -> Option<String> {
+    let trimmed = value?.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigLoadOutcome {
     pub config: UserConfig,
@@ -354,10 +386,14 @@ mod tests {
             theme: "DARK".to_string(),
             theme_preset: "PINE".to_string(),
             ui_font_size: 99.0,
+            ui_zoom: 2.5,
+            ui_font_family: Some("   ".to_string()),
+            text_font_family: Some("  Microsoft YaHei UI  ".to_string()),
+            mono_font_family: Some("".to_string()),
             default_view_mode: "SPLIT".to_string(),
             editor_font_size: f32::NAN,
             editor_line_height: 0.2,
-            editor_tab_size: 3,
+            editor_tab_size: 12,
             preview_font_size: 4.0,
             preview_line_height: 9.0,
             preview_max_width: 200.0,
@@ -373,10 +409,14 @@ mod tests {
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.theme_preset, "pine");
         assert_eq!(cfg.ui_font_size, UI_FONT_SIZE_MAX);
+        assert_eq!(cfg.ui_zoom, UI_ZOOM_MAX);
+        assert_eq!(cfg.ui_font_family, None);
+        assert_eq!(cfg.text_font_family.as_deref(), Some("Microsoft YaHei UI"));
+        assert_eq!(cfg.mono_font_family, None);
         assert_eq!(cfg.default_view_mode, "split");
         assert_eq!(cfg.editor_font_size, 16.0);
         assert_eq!(cfg.editor_line_height, EDITOR_LINE_HEIGHT_MIN);
-        assert_eq!(cfg.editor_tab_size, 4);
+        assert_eq!(cfg.editor_tab_size, EDITOR_TAB_SIZE_MAX);
         assert_eq!(cfg.preview_font_size, PREVIEW_FONT_SIZE_MIN);
         assert_eq!(cfg.preview_line_height, PREVIEW_LINE_HEIGHT_MAX);
         assert_eq!(cfg.preview_max_width, PREVIEW_MAX_WIDTH_MIN);
@@ -391,6 +431,11 @@ mod tests {
         let mut cfg = UserConfig {
             theme: "dark".to_string(),
             theme_preset: "paper".to_string(),
+            ui_zoom: 1.25,
+            ui_font_family: Some("Segoe UI".to_string()),
+            text_font_family: Some("Microsoft YaHei UI".to_string()),
+            mono_font_family: Some("Cascadia Mono".to_string()),
+            quick_font_size_adjustment: true,
             auto_save_file: false,
             auto_save_delay_ms: 3000,
             editor_font_size: 20.0,
@@ -403,6 +448,11 @@ mod tests {
 
         assert_eq!(cfg.theme, "system");
         assert_eq!(cfg.theme_preset, "weftleaf");
+        assert_eq!(cfg.ui_zoom, 1.0);
+        assert_eq!(cfg.ui_font_family, None);
+        assert_eq!(cfg.text_font_family, None);
+        assert_eq!(cfg.mono_font_family, None);
+        assert!(!cfg.quick_font_size_adjustment);
         assert!(cfg.auto_save_file);
         assert_eq!(cfg.auto_save_delay_ms, 200);
         assert_eq!(cfg.editor_font_size, 16.0);

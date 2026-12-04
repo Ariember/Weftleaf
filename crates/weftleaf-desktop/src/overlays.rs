@@ -20,6 +20,12 @@ pub enum PaletteCommandId {
     QuickOpen,
     GlobalSearch,
     NewNote,
+    NewTab,
+    CloseTab,
+    CloseOtherTabs,
+    TogglePinTab,
+    NextTab,
+    PrevTab,
     SaveNote,
     OpenVault,
     ToggleSidebar,
@@ -61,6 +67,42 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         label: "新建 Markdown 笔记",
         shortcut: "Ctrl+N",
         keywords: "new note create 新建 笔记",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::NewTab,
+        label: "新建空白标签页",
+        shortcut: "Ctrl+T",
+        keywords: "new tab open 新建 空白 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CloseTab,
+        label: "关闭当前标签页",
+        shortcut: "Ctrl+W",
+        keywords: "close tab 关闭 当前 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CloseOtherTabs,
+        label: "关闭其他标签页",
+        shortcut: "",
+        keywords: "close other tabs 关闭 其他 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::TogglePinTab,
+        label: "锁定 / 取消锁定当前标签页",
+        shortcut: "",
+        keywords: "pin unpin lock tab 锁定 固定 取消锁定 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::NextTab,
+        label: "切换到下一个标签页",
+        shortcut: "Ctrl+Tab",
+        keywords: "next tab switch 下一个 切换 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::PrevTab,
+        label: "切换到上一个标签页",
+        shortcut: "Ctrl+Shift+Tab",
+        keywords: "prev previous tab switch 上一个 切换 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::SaveNote,
@@ -175,6 +217,20 @@ impl WeftleafApp {
             PaletteCommandId::QuickOpen => self.open_quick_open(window, cx),
             PaletteCommandId::GlobalSearch => self.open_global_search(None, window, cx),
             PaletteCommandId::NewNote => self.create_untitled_note(window, cx),
+            PaletteCommandId::NewTab => self.request_new_empty_tab(window, cx),
+            PaletteCommandId::CloseTab => self.request_close_active_tab(window, cx),
+            PaletteCommandId::CloseOtherTabs => {
+                if let Some(active_id) = self.tabs.active_id() {
+                    self.request_close_other_tabs(active_id, window, cx);
+                }
+            }
+            PaletteCommandId::TogglePinTab => {
+                if let Some(active_id) = self.tabs.active_id() {
+                    self.toggle_pin_tab(active_id, cx);
+                }
+            }
+            PaletteCommandId::NextTab => self.cycle_tab(1, window, cx),
+            PaletteCommandId::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
@@ -184,9 +240,7 @@ impl WeftleafApp {
             PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, window, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
             PaletteCommandId::ToggleMermaidMode => {
-                self.mermaid_preview_mode = self.mermaid_preview_mode.toggle();
-                self.mermaid_mode_generation = self.mermaid_mode_generation.wrapping_add(1);
-                cx.notify();
+                self.set_mermaid_preview_mode(self.mermaid_preview_mode.toggle(), cx);
             }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
             PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),

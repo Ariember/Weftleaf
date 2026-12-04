@@ -48,6 +48,9 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Ctrl + Shift + F", "全库全文搜索"),
             ("Ctrl + Shift + P", "命令面板"),
             ("Alt + ← / →", "导航历史后退 / 前进"),
+            ("Ctrl + T", "新建空白标签页"),
+            ("Ctrl + W", "关闭当前标签页"),
+            ("Ctrl + Tab / Shift + Tab", "切换下一个 / 上一个标签页"),
             ("Esc", "关闭当前浮层或面板"),
         ],
     },
@@ -753,6 +756,9 @@ impl WeftleafApp {
                         view.user_config.default_view_mode = mode.as_config_str().to_string();
                         if !view.graph_open {
                             view.view_mode = mode;
+                            if let Some(tab) = view.tabs.active_mut() {
+                                tab.view_mode = mode;
+                            }
                         }
                         view.apply_runtime_preferences(window, cx);
                     })),
@@ -2404,7 +2410,7 @@ mod tests {
     fn shortcut_groups_are_non_empty_and_cover_all_bindings() {
         let total: usize = SHORTCUT_GROUPS.iter().map(|g| g.items.len()).sum();
         assert_eq!(SHORTCUT_GROUPS.len(), 4);
-        assert_eq!(total, 15);
+        assert_eq!(total, 18);
         for group in SHORTCUT_GROUPS {
             assert!(!group.title.is_empty());
             assert!(!group.subtitle.is_empty());

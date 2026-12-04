@@ -658,17 +658,57 @@ impl WeftleafApp {
             cx.notify();
             return;
         }
-        if record_history
-            && !self.graph_open
-            && let Some(prev) = self.active_path().map(str::to_string)
-        {
-            self.history.push_visit(NavTarget::Note(prev));
+        // When invoked as a workspace action (`record_history == true`), reuse an existing
+        // Graph tab or open a dedicated Graph tab (reusing an active Empty tab if present)
+        // so open note tabs stay intact in the tab strip.
+        if record_history {
+            if let Some(existing_graph) = self.tabs.find_graph() {
+                if self.tabs.active_id() != Some(existing_graph) {
+                    self.request_switch_tab(existing_graph, window, cx);
+                } else {
+                    self.active_overlay = None;
+                    self.schedule_graph_frame_if_needed(window, cx);
+                    self.restore_focus(window, cx);
+                    cx.notify();
+                }
+                return;
+            }
+            let reuse_empty = self.tabs.active().is_some_and(|t| t.target.is_empty());
+            if !reuse_empty {
+                self.flush_active_document_if_dirty(window, cx);
+                self.dismiss_inline_block_edit();
+                self.stash_active_tab();
+                self.tabs.open_new_tab(
+                    crate::tabs::TabTarget::Graph,
+                    self.view_mode,
+                    self.mermaid_preview_mode,
+                    true,
+                );
+                self.active_overlay = None;
+                self.load_active_tab_into_workspace(window, cx);
+                return;
+            }
         }
 
         self.dismiss_inline_block_edit();
         self.graph_open = true;
+        self.session = None;
+        self.file_preview = None;
+        self.note_metadata = None;
+        self.preview_loading = false;
         self.active_overlay = None;
         self.info_notice = None;
+        let tab_id = self
+            .tabs
+            .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.target = crate::tabs::TabTarget::Graph;
+            tab.session = None;
+            tab.file_preview = None;
+            tab.note_metadata = None;
+            tab.history = self.history.clone();
+        }
+        self.scroll_active_tab_into_view();
 
         let needs_load = self.graph.sim.vault_id != self.vault.as_ref().map(|v| v.vault_id)
             || self.graph.sim.index_generation != self.index_status.as_ref().map(|s| s.generation)
@@ -685,13 +725,22 @@ impl WeftleafApp {
 
     pub(crate) fn toggle_graph_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.graph_open {
-            if self.active_path().is_some() {
-                self.history.push_visit(NavTarget::Graph);
-            }
-            self.graph_open = false;
             self.graph.interaction.on_mouse_cancel(&mut self.graph.sim);
-            self.restore_focus(window, cx);
-            cx.notify();
+            if let Some(prev_id) = self.tabs.last_non_graph_id() {
+                self.switch_to_tab_now(prev_id, window, cx);
+            } else if let Some(other_id) = self
+                .tabs
+                .tabs()
+                .iter()
+                .find(|t| !t.target.is_graph())
+                .map(|t| t.id)
+            {
+                self.switch_to_tab_now(other_id, window, cx);
+            } else if let Some(active_id) = self.tabs.active_id()
+                && !self.tabs.active().is_some_and(|t| t.pinned)
+            {
+                self.close_tab_now(active_id, window, cx);
+            }
         } else {
             self.open_graph_view(true, window, cx);
         }
@@ -817,6 +866,14 @@ impl WeftleafApp {
                 let Some(rel_path) = node.relative_path else {
                     return;
                 };
+                if self.tabs.active().is_some_and(|t| t.pinned) {
+                    if let Some(existing) = self.tabs.find_by_path(&rel_path) {
+                        self.request_switch_tab(existing, window, cx);
+                    } else {
+                        self.request_open_path_in_new_tab(rel_path, None, true, window, cx);
+                    }
+                    return;
+                }
                 self.history.push_visit(NavTarget::Graph);
                 self.graph_open = false;
                 self.graph.interaction.reset();
@@ -851,6 +908,14 @@ impl WeftleafApp {
             }
             SimNodeKind::Attachment => {
                 if let Some(rel_path) = node.relative_path {
+                    if self.tabs.active().is_some_and(|t| t.pinned) {
+                        if let Some(existing) = self.tabs.find_by_path(&rel_path) {
+                            self.request_switch_tab(existing, window, cx);
+                        } else {
+                            self.request_open_path_in_new_tab(rel_path, None, true, window, cx);
+                        }
+                        return;
+                    }
                     self.history.push_visit(NavTarget::Graph);
                     self.graph_open = false;
                     self.graph.interaction.reset();
@@ -986,10 +1051,7 @@ impl WeftleafApp {
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(
-                    sized_icon(WeftleafIcon::Network, icon_size::HERO_EMPTY)
-                        .text_color(p.icon),
-                )
+                .child(sized_icon(WeftleafIcon::Network, icon_size::HERO_EMPTY).text_color(p.icon))
                 .child(
                     div()
                         .text_size(px(14.0))

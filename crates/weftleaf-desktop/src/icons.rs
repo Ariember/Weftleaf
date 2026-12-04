@@ -228,6 +228,8 @@ define_weftleaf_icons! {
     // 2. Actions & Creation
     Plus => "plus.svg",
     Minus => "minus.svg",
+    Pin => "pin.svg",
+    PinOff => "pin-off.svg",
     PenLine => "pen-line.svg",
     SquarePen => "square-pen.svg",
     Folder => "folder.svg",

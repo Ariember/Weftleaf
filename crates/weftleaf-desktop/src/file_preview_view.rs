@@ -288,6 +288,8 @@ impl WeftleafApp {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
+                    .child(self.render_history_nav_buttons(cx))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(p.border))
                     .child(sized_icon(cat_icon, icon_size::INLINE).text_color(cat_color))
                     .when_some(dir_prefix, |el, dir| {
                         el.child(

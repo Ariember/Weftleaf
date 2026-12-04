@@ -1,6 +1,5 @@
-//! Contextual right inspector (Outline / Backlinks / Outgoing Links) and keyboard-driven overlays
-//! (Quick Open `Ctrl+P`, Global Search `Ctrl+Shift+F`, Command Palette `Ctrl+Shift+P`,
-//! Ambiguous Link Chooser, and Unresolved Link Creator).
+//! Keyboard-driven overlays (Quick Open `Ctrl+P`, Global Search `Ctrl+Shift+F`,
+//! Command Palette `Ctrl+Shift+P`, Ambiguous Link Chooser, and Unresolved Link Creator).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -9,12 +8,11 @@ use gpui_kit::{
     AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use weftleaf_core::{LinkResolutionStatus, ResolvedLinkTarget, SearchHit};
+use weftleaf_core::{ResolvedLinkTarget, SearchHit};
 
-use crate::icons::{WeftleafIcon, compact_icon_button};
 use crate::theme::{WeftleafPalette, radius, ui_rem};
-use crate::ui::{HoverFill, Segmented, elevation, motion};
-use crate::view_models::{ActiveOverlay, InspectorTab, ViewMode};
+use crate::ui::{HoverFill, elevation, motion};
+use crate::view_models::{ActiveOverlay, ViewMode};
 use crate::views::WeftleafApp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +20,12 @@ pub enum PaletteCommandId {
     QuickOpen,
     GlobalSearch,
     NewNote,
+    NewTab,
+    CloseTab,
+    CloseOtherTabs,
+    TogglePinTab,
+    NextTab,
+    PrevTab,
     SaveNote,
     OpenVault,
     ToggleSidebar,
@@ -65,6 +69,42 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "new note create 新建 笔记",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::NewTab,
+        label: "新建空白标签页",
+        shortcut: "Ctrl+T",
+        keywords: "new tab open 新建 空白 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CloseTab,
+        label: "关闭当前标签页",
+        shortcut: "Ctrl+W",
+        keywords: "close tab 关闭 当前 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CloseOtherTabs,
+        label: "关闭其他标签页",
+        shortcut: "",
+        keywords: "close other tabs 关闭 其他 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::TogglePinTab,
+        label: "锁定 / 取消锁定当前标签页",
+        shortcut: "",
+        keywords: "pin unpin lock tab 锁定 固定 取消锁定 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::NextTab,
+        label: "切换到下一个标签页",
+        shortcut: "Ctrl+Tab",
+        keywords: "next tab switch 下一个 切换 标签页",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::PrevTab,
+        label: "切换到上一个标签页",
+        shortcut: "Ctrl+Shift+Tab",
+        keywords: "prev previous tab switch 上一个 切换 标签页",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::SaveNote,
         label: "保存当前笔记",
         shortcut: "Ctrl+S",
@@ -84,9 +124,9 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleInspector,
-        label: "切换大纲 / 反链面板",
+        label: "切换大纲预览面板",
         shortcut: "Ctrl+Shift+O",
-        keywords: "inspector outline backlinks 大纲 反链 右侧",
+        keywords: "inspector outline toc 大纲 目录 预览 右侧",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleGraph,
@@ -177,6 +217,20 @@ impl WeftleafApp {
             PaletteCommandId::QuickOpen => self.open_quick_open(window, cx),
             PaletteCommandId::GlobalSearch => self.open_global_search(None, window, cx),
             PaletteCommandId::NewNote => self.create_untitled_note(window, cx),
+            PaletteCommandId::NewTab => self.request_new_empty_tab(window, cx),
+            PaletteCommandId::CloseTab => self.request_close_active_tab(window, cx),
+            PaletteCommandId::CloseOtherTabs => {
+                if let Some(active_id) = self.tabs.active_id() {
+                    self.request_close_other_tabs(active_id, window, cx);
+                }
+            }
+            PaletteCommandId::TogglePinTab => {
+                if let Some(active_id) = self.tabs.active_id() {
+                    self.toggle_pin_tab(active_id, cx);
+                }
+            }
+            PaletteCommandId::NextTab => self.cycle_tab(1, window, cx),
+            PaletteCommandId::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
@@ -186,9 +240,7 @@ impl WeftleafApp {
             PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, window, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
             PaletteCommandId::ToggleMermaidMode => {
-                self.mermaid_preview_mode = self.mermaid_preview_mode.toggle();
-                self.mermaid_mode_generation = self.mermaid_mode_generation.wrapping_add(1);
-                cx.notify();
+                self.set_mermaid_preview_mode(self.mermaid_preview_mode.toggle(), cx);
             }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
             PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),
@@ -196,286 +248,6 @@ impl WeftleafApp {
             PaletteCommandId::RebuildIndex => self.rebuild_active_vault_index(window, cx),
             PaletteCommandId::RefreshDaemon => self.refresh_daemon_status(cx),
         }
-    }
-
-    pub(crate) fn render_inspector_panel(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let p = self.palette;
-        let headings = self
-            .current_parsed_markdown(cx)
-            .map(|parsed| parsed.headings.clone())
-            .unwrap_or_default();
-        let meta = self.note_metadata.clone();
-        let backlink_count = meta.as_ref().map(|m| m.backlinks.len()).unwrap_or(0);
-        let clear = p.hover_bg.opacity(0.0);
-
-        let tab_bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .pb(px(10.0))
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .child(
-                Segmented::new("insp-tabs", p)
-                    .compact()
-                    .selected(Some(match self.inspector_tab {
-                        InspectorTab::Outline => 0,
-                        InspectorTab::Backlinks => 1,
-                    }))
-                    .item(
-                        format!("大纲 {}", headings.len()),
-                        cx.listener(|view, _, _, cx| {
-                            view.inspector_tab = InspectorTab::Outline;
-                            cx.notify();
-                        }),
-                    )
-                    .item(
-                        format!("反链 {backlink_count}"),
-                        cx.listener(|view, _, _, cx| {
-                            view.inspector_tab = InspectorTab::Backlinks;
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                compact_icon_button("insp-close", WeftleafIcon::Close, "关闭面板").on_click(
-                    cx.listener(|view, _, _, cx| {
-                        view.inspector_open = false;
-                        cx.notify();
-                    }),
-                ),
-            );
-
-        let mut content = div()
-            .id("inspector-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(4.0))
-            .overflow_y_scroll();
-
-        match self.inspector_tab {
-            InspectorTab::Outline => {
-                if headings.is_empty() {
-                    content = content.child(
-                        div()
-                            .py(px(8.0))
-                            .text_size(ui_rem(12.0))
-                            .text_color(p.text_secondary)
-                            .child("暂无标题，用 # 开头的行会出现在这里"),
-                    );
-                } else {
-                    for (idx, h) in headings.into_iter().enumerate() {
-                        let indent = (h.level.saturating_sub(1) as f32) * 10.0;
-                        let target_line = h.range.start_line;
-                        content = content.child(HoverFill::new(
-                            ("outline-h-fill", idx),
-                            div()
-                                .id(("outline-h", idx))
-                                .pl(px(8.0 + indent))
-                                .pr(px(8.0))
-                                .py(px(5.0))
-                                .rounded(radius::SM)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .text_size(ui_rem(12.5))
-                                .text_color(p.text_primary)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.jump_editor_to_line(target_line, window, cx);
-                                }))
-                                .child(div().flex_1().min_w_0().child(h.text))
-                                .child(
-                                    div()
-                                        .text_size(ui_rem(10.5))
-                                        .text_color(p.text_secondary)
-                                        .child(format!("L{target_line}")),
-                                ),
-                            clear,
-                            p.hover_bg,
-                        ));
-                    }
-                }
-            }
-            InspectorTab::Backlinks => {
-                if self.metadata_loading {
-                    content = content.child(
-                        div()
-                            .py(px(8.0))
-                            .text_size(ui_rem(12.0))
-                            .text_color(p.text_secondary)
-                            .child("正在查询反链与出链…"),
-                    );
-                } else if let Some(meta) = meta {
-                    content = content.child(
-                        div()
-                            .text_size(ui_rem(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("反向链接 ({})", meta.backlinks.len())),
-                    );
-                    if meta.backlinks.is_empty() {
-                        content = content.child(
-                            div()
-                                .pb(px(8.0))
-                                .text_size(ui_rem(12.0))
-                                .text_color(p.text_secondary)
-                                .child("暂无其他笔记链接到当前文档"),
-                        );
-                    } else {
-                        for (idx, bl) in meta.backlinks.into_iter().enumerate() {
-                            let sid = bl.source_id;
-                            let rev = bl.source_revision.clone();
-                            let range = bl.range;
-                            let heading_hint = bl.heading_path.last().cloned();
-                            let title_disp = bl.source_title.clone();
-                            let path_disp = bl.source_relative_path.clone();
-                            let snippet_disp = bl.snippet.clone();
-                            content = content.child(HoverFill::new(
-                                ("backlink-item-fill", idx),
-                                div()
-                                    .id(("backlink-item", idx))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .px(px(10.0))
-                                    .py(px(9.0))
-                                    .rounded(radius::MD)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.verify_and_open_indexed_location(
-                                            sid,
-                                            rev.clone(),
-                                            range,
-                                            heading_hint.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .text_size(ui_rem(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(title_disp)
-                                            .child(
-                                                div()
-                                                    .text_size(ui_rem(10.5))
-                                                    .text_color(p.text_secondary)
-                                                    .child(format!("L{}", range.start_line)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(ui_rem(10.5))
-                                            .text_color(p.text_secondary)
-                                            .child(path_disp),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(ui_rem(11.5))
-                                            .text_color(p.text_primary)
-                                            .child(snippet_disp),
-                                    ),
-                                p.surface,
-                                p.hover_bg,
-                            ));
-                        }
-                    }
-
-                    // Outgoing links summary (surfaces ambiguous & unresolved links explicitly!)
-                    content = content.child(
-                        div()
-                            .pt(px(10.0))
-                            .border_t_1()
-                            .border_color(p.border_subtle)
-                            .text_size(ui_rem(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child(format!("本文出链 ({})", meta.outgoing_links.len())),
-                    );
-                    for (idx, out) in meta.outgoing_links.into_iter().enumerate() {
-                        let (badge, badge_color) = match out.status {
-                            LinkResolutionStatus::Resolved => ("已解析", p.status_ok),
-                            LinkResolutionStatus::Ambiguous => ("歧义", p.status_warn),
-                            LinkResolutionStatus::Unresolved => ("未创建", p.status_warn),
-                            LinkResolutionStatus::External => ("外链", p.accent),
-                            LinkResolutionStatus::Blocked => ("已拦截", p.status_err),
-                        };
-                        let raw_t = out.link.raw_target.clone();
-                        let kind = out.link.kind;
-                        content = content.child(HoverFill::new(
-                            ("outlink-item-fill", idx),
-                            div()
-                                .id(("outlink-item", idx))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(radius::SM)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.activate_link(kind, raw_t.clone(), window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(ui_rem(12.0))
-                                        .text_color(p.text_primary)
-                                        .child(out.link.raw_target),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(ui_rem(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(badge_color)
-                                        .child(badge),
-                                ),
-                            clear,
-                            p.hover_bg,
-                        ));
-                    }
-                } else {
-                    content = content.child(
-                        div()
-                            .py(px(8.0))
-                            .text_size(ui_rem(12.0))
-                            .text_color(p.text_secondary)
-                            .child("索引完成后将在这里显示反链"),
-                    );
-                }
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .w(px(264.0))
-            .h_full()
-            .bg(p.sidebar_bg)
-            .border_l_1()
-            .border_color(p.border)
-            .p(px(12.0))
-            .gap(px(10.0))
-            .child(tab_bar)
-            .child(content)
     }
 
     pub(crate) fn render_active_overlay(

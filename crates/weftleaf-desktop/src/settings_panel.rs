@@ -493,6 +493,9 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Ctrl + Shift + F", "全库全文搜索"),
             ("Ctrl + Shift + P", "命令面板"),
             ("Alt + ← / →", "导航历史后退 / 前进"),
+            ("Ctrl + T", "新建空白标签页"),
+            ("Ctrl + W", "关闭当前标签页"),
+            ("Ctrl + Tab / Shift + Tab", "切换下一个 / 上一个标签页"),
             ("Esc", "关闭当前浮层或返回上一级"),
         ],
     },
@@ -511,7 +514,7 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         items: &[
             ("Ctrl + B", "折叠 / 展开左侧栏"),
             ("Ctrl + Shift + V", "切换 源码 / 分栏 / 预览 视图"),
-            ("Ctrl + Shift + O", "切换右侧大纲与反链栏"),
+            ("Ctrl + Shift + O", "切换右侧大纲预览栏"),
             ("Ctrl + G", "打开 / 切换关系图谱"),
             ("Ctrl + 滚轮", "快速调整字体大小（需在外观中开启）"),
         ],
@@ -1566,6 +1569,9 @@ impl WeftleafApp {
                         view.user_config.default_view_mode = mode.as_config_str().to_string();
                         if !view.graph_open {
                             view.view_mode = mode;
+                            if let Some(tab) = view.tabs.active_mut() {
+                                tab.view_mode = mode;
+                            }
                         }
                         view.apply_runtime_preferences(window, cx);
                     })),
@@ -1586,7 +1592,7 @@ impl WeftleafApp {
         let inspector_switch = Switch::new("set-inspector-open")
             .checked(self.inspector_open)
             .color(p.accent)
-            .accessibility_label("显示右侧大纲与反链栏")
+            .accessibility_label("显示右侧大纲预览栏")
             .on_change(cx.listener(|view, checked: &bool, _, cx| {
                 if view.inspector_open != *checked {
                     view.toggle_inspector(cx);
@@ -1633,8 +1639,8 @@ impl WeftleafApp {
                         p,
                     ),
                     setting_row(
-                        "显示右侧大纲 / 反链栏",
-                        "在打开笔记时显示文档大纲、反向链接与出链上下文（Ctrl+Shift+O）。",
+                        "显示右侧大纲预览栏",
+                        "在打开笔记时在右侧显示文档标题大纲，支持目录折叠与点击跳转（Ctrl+Shift+O）。",
                         inspector_switch,
                         p,
                     ),
@@ -3155,5 +3161,17 @@ mod tests {
 
         FontSlot::Text.set_configured(&mut cfg, None);
         assert_eq!(FontSlot::Text.configured(&cfg), None);
+    }
+
+    #[test]
+    fn shortcut_groups_are_non_empty_and_cover_all_bindings() {
+        let total: usize = SHORTCUT_GROUPS.iter().map(|g| g.items.len()).sum();
+        assert_eq!(SHORTCUT_GROUPS.len(), 4);
+        assert_eq!(total, 19);
+        for group in SHORTCUT_GROUPS {
+            assert!(!group.title.is_empty());
+            assert!(!group.subtitle.is_empty());
+            assert!(!group.items.is_empty());
+        }
     }
 }

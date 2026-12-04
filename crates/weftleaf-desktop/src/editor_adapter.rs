@@ -202,6 +202,30 @@ impl<V: 'static> EditorAdapter<V> {
         initial_rev
     }
 
+    /// Returns whether `source_id` already has a live cached `EditorState` in this session.
+    pub fn has_cached_document(&self, source_id: SourceId) -> bool {
+        self.docs.contains_key(&source_id)
+    }
+
+    /// Switches the active editor directly to a cached document without touching disk or
+    /// resetting its undo/redo stack, returning its current buffer revision.
+    pub fn activate_cached_document(&mut self, source_id: SourceId) -> Option<BufferRevision> {
+        self.access_counter = self.access_counter.saturating_add(1);
+        let stamp = self.access_counter;
+        let entry = self.docs.get_mut(&source_id)?;
+        entry.last_access = stamp;
+        self.active_source = Some(source_id);
+        Some(entry.buffer_revision)
+    }
+
+    /// Drops one cached document (e.g. after explicitly discarding unsaveable edits).
+    pub fn evict_document(&mut self, source_id: SourceId) {
+        self.docs.remove(&source_id);
+        if self.active_source == Some(source_id) {
+            self.active_source = None;
+        }
+    }
+
     /// Updates the cached disk revision after a successful save so returning to this document
     /// later in the session preserves its undo/redo stack.
     pub fn update_cached_revision(&mut self, source_id: SourceId, new_revision: SourceRevision) {
@@ -225,6 +249,11 @@ impl<V: 'static> EditorAdapter<V> {
         self.active_state().update(cx, |state, cx| {
             state.set_cursor_position(target, window, cx);
         });
+    }
+
+    /// Returns the editor's current 1-based cursor line number.
+    pub fn cursor_line(&self, cx: &App) -> u32 {
+        self.active_state().read(cx).cursor_position().line + 1
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {

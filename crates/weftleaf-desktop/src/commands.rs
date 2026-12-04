@@ -6,6 +6,10 @@ actions!(
     [
         SaveDocument,
         NewDocument,
+        NewTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
         OpenVaultDialog,
         ToggleSidebar,
         QuickOpen,
@@ -30,6 +34,10 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-s", SaveDocument, None),
         KeyBinding::new("ctrl-n", NewDocument, None),
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("ctrl-o", OpenVaultDialog, None),
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-g", ToggleGraph, None),

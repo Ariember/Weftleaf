@@ -544,6 +544,15 @@ impl WeftleafPalette {
     ) -> Self {
         Self::for_preset(preset, pref.is_dark(appearance))
     }
+
+    /// Surface behind folder tabs so the active tab (`panel_bg`) rises cleanly in both light and dark modes.
+    pub fn tab_bar_bg(self) -> Hsla {
+        if self.is_dark {
+            self.window_bg
+        } else {
+            self.sidebar_bg
+        }
+    }
 }
 
 /// Applies Weftleaf theme mode, color preset, typography, and zoom settings onto GPUI Kit's global Theme.
@@ -586,6 +595,16 @@ pub fn apply_theme(
     theme.colors.border = palette.border;
     theme.colors.primary = palette.accent;
     theme.colors.sidebar = palette.sidebar_bg;
+    theme.colors.popover = palette.surface;
+    theme.colors.popover_foreground = palette.text_primary;
+    let tab_bar_bg = palette.tab_bar_bg();
+    theme.colors.tab_bar = tab_bar_bg;
+    theme.colors.tab_active = palette.panel_bg;
+    theme.colors.tab_foreground = palette.text_secondary;
+    theme.colors.tab_active_foreground = palette.text_primary;
+    theme.tokens.tab_bar = tab_bar_bg.into();
+    theme.tokens.tab_active = palette.panel_bg.into();
+    theme.tokens.secondary = palette.hover_bg.into();
     // Harmonize ghost icon buttons (ribbon, toolbars, internal input/editor icons)
     // with soft light-gray resting icons while keeping labeled buttons crisp.
     theme.colors.secondary_foreground = palette.icon;

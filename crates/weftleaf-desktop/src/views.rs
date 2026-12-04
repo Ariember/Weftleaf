@@ -4318,7 +4318,7 @@ fn build_conflict_copy_path(original: &str) -> String {
 static APP_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Png,
-        include_bytes!("../assets/weftleaf-128.png").to_vec(),
+        include_bytes!("../assets/weftleaf-256.png").to_vec(),
     ))
 });
 

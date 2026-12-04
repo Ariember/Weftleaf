@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="crates/weftleaf-desktop/assets/weftleaf.svg" alt="Weftleaf · 笺织" width="88" height="88" />
+<img src="crates/weftleaf-desktop/assets/weftleaf-256.png" alt="Weftleaf · 笺织" width="96" height="96" />
 
 # Weftleaf · 笺织
 

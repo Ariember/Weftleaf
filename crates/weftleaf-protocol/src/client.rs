@@ -300,7 +300,7 @@ impl IpcClient {
 
     pub async fn load_user_config(&mut self) -> Result<ConfigLoadOutcome, CoreError> {
         match self.send_request(ServiceRequest::LoadUserConfig).await? {
-            ServiceResponse::UserConfigLoaded(outcome) => Ok(outcome),
+            ServiceResponse::UserConfigLoaded(outcome) => Ok(*outcome),
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected UserConfigLoaded response, got {other:?}"),
@@ -310,7 +310,7 @@ impl IpcClient {
 
     pub async fn save_user_config(&mut self, config: UserConfig) -> Result<(), CoreError> {
         match self
-            .send_request(ServiceRequest::SaveUserConfig(config))
+            .send_request(ServiceRequest::SaveUserConfig(Box::new(config)))
             .await?
         {
             ServiceResponse::UserConfigSaved => Ok(()),

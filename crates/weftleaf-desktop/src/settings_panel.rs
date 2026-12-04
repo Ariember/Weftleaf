@@ -1,25 +1,30 @@
-//! Modal Management & Settings Panel (`管理面板`), opened from the bottom of the
-//! left sidebar rail, `Ctrl+,`, or the Command Palette.
+//! Modal Settings Panel (`设置`), opened from the bottom of the left sidebar
+//! rail, `Ctrl+,`, or the Command Palette.
 //!
-//! Organized as a two-tier hierarchy (`SettingsCategory` → `SettingsSection` →
-//! focused card groups) so settings, diagnostics, and shortcuts stay scannable
-//! instead of crowding into monolithic pages.
+//! Organized into a clean single-level sidebar (`关于` / `外观` / `界面` /
+//! `编辑器` / `文件与链接` / `快捷键`) with bold section headings over elevated
+//! rounded cards and inset hairline row dividers. Every numeric adjustment uses
+//! a continuous/stepped slider paired with a live readout and one-click reset.
 //!
 //! Every control maps directly to real persisted `UserConfig` fields or live
 //! `weftleafd` IPC actions — no placeholder toggles or mocked metrics.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnimationExt as _, AnyElement, ClipboardItem, Context, Div, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb,
 };
 use weftleaf_core::{
-    EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, IndexState, PREVIEW_FONT_SIZE_MAX,
-    PREVIEW_FONT_SIZE_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN,
+    AUTO_SAVE_DELAY_MS_MIN, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, EDITOR_LINE_HEIGHT_MAX,
+    EDITOR_LINE_HEIGHT_MIN, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, IndexState,
+    PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX, PREVIEW_LINE_HEIGHT_MIN,
+    PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, UI_ZOOM_MAX, UI_ZOOM_MIN, UserConfig,
 };
 use weftleaf_markdown::MarkdownTheme;
 
@@ -27,10 +32,450 @@ use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
     status_bar_icon_button,
 };
-use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, radius};
+use crate::theme::{
+    ThemePreference, ThemePreset, WeftleafPalette, default_mono_font_family,
+    default_text_font_family, default_ui_font_family, installed_font_names, match_installed_font,
+    radius, resolve_mono_font, resolve_text_font, resolve_ui_font, ui_rem,
+};
 use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, mix, motion};
-use crate::view_models::{SettingsCategory, SettingsSection, ViewMode};
+use crate::view_models::{SettingsSection, ViewMode};
 use crate::views::{WeftleafApp, app_logo, kbd_hint};
+
+const AUTO_SAVE_SLIDER_MAX_MS: f32 = 5_000.0;
+const IDLE_SHUTDOWN_SLIDER_MAX_SECS: f32 = 600.0;
+const FONT_LIST_RENDER_LIMIT: usize = 120;
+
+const RECOMMENDED_UI_FONTS: &[&str] = &[
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Segoe UI",
+    "PingFang SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "HarmonyOS Sans SC",
+    "Inter",
+    "MiSans",
+    "Sarasa UI SC",
+];
+
+const RECOMMENDED_TEXT_FONTS: &[&str] = &[
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "LXGW WenKai",
+    "Noto Serif SC",
+    "Source Han Serif SC",
+    "FangSong",
+    "KaiTi",
+    "SimSun",
+    "Georgia",
+    "Segoe UI",
+    "Inter",
+];
+
+const RECOMMENDED_MONO_FONTS: &[&str] = &[
+    "Cascadia Mono",
+    "Cascadia Code",
+    "JetBrains Mono",
+    "Fira Code",
+    "Consolas",
+    "Maple Mono",
+    "Sarasa Mono SC",
+    "Source Code Pro",
+    "Courier New",
+];
+
+/// Which font family slot is currently open in the drill-down font picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontSlot {
+    Interface,
+    Text,
+    Monospace,
+}
+
+impl FontSlot {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Interface => "界面字体",
+            Self::Text => "正文字体",
+            Self::Monospace => "等宽字体",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Interface => {
+                "设置笺织界面字体。在不指定其他字体的情况下，该字体将成为笺织的基础字体。"
+            }
+            Self::Text => "设置编辑视图和阅读视图中笔记正文的字体。",
+            Self::Monospace => "设置代码块、元数据 (Frontmatter) 源码等文本的字体。",
+        }
+    }
+
+    pub const fn recommended(self) -> &'static [&'static str] {
+        match self {
+            Self::Interface => RECOMMENDED_UI_FONTS,
+            Self::Text => RECOMMENDED_TEXT_FONTS,
+            Self::Monospace => RECOMMENDED_MONO_FONTS,
+        }
+    }
+
+    pub fn configured(self, cfg: &UserConfig) -> Option<&str> {
+        match self {
+            Self::Interface => cfg.ui_font_family.as_deref(),
+            Self::Text => cfg.text_font_family.as_deref(),
+            Self::Monospace => cfg.mono_font_family.as_deref(),
+        }
+    }
+
+    pub fn set_configured(self, cfg: &mut UserConfig, value: Option<String>) {
+        match self {
+            Self::Interface => cfg.ui_font_family = value,
+            Self::Text => cfg.text_font_family = value,
+            Self::Monospace => cfg.mono_font_family = value,
+        }
+    }
+
+    pub fn effective(self, cfg: &UserConfig, cx: &App) -> SharedString {
+        match self {
+            Self::Interface => resolve_ui_font(cfg, cx),
+            Self::Text => resolve_text_font(cfg, cx),
+            Self::Monospace => resolve_mono_font(cfg, cx),
+        }
+    }
+
+    pub fn default_hint(self, cfg: &UserConfig, cx: &App) -> String {
+        match self {
+            Self::Interface => format!("系统默认（{}）", default_ui_font_family(cx)),
+            Self::Text => {
+                if let Some(ui) = cfg.ui_font_family.as_deref() {
+                    format!("跟随界面字体（{ui}）")
+                } else {
+                    format!("默认（{}）", default_text_font_family(cx))
+                }
+            }
+            Self::Monospace => format!("默认（{}）", default_mono_font_family(cx)),
+        }
+    }
+}
+
+/// Interactive state for the settings panel (all continuous sliders + font picker drill-down).
+pub struct SettingsViewState {
+    pub active_font_picker: Option<FontSlot>,
+    pub font_search_input: Entity<InputState>,
+    pub slider_font_size: Entity<SliderState>,
+    pub slider_ui_zoom: Entity<SliderState>,
+    pub slider_editor_font_size: Entity<SliderState>,
+    pub slider_editor_line_height: Entity<SliderState>,
+    pub slider_editor_tab_size: Entity<SliderState>,
+    pub slider_preview_font_size: Entity<SliderState>,
+    pub slider_preview_line_height: Entity<SliderState>,
+    pub slider_preview_max_width: Entity<SliderState>,
+    pub slider_auto_save_delay: Entity<SliderState>,
+    pub slider_idle_shutdown: Entity<SliderState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsViewState {
+    pub fn new(initial: &UserConfig, window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
+        let font_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索已安装的系统字体…"));
+
+        let slider_font_size = cx.new(|_| {
+            SliderState::new()
+                .min(EDITOR_FONT_SIZE_MIN)
+                .max(EDITOR_FONT_SIZE_MAX)
+                .step(1.0)
+                .default_value(initial.editor_font_size.round())
+        });
+        let slider_ui_zoom = cx.new(|_| {
+            SliderState::new()
+                .min(UI_ZOOM_MIN)
+                .max(UI_ZOOM_MAX)
+                .step(0.05)
+                .default_value(initial.ui_zoom)
+        });
+        let slider_editor_font_size = cx.new(|_| {
+            SliderState::new()
+                .min(EDITOR_FONT_SIZE_MIN)
+                .max(EDITOR_FONT_SIZE_MAX)
+                .step(0.5)
+                .default_value(initial.editor_font_size)
+        });
+        let slider_editor_line_height = cx.new(|_| {
+            SliderState::new()
+                .min(EDITOR_LINE_HEIGHT_MIN)
+                .max(EDITOR_LINE_HEIGHT_MAX)
+                .step(0.05)
+                .default_value(initial.editor_line_height)
+        });
+        let slider_editor_tab_size = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(EDITOR_TAB_SIZE_MIN))
+                .max(f32::from(EDITOR_TAB_SIZE_MAX))
+                .step(1.0)
+                .default_value(f32::from(initial.editor_tab_size))
+        });
+        let slider_preview_font_size = cx.new(|_| {
+            SliderState::new()
+                .min(PREVIEW_FONT_SIZE_MIN)
+                .max(PREVIEW_FONT_SIZE_MAX)
+                .step(0.5)
+                .default_value(initial.preview_font_size)
+        });
+        let slider_preview_line_height = cx.new(|_| {
+            SliderState::new()
+                .min(PREVIEW_LINE_HEIGHT_MIN)
+                .max(PREVIEW_LINE_HEIGHT_MAX)
+                .step(0.02)
+                .default_value(initial.preview_line_height)
+        });
+        let slider_preview_max_width = cx.new(|_| {
+            SliderState::new()
+                .min(PREVIEW_MAX_WIDTH_MIN)
+                .max(PREVIEW_MAX_WIDTH_MAX)
+                .step(20.0)
+                .default_value(initial.preview_max_width)
+        });
+        let slider_auto_save_delay = cx.new(|_| {
+            SliderState::new()
+                .min(AUTO_SAVE_DELAY_MS_MIN as f32)
+                .max(AUTO_SAVE_SLIDER_MAX_MS)
+                .step(100.0)
+                .default_value((initial.auto_save_delay_ms as f32).min(AUTO_SAVE_SLIDER_MAX_MS))
+        });
+        let slider_idle_shutdown = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(IDLE_SHUTDOWN_SLIDER_MAX_SECS)
+                .step(30.0)
+                .default_value(
+                    (initial.idle_shutdown_secs as f32).min(IDLE_SHUTDOWN_SLIDER_MAX_SECS),
+                )
+        });
+
+        let mut subs = Vec::with_capacity(11);
+
+        subs.push(
+            cx.subscribe_in(&font_search_input, window, |_view, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
+
+        // Unified note font size slider (的外观 -> 字体 -> 字体大小): adjusts both editor & preview together.
+        subs.push(cx.subscribe_in(
+            &slider_font_size,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                let size = raw
+                    .round()
+                    .clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
+                view.user_config.editor_font_size = size;
+                view.user_config.preview_font_size =
+                    size.clamp(PREVIEW_FONT_SIZE_MIN, PREVIEW_FONT_SIZE_MAX);
+                view.settings.slider_editor_font_size.update(cx, |s, cx| {
+                    s.set_value(view.user_config.editor_font_size, window, cx)
+                });
+                view.settings.slider_preview_font_size.update(cx, |s, cx| {
+                    s.set_value(view.user_config.preview_font_size, window, cx)
+                });
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_ui_zoom,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                view.user_config.ui_zoom =
+                    ((raw * 20.0).round() / 20.0).clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_editor_font_size,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                let size =
+                    ((raw * 2.0).round() / 2.0).clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
+                view.user_config.editor_font_size = size;
+                view.settings
+                    .slider_font_size
+                    .update(cx, |s, cx| s.set_value(size.round(), window, cx));
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_editor_line_height,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                view.user_config.editor_line_height = ((raw * 20.0).round() / 20.0)
+                    .clamp(EDITOR_LINE_HEIGHT_MIN, EDITOR_LINE_HEIGHT_MAX);
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_editor_tab_size,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                view.user_config.editor_tab_size =
+                    (raw.round() as u8).clamp(EDITOR_TAB_SIZE_MIN, EDITOR_TAB_SIZE_MAX);
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_preview_font_size,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                view.user_config.preview_font_size =
+                    ((raw * 2.0).round() / 2.0).clamp(PREVIEW_FONT_SIZE_MIN, PREVIEW_FONT_SIZE_MAX);
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_preview_line_height,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                view.user_config.preview_line_height = ((raw * 50.0).round() / 50.0)
+                    .clamp(PREVIEW_LINE_HEIGHT_MIN, PREVIEW_LINE_HEIGHT_MAX);
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_preview_max_width,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                view.user_config.preview_max_width = ((raw / 20.0).round() * 20.0)
+                    .clamp(PREVIEW_MAX_WIDTH_MIN, PREVIEW_MAX_WIDTH_MAX);
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_auto_save_delay,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                let ms = ((raw / 100.0).round() as u64 * 100)
+                    .clamp(AUTO_SAVE_DELAY_MS_MIN, AUTO_SAVE_SLIDER_MAX_MS as u64);
+                view.user_config.auto_save_delay_ms = ms;
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &slider_idle_shutdown,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                let (raw, persist) = match *event {
+                    SliderEvent::Change(v) => (v.end(), false),
+                    SliderEvent::Release(v) => (v.end(), true),
+                };
+                let secs =
+                    ((raw / 30.0).round() as u64 * 30).min(IDLE_SHUTDOWN_SLIDER_MAX_SECS as u64);
+                view.user_config.idle_shutdown_secs = secs;
+                view.apply_runtime_preferences_with_persist(persist, window, cx);
+                if persist {
+                    view.refresh_daemon_status(cx);
+                }
+            },
+        ));
+
+        Self {
+            active_font_picker: None,
+            font_search_input,
+            slider_font_size,
+            slider_ui_zoom,
+            slider_editor_font_size,
+            slider_editor_line_height,
+            slider_editor_tab_size,
+            slider_preview_font_size,
+            slider_preview_line_height,
+            slider_preview_max_width,
+            slider_auto_save_delay,
+            slider_idle_shutdown,
+            _subscriptions: subs,
+        }
+    }
+
+    pub fn sync_from_config(&self, cfg: &UserConfig, window: &mut Window, cx: &mut App) {
+        self.slider_font_size.update(cx, |s, cx| {
+            s.set_value(cfg.editor_font_size.round(), window, cx)
+        });
+        self.slider_ui_zoom
+            .update(cx, |s, cx| s.set_value(cfg.ui_zoom, window, cx));
+        self.slider_editor_font_size
+            .update(cx, |s, cx| s.set_value(cfg.editor_font_size, window, cx));
+        self.slider_editor_line_height
+            .update(cx, |s, cx| s.set_value(cfg.editor_line_height, window, cx));
+        self.slider_editor_tab_size.update(cx, |s, cx| {
+            s.set_value(f32::from(cfg.editor_tab_size), window, cx)
+        });
+        self.slider_preview_font_size
+            .update(cx, |s, cx| s.set_value(cfg.preview_font_size, window, cx));
+        self.slider_preview_line_height
+            .update(cx, |s, cx| s.set_value(cfg.preview_line_height, window, cx));
+        self.slider_preview_max_width
+            .update(cx, |s, cx| s.set_value(cfg.preview_max_width, window, cx));
+        self.slider_auto_save_delay.update(cx, |s, cx| {
+            s.set_value(
+                (cfg.auto_save_delay_ms as f32)
+                    .clamp(AUTO_SAVE_DELAY_MS_MIN as f32, AUTO_SAVE_SLIDER_MAX_MS),
+                window,
+                cx,
+            );
+        });
+        self.slider_idle_shutdown.update(cx, |s, cx| {
+            s.set_value(
+                (cfg.idle_shutdown_secs as f32).min(IDLE_SHUTDOWN_SLIDER_MAX_SECS),
+                window,
+                cx,
+            );
+        });
+    }
+}
 
 struct ShortcutGroup {
     title: &'static str,
@@ -43,12 +488,12 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         title: "全局与导航",
         subtitle: "快速跳转、搜索与面板切换",
         items: &[
-            ("Ctrl + ,", "打开 / 关闭管理面板"),
+            ("Ctrl + ,", "打开 / 关闭设置面板"),
             ("Ctrl + P / K", "快速打开笔记或标题"),
             ("Ctrl + Shift + F", "全库全文搜索"),
             ("Ctrl + Shift + P", "命令面板"),
             ("Alt + ← / →", "导航历史后退 / 前进"),
-            ("Esc", "关闭当前浮层或面板"),
+            ("Esc", "关闭当前浮层或返回上一级"),
         ],
     },
     ShortcutGroup {
@@ -68,6 +513,7 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ("Ctrl + Shift + V", "切换 源码 / 分栏 / 预览 视图"),
             ("Ctrl + Shift + O", "切换右侧大纲与反链栏"),
             ("Ctrl + G", "打开 / 切换关系图谱"),
+            ("Ctrl + 滚轮", "快速调整字体大小（需在外观中开启）"),
         ],
     },
     ShortcutGroup {
@@ -81,29 +527,137 @@ const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
 ];
 
 impl WeftleafApp {
+    pub(crate) fn open_font_picker(
+        &mut self,
+        slot: FontSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.active_font_picker = Some(slot);
+        self.settings.font_search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.active_font_picker.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_font_for_slot(
+        &mut self,
+        slot: FontSlot,
+        family: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        slot.set_configured(&mut self.user_config, family);
+        self.apply_runtime_preferences(window, cx);
+    }
+
     pub(crate) fn render_settings_modal_card(
         &self,
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let section = self.settings_section;
-        let category = section.category();
+        let active_picker = self.settings.active_font_picker;
         // GPUI's `overflow_hidden()` clips to a rectangular mask rather than a
         // rounded rect, so child panes sitting flush against the modal's 1px
         // outer border must carry the matching concentric inner corner radii.
         let inner_radius = radius::XL - px(1.0);
 
         let nav_column = self.render_settings_nav(section, inner_radius, p, cx);
-        let content_body = match section {
-            SettingsSection::Appearance => self.render_settings_appearance(p, cx),
-            SettingsSection::Workspace => self.render_settings_workspace(p, cx),
-            SettingsSection::Editor => self.render_settings_editor(p, cx),
-            SettingsSection::Preview => self.render_settings_preview(p, cx),
-            SettingsSection::Files => self.render_settings_files(p, cx),
-            SettingsSection::Index => self.render_settings_index(p, cx),
-            SettingsSection::Service => self.render_settings_service(p, cx),
-            SettingsSection::Shortcuts => self.render_settings_shortcuts(p),
-            SettingsSection::About => self.render_settings_about(p, cx),
+        let (content_body, anim_key): (AnyElement, usize) = if let Some(slot) = active_picker {
+            (
+                self.render_font_picker_subview(slot, p, cx),
+                100 + slot as usize,
+            )
+        } else {
+            let body = match section {
+                SettingsSection::About => self.render_settings_about(p, cx),
+                SettingsSection::Appearance => self.render_settings_appearance(p, cx),
+                SettingsSection::Interface => self.render_settings_interface(p, cx),
+                SettingsSection::Editor => self.render_settings_editor(p, cx),
+                SettingsSection::FilesAndLinks => self.render_settings_files_and_links(p, cx),
+                SettingsSection::Shortcuts => self.render_settings_shortcuts(p),
+            };
+            (body, section.index())
+        };
+
+        let header_left: AnyElement = if let Some(slot) = active_picker {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            labeled_icon_button(
+                                "font-picker-back-btn",
+                                WeftleafIcon::ChevronLeft,
+                                "返回外观",
+                                15.0,
+                                false,
+                            )
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.close_font_picker(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.5))
+                                .text_color(p.text_secondary.opacity(0.6))
+                                .child("/ 字体"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(slot.title()),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.5))
+                        .text_color(p.text_secondary)
+                        .child(slot.description()),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(ui_rem(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(section.label()),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.5))
+                        .text_color(p.text_secondary)
+                        .child(section.description()),
+                )
+                .into_any_element()
         };
 
         let content_header = div()
@@ -114,58 +668,13 @@ impl WeftleafApp {
             .justify_between()
             .gap(px(12.0))
             .px(px(32.0))
-            .pt(px(22.0))
-            .pb(px(16.0))
+            .pt(px(18.0))
+            .pb(px(13.0))
             .rounded_tr(inner_radius)
             .bg(p.canvas)
             .border_b_1()
             .border_color(p.border_subtle.opacity(0.65))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.accent)
-                                    .child(category.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_secondary.opacity(0.55))
-                                    .child("/"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_secondary)
-                                    .child(section.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
-                            .child(section.label()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(p.text_secondary)
-                            .child(section.description()),
-                    ),
-            )
+            .child(header_left)
             .child(
                 div()
                     .flex()
@@ -179,7 +688,7 @@ impl WeftleafApp {
                         compact_icon_button(
                             "settings-close-btn",
                             WeftleafIcon::Close,
-                            "关闭管理面板 (Esc)",
+                            "关闭设置 (Esc)",
                         )
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.close_active_overlay(window, cx);
@@ -206,12 +715,11 @@ impl WeftleafApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(32.0))
-                    .pt(px(20.0))
-                    .pb(px(32.0))
-                    .gap(px(22.0))
-                    // Each section glides in when it replaces the previous one.
+                    .pt(px(16.0))
+                    .pb(px(28.0))
+                    .gap(px(20.0))
                     .child(div().relative().child(content_body).with_animation(
-                        ("settings-section-enter", section as usize),
+                        ("settings-section-enter", anim_key),
                         motion::swap(),
                         |el, t| el.opacity(t).top(px(6.0 * (1.0 - t))),
                     )),
@@ -219,9 +727,9 @@ impl WeftleafApp {
 
         div()
             .id("settings-modal-card")
-            .w(px(900.0))
+            .w(px(920.0))
             .max_w_full()
-            .h(px(640.0))
+            .h(px(690.0))
             .max_h_full()
             .flex()
             .flex_row()
@@ -260,7 +768,7 @@ impl WeftleafApp {
         };
 
         let highlight_offset_y = nav_item_offset_y(active);
-        let mut nav_children: Vec<AnyElement> = Vec::new();
+        let mut nav_children: Vec<AnyElement> = Vec::with_capacity(SettingsSection::ALL.len() * 2);
         nav_children.push(
             SpringHighlight::new(
                 "settings-nav-highlight",
@@ -271,107 +779,79 @@ impl WeftleafApp {
             .into_any_element(),
         );
 
-        for (group_idx, &category) in SettingsCategory::ALL.iter().enumerate() {
-            if group_idx > 0 {
-                nav_children.push(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h(px(NAV_GROUP_TOP_GAP))
-                        .px(px(10.0))
-                        .child(div().w_full().h(px(1.0)).bg(p.border_subtle))
-                        .into_any_element(),
-                );
+        for (row_idx, &sec) in SettingsSection::ALL.iter().enumerate() {
+            if row_idx > 0 {
+                nav_children.push(div().flex_none().h(px(NAV_ROW_GAP)).into_any_element());
             }
 
+            let selected = sec == active;
+            let icon = section_icon(sec);
+            let icon_color = if selected { p.icon_active } else { p.icon };
+            let text_color = if selected {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            let clear = p.hover_bg.opacity(0.0);
+
+            let row = div()
+                .id(("settings-nav", sec.index()))
+                .relative()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(11.0))
+                .h(px(NAV_ROW_HEIGHT))
+                .px(px(12.0))
+                .rounded(radius::SM)
+                .cursor_pointer()
+                .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.settings_section = sec;
+                    view.settings.active_font_picker = None;
+                    view.settings_reset_confirm = false;
+                    match sec {
+                        SettingsSection::FilesAndLinks => {
+                            if view.vault.is_some() {
+                                view.refresh_daemon_status(cx);
+                            }
+                        }
+                        SettingsSection::About => {
+                            if view.diagnostics_report.is_none() && !view.diagnostics_loading {
+                                view.refresh_diagnostics(cx);
+                            }
+                            if view.vault.is_some() {
+                                view.refresh_daemon_status(cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = window;
+                    cx.notify();
+                }))
+                .child(sized_icon(icon, icon_size::INLINE).text_color(icon_color))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui_rem(13.5))
+                        .text_color(text_color)
+                        .child(sec.label()),
+                );
+
+            let hover = if selected { clear } else { p.hover_bg };
             nav_children.push(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(NAV_GROUP_HEADER_HEIGHT))
-                    .px(px(10.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary.opacity(0.82))
-                    .child(category.label())
+                HoverFill::new(("settings-nav-fill", sec.index()), row, clear, hover)
                     .into_any_element(),
             );
-
-            for (row_idx, &sec) in category.sections().iter().enumerate() {
-                if row_idx > 0 {
-                    nav_children.push(div().flex_none().h(px(NAV_ROW_GAP)).into_any_element());
-                }
-
-                let selected = sec == active;
-                let icon = section_icon(sec);
-                let icon_color = if selected { p.icon_active } else { p.icon };
-                let text_color = if selected {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                };
-                let clear = p.hover_bg.opacity(0.0);
-
-                let row = div()
-                    .id(("settings-nav", sec as usize))
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.0))
-                    .h(px(NAV_ROW_HEIGHT))
-                    .px(px(10.0))
-                    .rounded(radius::SM)
-                    .cursor_pointer()
-                    .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.settings_section = sec;
-                        view.settings_reset_confirm = false;
-                        match sec {
-                            SettingsSection::Index => {
-                                if view.vault.is_some() {
-                                    view.refresh_daemon_status(cx);
-                                }
-                            }
-                            SettingsSection::Service => {
-                                if view.diagnostics_report.is_none() && !view.diagnostics_loading {
-                                    view.refresh_diagnostics(cx);
-                                }
-                                if view.vault.is_some() {
-                                    view.refresh_daemon_status(cx);
-                                }
-                            }
-                            _ => {}
-                        }
-                        let _ = window;
-                        cx.notify();
-                    }))
-                    .child(sized_icon(icon, icon_size::LIST).text_color(icon_color))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .text_color(text_color)
-                            .child(sec.label()),
-                    );
-                // The selected row's fill is the sliding highlight underneath.
-                let hover = if selected { clear } else { p.hover_bg };
-                nav_children.push(
-                    HoverFill::new(("settings-nav-fill", sec as usize), row, clear, hover)
-                        .into_any_element(),
-                );
-            }
         }
 
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(212.0))
+            .w(px(214.0))
             .h_full()
             .rounded_l(inner_radius)
             .bg(p.sidebar_bg)
@@ -380,37 +860,23 @@ impl WeftleafApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .flex_none()
-                    .gap(px(3.0))
-                    .px(px(18.0))
-                    .pt(px(18.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(20.0))
+                    .pt(px(20.0))
                     .pb(px(14.0))
-                    .border_b_1()
-                    .border_color(p.border_subtle)
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                sized_icon(WeftleafIcon::Settings, icon_size::INLINE)
-                                    .text_color(p.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("管理面板"),
-                            ),
+                        sized_icon(WeftleafIcon::Settings, icon_size::INLINE)
+                            .text_color(p.text_secondary),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(p.text_secondary)
-                            .child("软件设置与运行状态"),
+                            .text_size(ui_rem(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("设置"),
                     ),
             )
             .child(
@@ -422,7 +888,7 @@ impl WeftleafApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(10.0))
-                    .py(px(10.0))
+                    .py(px(6.0))
                     .child(div().relative().flex().flex_col().children(nav_children)),
             )
             .child(
@@ -444,14 +910,14 @@ impl WeftleafApp {
                             .child(div().size(px(7.0)).rounded_full().bg(daemon_dot_color))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(ui_rem(11.5))
                                     .text_color(p.text_secondary)
                                     .child(daemon_short),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(ui_rem(11.0))
                             .text_color(p.text_secondary)
                             .child(format!("笺织 v{}", env!("CARGO_PKG_VERSION"))),
                     ),
@@ -460,11 +926,9 @@ impl WeftleafApp {
 
     fn render_settings_appearance(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let cfg = &self.user_config;
+        let defaults = UserConfig::default();
         let current_theme = self.theme_pref;
         let current_preset = self.theme_preset;
-        let ui_font = cfg.ui_font_size;
-        let default_ui_font = 14.0_f32;
-        let is_default_font = (ui_font - default_ui_font).abs() < 0.05;
 
         let theme_mode_control = segmented(
             "set-theme",
@@ -480,20 +944,12 @@ impl WeftleafApp {
             }),
         );
 
-        let theme_grid =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .children(ThemePreset::ALL.chunks(2).map(|pair| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(12.0))
-                        .children(pair.iter().copied().map(|preset| {
-                            render_theme_preset_card(preset, preset == current_preset, p, cx)
-                        }))
-                }));
+        let theme_grid = div().flex().flex_row().gap(px(10.0)).children(
+            ThemePreset::ALL
+                .iter()
+                .copied()
+                .map(|preset| render_theme_preset_card(preset, preset == current_preset, p, cx)),
+        );
 
         let theme_section = div()
             .flex()
@@ -506,14 +962,8 @@ impl WeftleafApp {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .px(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("主题"),
-                    )
+                    .px(px(4.0))
+                    .child(section_heading("主题", p))
                     .child(theme_mode_control),
             )
             .when(self.theme_override.is_some(), |el| {
@@ -523,223 +973,586 @@ impl WeftleafApp {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .px(px(12.0))
-                        .py(px(8.0))
+                        .px(px(14.0))
+                        .py(px(9.0))
                         .rounded(radius::MD)
                         .bg(p.accent_soft)
                         .border_1()
                         .border_color(p.accent.opacity(0.28))
-                        .text_size(px(11.5))
+                        .text_size(ui_rem(12.0))
                         .text_color(p.text_primary)
                         .child("当前窗口通过启动参数临时覆盖了颜色模式；点击任意模式将立即切换并保存至 config.toml。"),
                 )
             })
             .child(theme_grid);
 
-        let ui_font_stepper = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(stepper_control(
-                "ui-font",
-                format!("{ui_font:.0} px"),
-                ui_font <= UI_FONT_SIZE_MIN,
-                ui_font >= UI_FONT_SIZE_MAX,
-                p,
-                cx.listener(|view, _, window, cx| {
-                    view.user_config.ui_font_size =
-                        (view.user_config.ui_font_size - 1.0).max(UI_FONT_SIZE_MIN);
-                    view.apply_runtime_preferences(window, cx);
-                }),
-                cx.listener(|view, _, window, cx| {
-                    view.user_config.ui_font_size =
-                        (view.user_config.ui_font_size + 1.0).min(UI_FONT_SIZE_MAX);
-                    view.apply_runtime_preferences(window, cx);
-                }),
-            ))
-            .child(
-                Button::new("ui-font-reset")
-                    .small()
-                    .ghost()
-                    .label("重置")
-                    .disabled(is_default_font)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.user_config.ui_font_size = default_ui_font;
-                        view.apply_runtime_preferences(window, cx);
-                    })),
-            );
+        let ui_font_value = cfg
+            .ui_font_family
+            .clone()
+            .unwrap_or_else(|| "默认".to_string());
+        let text_font_value = cfg
+            .text_font_family
+            .clone()
+            .unwrap_or_else(|| "默认".to_string());
+        let mono_font_value = cfg
+            .mono_font_family
+            .clone()
+            .unwrap_or_else(|| "默认".to_string());
 
-        let font_presets: &[(&str, f32)] = &[("小", 12.0), ("默认", 14.0), ("大", 16.0)];
-        let ui_font_preset_control = segmented(
-            "set-ui-font-preset",
+        let unified_font_size = cfg.editor_font_size;
+        let is_default_font_size = (unified_font_size - defaults.editor_font_size).abs() < 0.05
+            && (cfg.preview_font_size - defaults.preview_font_size).abs() < 0.55;
+
+        let font_size_slider = slider_with_reset(
+            "font-size-unified",
+            format_font_size_compact(unified_font_size),
+            26.0,
+            is_default_font_size,
+            &self.settings.slider_font_size,
+            "字体大小",
             p,
-            font_presets.iter().map(|&(label, size)| {
-                (
-                    label,
-                    (ui_font - size).abs() < 0.05,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.ui_font_size = size;
-                        view.apply_runtime_preferences(window, cx);
-                    })),
-                )
+            cx.listener(move |view, _, window, cx| {
+                let d = UserConfig::default();
+                view.user_config.editor_font_size = d.editor_font_size;
+                view.user_config.preview_font_size = d.preview_font_size;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
             }),
         );
 
-        let md_theme = MarkdownTheme::for_dark(p.is_dark);
-        let code_chip_size = (ui_font - 1.0).max(11.0);
-        let link_chip_size = (ui_font - 0.5).max(11.0);
+        let quick_font_switch = Switch::new("set-quick-font-size")
+            .checked(cfg.quick_font_size_adjustment)
+            .color(p.accent)
+            .accessibility_label("快速调整字体大小")
+            .on_change(cx.listener(|view, checked: &bool, window, cx| {
+                view.user_config.quick_font_size_adjustment = *checked;
+                view.apply_runtime_preferences(window, cx);
+            }));
 
-        let preview_box = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .px(px(16.0))
-            .pt(px(2.0))
-            .pb(px(16.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
-                    .child("预览"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .rounded(radius::MD)
-                    .bg(p.canvas)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(px(4.0))
-                            .gap_y(px(6.0))
-                            .text_size(px(ui_font))
-                            .text_color(p.text_primary)
-                            .child("界面文字与提示在这个字号下就是这样。行内代码，比如")
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
-                                    .rounded(radius::XS)
-                                    .bg(md_theme.inline_code_bg)
-                                    .border_1()
-                                    .border_color(md_theme.inline_code_border)
-                                    .font_family(md_theme.mono_font_family)
-                                    .text_size(px(code_chip_size))
-                                    .text_color(md_theme.inline_code_text)
-                                    .child("config.toml"),
-                            )
-                            .child("，以及双链")
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
-                                    .rounded(radius::XS)
-                                    .bg(p.accent_soft)
-                                    .text_size(px(link_chip_size))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.accent)
-                                    .child("[[笺织指南]]"),
-                            )
-                            .child("是这样显示的。"),
-                    ),
-            )
-            .into_any_element();
-
-        let typography_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .px(px(2.0))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("缩放与文字"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .rounded(radius::LG)
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(elevation::raised(&p))
-                    .overflow_hidden()
-                    .child(setting_row(
-                        "界面字号",
-                        "控制侧栏、按钮与菜单的基础字号（12–16 px，默认 14 px）。",
-                        ui_font_stepper,
-                        p,
-                        false,
-                    ))
-                    .child(setting_row(
-                        "文字大小",
-                        "快捷档位：12、14 或 16 px，编辑器与阅读预览可独立细调。",
-                        ui_font_preset_control,
-                        p,
-                        true,
-                    ))
-                    .child(preview_box),
-            );
-
-        let language_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .px(px(2.0))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("语言"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .rounded(radius::LG)
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .shadow(elevation::raised(&p))
-                    .overflow_hidden()
-                    .child(setting_row(
-                        "界面语言",
-                        "当前内置简体中文，配置结构已预留多语言扩展。",
-                        pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
-                        p,
-                        false,
-                    )),
-            );
+        let font_section = settings_section_card(
+            "字体",
+            None,
+            p,
+            vec![
+                drilldown_row(
+                    "set-font-ui",
+                    FontSlot::Interface.title(),
+                    FontSlot::Interface.description(),
+                    ui_font_value,
+                    p,
+                    cx.listener(|view, _, window, cx| {
+                        view.open_font_picker(FontSlot::Interface, window, cx);
+                    }),
+                ),
+                drilldown_row(
+                    "set-font-text",
+                    FontSlot::Text.title(),
+                    FontSlot::Text.description(),
+                    text_font_value,
+                    p,
+                    cx.listener(|view, _, window, cx| {
+                        view.open_font_picker(FontSlot::Text, window, cx);
+                    }),
+                ),
+                drilldown_row(
+                    "set-font-mono",
+                    FontSlot::Monospace.title(),
+                    FontSlot::Monospace.description(),
+                    mono_font_value,
+                    p,
+                    cx.listener(|view, _, window, cx| {
+                        view.open_font_picker(FontSlot::Monospace, window, cx);
+                    }),
+                ),
+                setting_row(
+                    "字体大小",
+                    "调整编辑视图及预览视图中的字体大小（单位为像素）。",
+                    font_size_slider,
+                    p,
+                ),
+                setting_row(
+                    "快速调整字体大小",
+                    "开启后可通过 Ctrl 与鼠标滚轮（或使用触摸板手势）快速调整字体大小。",
+                    quick_font_switch,
+                    p,
+                ),
+            ],
+        );
 
         div()
             .flex()
             .flex_col()
-            .gap(px(24.0))
+            .gap(px(18.0))
             .child(theme_section)
-            .child(typography_section)
-            .child(language_section)
+            .child(font_section)
             .into_any_element()
     }
 
-    fn render_settings_workspace(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_font_picker_subview(
+        &self,
+        slot: FontSlot,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let cfg = &self.user_config;
+        let installed = installed_font_names(cx);
+        let configured = slot.configured(cfg);
+        let effective_font = slot.effective(cfg, cx);
+        let query = self
+            .settings
+            .font_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let query_terms: Vec<&str> = query.split_whitespace().collect();
+
+        let missing_configured =
+            configured.filter(|req| match_installed_font(req, installed).is_none());
+
+        let md_theme = MarkdownTheme::for_dark(p.is_dark);
+        let preview_size = match slot {
+            FontSlot::Interface => (cfg.ui_font_size * cfg.ui_zoom).clamp(11.0, 24.0),
+            FontSlot::Text => (cfg.preview_font_size * cfg.ui_zoom).clamp(12.0, 28.0),
+            FontSlot::Monospace => (cfg.editor_font_size * cfg.ui_zoom).clamp(12.0, 28.0),
+        };
+
+        let preview_sample: AnyElement = match slot {
+            FontSlot::Interface => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .font_family(effective_font.clone())
+                .text_size(px(preview_size))
+                .text_color(p.text_primary)
+                .child("侧栏目录、命令面板与界面提示将使用此字体显示。")
+                .child(
+                    div()
+                        .text_size(px((preview_size - 1.5).max(11.0)))
+                        .text_color(p.text_secondary)
+                        .child("Weftleaf · 本地优先 Markdown 工作台 · 0123456789"),
+                )
+                .into_any_element(),
+            FontSlot::Text => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .font_family(effective_font.clone())
+                .text_size(px(preview_size))
+                .text_color(p.text_primary)
+                .child("笔记正文与段落排版示例：在编辑视图与阅读视图中保持清晰舒适的阅读节奏。")
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px((preview_size - 1.0).max(11.5)))
+                        .text_color(p.text_secondary)
+                        .child("支持中英文混排 Typography、双链")
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(radius::XS)
+                                .bg(p.accent_soft)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child("[[笺织指南]]"),
+                        )
+                        .child("与数字 1234567890。"),
+                )
+                .into_any_element(),
+            FontSlot::Monospace => div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(radius::SM)
+                .bg(md_theme.code_bg)
+                .border_1()
+                .border_color(md_theme.code_border)
+                .font_family(effective_font.clone())
+                .text_size(px(preview_size))
+                .text_color(p.text_primary)
+                .child("fn weftleaf(note: &str) -> Result<usize> {")
+                .child("    // 等宽字体：0O 1lI [] {} => 中文注释对齐")
+                .child("    Ok(note.chars().count())")
+                .child("}")
+                .into_any_element(),
+        };
+
+        let preview_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(18.0))
+            .rounded(radius::LG)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::raised(&p))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("当前生效字体"),
+                            )
+                            .child(pill_badge(
+                                effective_font.clone(),
+                                p.accent_soft,
+                                p.accent,
+                            )),
+                    )
+                    .when(configured.is_some(), |el| {
+                        el.child(
+                            labeled_icon_button(
+                                "font-picker-reset-btn",
+                                WeftleafIcon::RotateCcw,
+                                "恢复默认",
+                                14.0,
+                                false,
+                            )
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_font_for_slot(slot, None, window, cx);
+                            })),
+                        )
+                    }),
+            )
+            .when_some(missing_configured, |el, missing| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .bg(p.status_warn_bg)
+                        .border_1()
+                        .border_color(p.status_warn_border)
+                        .child(
+                            sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
+                                .text_color(p.status_warn),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.status_warn)
+                                .child(format!(
+                                    "配置中的字体「{missing}」当前系统未安装，已安全回退至「{effective_font}」。"
+                                )),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(radius::MD)
+                    .bg(p.canvas)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(preview_sample),
+            );
+
+        let search_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(radius::MD)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .child(sized_icon(WeftleafIcon::Search, icon_size::BADGE).text_color(p.icon))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.settings.font_search_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .cleanable(true)
+                        .small(),
+                ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(ui_rem(11.5))
+                    .text_color(p.text_secondary)
+                    .child(format!("共 {} 种字体", installed.len())),
+            );
+
+        let matches_query = |name: &str| -> bool {
+            if query_terms.is_empty() {
+                return true;
+            }
+            let lower = name.to_lowercase();
+            query_terms.iter().all(|t| lower.contains(t))
+        };
+
+        // Recommended installed fonts for this slot
+        let mut recommended_installed: Vec<String> = Vec::new();
+        for &cand in slot.recommended() {
+            if let Some(found) = match_installed_font(cand, installed)
+                && matches_query(found.as_ref())
+                && !recommended_installed.iter().any(|x| x == found.as_ref())
+            {
+                recommended_installed.push(found.to_string());
+            }
+        }
+
+        let mut default_and_rec_rows: Vec<AnyElement> = Vec::new();
+        if query_terms.is_empty() || "默认 default system 系统".contains(query.as_str()) {
+            let is_selected = configured.is_none();
+            let clear = p.hover_bg.opacity(0.0);
+            let row_el = div()
+                .id("font-opt-default")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(18.0))
+                .py(px(13.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.select_font_for_slot(slot, None, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(ui_rem(13.5))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_selected {
+                                    p.accent
+                                } else {
+                                    p.text_primary
+                                })
+                                .child("默认"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.5))
+                                .text_color(p.text_secondary)
+                                .child(slot.default_hint(cfg, cx)),
+                        ),
+                )
+                .when(is_selected, |el| {
+                    el.child(sized_icon(WeftleafIcon::Check, 16.0).text_color(p.accent))
+                });
+            default_and_rec_rows.push(
+                HoverFill::new("font-opt-default-fill", row_el, clear, p.hover_bg)
+                    .into_any_element(),
+            );
+        }
+
+        for (idx, font_name) in recommended_installed.iter().enumerate() {
+            let is_selected = configured.is_some_and(|c| c.eq_ignore_ascii_case(font_name));
+            let font_for_click = font_name.clone();
+            let font_for_sample = SharedString::from(font_name.clone());
+            let clear = p.hover_bg.opacity(0.0);
+            let row_el = div()
+                .id(("font-opt-rec", idx))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(18.0))
+                .py(px(12.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.select_font_for_slot(slot, Some(font_for_click.clone()), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui_rem(13.5))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_selected {
+                                    p.accent
+                                } else {
+                                    p.text_primary
+                                })
+                                .child(font_name.clone()),
+                        )
+                        .child(pill_badge("推荐", p.hover_bg, p.text_secondary)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .font_family(font_for_sample)
+                                .text_size(ui_rem(12.5))
+                                .text_color(p.text_secondary)
+                                .child("Aa 笺织 123"),
+                        )
+                        .when(is_selected, |el| {
+                            el.child(sized_icon(WeftleafIcon::Check, 16.0).text_color(p.accent))
+                        }),
+                );
+            default_and_rec_rows.push(
+                HoverFill::new(("font-opt-rec-fill", idx), row_el, clear, p.hover_bg)
+                    .into_any_element(),
+            );
+        }
+
+        let matching_system: Vec<&String> = installed
+            .iter()
+            .filter(|name| matches_query(name))
+            .collect();
+        let total_matching = matching_system.len();
+
+        let mut system_rows: Vec<AnyElement> = matching_system
+            .into_iter()
+            .take(FONT_LIST_RENDER_LIMIT)
+            .enumerate()
+            .map(|(idx, font_name)| {
+                let is_selected = configured.is_some_and(|c| c.eq_ignore_ascii_case(font_name));
+                let font_for_click = font_name.clone();
+                let clear = p.hover_bg.opacity(0.0);
+                let row_el = div()
+                    .id(("font-opt-sys", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .px(px(18.0))
+                    .py(px(11.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.select_font_for_slot(slot, Some(font_for_click.clone()), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_rem(13.0))
+                            .font_weight(if is_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_selected {
+                                p.accent
+                            } else {
+                                p.text_primary
+                            })
+                            .child(font_name.clone()),
+                    )
+                    .when(is_selected, |el| {
+                        el.child(sized_icon(WeftleafIcon::Check, 16.0).text_color(p.accent))
+                    });
+                HoverFill::new(("font-opt-sys-fill", idx), row_el, clear, p.hover_bg)
+                    .into_any_element()
+            })
+            .collect();
+
+        if system_rows.is_empty() {
+            system_rows.push(
+                div()
+                    .px(px(18.0))
+                    .py(px(16.0))
+                    .text_size(ui_rem(12.5))
+                    .text_color(p.text_secondary)
+                    .child("未找到匹配的系统字体，请尝试其他关键词。")
+                    .into_any_element(),
+            );
+        } else if total_matching > FONT_LIST_RENDER_LIMIT {
+            system_rows.push(
+                div()
+                    .px(px(18.0))
+                    .py(px(11.0))
+                    .text_size(ui_rem(11.5))
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "仅展示前 {FONT_LIST_RENDER_LIMIT} 项（共匹配 {total_matching} 项），请输入关键词进一步筛选。"
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        let mut stack = div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(preview_card)
+            .child(search_bar);
+
+        if !default_and_rec_rows.is_empty() {
+            stack = stack.child(settings_section_card(
+                "默认与推荐",
+                None,
+                p,
+                default_and_rec_rows,
+            ));
+        }
+
+        stack
+            .child(settings_section_card(
+                "已安装的系统字体",
+                None,
+                p,
+                system_rows,
+            ))
+            .into_any_element()
+    }
+
+    fn render_settings_interface(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+        let cfg = &self.user_config;
+        let defaults = UserConfig::default();
         let default_mode = ViewMode::from_config_str(&cfg.default_view_mode);
 
         let view_mode_control = segmented(
@@ -761,7 +1574,6 @@ impl WeftleafApp {
         );
 
         let sidebar_switch = Switch::new("set-sidebar-open")
-            .small()
             .checked(self.sidebar_open)
             .color(p.accent)
             .accessibility_label("显示左侧文件栏")
@@ -772,7 +1584,6 @@ impl WeftleafApp {
             }));
 
         let inspector_switch = Switch::new("set-inspector-open")
-            .small()
             .checked(self.inspector_open)
             .color(p.accent)
             .accessibility_label("显示右侧大纲与反链栏")
@@ -782,94 +1593,104 @@ impl WeftleafApp {
                 }
             }));
 
+        let zoom_pct = (cfg.ui_zoom * 100.0).round() as i32;
+        let is_default_zoom = (cfg.ui_zoom - defaults.ui_zoom).abs() < 0.01;
+        let zoom_slider = slider_with_reset(
+            "ui-zoom",
+            format!("{zoom_pct}%"),
+            40.0,
+            is_default_zoom,
+            &self.settings.slider_ui_zoom,
+            "缩放比例",
+            p,
+            cx.listener(|view, _, window, cx| {
+                view.user_config.ui_zoom = UserConfig::default().ui_zoom;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
+            }),
+        );
+
         div()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "默认视图",
-                Some("打开笔记时的主工作区呈现方式"),
-                p,
-                vec![setting_row(
-                    "默认工作区视图",
-                    "选择打开笔记时的默认视图模式并同步切换当前视图",
-                    view_mode_control,
-                    p,
-                    false,
-                )],
-            ))
-            .child(settings_group(
-                "侧栏与辅助面板",
-                Some("控制导航树与文档上下文栏的可见状态"),
+            .gap(px(26.0))
+            .child(settings_section_card(
+                "工作区",
+                None,
                 p,
                 vec![
                     setting_row(
+                        "默认工作区视图",
+                        "选择打开笔记时的默认视图模式并同步切换当前视图。",
+                        view_mode_control,
+                        p,
+                    ),
+                    setting_row(
                         "显示左侧文件栏",
-                        "展开或折叠文件树与标签导航面板（快捷键 Ctrl+B）",
+                        "展开或折叠文件树与标签导航面板（快捷键 Ctrl+B）。",
                         sidebar_switch,
                         p,
-                        false,
                     ),
                     setting_row(
                         "显示右侧大纲 / 反链栏",
-                        "在打开笔记时显示文档大纲、反向链接与出链上下文（Ctrl+Shift+O）",
+                        "在打开笔记时显示文档大纲、反向链接与出链上下文（Ctrl+Shift+O）。",
                         inspector_switch,
                         p,
-                        true,
                     ),
                 ],
+            ))
+            .child(settings_section_card(
+                "高级",
+                None,
+                p,
+                vec![setting_row(
+                    "缩放比例",
+                    "控制应用程序的整体缩放比例。",
+                    zoom_slider,
+                    p,
+                )],
             ))
             .into_any_element()
     }
 
     fn render_settings_editor(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let cfg = &self.user_config;
-        let font_size = cfg.editor_font_size;
-        let line_height = cfg.editor_line_height;
-        let tab_size = cfg.editor_tab_size;
+        let defaults = UserConfig::default();
 
-        let font_stepper = stepper_control(
-            "editor-font",
-            format!("{font_size:.0} px"),
-            font_size <= EDITOR_FONT_SIZE_MIN,
-            font_size >= EDITOR_FONT_SIZE_MAX,
+        let editor_font_slider = slider_with_reset(
+            "editor-font-size",
+            format_px_value(cfg.editor_font_size),
+            56.0,
+            (cfg.editor_font_size - defaults.editor_font_size).abs() < 0.05,
+            &self.settings.slider_editor_font_size,
+            "编辑器字号",
             p,
             cx.listener(|view, _, window, cx| {
-                view.user_config.editor_font_size =
-                    (view.user_config.editor_font_size - 1.0).max(EDITOR_FONT_SIZE_MIN);
-                view.apply_runtime_preferences(window, cx);
-            }),
-            cx.listener(|view, _, window, cx| {
-                view.user_config.editor_font_size =
-                    (view.user_config.editor_font_size + 1.0).min(EDITOR_FONT_SIZE_MAX);
+                view.user_config.editor_font_size = UserConfig::default().editor_font_size;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
                 view.apply_runtime_preferences(window, cx);
             }),
         );
 
-        let line_heights: &[(&str, f32)] = &[
-            ("1.4 紧凑", 1.4),
-            ("1.6 标准", 1.6),
-            ("1.8 宽松", 1.8),
-            ("2.0 超宽", 2.0),
-        ];
-        let lh_control = segmented(
-            "set-ed-lh",
+        let editor_lh_slider = slider_with_reset(
+            "editor-line-height",
+            format!("{:.2}", cfg.editor_line_height),
+            44.0,
+            (cfg.editor_line_height - defaults.editor_line_height).abs() < 0.01,
+            &self.settings.slider_editor_line_height,
+            "编辑器行高",
             p,
-            line_heights.iter().map(|(label, val)| {
-                let target = *val;
-                (
-                    *label,
-                    (line_height - target).abs() < 0.05,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.editor_line_height = target;
-                        view.apply_runtime_preferences(window, cx);
-                    })),
-                )
+            cx.listener(|view, _, window, cx| {
+                view.user_config.editor_line_height = UserConfig::default().editor_line_height;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
             }),
         );
 
         let line_num_switch = Switch::new("set-ed-line-numbers")
-            .small()
             .checked(cfg.editor_line_numbers)
             .color(p.accent)
             .accessibility_label("显示编辑器行号")
@@ -879,7 +1700,6 @@ impl WeftleafApp {
             }));
 
         let wrap_switch = Switch::new("set-ed-soft-wrap")
-            .small()
             .checked(cfg.editor_soft_wrap)
             .color(p.accent)
             .accessibility_label("启用自动换行")
@@ -888,158 +1708,71 @@ impl WeftleafApp {
                 view.apply_runtime_preferences(window, cx);
             }));
 
-        let tab_control = segmented(
-            "set-ed-tab",
-            p,
-            [("2 空格", 2u8), ("4 空格", 4u8)]
-                .into_iter()
-                .map(|(label, spaces)| {
-                    (
-                        label,
-                        tab_size == spaces,
-                        Some(cx.listener(move |view, _, window, cx| {
-                            view.user_config.editor_tab_size = spaces;
-                            view.apply_runtime_preferences(window, cx);
-                        })),
-                    )
-                }),
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "字体与行距",
-                Some("源码编辑区的基础排版密度"),
-                p,
-                vec![
-                    setting_row(
-                        "编辑器字号",
-                        "源码编辑区等宽正文字号（12–26 px，默认 16 px）",
-                        font_stepper,
-                        p,
-                        false,
-                    ),
-                    setting_row(
-                        "编辑器行高",
-                        "行间距倍率，影响源码阅读密度（默认 1.6）",
-                        lh_control,
-                        p,
-                        true,
-                    ),
-                ],
-            ))
-            .child(settings_group(
-                "辅助显示",
-                Some("行号槽与视觉折行表现"),
-                p,
-                vec![
-                    setting_row(
-                        "显示行号",
-                        "在源码编辑器左侧显示行号槽，便于跳转定位与错误排查",
-                        line_num_switch,
-                        p,
-                        false,
-                    ),
-                    setting_row(
-                        "长行自动换行",
-                        "超出窗口宽度时自动视觉折行，不修改 Markdown 原始换行符",
-                        wrap_switch,
-                        p,
-                        true,
-                    ),
-                ],
-            ))
-            .child(settings_group(
-                "缩进规则",
-                Some("列表与代码块的 Tab 缩进行为"),
-                p,
-                vec![setting_row(
-                    "Tab 缩进宽度",
-                    "按 Tab 键插入的空格数量，适用于列表与代码块缩进",
-                    tab_control,
-                    p,
-                    false,
-                )],
-            ))
-            .into_any_element()
-    }
-
-    fn render_settings_preview(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
-        let cfg = &self.user_config;
-        let font_size = cfg.preview_font_size;
-        let line_height = cfg.preview_line_height;
-        let max_width = cfg.preview_max_width;
-
-        let font_stepper = stepper_control(
-            "preview-font",
-            format!("{font_size:.1} px"),
-            font_size <= PREVIEW_FONT_SIZE_MIN,
-            font_size >= PREVIEW_FONT_SIZE_MAX,
+        let tab_slider = slider_with_reset(
+            "editor-tab-size",
+            format!("{} 空格", cfg.editor_tab_size),
+            52.0,
+            cfg.editor_tab_size == defaults.editor_tab_size,
+            &self.settings.slider_editor_tab_size,
+            "Tab 缩进宽度",
             p,
             cx.listener(|view, _, window, cx| {
-                view.user_config.preview_font_size =
-                    ((view.user_config.preview_font_size - 0.5) * 2.0).round() / 2.0;
-                view.user_config.preview_font_size = view
-                    .user_config
-                    .preview_font_size
-                    .max(PREVIEW_FONT_SIZE_MIN);
-                view.apply_runtime_preferences(window, cx);
-            }),
-            cx.listener(|view, _, window, cx| {
-                view.user_config.preview_font_size =
-                    ((view.user_config.preview_font_size + 0.5) * 2.0).round() / 2.0;
-                view.user_config.preview_font_size = view
-                    .user_config
-                    .preview_font_size
-                    .min(PREVIEW_FONT_SIZE_MAX);
+                view.user_config.editor_tab_size = UserConfig::default().editor_tab_size;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
                 view.apply_runtime_preferences(window, cx);
             }),
         );
 
-        let preview_lhs: &[(&str, f32)] =
-            &[("1.5 紧凑", 1.5), ("1.72 舒适", 1.72), ("1.9 宽松", 1.9)];
-        let lh_control = segmented(
-            "set-pv-lh",
+        let preview_font_slider = slider_with_reset(
+            "preview-font-size",
+            format_px_value(cfg.preview_font_size),
+            56.0,
+            (cfg.preview_font_size - defaults.preview_font_size).abs() < 0.05,
+            &self.settings.slider_preview_font_size,
+            "预览正文字号",
             p,
-            preview_lhs.iter().map(|(label, val)| {
-                let target = *val;
-                (
-                    *label,
-                    (line_height - target).abs() < 0.05,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.preview_line_height = target;
-                        view.apply_runtime_preferences(window, cx);
-                    })),
-                )
+            cx.listener(|view, _, window, cx| {
+                view.user_config.preview_font_size = UserConfig::default().preview_font_size;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
             }),
         );
 
-        let widths: &[(&str, f32)] = &[
-            ("680px", 680.0),
-            ("780px", 780.0),
-            ("920px", 920.0),
-            ("1200px", 1200.0),
-        ];
-        let width_control = segmented(
-            "set-pv-width",
+        let preview_lh_slider = slider_with_reset(
+            "preview-line-height",
+            format!("{:.2}", cfg.preview_line_height),
+            44.0,
+            (cfg.preview_line_height - defaults.preview_line_height).abs() < 0.01,
+            &self.settings.slider_preview_line_height,
+            "预览正文行高",
             p,
-            widths.iter().map(|(label, val)| {
-                let target = *val;
-                (
-                    *label,
-                    (max_width - target).abs() < 10.0,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.preview_max_width = target;
-                        view.apply_runtime_preferences(window, cx);
-                    })),
-                )
+            cx.listener(|view, _, window, cx| {
+                view.user_config.preview_line_height = UserConfig::default().preview_line_height;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
+            }),
+        );
+
+        let preview_width_slider = slider_with_reset(
+            "preview-max-width",
+            format!("{:.0} px", cfg.preview_max_width),
+            58.0,
+            (cfg.preview_max_width - defaults.preview_max_width).abs() < 1.0,
+            &self.settings.slider_preview_max_width,
+            "最大阅读宽度",
+            p,
+            cx.listener(|view, _, window, cx| {
+                view.user_config.preview_max_width = UserConfig::default().preview_max_width;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
             }),
         );
 
         let code_ln_switch = Switch::new("set-pv-code-ln")
-            .small()
             .checked(cfg.preview_code_line_numbers)
             .color(p.accent)
             .accessibility_label("预览代码块显示行号")
@@ -1049,7 +1782,6 @@ impl WeftleafApp {
             }));
 
         let remote_images_switch = Switch::new("set-pv-remote-img")
-            .small()
             .checked(cfg.preview_load_remote_images)
             .color(p.accent)
             .accessibility_label("自动加载远程图片")
@@ -1060,97 +1792,111 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "正文排版",
-                Some("Markdown 预览段落、标题与公式的缩放比例"),
+            .gap(px(26.0))
+            .child(settings_section_card(
+                "源码编辑",
+                None,
+                p,
+                vec![
+                    setting_row(
+                        "编辑器字号",
+                        "单独微调源码编辑区字号（12–26 px，默认 16 px）。",
+                        editor_font_slider,
+                        p,
+                    ),
+                    setting_row(
+                        "编辑器行高",
+                        "行间距倍率，影响源码阅读密度（1.20–2.20，默认 1.60）。",
+                        editor_lh_slider,
+                        p,
+                    ),
+                    setting_row(
+                        "显示行号",
+                        "在源码编辑器左侧显示行号槽，便于跳转定位与错误排查。",
+                        line_num_switch,
+                        p,
+                    ),
+                    setting_row(
+                        "长行自动换行",
+                        "超出窗口宽度时自动视觉折行，不修改 Markdown 原始换行符。",
+                        wrap_switch,
+                        p,
+                    ),
+                    setting_row(
+                        "Tab 缩进宽度",
+                        "按 Tab 键插入的空格数量（2–8 空格，默认 4 空格）。",
+                        tab_slider,
+                        p,
+                    ),
+                ],
+            ))
+            .child(settings_section_card(
+                "阅读与预览",
+                None,
                 p,
                 vec![
                     setting_row(
                         "预览正文字号",
-                        "同步按比例缩放段落、标题与 LaTeX 公式字号（默认 15.5 px）",
-                        font_stepper,
+                        "同步按比例缩放段落、标题与 LaTeX 公式字号（12–26 px，默认 15.5 px）。",
+                        preview_font_slider,
                         p,
-                        false,
                     ),
                     setting_row(
                         "预览正文行高",
-                        "调整中文与混排段落的行距舒适度（默认 1.72）",
-                        lh_control,
+                        "调整中文与混排段落的行距舒适度（1.30–2.20，默认 1.72）。",
+                        preview_lh_slider,
                         p,
-                        true,
                     ),
-                ],
-            ))
-            .child(settings_group(
-                "阅读版面与代码块",
-                Some("单栏阅读栏宽与代码高亮块装饰"),
-                p,
-                vec![
                     setting_row(
                         "最大阅读宽度",
-                        "单栏预览模式下正文内容的最大排布宽度（默认 780px）",
-                        width_control,
+                        "单栏预览模式下正文内容的最大排布宽度（560–1400 px，默认 780 px）。",
+                        preview_width_slider,
                         p,
-                        false,
                     ),
                     setting_row(
                         "代码块显示行号",
-                        "在语法高亮代码块左侧显示行号列",
+                        "在语法高亮代码块左侧显示行号列。",
                         code_ln_switch,
                         p,
-                        true,
+                    ),
+                    setting_row(
+                        "自动加载远程图片",
+                        "开启后预览会自动请求 http/https 图片（会向图片服务器暴露 IP）；关闭时可在预览中右键单独加载。",
+                        remote_images_switch,
+                        p,
                     ),
                 ],
-            ))
-            .child(settings_group(
-                "图片与外部资源",
-                Some("本地图片始终经 daemon 授权读取；远程图片默认不联网"),
-                p,
-                vec![setting_row(
-                    "自动加载远程图片",
-                    "开启后预览会自动请求 http/https 图片（会向图片服务器暴露 IP）。关闭时可在预览中右键单独加载某张图片",
-                    remote_images_switch,
-                    p,
-                    false,
-                )],
             ))
             .into_any_element()
     }
 
-    fn render_settings_files(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_files_and_links(
+        &self,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let cfg = &self.user_config;
-        let auto_save_delay = cfg.auto_save_delay_ms;
-        let sync_filename = cfg.sync_filename_with_title;
-        let recovery_enabled = cfg.recovery_drafts_enabled;
+        let defaults = UserConfig::default();
 
         let auto_save_badge = pill_badge("实时自动保存已开启", p.accent_soft, p.accent);
-
-        let delays: &[(&str, u64)] = &[
-            ("200 ms", 200),
-            ("500 ms", 500),
-            ("1 秒", 1000),
-            ("3 秒", 3000),
-        ];
-        let delay_control = segmented(
-            "set-auto-save-delay",
+        let delay_slider = slider_with_reset(
+            "auto-save-delay",
+            format_delay_ms(cfg.auto_save_delay_ms),
+            58.0,
+            cfg.auto_save_delay_ms == defaults.auto_save_delay_ms,
+            &self.settings.slider_auto_save_delay,
+            "实时保存防抖延迟",
             p,
-            delays.iter().map(|(label, ms)| {
-                let target = *ms;
-                (
-                    *label,
-                    auto_save_delay == target,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.auto_save_delay_ms = target;
-                        view.apply_runtime_preferences(window, cx);
-                    })),
-                )
+            cx.listener(|view, _, window, cx| {
+                view.user_config.auto_save_delay_ms = UserConfig::default().auto_save_delay_ms;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
             }),
         );
 
         let sync_filename_switch = Switch::new("set-sync-filename-with-title")
-            .small()
-            .checked(sync_filename)
+            .checked(cfg.sync_filename_with_title)
             .color(p.accent)
             .accessibility_label("文件名与主标题保持同步")
             .on_change(cx.listener(|view, checked: &bool, window, cx| {
@@ -1159,8 +1905,7 @@ impl WeftleafApp {
             }));
 
         let recovery_switch = Switch::new("set-recovery-drafts")
-            .small()
-            .checked(recovery_enabled)
+            .checked(cfg.recovery_drafts_enabled)
             .color(p.accent)
             .accessibility_label("启用崩溃恢复草稿")
             .on_change(cx.listener(|view, checked: &bool, window, cx| {
@@ -1237,115 +1982,6 @@ impl WeftleafApp {
             pill_badge("无未处理草稿", p.hover_bg, p.text_secondary)
         };
 
-        let mut stack = div()
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "笔记库工作区",
-                Some("本地 Markdown 根目录与文件树同步"),
-                p,
-                vec![setting_row(
-                    "当前笔记目录",
-                    vault_desc,
-                    vault_actions,
-                    p,
-                    false,
-                )],
-            ))
-            .child(settings_group(
-                "实时保存",
-                Some("修改即经安全写入路径自动落盘；未退出前仍可随时 Ctrl+Z / Ctrl+Y 回退与重做"),
-                p,
-                vec![
-                    setting_row(
-                        "实时自动保存",
-                        "内容改动、切换笔记、失去焦点或关闭窗口时自动保存，防止意外退出丢失；输入法组合中、只读模式或外部冲突时绝不静默覆盖",
-                        auto_save_badge,
-                        p,
-                        false,
-                    ),
-                    setting_row(
-                        "实时保存防抖延迟",
-                        "连续键入时合并短时写盘；停止输入后立即落盘",
-                        delay_control,
-                        p,
-                        true,
-                    ),
-                    setting_row(
-                        "文件名与主标题保持同步",
-                        "保存时自动将文件名同步为文档的第一个一级标题（# 标题），重名时自动编号",
-                        sync_filename_switch,
-                        p,
-                        true,
-                    ),
-                ],
-            ))
-            .child(settings_group(
-                "崩溃恢复保护",
-                Some("独立恢复区与派生索引严格隔离"),
-                p,
-                vec![
-                    setting_row(
-                        "崩溃恢复草稿",
-                        "未保存修改在 1.5 秒防抖后写入独立恢复区（输入法组合态绝不触发）",
-                        recovery_switch,
-                        p,
-                        false,
-                    ),
-                    setting_row(
-                        "恢复草稿状态",
-                        "派生索引重建不会删除任何持久状态或恢复草稿",
-                        recovery_badge,
-                        p,
-                        true,
-                    ),
-                ],
-            ));
-
-        if !self.config_warnings.is_empty() {
-            let warn_items: Vec<AnyElement> = self
-                .config_warnings
-                .iter()
-                .enumerate()
-                .map(|(idx, msg)| {
-                    div()
-                        .id(("cfg-warn", idx))
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(8.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .when(idx > 0, |el| el.border_t_1().border_color(p.border_subtle))
-                        .child(
-                            sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
-                                .text_color(p.status_warn),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .text_color(p.status_warn)
-                                .child(msg.clone()),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            stack = stack.child(settings_group(
-                "配置文件提示",
-                Some("加载 config.toml 时检测到的非致命提醒"),
-                p,
-                warn_items,
-            ));
-        }
-
-        stack.into_any_element()
-    }
-
-    fn render_settings_index(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
-        let has_vault = self.vault.is_some();
         let (idx_label, idx_bg, idx_fg, idx_detail) = match self.index_status.as_ref() {
             Some(st) => {
                 let (lbl, bg, fg) = match st.state {
@@ -1364,7 +2000,7 @@ impl WeftleafApp {
                 "未加载",
                 p.hover_bg,
                 p.text_secondary,
-                "打开笔记目录后自动建立独立派生索引（index.sqlite）".to_string(),
+                "打开笔记目录后自动建立独立派生索引（index.sqlite）。".to_string(),
             ),
         };
 
@@ -1405,83 +2041,241 @@ impl WeftleafApp {
                 })),
             );
 
-        div()
+        let mut stack = div()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "索引状态概览",
-                Some("全文搜索、标题、标签与反向链接均由独立派生库驱动"),
+            .gap(px(26.0))
+            .child(settings_section_card(
+                "笔记库",
+                None,
                 p,
                 vec![setting_row(
-                    "当前索引状态",
-                    idx_detail,
-                    pill_badge(idx_label, idx_bg, idx_fg),
+                    "当前笔记目录",
+                    vault_desc,
+                    vault_actions,
                     p,
-                    false,
                 )],
             ))
-            .child(settings_group(
-                "维护与重建",
-                Some("安全刷新或全量重建 index.sqlite，不影响笔记原文与恢复草稿"),
+            .child(settings_section_card(
+                "实时保存",
+                None,
                 p,
-                vec![setting_row(
-                    "扫描与重建操作",
-                    "重建派生索引（index.sqlite）不会删除或修改任何笔记原文与恢复草稿",
-                    index_actions,
-                    p,
-                    false,
-                )],
+                vec![
+                    setting_row(
+                        "实时自动保存",
+                        "内容改动、切换笔记、失焦或关闭窗口时自动经安全写入路径落盘；输入法组合中、只读模式或外部冲突时绝不静默覆盖。",
+                        auto_save_badge,
+                        p,
+                    ),
+                    setting_row(
+                        "实时保存防抖延迟",
+                        "连续键入时合并短时写盘，停止输入后立即落盘（100 ms–5 秒，默认 200 ms）。",
+                        delay_slider,
+                        p,
+                    ),
+                    setting_row(
+                        "文件名与主标题保持同步",
+                        "保存时自动将文件名同步为文档的第一个一级标题（# 标题），重名时自动编号。",
+                        sync_filename_switch,
+                        p,
+                    ),
+                ],
             ))
-            .into_any_element()
+            .child(settings_section_card(
+                "崩溃恢复保护",
+                None,
+                p,
+                vec![
+                    setting_row(
+                        "崩溃恢复草稿",
+                        "未保存修改在 1.5 秒防抖后写入独立恢复区（输入法组合态绝不触发）。",
+                        recovery_switch,
+                        p,
+                    ),
+                    setting_row(
+                        "恢复草稿状态",
+                        "派生索引重建不会删除任何持久状态或恢复草稿。",
+                        recovery_badge,
+                        p,
+                    ),
+                ],
+            ))
+            .child(settings_section_card(
+                "派生索引与链接",
+                None,
+                p,
+                vec![
+                    setting_row(
+                        "当前索引状态",
+                        idx_detail,
+                        pill_badge(idx_label, idx_bg, idx_fg),
+                        p,
+                    ),
+                    setting_row(
+                        "扫描与重建操作",
+                        "安全刷新或全量重建 index.sqlite（全文搜索、标题、标签与双向链接），不影响笔记原文与恢复草稿。",
+                        index_actions,
+                        p,
+                    ),
+                ],
+            ));
+
+        if !self.config_warnings.is_empty() {
+            let warn_items: Vec<AnyElement> = self
+                .config_warnings
+                .iter()
+                .enumerate()
+                .map(|(idx, msg)| {
+                    div()
+                        .id(("cfg-warn", idx))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .px(px(20.0))
+                        .py(px(13.0))
+                        .child(
+                            sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
+                                .text_color(p.status_warn),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.status_warn)
+                                .child(msg.clone()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            stack = stack.child(settings_section_card(
+                "配置文件提示",
+                Some("加载 config.toml 时检测到的非致命提醒"),
+                p,
+                warn_items,
+            ));
+        }
+
+        stack.into_any_element()
     }
 
-    fn render_settings_service(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_shortcuts(&self, p: WeftleafPalette) -> AnyElement {
+        let mut stack = div().flex().flex_col().gap(px(24.0));
+
+        for group in SHORTCUT_GROUPS {
+            let rows: Vec<AnyElement> = group
+                .items
+                .iter()
+                .map(|(keys, label)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(20.0))
+                        .py(px(12.0))
+                        .child(
+                            div()
+                                .text_size(ui_rem(13.0))
+                                .text_color(p.text_primary)
+                                .child(*label),
+                        )
+                        .child(kbd_hint(keys, p))
+                        .into_any_element()
+                })
+                .collect();
+
+            stack = stack.child(settings_section_card(
+                group.title,
+                Some(group.subtitle),
+                p,
+                rows,
+            ));
+        }
+
+        stack.into_any_element()
+    }
+
+    fn render_settings_about(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+        let defaults = UserConfig::default();
+
+        let about_card = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(20.0))
+            .px(px(20.0))
+            .py(px(18.0))
+            .child(app_logo(48.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(ui_rem(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("笺织 Weftleaf"),
+                            )
+                            .child(pill_badge(
+                                format!("v{}", env!("CARGO_PKG_VERSION")),
+                                p.accent_soft,
+                                p.accent,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.text_secondary)
+                            .child(
+                                "Windows 优先的本地 Markdown 笔记与 AI 上下文工具 · GPUI 原生自绘，Markdown 原文为唯一编辑事实",
+                            ),
+                    ),
+            )
+            .into_any_element();
+
         let idle_secs = self.user_config.idle_shutdown_secs;
-        let idle_options: &[(&str, u64)] = &[
-            ("30 秒", 30),
-            ("60 秒", 60),
-            ("5 分钟", 300),
-            ("不自动退出", 0),
-        ];
-        let idle_control = segmented(
-            "set-idle-timeout",
+        let idle_slider = slider_with_reset(
+            "idle-shutdown",
+            format_idle_secs(idle_secs),
+            64.0,
+            idle_secs == defaults.idle_shutdown_secs,
+            &self.settings.slider_idle_shutdown,
+            "无客户端空闲自动退出",
             p,
-            idle_options.iter().map(|(label, secs)| {
-                let target = *secs;
-                (
-                    *label,
-                    idle_secs == target,
-                    Some(cx.listener(move |view, _, window, cx| {
-                        view.user_config.idle_shutdown_secs = target;
-                        view.apply_runtime_preferences(window, cx);
-                        view.refresh_daemon_status(cx);
-                    })),
-                )
+            cx.listener(|view, _, window, cx| {
+                view.user_config.idle_shutdown_secs = UserConfig::default().idle_shutdown_secs;
+                view.settings
+                    .sync_from_config(&view.user_config, window, cx);
+                view.apply_runtime_preferences(window, cx);
+                view.refresh_daemon_status(cx);
             }),
         );
 
-        let diag_header_actions = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                labeled_icon_button(
-                    "set-refresh-diag",
-                    WeftleafIcon::RefreshCw,
-                    "刷新诊断",
-                    icon_size::BUTTON_LABEL,
-                    self.diagnostics_loading,
-                )
-                .small()
-                .ghost()
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.refresh_daemon_status(cx);
-                    view.refresh_diagnostics(cx);
-                })),
-            );
+        let diag_header_actions = labeled_icon_button(
+            "set-refresh-diag",
+            WeftleafIcon::RefreshCw,
+            "刷新诊断",
+            icon_size::BUTTON_LABEL,
+            self.diagnostics_loading,
+        )
+        .small()
+        .ghost()
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.refresh_daemon_status(cx);
+            view.refresh_diagnostics(cx);
+        }));
 
         let conn_status = if let Some(err) = &self.daemon_error {
             pill_badge(
@@ -1495,9 +2289,7 @@ impl WeftleafApp {
             pill_badge("连接中…", p.status_warn_bg, p.status_warn)
         };
 
-        let mut runtime_rows: Vec<AnyElement> = Vec::new();
-        let mut endpoint_rows: Vec<AnyElement> = Vec::new();
-
+        let mut diag_rows: Vec<AnyElement> = Vec::new();
         if let Some(diag) = &self.diagnostics_report {
             let proc_summary = diag
                 .daemon_status
@@ -1538,44 +2330,41 @@ impl WeftleafApp {
                 diag.recoverable_warnings.join("；")
             };
 
-            runtime_rows.push(kv_row("进程与会话", proc_summary, None, p, false, cx));
-            runtime_rows.push(kv_row("版本与协议", version_summary, None, p, true, cx));
-            runtime_rows.push(kv_row("数据库 Schema", schema_summary, None, p, true, cx));
-            runtime_rows.push(kv_row("可恢复告警", warnings_text, None, p, true, cx));
-
-            endpoint_rows.push(kv_row(
+            diag_rows.push(kv_row("进程与会话", proc_summary, None, p, cx));
+            diag_rows.push(kv_row("版本与协议", version_summary, None, p, cx));
+            diag_rows.push(kv_row("数据库 Schema", schema_summary, None, p, cx));
+            diag_rows.push(kv_row("可恢复告警", warnings_text, None, p, cx));
+            diag_rows.push(kv_row(
                 "Profile 目录",
                 diag.profile_dir.clone(),
                 Some(("copy-profile-dir", diag.profile_dir.clone(), "Profile 目录")),
                 p,
-                false,
                 cx,
             ));
-            endpoint_rows.push(kv_row(
+            diag_rows.push(kv_row(
                 "IPC Named Pipe",
                 diag.pipe_name.clone(),
                 Some(("copy-pipe-name", diag.pipe_name.clone(), "Named Pipe 路径")),
                 p,
-                true,
                 cx,
             ));
         } else {
             if let Some(err) = &self.diagnostics_error {
-                runtime_rows.push(
+                diag_rows.push(
                     div()
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .text_size(px(12.0))
+                        .px(px(20.0))
+                        .py(px(13.0))
+                        .text_size(ui_rem(12.0))
                         .text_color(p.status_err)
                         .child(format!("获取诊断信息失败：{} ({})", err.message, err.code))
                         .into_any_element(),
                 );
             } else {
-                runtime_rows.push(
+                diag_rows.push(
                     div()
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .text_size(px(12.0))
+                        .px(px(20.0))
+                        .py(px(13.0))
+                        .text_size(ui_rem(12.0))
                         .text_color(p.text_secondary)
                         .child("正在通过本地 IPC 获取实时运行诊断…")
                         .into_any_element(),
@@ -1584,149 +2373,21 @@ impl WeftleafApp {
 
             let profile_display = self.service_client.profile_display().to_string();
             let pipe_name = self.service_client.pipe_name().to_string();
-            endpoint_rows.push(kv_row(
+            diag_rows.push(kv_row(
                 "Profile 目录",
                 profile_display.clone(),
                 Some(("copy-profile-dir", profile_display, "Profile 目录")),
                 p,
-                false,
                 cx,
             ));
-            endpoint_rows.push(kv_row(
+            diag_rows.push(kv_row(
                 "IPC Named Pipe",
                 pipe_name.clone(),
                 Some(("copy-pipe-name", pipe_name, "Named Pipe 路径")),
                 p,
-                true,
                 cx,
             ));
         }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "服务连接与策略",
-                Some("单实例 weftleafd 进程状态与空闲回收策略"),
-                p,
-                vec![
-                    setting_row(
-                        "后台服务状态",
-                        "桌面端与命令行统一通过本地受保护 Named Pipe 与单实例 weftleafd 通信",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(conn_status)
-                            .child(diag_header_actions),
-                        p,
-                        false,
-                    ),
-                    setting_row(
-                        "无客户端空闲自动退出",
-                        "所有窗口与命令行断开后等待该时长自动退出 weftleafd（默认 60 秒）",
-                        idle_control,
-                        p,
-                        true,
-                    ),
-                ],
-            ))
-            .child(settings_group(
-                "运行时概况",
-                Some("经实时 IPC 返回的进程、协议与存储状态"),
-                p,
-                runtime_rows,
-            ))
-            .child(settings_group(
-                "本地通道与目录",
-                Some("配置文件、状态库与 Named Pipe 端点位置"),
-                p,
-                endpoint_rows,
-            ))
-            .into_any_element()
-    }
-
-    fn render_settings_shortcuts(&self, p: WeftleafPalette) -> AnyElement {
-        let mut stack = div().flex().flex_col().gap(px(18.0));
-
-        for group in SHORTCUT_GROUPS {
-            let rows: Vec<AnyElement> = group
-                .items
-                .iter()
-                .enumerate()
-                .map(|(idx, (keys, label))| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .when(idx > 0, |el| el.border_t_1().border_color(p.border_subtle))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(p.text_primary)
-                                .child(*label),
-                        )
-                        .child(kbd_hint(keys, p))
-                        .into_any_element()
-                })
-                .collect();
-
-            stack = stack.child(settings_group(group.title, Some(group.subtitle), p, rows));
-        }
-
-        stack.into_any_element()
-    }
-
-    fn render_settings_about(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
-        let about_card = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(20.0))
-            .px(px(18.0))
-            .py(px(18.0))
-            .child(app_logo(48.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("笺织 Weftleaf"),
-                            )
-                            .child(pill_badge(
-                                format!("v{}", env!("CARGO_PKG_VERSION")),
-                                p.accent_soft,
-                                p.accent,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(p.text_secondary)
-                            .child(
-                                "Windows 优先的本地 Markdown 笔记与 AI 上下文工具 · GPUI 原生自绘，Markdown 原文为唯一编辑事实",
-                            ),
-                    ),
-            )
-            .into_any_element();
 
         let reset_control: AnyElement = if self.settings_reset_confirm {
             div()
@@ -1758,7 +2419,7 @@ impl WeftleafApp {
         } else {
             labeled_icon_button(
                 "set-reset-trigger",
-                WeftleafIcon::RotateCw,
+                WeftleafIcon::RotateCcw,
                 "恢复默认设置",
                 icon_size::BUTTON_LABEL,
                 false,
@@ -1775,23 +2436,54 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.0))
-            .child(settings_group(
-                "关于笺织",
-                Some("版本信息与核心设计原则"),
+            .gap(px(26.0))
+            .child(settings_section_card("应用", None, p, vec![about_card]))
+            .child(settings_section_card(
+                "语言",
+                None,
                 p,
-                vec![about_card],
+                vec![setting_row(
+                    "界面语言",
+                    "当前内置简体中文，配置结构已预留多语言扩展。",
+                    pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
+                    p,
+                )],
             ))
-            .child(settings_group(
+            .child(settings_section_card(
+                "后台服务",
+                None,
+                p,
+                vec![
+                    setting_row(
+                        "后台服务状态",
+                        "桌面端与命令行统一通过本地受保护 Named Pipe 与单实例 weftleafd 通信。",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(conn_status)
+                            .child(diag_header_actions),
+                        p,
+                    ),
+                    setting_row(
+                        "无客户端空闲自动退出",
+                        "所有窗口与命令行断开后等待该时长自动退出 weftleafd（0 为不自动退出，默认 1 分钟）。",
+                        idle_slider,
+                        p,
+                    ),
+                ],
+            ))
+            .child(settings_section_card("运行时诊断", None, p, diag_rows))
+            .child(settings_section_card(
                 "配置维护",
-                Some("重置外观、编辑与保存偏好，保留笔记目录与窗口尺寸"),
+                None,
                 p,
                 vec![setting_row(
                     "恢复默认软件设置",
-                    "将主题、字号、编辑器、预览与自动保存等偏好恢复为默认值，保留当前笔记目录与窗口尺寸",
+                    "将主题、字体、缩放、编辑器、预览与自动保存等偏好恢复为默认值，保留当前笔记目录与窗口尺寸。",
                     reset_control,
                     p,
-                    false,
                 )],
             ))
             .into_any_element()
@@ -1816,52 +2508,44 @@ fn render_theme_preset_card(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(68.0))
+        .w(px(36.0))
         .h_full()
-        .p(px(6.0))
-        .gap(px(5.0))
-        .rounded(px(5.0))
+        .p(px(4.5))
+        .gap(px(4.0))
+        .rounded(px(4.0))
         .bg(preview.sidebar_bg)
         .child(
             div()
                 .flex()
                 .items_center()
                 .w_full()
-                .h(px(11.0))
-                .px(px(4.5))
-                .rounded(px(3.5))
+                .h(px(8.0))
+                .px(px(3.5))
+                .rounded(px(2.5))
                 .bg(preview.selected_bg)
                 .child(
                     div()
-                        .w(px(34.0))
-                        .h(px(3.5))
+                        .w(px(18.0))
+                        .h(px(3.0))
                         .rounded_full()
                         .bg(preview.accent),
                 ),
         )
         .child(
             div()
-                .w(px(42.0))
-                .h(px(3.5))
-                .ml(px(4.0))
+                .w(px(22.0))
+                .h(px(2.5))
+                .ml(px(2.5))
                 .rounded_full()
-                .bg(preview.text_secondary.opacity(0.34)),
+                .bg(preview.text_secondary.opacity(0.32)),
         )
         .child(
             div()
-                .w(px(30.0))
-                .h(px(3.5))
-                .ml(px(4.0))
+                .w(px(16.0))
+                .h(px(2.5))
+                .ml(px(2.5))
                 .rounded_full()
-                .bg(preview.text_secondary.opacity(0.24)),
-        )
-        .child(
-            div()
-                .w(px(38.0))
-                .h(px(3.5))
-                .ml(px(4.0))
-                .rounded_full()
-                .bg(preview.text_secondary.opacity(0.18)),
+                .bg(preview.text_secondary.opacity(0.22)),
         );
 
     let mini_editor = div()
@@ -1871,37 +2555,34 @@ fn render_theme_preset_card(
         .min_w_0()
         .h_full()
         .justify_between()
-        .p(px(8.0))
-        .rounded(px(5.0))
+        .p(px(6.0))
+        .rounded(px(4.0))
         .bg(preview.panel_bg)
-        .border_1()
-        .border_color(preview.border_subtle)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .child(
                     div()
-                        .w(px(66.0))
-                        .h(px(5.0))
+                        .w(px(40.0))
+                        .h(px(4.0))
                         .rounded_full()
                         .bg(preview.text_primary.opacity(0.62)),
                 )
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(118.0))
-                        .h(px(3.5))
+                        .h(px(3.0))
                         .rounded_full()
-                        .bg(preview.text_secondary.opacity(0.32)),
+                        .bg(preview.text_secondary.opacity(0.30)),
                 )
                 .child(
                     div()
-                        .w(px(82.0))
-                        .h(px(3.5))
+                        .w(px(48.0))
+                        .h(px(3.0))
                         .rounded_full()
-                        .bg(preview.text_secondary.opacity(0.22)),
+                        .bg(preview.text_secondary.opacity(0.20)),
                 ),
         )
         .child(
@@ -1912,15 +2593,15 @@ fn render_theme_preset_card(
                 .justify_between()
                 .child(
                     div()
-                        .w(px(26.0))
-                        .h(px(7.0))
+                        .w(px(18.0))
+                        .h(px(5.0))
                         .rounded_full()
                         .bg(preview.accent_soft),
                 )
                 .child(
                     div()
-                        .w(px(34.0))
-                        .h(px(9.0))
+                        .w(px(22.0))
+                        .h(px(6.0))
                         .rounded_full()
                         .bg(preview.accent),
                 ),
@@ -1930,13 +2611,11 @@ fn render_theme_preset_card(
         .flex()
         .flex_row()
         .w_full()
-        .h(px(78.0))
-        .p(px(6.0))
-        .gap(px(6.0))
+        .h(px(54.0))
+        .p(px(5.0))
+        .gap(px(5.0))
         .rounded(radius::SM)
         .bg(preview.window_bg)
-        .border_1()
-        .border_color(preview.border)
         .overflow_hidden()
         .child(mini_sidebar)
         .child(mini_editor);
@@ -1946,61 +2625,60 @@ fn render_theme_preset_card(
         .flex_row()
         .flex_none()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(3.5))
         .child(
             div()
-                .size(px(9.0))
+                .size(px(8.0))
                 .rounded_full()
                 .bg(preview.panel_bg)
                 .border_1()
-                .border_color(p.border),
+                .border_color(p.text_secondary.opacity(0.32)),
         )
         .child(
             div()
-                .size(px(9.0))
+                .size(px(8.0))
                 .rounded_full()
-                .bg(preview.sidebar_bg)
+                .bg(preview.accent)
                 .border_1()
-                .border_color(p.border),
-        )
-        .child(div().size(px(9.0)).rounded_full().bg(preview.accent));
+                .border_color(p.text_secondary.opacity(0.18)),
+        );
 
     let footer = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
-        .pt(px(10.0))
+        .gap(px(6.0))
+        .pt(px(8.0))
         .px(px(2.0))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(1.0))
                 .min_w_0()
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
-                        .when(selected, |el| {
-                            el.child(sized_icon(WeftleafIcon::Check, 13.0).text_color(p.accent))
-                        })
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(ui_rem(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
                                 .child(preset.label()),
-                        ),
+                        )
+                        .when(selected, |el| {
+                            el.child(sized_icon(WeftleafIcon::Check, 12.0).text_color(p.accent))
+                        }),
                 )
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(ui_rem(10.5))
                         .text_color(p.text_secondary)
                         .child(preset.tagline()),
                 ),
@@ -2017,13 +2695,13 @@ fn render_theme_preset_card(
         .cursor_pointer()
         .shadow(elevation::raised(&p))
         .when(selected, |el| {
-            el.p(px(9.0))
+            el.p(px(7.0))
                 .bg(selected_bg)
                 .border_2()
                 .border_color(p.accent)
         })
         .when(!selected, |el| {
-            el.p(px(10.0))
+            el.p(px(8.0))
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border_subtle)
@@ -2039,48 +2717,36 @@ fn render_theme_preset_card(
 
 fn section_icon(sec: SettingsSection) -> WeftleafIcon {
     match sec {
+        SettingsSection::About => WeftleafIcon::CircleUser,
         SettingsSection::Appearance => WeftleafIcon::Palette,
-        SettingsSection::Workspace => WeftleafIcon::PanelLeftOpen,
-        SettingsSection::Editor => WeftleafIcon::SquarePen,
-        SettingsSection::Preview => WeftleafIcon::BookOpen,
-        SettingsSection::Files => WeftleafIcon::Folders,
-        SettingsSection::Index => WeftleafIcon::Database,
-        SettingsSection::Service => WeftleafIcon::SquareTerminal,
-        SettingsSection::Shortcuts => WeftleafIcon::Keyboard,
-        SettingsSection::About => WeftleafIcon::Settings,
+        SettingsSection::Interface => WeftleafIcon::Monitor,
+        SettingsSection::Editor => WeftleafIcon::PenLine,
+        SettingsSection::FilesAndLinks => WeftleafIcon::FolderCog,
+        SettingsSection::Shortcuts => WeftleafIcon::Command,
     }
 }
 
-/// Geometry of the grouped settings navigation list; [`nav_item_offset_y`]
+/// Geometry of the single-level settings navigation list; [`nav_item_offset_y`]
 /// derives the sliding highlight position from these exact constants.
-const NAV_GROUP_HEADER_HEIGHT: f32 = 24.0;
-const NAV_GROUP_TOP_GAP: f32 = 12.0;
-const NAV_ROW_HEIGHT: f32 = 34.0;
-const NAV_ROW_GAP: f32 = 2.0;
+const NAV_ROW_HEIGHT: f32 = 38.0;
+const NAV_ROW_GAP: f32 = 4.0;
 
 fn nav_item_offset_y(target: SettingsSection) -> f32 {
-    let mut y = 0.0_f32;
-    for (group_idx, &category) in SettingsCategory::ALL.iter().enumerate() {
-        if group_idx > 0 {
-            y += NAV_GROUP_TOP_GAP;
-        }
-        y += NAV_GROUP_HEADER_HEIGHT;
-        for (row_idx, &sec) in category.sections().iter().enumerate() {
-            if row_idx > 0 {
-                y += NAV_ROW_GAP;
-            }
-            if sec == target {
-                return y;
-            }
-            y += NAV_ROW_HEIGHT;
-        }
-    }
-    0.0
+    target.index() as f32 * (NAV_ROW_HEIGHT + NAV_ROW_GAP)
 }
 
-/// A titled white card floating on the settings canvas, with an optional
-/// secondary caption explaining the sub-zone's scope.
-fn settings_group(
+fn section_heading(title: &'static str, p: WeftleafPalette) -> Div {
+    div()
+        .flex_none()
+        .text_size(ui_rem(15.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(p.text_primary)
+        .child(title)
+}
+
+/// A bold-titled rounded settings card with inset hairline dividers between rows,
+/// matching the visual hierarchy of the reference settings screens.
+fn settings_section_card(
     title: &'static str,
     subtitle: Option<&'static str>,
     p: WeftleafPalette,
@@ -2093,26 +2759,34 @@ fn settings_group(
         .justify_between()
         .gap(px(12.0))
         .px(px(4.0))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_primary.opacity(0.82))
-                .child(title),
-        )
+        .child(section_heading(title, p))
         .when_some(subtitle, |el, caption| {
             el.child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.0))
+                    .text_size(ui_rem(11.5))
                     .text_color(p.text_secondary)
                     .child(caption),
             )
         });
 
-    div().flex().flex_col().gap(px(8.0)).child(header).child(
+    let mut card_children: Vec<AnyElement> = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card_children.push(
+                div()
+                    .mx(px(20.0))
+                    .h(px(1.0))
+                    .flex_none()
+                    .bg(p.border_subtle)
+                    .into_any_element(),
+            );
+        }
+        card_children.push(row);
+    }
+
+    div().flex().flex_col().gap(px(10.0)).child(header).child(
         div()
             .flex()
             .flex_col()
@@ -2122,7 +2796,7 @@ fn settings_group(
             .border_color(p.border_subtle)
             .shadow(elevation::raised(&p))
             .overflow_hidden()
-            .children(rows),
+            .children(card_children),
     )
 }
 
@@ -2131,7 +2805,6 @@ fn setting_row(
     description: impl Into<SharedString>,
     control: impl IntoElement,
     p: WeftleafPalette,
-    top_border: bool,
 ) -> AnyElement {
     div()
         .flex()
@@ -2139,28 +2812,25 @@ fn setting_row(
         .items_center()
         .justify_between()
         .gap(px(20.0))
-        .px(px(16.0))
-        .py(px(14.0))
-        .when(top_border, |el| {
-            el.border_t_1().border_color(p.border_subtle)
-        })
+        .px(px(20.0))
+        .py(px(12.5))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(3.0))
                 .flex_1()
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(ui_rem(13.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_primary)
                         .child(title.into()),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(ui_rem(12.0))
                         .text_color(p.text_secondary)
                         .child(description.into()),
                 ),
@@ -2169,12 +2839,129 @@ fn setting_row(
         .into_any_element()
 }
 
+/// Clickable full-row drill-down item with subtle current-value preview and trailing `>` chevron.
+fn drilldown_row(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    current_value: impl Into<SharedString>,
+    p: WeftleafPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let clear = p.hover_bg.opacity(0.0);
+    let hover = mix(p.surface, p.hover_bg, 0.55);
+    let row = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(20.0))
+        .px(px(20.0))
+        .py(px(12.5))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(ui_rem(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.text_secondary)
+                        .child(description.into()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .max_w(px(150.0))
+                        .truncate()
+                        .text_size(ui_rem(12.5))
+                        .text_color(p.text_secondary)
+                        .child(current_value.into()),
+                )
+                .child(sized_icon(WeftleafIcon::ChevronRight, 16.0).text_color(p.icon)),
+        );
+
+    HoverFill::new((id, 0usize), row, clear, hover).into_any_element()
+}
+
+/// Slider control matching the reference layout: `[↺ reset]  [value]  [====O----]`.
+#[allow(clippy::too_many_arguments)]
+fn slider_with_reset(
+    id_prefix: &'static str,
+    display_value: String,
+    value_width_px: f32,
+    at_default: bool,
+    state: &Entity<SliderState>,
+    a11y_label: &'static str,
+    p: WeftleafPalette,
+    on_reset: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    status_bar_icon_button(
+                        (id_prefix, 0usize),
+                        WeftleafIcon::RotateCcw,
+                        "恢复默认",
+                    )
+                    .disabled(at_default)
+                    .on_click(on_reset),
+                )
+                .child(
+                    div()
+                        .min_w(px(value_width_px))
+                        .flex()
+                        .justify_end()
+                        .text_size(ui_rem(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(display_value),
+                ),
+        )
+        .child(
+            div().w(px(136.0)).flex_none().child(
+                Slider::new(state)
+                    .horizontal()
+                    .bg(p.accent)
+                    .text_color(rgb(0xFFFFFF))
+                    .accessibility_label(a11y_label),
+            ),
+        )
+}
+
 fn kv_row(
     label: &'static str,
     value: String,
     copy_spec: Option<(&'static str, String, &'static str)>,
     p: WeftleafPalette,
-    top_border: bool,
     cx: &Context<WeftleafApp>,
 ) -> AnyElement {
     div()
@@ -2183,16 +2970,13 @@ fn kv_row(
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .px(px(16.0))
-        .py(px(10.0))
-        .when(top_border, |el| {
-            el.border_t_1().border_color(p.border_subtle)
-        })
+        .px(px(20.0))
+        .py(px(11.0))
         .child(
             div()
                 .flex_none()
-                .w(px(112.0))
-                .text_size(px(12.0))
+                .w(px(116.0))
+                .text_size(ui_rem(12.0))
                 .text_color(p.text_secondary)
                 .child(label),
         )
@@ -2209,7 +2993,7 @@ fn kv_row(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.0))
+                        .text_size(ui_rem(12.0))
                         .text_color(p.text_primary)
                         .child(value),
                 )
@@ -2236,7 +3020,7 @@ fn segmented<L, H>(
 ) -> Segmented
 where
     L: Into<SharedString>,
-    H: Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    H: Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 {
     let mut control = Segmented::new(id, p);
     let mut selected = None;
@@ -2252,47 +3036,6 @@ where
     control.selected(selected)
 }
 
-fn stepper_control(
-    id_prefix: &'static str,
-    display_value: String,
-    at_min: bool,
-    at_max: bool,
-    p: WeftleafPalette,
-    on_dec: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-    on_inc: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .p(px(2.0))
-        .rounded(radius::MD)
-        .bg(p.canvas)
-        .border_1()
-        .border_color(p.border_subtle)
-        .child(
-            status_bar_icon_button((id_prefix, 0usize), WeftleafIcon::Minus, "减小")
-                .disabled(at_min)
-                .on_click(on_dec),
-        )
-        .child(
-            div()
-                .min_w(px(52.0))
-                .flex()
-                .justify_center()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_primary)
-                .child(display_value),
-        )
-        .child(
-            status_bar_icon_button((id_prefix, 1usize), WeftleafIcon::Plus, "增大")
-                .disabled(at_max)
-                .on_click(on_inc),
-        )
-}
-
 fn pill_badge(label: impl Into<SharedString>, bg: gpui_kit::Hsla, fg: gpui_kit::Hsla) -> Div {
     div()
         .flex_none()
@@ -2300,10 +3043,32 @@ fn pill_badge(label: impl Into<SharedString>, bg: gpui_kit::Hsla, fg: gpui_kit::
         .py(px(2.0))
         .rounded_full()
         .bg(bg)
-        .text_size(px(11.5))
+        .text_size(ui_rem(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(label.into())
+}
+
+fn format_font_size_compact(size: f32) -> String {
+    if (size - size.round()).abs() < 0.05 {
+        format!("{:.0}", size.round())
+    } else {
+        format!("{size:.1}")
+    }
+}
+
+fn format_px_value(size: f32) -> String {
+    format!("{} px", format_font_size_compact(size))
+}
+
+pub(crate) fn format_delay_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if ms.is_multiple_of(1000) {
+        format!("{} 秒", ms / 1000)
+    } else {
+        format!("{:.1} 秒", ms as f64 / 1000.0)
+    }
 }
 
 pub(crate) fn format_uptime(secs: u64) -> String {
@@ -2328,6 +3093,7 @@ pub(crate) fn format_idle_secs(secs: u64) -> String {
     match secs {
         0 => "已关闭".to_string(),
         s if s % 60 == 0 => format!("{} 分钟", s / 60),
+        s if s > 60 => format!("{} 分 {} 秒", s / 60, s % 60),
         s => format!("{s} 秒"),
     }
 }
@@ -2337,7 +3103,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_uptime_and_idle_timeout_human_readably() {
+    fn formats_uptime_delay_and_idle_timeout_human_readably() {
         assert_eq!(format_uptime(0), "0 秒");
         assert_eq!(format_uptime(45), "45 秒");
         assert_eq!(format_uptime(120), "2 分钟");
@@ -2347,68 +3113,47 @@ mod tests {
         assert_eq!(format_idle_secs(0), "已关闭");
         assert_eq!(format_idle_secs(30), "30 秒");
         assert_eq!(format_idle_secs(60), "1 分钟");
+        assert_eq!(format_idle_secs(90), "1 分 30 秒");
         assert_eq!(format_idle_secs(300), "5 分钟");
+
+        assert_eq!(format_delay_ms(200), "200 ms");
+        assert_eq!(format_delay_ms(1000), "1 秒");
+        assert_eq!(format_delay_ms(1500), "1.5 秒");
+        assert_eq!(format_delay_ms(3000), "3 秒");
     }
 
     #[test]
-    fn settings_categories_partition_all_sections_consistently() {
-        let mut flattened = Vec::new();
-        for &cat in SettingsCategory::ALL {
-            assert!(!cat.label().is_empty());
-            assert!(!cat.sections().is_empty());
-            for &sec in cat.sections() {
-                assert_eq!(sec.category(), cat);
-                assert!(!sec.label().is_empty());
-                assert!(!sec.description().is_empty());
-                let _ = section_icon(sec);
-                flattened.push(sec);
+    fn settings_sections_have_consistent_metadata_and_monotonic_nav_offsets() {
+        let mut prev_offset: Option<f32> = None;
+        for (expected_idx, &sec) in SettingsSection::ALL.iter().enumerate() {
+            assert_eq!(sec.index(), expected_idx);
+            assert!(!sec.label().is_empty());
+            assert!(!sec.description().is_empty());
+            let _ = section_icon(sec);
+
+            let offset = nav_item_offset_y(sec);
+            assert_eq!(offset, expected_idx as f32 * (NAV_ROW_HEIGHT + NAV_ROW_GAP));
+            if let Some(prev) = prev_offset {
+                assert!(offset > prev + NAV_ROW_HEIGHT);
             }
+            prev_offset = Some(offset);
         }
-        assert_eq!(flattened.as_slice(), SettingsSection::ALL);
+        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsSection::default(), SettingsSection::Appearance);
     }
 
     #[test]
-    fn nav_highlight_offsets_increase_monotonically_with_group_spacers() {
-        let offsets: Vec<f32> = SettingsSection::ALL
-            .iter()
-            .copied()
-            .map(nav_item_offset_y)
-            .collect();
-        assert_eq!(offsets[0], NAV_GROUP_HEADER_HEIGHT);
-        for pair in offsets.windows(2) {
-            assert!(
-                pair[1] > pair[0] + NAV_ROW_HEIGHT,
-                "expected {} > {} + {}",
-                pair[1],
-                pair[0],
-                NAV_ROW_HEIGHT
-            );
-        }
-        // Workspace is the second item in the first group.
-        assert_eq!(
-            nav_item_offset_y(SettingsSection::Workspace),
-            NAV_GROUP_HEADER_HEIGHT + NAV_ROW_HEIGHT + NAV_ROW_GAP
-        );
-        // Editor starts the second group after the inter-group divider + header.
-        assert_eq!(
-            nav_item_offset_y(SettingsSection::Editor),
-            NAV_GROUP_HEADER_HEIGHT
-                + 2.0 * NAV_ROW_HEIGHT
-                + NAV_ROW_GAP
-                + NAV_GROUP_TOP_GAP
-                + NAV_GROUP_HEADER_HEIGHT
-        );
-    }
+    fn font_slots_read_and_write_expected_config_fields() {
+        let mut cfg = UserConfig::default();
+        FontSlot::Interface.set_configured(&mut cfg, Some("Segoe UI".to_string()));
+        FontSlot::Text.set_configured(&mut cfg, Some("Microsoft YaHei UI".to_string()));
+        FontSlot::Monospace.set_configured(&mut cfg, Some("Cascadia Mono".to_string()));
 
-    #[test]
-    fn shortcut_groups_are_non_empty_and_cover_all_bindings() {
-        let total: usize = SHORTCUT_GROUPS.iter().map(|g| g.items.len()).sum();
-        assert_eq!(SHORTCUT_GROUPS.len(), 4);
-        assert_eq!(total, 15);
-        for group in SHORTCUT_GROUPS {
-            assert!(!group.title.is_empty());
-            assert!(!group.subtitle.is_empty());
-            assert!(!group.items.is_empty());
-        }
+        assert_eq!(FontSlot::Interface.configured(&cfg), Some("Segoe UI"));
+        assert_eq!(FontSlot::Text.configured(&cfg), Some("Microsoft YaHei UI"));
+        assert_eq!(FontSlot::Monospace.configured(&cfg), Some("Cascadia Mono"));
+
+        FontSlot::Text.set_configured(&mut cfg, None);
+        assert_eq!(FontSlot::Text.configured(&cfg), None);
     }
 }

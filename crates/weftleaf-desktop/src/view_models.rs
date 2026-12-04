@@ -573,107 +573,57 @@ pub enum InspectorTab {
     Backlinks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsCategory {
-    Interface,
-    Writing,
-    DataAndService,
-    System,
-}
-
-impl SettingsCategory {
-    pub const ALL: &'static [Self] = &[
-        Self::Interface,
-        Self::Writing,
-        Self::DataAndService,
-        Self::System,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Interface => "界面与工作区",
-            Self::Writing => "写作与阅读",
-            Self::DataAndService => "数据与服务",
-            Self::System => "系统与帮助",
-        }
-    }
-
-    pub const fn sections(self) -> &'static [SettingsSection] {
-        match self {
-            Self::Interface => &[SettingsSection::Appearance, SettingsSection::Workspace],
-            Self::Writing => &[SettingsSection::Editor, SettingsSection::Preview],
-            Self::DataAndService => &[
-                SettingsSection::Files,
-                SettingsSection::Index,
-                SettingsSection::Service,
-            ],
-            Self::System => &[SettingsSection::Shortcuts, SettingsSection::About],
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
+    About,
     #[default]
     Appearance,
-    Workspace,
+    Interface,
     Editor,
-    Preview,
-    Files,
-    Index,
-    Service,
+    FilesAndLinks,
     Shortcuts,
-    About,
 }
 
 impl SettingsSection {
-    #[cfg(test)]
     pub const ALL: &'static [Self] = &[
-        Self::Appearance,
-        Self::Workspace,
-        Self::Editor,
-        Self::Preview,
-        Self::Files,
-        Self::Index,
-        Self::Service,
-        Self::Shortcuts,
         Self::About,
+        Self::Appearance,
+        Self::Interface,
+        Self::Editor,
+        Self::FilesAndLinks,
+        Self::Shortcuts,
     ];
 
-    pub const fn category(self) -> SettingsCategory {
+    pub const fn index(self) -> usize {
         match self {
-            Self::Appearance | Self::Workspace => SettingsCategory::Interface,
-            Self::Editor | Self::Preview => SettingsCategory::Writing,
-            Self::Files | Self::Index | Self::Service => SettingsCategory::DataAndService,
-            Self::Shortcuts | Self::About => SettingsCategory::System,
+            Self::About => 0,
+            Self::Appearance => 1,
+            Self::Interface => 2,
+            Self::Editor => 3,
+            Self::FilesAndLinks => 4,
+            Self::Shortcuts => 5,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "外观与主题",
-            Self::Workspace => "工作区布局",
-            Self::Editor => "源码编辑器",
-            Self::Preview => "阅读与预览",
-            Self::Files => "笔记库与保存",
-            Self::Index => "派生索引",
-            Self::Service => "后台与诊断",
+            Self::About => "关于",
+            Self::Appearance => "外观",
+            Self::Interface => "界面",
+            Self::Editor => "编辑器",
+            Self::FilesAndLinks => "文件与链接",
             Self::Shortcuts => "快捷键",
-            Self::About => "关于与重置",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Appearance => "主题配色、颜色模式与界面字号。改动立即生效。",
-            Self::Workspace => "默认打开视图与左右辅助栏显示状态",
-            Self::Editor => "源码编辑器的字号、行高、行号、折行与缩进规则",
-            Self::Preview => "Markdown 预览正文字号、行距、阅读栏宽与代码块样式",
-            Self::Files => "当前笔记目录、自动保存策略与崩溃恢复草稿保护",
-            Self::Index => "独立派生索引状态监控、增量扫描与安全重建",
-            Self::Service => "后台服务生命周期、IPC 连接状态与实时运行诊断",
+            Self::About => "版本信息、界面语言、后台服务诊断与恢复默认配置",
+            Self::Appearance => "主题配色、颜色模式与字体排版设置",
+            Self::Interface => "工作区默认视图、侧栏布局与整体缩放比例",
+            Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",
+            Self::FilesAndLinks => "笔记库目录、实时自动保存、恢复草稿与派生索引",
             Self::Shortcuts => "按使用场景分组的全局与编辑器常用快捷键",
-            Self::About => "软件版本信息与恢复默认配置",
         }
     }
 }

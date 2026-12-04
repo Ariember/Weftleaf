@@ -8,16 +8,17 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, div, img, px,
+    AppContext as _, Context, DispatchPhase, Div, Entity, FocusHandle, FontWeight, Image,
+    ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    PinchEvent, Render, ScrollDelta, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, img, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
-    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, FilePreviewCategory,
-    IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind, LinkResolutionStatus,
-    LocateSourceRequest, LocateSourceResponse, NoteMetadata, OperationId, QuickOpenItem,
+    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, EDITOR_FONT_SIZE_MAX,
+    EDITOR_FONT_SIZE_MIN, FilePreviewCategory, IndexGeneration, IndexState, IndexStatus,
+    LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse,
+    NoteMetadata, OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem,
     QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
     SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision,
     TagSummary, UserConfig, VaultId, VaultSummary, is_markdown_path,
@@ -41,7 +42,10 @@ use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
-use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius};
+use crate::settings_panel::SettingsViewState;
+use crate::theme::{
+    ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius, resolve_text_font, ui_rem,
+};
 use crate::ui::{HoverFill, Segmented};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
@@ -124,6 +128,7 @@ pub struct WeftleafApp {
     // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
     pub(crate) settings_section: SettingsSection,
+    pub(crate) settings: SettingsViewState,
     pub(crate) settings_reset_confirm: bool,
     pub(crate) diagnostics_report: Option<DiagnosticsReport>,
     pub(crate) diagnostics_loading: bool,
@@ -204,14 +209,7 @@ impl WeftleafApp {
         let defaults = UserConfig::default();
         let theme_pref = startup.theme_override.unwrap_or(ThemePreference::System);
         let theme_preset = ThemePreset::from_config_str(&defaults.theme_preset);
-        let palette = apply_theme(
-            theme_pref,
-            theme_preset,
-            window.appearance(),
-            defaults.ui_font_size,
-            defaults.editor_font_size,
-            cx,
-        );
+        let palette = apply_theme(theme_pref, theme_preset, window.appearance(), &defaults, cx);
 
         let focus_handle = cx.focus_handle();
         let editor = EditorAdapter::new(
@@ -361,8 +359,7 @@ impl WeftleafApp {
                 view.theme_pref,
                 view.theme_preset,
                 window.appearance(),
-                view.user_config.ui_font_size,
-                view.user_config.editor_font_size,
+                &view.user_config,
                 cx,
             );
             cx.notify();
@@ -399,6 +396,7 @@ impl WeftleafApp {
         });
 
         let graph = GraphViewState::new(&defaults.graph, window, cx);
+        let settings = SettingsViewState::new(&defaults, window, cx);
         let open_settings_on_start = startup.open_settings;
         let mut app = Self {
             focus_handle,
@@ -447,6 +445,7 @@ impl WeftleafApp {
             pending_window_close: false,
             active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
             settings_section: SettingsSection::default(),
+            settings,
             settings_reset_confirm: false,
             diagnostics_report: None,
             diagnostics_loading: false,
@@ -550,8 +549,7 @@ impl WeftleafApp {
                             view.theme_pref,
                             view.theme_preset,
                             window.appearance(),
-                            loaded.config.ui_font_size,
-                            loaded.config.editor_font_size,
+                            &loaded.config,
                             cx,
                         );
                         view.editor.apply_preferences(
@@ -581,6 +579,8 @@ impl WeftleafApp {
                             vault_to_open = loaded.config.last_vault_path.clone();
                         }
                         view.user_config = loaded.config;
+                        view.settings
+                            .sync_from_config(&view.user_config, window, cx);
                         view.sync_graph_controls_from_config(window, cx);
                     }
                     Err(err) => {
@@ -707,6 +707,9 @@ impl WeftleafApp {
         }
         self.dismiss_inline_block_edit();
         self.active_overlay = Some(ActiveOverlay::Settings);
+        self.settings.active_font_picker = None;
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
         self.settings_reset_confirm = false;
         window.focus(&self.focus_handle, cx);
         self.refresh_daemon_status(cx);
@@ -718,6 +721,7 @@ impl WeftleafApp {
     }
 
     pub(crate) fn close_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.active_font_picker = None;
         self.settings_reset_confirm = false;
         if self.active_overlay.take().is_some() {
             self.restore_focus(window, cx);
@@ -738,8 +742,7 @@ impl WeftleafApp {
             self.theme_pref,
             self.theme_preset,
             window.appearance(),
-            self.user_config.ui_font_size,
-            self.user_config.editor_font_size,
+            &self.user_config,
             cx,
         );
         self.persist_user_config(cx);
@@ -758,16 +761,16 @@ impl WeftleafApp {
             self.theme_pref,
             self.theme_preset,
             window.appearance(),
-            self.user_config.ui_font_size,
-            self.user_config.editor_font_size,
+            &self.user_config,
             cx,
         );
         self.persist_user_config(cx);
         cx.notify();
     }
 
-    pub(crate) fn apply_runtime_preferences(
+    pub(crate) fn apply_runtime_preferences_with_persist(
         &mut self,
+        persist: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -777,8 +780,7 @@ impl WeftleafApp {
             self.theme_pref,
             self.theme_preset,
             window.appearance(),
-            self.user_config.ui_font_size,
-            self.user_config.editor_font_size,
+            &self.user_config,
             cx,
         );
         self.editor.apply_preferences(
@@ -791,8 +793,40 @@ impl WeftleafApp {
         if !self.user_config.recovery_drafts_enabled {
             self._recovery_task = None;
         }
-        self.persist_user_config(cx);
+        if persist {
+            self.persist_user_config(cx);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn apply_runtime_preferences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_runtime_preferences_with_persist(true, window, cx);
+    }
+
+    pub(crate) fn adjust_note_font_size(
+        &mut self,
+        delta_px: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = (self.user_config.editor_font_size + delta_px)
+            .round()
+            .clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
+        if (next - self.user_config.editor_font_size).abs() < 0.05
+            && (next - self.user_config.preview_font_size).abs() < 0.05
+        {
+            return;
+        }
+        self.user_config.editor_font_size = next;
+        self.user_config.preview_font_size =
+            next.clamp(PREVIEW_FONT_SIZE_MIN, PREVIEW_FONT_SIZE_MAX);
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
+        self.apply_runtime_preferences(window, cx);
     }
 
     pub(crate) fn reset_settings_to_defaults(
@@ -806,7 +840,10 @@ impl WeftleafApp {
         self.theme_preset = ThemePreset::from_config_str(&self.user_config.theme_preset);
         self.sidebar_open = self.user_config.sidebar_open;
         self.inspector_open = self.user_config.inspector_open;
+        self.settings.active_font_picker = None;
         self.settings_reset_confirm = false;
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
         self.sync_graph_controls_from_config(window, cx);
         self.apply_runtime_preferences(window, cx);
         self.refresh_daemon_status(cx);
@@ -2940,7 +2977,7 @@ impl WeftleafApp {
                         .rounded_full()
                         .bg(bg)
                         .text_color(fg)
-                        .text_size(px(11.5))
+                        .text_size(ui_rem(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .child(state.badge_label()),
                 )
@@ -3180,9 +3217,7 @@ impl WeftleafApp {
             Input::new(&self.sidebar_filter_input)
                 .cleanable(true)
                 .disabled(!has_vault)
-                .prefix(
-                    sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
-                ),
+                .prefix(sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon)),
         );
 
         // ── Body ──
@@ -3205,7 +3240,7 @@ impl WeftleafApp {
                     .pt(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(ui_rem(12.0))
                             .text_color(p.text_secondary)
                             .child("尚未打开笔记目录"),
                     )
@@ -3260,7 +3295,7 @@ impl WeftleafApp {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.5))
+                                .text_size(ui_rem(13.5))
                                 .text_color(p.text_primary)
                                 .child(label),
                         )
@@ -3269,7 +3304,7 @@ impl WeftleafApp {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_size(ui_rem(11.5))
                                     .text_color(p.text_secondary)
                                     .child(folder),
                             )
@@ -3298,7 +3333,7 @@ impl WeftleafApp {
                             .h(px(30.0))
                             .px(px(10.0))
                             .rounded(radius::SM)
-                            .text_size(px(13.0))
+                            .text_size(ui_rem(13.0))
                             .text_color(p.text_primary)
                             .cursor_pointer()
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -3316,7 +3351,7 @@ impl WeftleafApp {
                                     .px(px(7.0))
                                     .rounded_full()
                                     .bg(p.hover_bg)
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
                                     .child(format!("{}", t.note_count)),
                             ),
@@ -3369,7 +3404,7 @@ impl WeftleafApp {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .text_size(px(11.5))
+                                    .text_size(ui_rem(11.5))
                                     .text_color(p.status_err)
                                     .child("后台服务已断开")
                                     .child(
@@ -3420,7 +3455,7 @@ impl WeftleafApp {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.5))
+                                        .text_size(ui_rem(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_secondary)
                                         .child(vault.display_name.clone()),
@@ -3577,7 +3612,7 @@ impl WeftleafApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.0))
+                            .text_size(ui_rem(12.0))
                             .text_color(p.text_primary)
                             .child(format!(
                                 "后台服务 weftleafd 版本过旧，缺少能力：{}（关系图谱或文件预览将不可用）。请结束旧 weftleafd.exe 并重新构建 weftleaf-daemon 后点击重新连接。",
@@ -3623,7 +3658,7 @@ impl WeftleafApp {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(ui_rem(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.status_warn)
                                     .child(format!(
@@ -3633,7 +3668,7 @@ impl WeftleafApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
                                     .child(format!(
                                         "期望版本 {} → 当前磁盘 {}",
@@ -3718,7 +3753,7 @@ impl WeftleafApp {
                     .border_color(p.status_warn_border)
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(ui_rem(12.0))
                             .text_color(p.text_primary)
                             .child(format!("当前笔记有未保存修改，确定要{target_desc}？")),
                     )
@@ -3784,14 +3819,14 @@ impl WeftleafApp {
                             .border_color(p.status_err_border)
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(ui_rem(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.status_err)
                                     .child(format!("保存冲突：{reason}")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_primary)
                                     .child(format!("已自动保留恢复副本：{recovery_ref}")),
                             )
@@ -3839,14 +3874,14 @@ impl WeftleafApp {
                             .border_color(p.status_warn_border)
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(ui_rem(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.status_warn)
                                     .child("提交窗口检测到外部并发修改（已保存当前版本，同时保留外部冲突备份）"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(ui_rem(11.0))
                                     .text_color(p.text_primary)
                                     .child(format!("外部版本备份路径：{conflicting_backup_ref}")),
                             ),
@@ -3878,7 +3913,7 @@ impl WeftleafApp {
                         .border_color(p.status_warn_border)
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(ui_rem(12.0))
                                 .text_color(p.text_primary)
                                 .child(msg),
                         )
@@ -3938,7 +3973,7 @@ impl WeftleafApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(12.0))
+                                .text_size(ui_rem(12.0))
                                 .text_color(p.text_primary)
                                 .child(reason.clone()),
                         )
@@ -3991,7 +4026,7 @@ impl WeftleafApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(12.0))
+                                .text_size(ui_rem(12.0))
                                 .text_color(p.status_warn)
                                 .child(notice.clone()),
                         )
@@ -4037,7 +4072,7 @@ impl WeftleafApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.0))
+                            .text_size(ui_rem(12.0))
                             .text_color(p.status_err)
                             .child(format!("[{}] {}{op_suffix}", err.code, err.message)),
                     )
@@ -4074,7 +4109,7 @@ impl WeftleafApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.0))
+                            .text_size(ui_rem(12.0))
                             .text_color(p.accent)
                             .child(info.clone()),
                     )
@@ -4111,7 +4146,7 @@ impl WeftleafApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.0))
+                            .text_size(ui_rem(11.0))
                             .text_color(p.status_warn)
                             .child(warning.clone()),
                     )
@@ -4223,7 +4258,7 @@ impl WeftleafApp {
             .bg(p.window_bg)
             .border_t_1()
             .border_color(p.border)
-            .text_size(px(11.5))
+            .text_size(ui_rem(11.5))
             .text_color(p.text_secondary)
             .child(
                 div()
@@ -4335,7 +4370,7 @@ pub(crate) fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoEleme
         .border_1()
         .border_color(p.border_subtle)
         .bg(p.surface)
-        .text_size(px(10.5))
+        .text_size(ui_rem(10.5))
         .text_color(p.text_secondary)
         .child(keys)
 }
@@ -4371,7 +4406,7 @@ fn tree_row(id: SharedString, p: WeftleafPalette, selected: bool) -> Stateful<Di
         .pl(px(4.0))
         .pr(px(8.0))
         .rounded(radius::SM)
-        .text_size(px(13.5))
+        .text_size(ui_rem(13.5))
         .text_color(p.text_primary)
         .cursor_pointer()
         .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
@@ -4395,7 +4430,7 @@ fn tree_hint(text: &'static str, p: WeftleafPalette) -> Div {
     div()
         .px(px(8.0))
         .py(px(6.0))
-        .text_size(px(12.0))
+        .text_size(ui_rem(12.0))
         .text_color(p.text_secondary)
         .child(text)
 }
@@ -4497,7 +4532,11 @@ impl Render for WeftleafApp {
                 view.open_settings_panel(window, cx);
             }))
             .on_action(cx.listener(|view, _: &CloseOverlay, window, cx| {
-                if view.active_overlay.is_some() {
+                if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
+                    && view.settings.active_font_picker.is_some()
+                {
+                    view.close_font_picker(window, cx);
+                } else if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
                 } else if view.graph_open && view.graph.settings_open {
                     view.graph.settings_open = false;
@@ -4508,7 +4547,11 @@ impl Render for WeftleafApp {
                 }
             }))
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
-                if view.active_overlay.is_some() {
+                if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
+                    && view.settings.active_font_picker.is_some()
+                {
+                    view.close_font_picker(window, cx);
+                } else if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
                 } else if view.graph_open && view.graph.settings_open {
                     view.graph.settings_open = false;
@@ -4573,7 +4616,7 @@ impl Render for WeftleafApp {
                                                         |el, dir| {
                                                             el.child(
                                                                 div()
-                                                                    .text_size(px(12.5))
+                                                                    .text_size(ui_rem(12.5))
                                                                     .text_color(p.text_secondary)
                                                                     .child(format!("{dir} /")),
                                                             )
@@ -4583,7 +4626,7 @@ impl Render for WeftleafApp {
                                                         div()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_size(px(13.0))
+                                                            .text_size(ui_rem(13.0))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(p.text_primary)
                                                             .child(
@@ -4634,7 +4677,7 @@ impl Render for WeftleafApp {
                                                                 .gap(px(6.0))
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(11.0))
+                                                                        .text_size(ui_rem(11.0))
                                                                         .text_color(p.text_secondary)
                                                                         .child("Mermaid"),
                                                                 )
@@ -4677,21 +4720,52 @@ impl Render for WeftleafApp {
                                                                 .py(px(1.0))
                                                                 .rounded_full()
                                                                 .bg(p.status_warn_bg)
-                                                                .text_size(px(11.0))
+                                                                .text_size(ui_rem(11.0))
                                                                 .text_color(p.status_warn)
                                                                 .child("只读"),
                                                         )
                                                     }),
                                             ),
                                     )
-                                    .child(
+                                    .child({
+                                        let quick_font_enabled =
+                                            self.user_config.quick_font_size_adjustment
+                                                && self.active_overlay.is_none();
+                                        let editor_font_family =
+                                            resolve_text_font(&self.user_config, cx);
+                                        let editor_font_size = self.user_config.editor_font_size
+                                            * self.user_config.ui_zoom;
+                                        let weak_for_wheel = cx.entity().downgrade();
                                         div()
+                                            .relative()
                                             .flex()
                                             .flex_row()
                                             .flex_1()
                                             .min_h_0()
                                             .w_full()
                                             .gap(px(12.0))
+                                            .when(quick_font_enabled, |row| {
+                                                row.capture_pinch(cx.listener(
+                                                    |view, event: &PinchEvent, window, cx| {
+                                                        if view
+                                                            .user_config
+                                                            .quick_font_size_adjustment
+                                                            && view.active_overlay.is_none()
+                                                            && event.delta.abs() >= 0.04
+                                                        {
+                                                            let step = if event.delta > 0.0 {
+                                                                1.0
+                                                            } else {
+                                                                -1.0
+                                                            };
+                                                            view.adjust_note_font_size(
+                                                                step, window, cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }
+                                                    },
+                                                ))
+                                            })
                                             .when(show_editor, |row| {
                                                 row.child(
                                                     div()
@@ -4702,7 +4776,8 @@ impl Render for WeftleafApp {
                                                         .child(self.editor.render_editor(
                                                             &p,
                                                             readonly,
-                                                            self.user_config.editor_font_size,
+                                                            editor_font_family,
+                                                            editor_font_size,
                                                             self.user_config.editor_line_height,
                                                         )),
                                                 )
@@ -4719,8 +4794,74 @@ impl Render for WeftleafApp {
                                                         })
                                                         .child(prev),
                                                 )
-                                            }),
-                                    )
+                                            })
+                                            .when(quick_font_enabled, |row| {
+                                                row.child(
+                                                    canvas(
+                                                        |bounds, _, _| bounds,
+                                                        move |bounds, _, window, _cx| {
+                                                            let weak = weak_for_wheel.clone();
+                                                            window.on_mouse_event(
+                                                                move |event: &ScrollEvent,
+                                                                      phase,
+                                                                      window,
+                                                                      cx| {
+                                                                    if phase
+                                                                        == DispatchPhase::Capture
+                                                                        && event.modifiers.control
+                                                                        && bounds
+                                                                            .contains(&event.position)
+                                                                    {
+                                                                        let y_dir = match event.delta
+                                                                        {
+                                                                            ScrollDelta::Lines(
+                                                                                pt,
+                                                                            ) => pt.y,
+                                                                            ScrollDelta::Pixels(
+                                                                                pt,
+                                                                            ) => f32::from(pt.y),
+                                                                        };
+                                                                        if y_dir.abs()
+                                                                            > f32::EPSILON
+                                                                        {
+                                                                            let step =
+                                                                                if y_dir > 0.0 {
+                                                                                    1.0
+                                                                                } else {
+                                                                                    -1.0
+                                                                                };
+                                                                            let _ = weak.update(
+                                                                                cx,
+                                                                                |view, cx| {
+                                                                                    if view
+                                                                                        .user_config
+                                                                                        .quick_font_size_adjustment
+                                                                                        && view
+                                                                                            .active_overlay
+                                                                                            .is_none()
+                                                                                        && !view
+                                                                                            .graph_open
+                                                                                    {
+                                                                                        view.adjust_note_font_size(
+                                                                                            step,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                },
+                                                                            );
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                )
+                                            })
+                                    })
                                 })
                                 .when_some(file_preview_pane, |el, fp_view| el.child(fp_view))
                                 .when(
@@ -4734,7 +4875,7 @@ impl Render for WeftleafApp {
                                                 .flex_1()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_size(px(13.0))
+                                                .text_size(ui_rem(13.0))
                                                 .text_color(p.text_secondary)
                                                 .child("正在加载文件预览…"),
                                         )
@@ -4757,14 +4898,14 @@ impl Render for WeftleafApp {
                                                 .child(
                                                     div()
                                                         .mt(px(4.0))
-                                                        .text_size(px(20.0))
+                                                        .text_size(ui_rem(20.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text_primary)
                                                         .child("笺织 Weftleaf"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.0))
+                                                        .text_size(ui_rem(13.0))
                                                         .text_color(p.text_secondary)
                                                         .child(if self.vault.is_some() {
                                                             "从左侧选择一篇笔记，或新建一篇开始写作"
@@ -4797,7 +4938,7 @@ impl Render for WeftleafApp {
                                                         .flex_row()
                                                         .gap(px(18.0))
                                                         .mt(px(10.0))
-                                                        .text_size(px(12.0))
+                                                        .text_size(ui_rem(12.0))
                                                         .text_color(p.text_secondary)
                                                         .child(shortcut_hint(
                                                             "Ctrl P / K",

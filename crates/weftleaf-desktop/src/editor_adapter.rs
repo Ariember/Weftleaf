@@ -3,9 +3,12 @@ use std::rc::Rc;
 
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, TabSize};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Styled as _, Subscription, Window, px, relative,
+    App, AppContext as _, Context, Entity, SharedString, Styled as _, Subscription, Window, px,
+    relative,
 };
-use weftleaf_core::{BufferRevision, SourceId, SourceRevision};
+use weftleaf_core::{
+    BufferRevision, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, SourceId, SourceRevision,
+};
 
 use crate::theme::WeftleafPalette;
 
@@ -238,7 +241,7 @@ impl<V: 'static> EditorAdapter<V> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let spaces = usize::from(if tab_size <= 2 { 2u8 } else { 4u8 });
+        let spaces = usize::from(tab_size.clamp(EDITOR_TAB_SIZE_MIN, EDITOR_TAB_SIZE_MAX));
         self.prefs = EditorPrefs {
             line_numbers,
             soft_wrap,
@@ -359,6 +362,7 @@ impl<V: 'static> EditorAdapter<V> {
         &self,
         palette: &WeftleafPalette,
         readonly: bool,
+        font_family: SharedString,
         font_size: f32,
         line_height: f32,
     ) -> Editor {
@@ -368,6 +372,7 @@ impl<V: 'static> EditorAdapter<V> {
             .bordered(false)
             .appearance(false)
             .bg(palette.panel_bg)
+            .font_family(font_family)
             .text_color(palette.text_primary)
             .text_size(px(font_size))
             .line_height(relative(line_height))

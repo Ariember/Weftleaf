@@ -1,62 +1,67 @@
-# Weftleaf 管理面板与软件设置验证报告
+# Weftleaf 设置面板分层改版与字体 / 滑动条验证报告
 
 ## 本轮范围
 
-按用户需求在左侧边栏最下方新增**管理面板（软件设置）**入口，点击后以居中浮层弹窗形式打开设置与运行管理面板，所有设置均绑定真实运行态行为并通过 `weftleafd` IPC 安全持久化到 `config.toml`，无 mock 控件或假开关。
+按用户需求重构设置面板的整体层级结构与字体设置界面，并将全部数值类调节项由分档按钮 / 步进器统一改为带 `↺` 恢复默认与数值读数的滑动条（`Slider`）。所有新增与改版控件均绑定真实运行态行为并通过 `weftleafd` IPC 安全持久化到 `config.toml`，无 mock 数据或空壳开关。
 
 严格遵守项目架构边界：
 - 零新增第三方 crate，`Cargo.lock` 保持锁定不变；
-- 桌面端不直接读写 `config.toml` 或 SQLite，所有配置保存/加载、索引扫描/重建、诊断查询均经 IPC 调用 `weftleafd`；
-- `weftleaf-core` 不依赖 GPUI / SQLite / IPC，`weftleaf-cli` 继续保持零 GPUI / SQLite / `pulldown-cmark` / `notify` 依赖；
-- `UserConfig` 扩展字段均具备 `#[serde(default)]` 与数值边界收敛，向后兼容旧版 `config.toml`，且全部登记到 `KNOWN_CONFIG_KEYS`。
+- 桌面端不直接读写 `config.toml` 或 SQLite，所有配置读写、索引扫描/重建与诊断查询均经 IPC 调用 `weftleafd`；
+- `weftleaf-core` 不依赖 GPUI / SQLite / IPC，`weftleaf-cli` 保持零 GPUI / SQLite / `pulldown-cmark` / `notify` 依赖，`weftleaf-markdown` 仅依赖 `gpui-kit` 与 `pulldown-cmark`；
+- `UserConfig` 新增字段均具备 `#[serde(default)]` 与边界收敛，全部登记到 `KNOWN_CONFIG_KEYS`，并向后兼容旧版 `config.toml`；
+- 协议层将 `ServiceRequest::SaveUserConfig(Box<UserConfig>)` 与 `ServiceResponse::UserConfigLoaded(Box<ConfigLoadOutcome>)` 装箱以保持枚举体紧凑并满足 `clippy::large_enum_variant` 严格检查。
 
 ## 已实现的真实行为
 
-1. **左侧边栏最下方入口与全局唤起**：
-   - 在最左功能侧栏（`render_ribbon`）最下方（打开笔记目录与主题切换下方）新增自绘 6 齿 Line-Duotone 齿轮按钮（`WeftleafIcon::Settings`，`assets/icons/settings.svg`），打开面板时自动高亮选中态，再次点击或按 `Esc` / 点击遮罩 / 右上角 `×` 均可关闭。
-   - 同步支持全局快捷键 `Ctrl+,`（已核对 `gpui-base 0.12.0` 与 `EditorState` 无冲突）、命令面板（`Ctrl+Shift+P` ->「打开管理面板 / 软件设置」）及 CLI 启动参数 `--settings`。
-   - 新增自定义 Line-Duotone SVG 图标 `settings.svg` 与 `keyboard.svg`（图标库总计 57 枚）。
-2. **六大设置与管理分组（`crates/weftleaf-desktop/src/settings_panel.rs`）**：
-   - **外观与界面**：主题模式（跟随系统 / 浅色 / 深色，即时应用并落盘）、界面字号（12–16 px 实时调整 `Theme.font_size`）、界面语言状态说明（`zh-CN`，如实标注当前内置简体中文并预留扩展）、默认工作区视图（源码 / 分栏 / 预览）、左侧文件栏与右侧大纲/反链栏开关。
-   - **编辑器**：编辑器字号（12–26 px）、行高（1.4 / 1.6 / 1.8 / 2.0）、显示行号、长行自动换行、Tab 缩进宽度（2 / 4 空格），均实时作用于 `EditorAdapter` / `EditorState`。
-   - **阅读与预览**：Markdown 预览正文字号（12–24 px，同步缩放 LaTeX 公式）、预览行高（1.5 / 1.72 / 1.9）、最大阅读宽度（680 / 780 / 920 / 1200 px）、代码块显示行号，实时作用于 `weftleaf-markdown::MarkdownTheme`。
-   - **文件与保存**：自动保存开关与防抖延迟（1 / 1.5 / 3 / 5 秒，复用安全写入路径，严格门控 IME 组合态、只读保护模式及外部修改冲突，绝不静默覆盖）、崩溃恢复草稿开关、当前笔记目录切换与刷新、未处理恢复草稿计数及 `config.toml` 未知键告警展示。
-   - **索引与后台**：后台空闲自动退出时长（30 秒 / 60 秒 / 5 分钟 / 不自动退出），保存时动态热更新运行中的 `weftleafd` 空闲计时器；当前库派生索引状态查看、增量扫描与重建索引；经 `GetDiagnostics` IPC 实时拉取进程 PID、运行时长、活跃客户端、Schema 版本、Profile 目录与 Named Pipe（支持一键复制到剪贴板）。
-   - **快捷键与关于**：全局与编辑器快捷键速览、版本信息与二次确认「恢复默认设置」（保留当前笔记目录与窗口尺寸）。
-3. **配置 Schema 与后台热同步**：
-   - `weftleaf-core` 扩展 `UserConfig` 并新增 `sanitize()` / `sanitized()` 边界收敛与 `reset_preferences()`；
-   - `weftleaf-storage` 更新 `KNOWN_CONFIG_KEYS`，加载与保存时统一执行 `sanitize()`；
-   - `weftleaf-daemon` 将 `--idle-timeout-secs` 改为可选 CLI 覆盖：未传参时从 `config.toml` 初始化 `idle_shutdown_secs`，收到 `SaveUserConfig` 后热更新 `AtomicU64` 并唤醒空闲监控协程。
+1. **单层六项设置导航与卡片分层（参照参考图结构）**：
+   - 左侧导航精简为单层 6 项：**关于** / **外观** / **界面** / **编辑器** / **文件与链接** / **快捷键**，配对新增的 5 枚 Line-Duotone SVG 图标（`circle-user.svg`、`monitor.svg`、`folder-cog.svg`、`command.svg`、`rotate-ccw.svg`，总计 64 枚）与 `SpringHighlight` 滑动选中胶囊。
+   - 右侧内容区统一采用**粗体分区标题 + 浮白圆角卡片 + 水平内缩 1px 细分割线**分层；**外观**页的 4 套内置主题配色收敛为紧凑单行 4 列卡片，保证默认打开设置时**主题**与完整 5 行**字体**卡片一屏呈现。
+2. **字体设置与安全系统字体选择器（`外观 → 字体`）**：
+   - **界面字体**（`ui_font_family`）：点击整行（`>`）下钻至字体选择器；未指定其他字体时作为基础字体级联生效。
+   - **正文字体**（`text_font_family`）：点击下钻选择，同步作用于源码编辑视图（`EditorAdapter`）与阅读预览视图（`MarkdownTheme` / 公式文本 / Mermaid 标签）；未指定时自动继承界面字体或默认正文字体。
+   - **等宽字体**（`mono_font_family`）：点击下钻选择，同步作用于代码块、行内代码、Frontmatter 源码、`\mathtt{}` 及非 Markdown 代码/文本预览。
+   - **安全字体解析与防崩保护（`theme.rs`）**：通过 `cx.text_system().all_font_names()` 枚举并缓存本机已安装字体，支持关键词实时搜索、分类推荐与实时中英/代码效果预览；任何手改或已卸载字体都会安全回退至已安装默认字体并在选择器内显式提示，绝不触发 GPUI 缺失字体 panic。
+   - **字体大小**：`↺` 恢复默认 + 实时数值 + 连续滑动条（12–26 px），联动调节编辑与预览字号；拖拽过程即时预览不写盘，松手后经 IPC 持久化。
+   - **快速调整字体大小**（`quick_font_size_adjustment`）：默认关闭；开启后在笔记工作区捕获 `Ctrl + 鼠标滚轮` 与触控板双指捏合（`PinchEvent`），阻断误滚动并实时步进调整字号并同步滑块与配置。
+3. **整体缩放与全量滑动条替换**：
+   - **界面 → 高级 → 缩放比例**（`ui_zoom`，75%–150%，步进 5%，默认 100%）：驱动 `Theme.font_size`（`window.set_rem_size`）、全局界面 `ui_rem(...)` 字号尺阶以及编辑器/预览有效字号与栏宽缩放。
+   - **全部数值调节项统一改为滑动条**（消除原有所有分档分段控件与 `+/-` 步进器）：
+     - 外观：`字体大小`（12–26 px）
+     - 界面：`缩放比例`（75%–150%）
+     - 编辑器：`编辑器字号`（12–26 px）、`编辑器行高`（1.20–2.20）、`Tab 缩进宽度`（2–8 空格）、`预览正文字号`（12–26 px）、`预览正文行高`（1.30–2.20）、`最大阅读宽度`（560–1400 px）
+     - 文件与链接：`实时保存防抖延迟`（100 ms–5 秒）
+     - 关于：`无客户端空闲自动退出`（0/已关闭–10 分钟）
 
-## 关键文件与架构变化
+## 关键文件变化
 
-- `crates/weftleaf-core/src/config.rs` / `lib.rs`：扩展 `UserConfig` 字段、边界常量、收敛校验与重置方法及单元测试。
-- `crates/weftleaf-storage/src/config_store.rs`：补全 `KNOWN_CONFIG_KEYS`、读写收敛及全字段零未知键往返测试。
-- `crates/weftleaf-daemon/src/main.rs` & `tests/s0_s1_integration.rs`：支持从 `config.toml` 初始化并热更新空闲退出超时，新增跨进程 IPC 集成测试。
-- `crates/weftleaf-desktop/assets/icons/settings.svg` / `keyboard.svg` & `src/icons.rs`：新增 2 枚 Line-Duotone 矢量图标。
-- `crates/weftleaf-desktop/src/settings_panel.rs`：新增弹出式管理面板 UI 与格式化单元测试。
-- `crates/weftleaf-desktop/src/{views.rs,overlays.rs,view_models.rs,commands.rs,theme.rs,editor_adapter.rs,preview.rs,service_client.rs,main.rs}`：接入左侧栏底部齿轮入口、实时设置同步、IME 安全自动保存、`GetDiagnostics` IPC 与 `Ctrl+,` / `--settings`。
+- `crates/weftleaf-core/src/config.rs` / `lib.rs`：新增 `ui_zoom`、`ui_font_family`、`text_font_family`、`mono_font_family`、`quick_font_size_adjustment` 及 `EDITOR_TAB_SIZE_{MIN,MAX}` / `UI_ZOOM_{MIN,MAX}` 边界收敛与单测。
+- `crates/weftleaf-storage/src/config_store.rs`：登记全部新增配置键至 `KNOWN_CONFIG_KEYS` 并扩展全字段往返测试。
+- `crates/weftleaf-protocol/src/{messages.rs,client.rs}`、`crates/weftleaf-daemon/src/main.rs`、`crates/weftleaf-daemon/tests/s0_s1_integration.rs`：装箱 `SaveUserConfig`/`UserConfigLoaded` 并扩展跨进程 IPC 配置同步集成测试。
+- `crates/weftleaf-markdown/src/theme.rs`：新增 `MarkdownTheme::with_body_font_family` / `with_mono_font_family`。
+- `crates/weftleaf-desktop/assets/icons/{circle-user,monitor,folder-cog,command,rotate-ccw}.svg` & `src/icons.rs`：新增 5 枚 Line-Duotone SVG 矢量图标。
+- `crates/weftleaf-desktop/src/{theme.rs,view_models.rs,settings_panel.rs,editor_adapter.rs,preview.rs,inline_edit.rs,file_preview_view.rs,overlays.rs,views.rs,service_client.rs}`：实现安全字体级联解析、`ui_rem` 缩放尺阶、6 项分层导航、下钻字体选择器、10 组受控滑动条状态同步以及 `Ctrl + 滚轮` / `Pinch` 快捷字号调节。
 
 ## 实际执行的命令及结果
 
 | 命令 | 结果 | 摘要 |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | 通过 | 全仓格式零差异 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 | 全工作区含全部测试目标零 warning / 零 error |
 | `cargo build --workspace --locked` | 通过 | 全工作区 7 个 crate 零警告构建通过 |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 通过 | 全工作区含测试目标零 warning / 零 error |
-| `cargo test --workspace --locked` | 通过 | **84/84 通过**：`weftleaf-core` 24、`weftleaf-daemon` `s0_s1_integration` 7 + `s2_integration` 7、`weftleaf-desktop` 15（含 57 枚 SVG 校验与管理面板单测）、`weftleaf-markdown` 8、`weftleaf-protocol` 6、`weftleaf-storage` 17 |
+| `cargo test --workspace --locked` | 通过 | **137/137 执行用例通过**（另有 1 项 desktop 忽略用例与 1 项 markdown 文档忽略用例）：`weftleaf-core` 26、`weftleaf-daemon` `s0_s1_integration` 7 + `s2_integration` 7、`weftleaf-desktop` 42（含 64 枚 SVG 校验、安全字体级联回退、6 项导航几何与字体槽读写单测）、`weftleaf-markdown` 29、`weftleaf-protocol` 6、`weftleaf-storage` 20 |
 | `cargo tree -p weftleaf-cli --locked --depth 1` | 通过 | 仅依赖 `clap` / `serde_json` / `tokio` / `weftleaf-core` / `weftleaf-protocol`，零 GPUI/SQLite 依赖 |
+| `cargo tree -p weftleaf-markdown --locked --depth 1` | 通过 | 仅依赖 `gpui-kit` 与 `pulldown-cmark`，零 Weftleaf 领域依赖 |
 
 ## Windows 真机验证状态
 
 | 验证项 | 状态 | 说明 |
 | --- | --- | --- |
-| Windows 11 真实 GPUI 窗口浅色/深色管理面板渲染（`PrintWindow`，`1543×1022`） | **已验证** | 独立临时 `--profile-dir` 启动 `weftleafd.exe` + `weftleaf.exe --vault fixtures/demo-vault --settings`，浅色与深色模式均完整渲染左侧边栏底部齿轮入口选中态、居中弹出式管理面板、6 项左侧导航、底部实时后台连接态、主题/字号/布局控件与中文排版，且窗口可正常关闭 |
-| 跨进程 Named Pipe IPC 配置持久化与 `weftleafd` 空闲超时热更新 | **已验证** | `save_user_config_roundtrips_settings_and_updates_daemon_idle_timeout_live` 实测通过 |
-| 真实键鼠点击各设置分类、滚动、开关/步进器实时生效、自动保存与 `Ctrl+,` 交互 | **未验证** | 逻辑与状态流转已编译并通过单测/IPC 集成测试，真机人工点击与中文 IME 输入配合自动保存体验待人工复核 |
-| 100% / 150% / 200% 多档 DPI 缩放与屏幕阅读器导航 | **未验证** | 本轮未执行多档缩放与屏幕阅读器人工验收，未宣称未测量的性能数据 |
+| Windows 11 真实 GPUI 窗口浅色/深色设置面板渲染（Per-Monitor DPI `PrintWindow`，`1543×1022`） | **已验证** | 独立临时 `--profile-dir` 启动 `weftleafd.exe` + `weftleaf.exe --vault fixtures/demo-vault --settings`（浅色与深色各一轮），逐像素核验 6 项左侧导航、底部后台状态、`Esc` + `×`、单行 4 列主题卡与完整 5 行**字体**卡片（含 `默认 >`、`↺ 16 [滑动条]`、`快速调整字体大小` 开关与底部留白）均无裁切且对齐清晰 |
+| 跨进程 Named Pipe IPC 字体/缩放配置持久化与 `weftleafd` 空闲超时热更新 | **已验证** | `save_user_config_roundtrips_settings_and_updates_daemon_idle_timeout_live` 实测通过且未知键为空 |
+| 真实键鼠拖拽全部滑动条、点击下钻字体选择器切换中英/等宽字体、`Ctrl + 滚轮` 与触控板双指缩放调字号、中文 IME 组合输入交互 | **未验证** | 逻辑与状态同步均已编译并通过单测/IPC 集成测试，真机人工交互手感与 IME 组合态待人工复核 |
+| 100% / 150% / 200% 多档 DPI 缩放与屏幕阅读器导航 | **未验证** | 本轮未执行多档系统 DPI 与屏幕阅读器人工验收，未宣称未测量的性能数据 |
 
 ## 已知限制
 
-- 界面语言目前仅内置简体中文（`zh-CN`），面板内已明确说明配置结构预留多语言扩展，未提供空壳切换项。
-- 本轮未新增后台服务注册、开机自启或未进入当前阶段的高级 AI/MCP 配置项。
+- 参考图「高级」中出现的「原生菜单」「窗口边框样式」「在新窗口中打开设置」在当前阶段尚未有对应桌面框架能力支持；遵循项目规则未放置空壳假控件，仅展示并实现了真实生效的「缩放比例」滑动条。
+- 界面语言目前内置简体中文（`zh-CN`），保留多语言配置扩展结构。

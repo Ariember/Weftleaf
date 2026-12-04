@@ -116,7 +116,7 @@ pub enum ServiceRequest {
         recovery_id: Option<String>,
     },
     LoadUserConfig,
-    SaveUserConfig(UserConfig),
+    SaveUserConfig(Box<UserConfig>),
     // S2 derived index, search, links, and local preview assets
     GetIndexStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,7 +204,7 @@ pub enum ServiceResponse {
     DocumentStateChecked(DocumentExternalState),
     RecoveriesListed(Vec<RecoveryDraftSummary>),
     RecoveriesResolved { resolved_count: usize },
-    UserConfigLoaded(ConfigLoadOutcome),
+    UserConfigLoaded(Box<ConfigLoadOutcome>),
     UserConfigSaved,
     IndexStatus(Box<IndexStatus>),
     IndexScanQueued { vault_id: VaultId },

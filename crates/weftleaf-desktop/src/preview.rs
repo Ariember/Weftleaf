@@ -27,7 +27,7 @@ use weftleaf_markdown::{
 
 use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
 use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
-use crate::theme::radius;
+use crate::theme::{radius, resolve_mono_font, resolve_text_font};
 use crate::view_models::ViewMode;
 use crate::views::WeftleafApp;
 
@@ -487,10 +487,15 @@ impl WeftleafApp {
             }
         }
 
+        let zoom = self.user_config.ui_zoom;
+        let body_font = resolve_text_font(&self.user_config, cx);
+        let mono_font = resolve_mono_font(&self.user_config, cx);
         let mut md_theme = MarkdownTheme::for_dark(p.is_dark)
             .with_bg(p.panel_bg)
-            .with_base_font_size(self.user_config.preview_font_size)
-            .with_max_reading_width(self.user_config.preview_max_width)
+            .with_body_font_family(body_font)
+            .with_mono_font_family(mono_font)
+            .with_base_font_size(self.user_config.preview_font_size * zoom)
+            .with_max_reading_width(self.user_config.preview_max_width * zoom)
             .with_code_line_numbers(self.user_config.preview_code_line_numbers);
         md_theme.line_height_ratio = self.user_config.preview_line_height;
         md_theme.link = p.accent;

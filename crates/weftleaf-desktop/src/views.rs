@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, DispatchPhase, Div, Entity, FocusHandle, FontWeight, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, PinchEvent, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, canvas, div, img, px,
+    Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, Entity, FocusHandle,
+    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, PathPromptOptions, PinchEvent, Point, Render, ScrollDelta, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, canvas, div, img, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
@@ -66,6 +67,9 @@ const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 /// Guard against pathological nesting when rendering expanded folders.
 const MAX_TREE_DEPTH: usize = 32;
+/// Upper bound on directories expanded in a single "expand all" pass so very
+/// large vaults cannot flood the daemon with unbounded directory listings.
+const MAX_EXPAND_ALL_DIRS: usize = 256;
 
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
@@ -1275,6 +1279,12 @@ impl WeftleafApp {
                             listing.entries,
                             view.sort_order,
                         );
+                        let next_dirs = view
+                            .file_tree
+                            .continue_expand_all_for(&relative_dir, MAX_TREE_DEPTH);
+                        for next_dir in next_dirs {
+                            view.load_directory_listing(vault_id, next_dir, window, cx);
+                        }
                         if let Some((first_path, extra_paths)) = startup_files.split_first() {
                             // A file named explicitly at startup is revealed in the tree.
                             if from_startup {
@@ -1298,6 +1308,7 @@ impl WeftleafApp {
                         view.banner_error = Some(err);
                     }
                 }
+                view.file_tree.settle_expand_all_if_idle();
                 cx.notify();
             });
         });
@@ -1324,6 +1335,7 @@ impl WeftleafApp {
             return;
         };
         let expand = !self.file_tree.is_expanded(&dir);
+        self.file_tree.cancel_expand_all();
         self.file_tree.set_expanded(&dir, expand);
         self.current_dir = dir.clone();
         if expand && !self.file_tree.is_loaded(&dir) && !self.file_tree.is_loading(&dir) {
@@ -1370,9 +1382,27 @@ impl WeftleafApp {
         self.reveal_in_tree(&path, false, window, cx);
     }
 
-    fn cycle_sort_order(&mut self, cx: &mut Context<Self>) {
-        self.sort_order = self.sort_order.cycle();
+    fn set_sort_order(&mut self, order: FileSortOrder, cx: &mut Context<Self>) {
+        if self.sort_order == order {
+            return;
+        }
+        self.sort_order = order;
         self.file_tree.resort(self.sort_order);
+        cx.notify();
+    }
+
+    fn toggle_collapse_or_expand_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_tree.has_expanded() {
+            self.file_tree.collapse_all();
+        } else if let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) {
+            let to_load = self
+                .file_tree
+                .begin_expand_all(MAX_EXPAND_ALL_DIRS, MAX_TREE_DEPTH);
+            for dir in to_load {
+                self.load_directory_listing(vault_id, dir, window, cx);
+            }
+            self.file_tree.settle_expand_all_if_idle();
+        }
         cx.notify();
     }
 
@@ -3453,6 +3483,46 @@ impl WeftleafApp {
         } else {
             WeftleafIcon::ArrowUpNarrowWide
         };
+        let fallback_sort = self.sort_order;
+        let sort_btn = toolbar_icon_button(
+            "sb-sort",
+            sort_icon,
+            format!("排序方式：{}", fallback_sort.label()),
+        );
+        let sort_control: AnyElement = if has_vault {
+            let app_for_sort = cx.entity().downgrade();
+            sort_btn
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _window, cx| {
+                    let active_order = app_for_sort
+                        .upgrade()
+                        .map(|e| e.read(cx).sort_order)
+                        .unwrap_or(fallback_sort);
+                    menu = menu.min_w(px(200.0)).check_side(Side::Right);
+                    for (group_idx, group) in FileSortOrder::GROUPS.iter().enumerate() {
+                        if group_idx > 0 {
+                            menu = menu.separator();
+                        }
+                        for &order in *group {
+                            let app = app_for_sort.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(order.label())
+                                    .checked(order == active_order)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app.update(cx, |view, cx| {
+                                            view.set_sort_order(order, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            sort_btn.disabled(true).into_any_element()
+        };
+        let has_folders = has_vault && self.file_tree.has_directories();
+        let all_collapsed = !self.file_tree.has_expanded();
         let toolbar = div()
             .flex()
             .flex_row()
@@ -3476,15 +3546,7 @@ impl WeftleafApp {
                 )
                 .disabled(true),
             )
-            .child(
-                toolbar_icon_button(
-                    "sb-sort",
-                    sort_icon,
-                    format!("排序：{}（点击切换）", self.sort_order.label()),
-                )
-                .disabled(!has_vault)
-                .on_click(cx.listener(|view, _, _, cx| view.cycle_sort_order(cx))),
-            )
+            .child(sort_control)
             .child(
                 toolbar_icon_button(
                     "sb-reveal",
@@ -3497,12 +3559,23 @@ impl WeftleafApp {
                 })),
             )
             .child(
-                toolbar_icon_button("sb-collapse", WeftleafIcon::ChevronsDownUp, "全部折叠")
-                    .disabled(!self.file_tree.has_expanded())
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.file_tree.collapse_all();
-                        cx.notify();
-                    })),
+                toolbar_icon_button(
+                    "sb-collapse",
+                    if all_collapsed {
+                        WeftleafIcon::ChevronsUpDown
+                    } else {
+                        WeftleafIcon::ChevronsDownUp
+                    },
+                    if all_collapsed {
+                        "全部展开"
+                    } else {
+                        "全部折叠"
+                    },
+                )
+                .disabled(!has_folders)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_collapse_or_expand_all(window, cx);
+                })),
             );
 
         let search = div().child(

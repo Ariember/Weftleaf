@@ -338,29 +338,46 @@ pub enum FileSortOrder {
     NameDesc,
     ModifiedNewest,
     ModifiedOldest,
+    CreatedNewest,
+    CreatedOldest,
 }
 
 impl FileSortOrder {
+    /// Grouped menu layout rendered in the sidebar sort dropdown.
+    pub const GROUPS: &'static [&'static [Self]] = &[
+        &[Self::NameAsc, Self::NameDesc],
+        &[Self::ModifiedNewest, Self::ModifiedOldest],
+        &[Self::CreatedNewest, Self::CreatedOldest],
+    ];
+
+    #[cfg(test)]
     pub fn cycle(self) -> Self {
         match self {
             Self::NameAsc => Self::NameDesc,
             Self::NameDesc => Self::ModifiedNewest,
             Self::ModifiedNewest => Self::ModifiedOldest,
-            Self::ModifiedOldest => Self::NameAsc,
+            Self::ModifiedOldest => Self::CreatedNewest,
+            Self::CreatedNewest => Self::CreatedOldest,
+            Self::CreatedOldest => Self::NameAsc,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::NameAsc => "文件名（A → Z）",
-            Self::NameDesc => "文件名（Z → A）",
-            Self::ModifiedNewest => "修改时间（新 → 旧）",
-            Self::ModifiedOldest => "修改时间（旧 → 新）",
+            Self::NameAsc => "文件名 (A-Z)",
+            Self::NameDesc => "文件名 (Z-A)",
+            Self::ModifiedNewest => "编辑时间 (从新到旧)",
+            Self::ModifiedOldest => "编辑时间 (从旧到新)",
+            Self::CreatedNewest => "创建时间 (从新到旧)",
+            Self::CreatedOldest => "创建时间 (从旧到新)",
         }
     }
 
     pub fn is_descending(self) -> bool {
-        matches!(self, Self::NameDesc | Self::ModifiedNewest)
+        matches!(
+            self,
+            Self::NameDesc | Self::ModifiedNewest | Self::CreatedNewest
+        )
     }
 
     fn compare(self, a: &DirectoryEntry, b: &DirectoryEntry) -> Ordering {
@@ -385,6 +402,8 @@ impl FileSortOrder {
                 .modified_unix_ms
                 .cmp(&b.modified_unix_ms)
                 .then_with(by_name),
+            Self::CreatedNewest => b.created_unix_ms.cmp(&a.created_unix_ms).then_with(by_name),
+            Self::CreatedOldest => a.created_unix_ms.cmp(&b.created_unix_ms).then_with(by_name),
         }
     }
 
@@ -469,6 +488,8 @@ pub struct FileTree {
     children: HashMap<String, Vec<DirectoryEntry>>,
     expanded: HashSet<String>,
     loading: HashSet<String>,
+    /// Remaining directory budget for an in-flight bounded "expand all" cascade.
+    expand_all_budget: usize,
 }
 
 impl FileTree {
@@ -481,6 +502,7 @@ impl FileTree {
         self.children.clear();
         self.expanded.clear();
         self.loading.clear();
+        self.expand_all_budget = 0;
     }
 
     pub fn children(&self, dir: &str) -> Option<&[DirectoryEntry]> {
@@ -503,6 +525,16 @@ impl FileTree {
         !self.expanded.is_empty()
     }
 
+    /// True when the loaded vault root contains at least one subdirectory that
+    /// can be expanded or collapsed.
+    pub fn has_directories(&self) -> bool {
+        self.children("").is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.kind == DirectoryEntryKind::Directory)
+        })
+    }
+
     pub fn set_expanded(&mut self, dir: &str, expanded: bool) {
         if expanded {
             self.expanded.insert(dir.to_string());
@@ -511,8 +543,84 @@ impl FileTree {
         }
     }
 
+    pub fn cancel_expand_all(&mut self) {
+        self.expand_all_budget = 0;
+    }
+
     pub fn collapse_all(&mut self) {
         self.expanded.clear();
+        self.expand_all_budget = 0;
+    }
+
+    /// Begins a bounded recursive expand-all pass starting from the vault root.
+    ///
+    /// Already-loaded subdirectories are expanded synchronously; unloaded
+    /// subdirectories (within `max_dirs` and `max_depth`) are returned so the
+    /// caller can fetch them from the daemon.
+    pub fn begin_expand_all(&mut self, max_dirs: usize, max_depth: usize) -> Vec<String> {
+        self.expand_all_budget = max_dirs;
+        let to_load = self.expand_loaded_descendants("", max_depth);
+        if to_load.is_empty() && self.loading.is_empty() {
+            self.expand_all_budget = 0;
+        }
+        to_load
+    }
+
+    /// Continues an active expand-all cascade after `dir` finishes loading.
+    pub fn continue_expand_all_for(&mut self, dir: &str, max_depth: usize) -> Vec<String> {
+        if self.expand_all_budget == 0 {
+            return Vec::new();
+        }
+        if !dir.is_empty() && !self.expanded.contains(dir) {
+            return Vec::new();
+        }
+        self.expand_loaded_descendants(dir, max_depth)
+    }
+
+    /// Clears any remaining expand-all budget once no directory loads are in flight.
+    pub fn settle_expand_all_if_idle(&mut self) {
+        if self.loading.is_empty() {
+            self.expand_all_budget = 0;
+        }
+    }
+
+    fn expand_loaded_descendants(&mut self, start_dir: &str, max_depth: usize) -> Vec<String> {
+        let mut to_load = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(start_dir.to_string());
+
+        while let Some(dir) = queue.pop_front() {
+            if self.expand_all_budget == 0 {
+                break;
+            }
+            let Some(entries) = self.children.get(&dir) else {
+                continue;
+            };
+            let subdirs: Vec<String> = entries
+                .iter()
+                .filter(|e| e.kind == DirectoryEntryKind::Directory)
+                .map(|e| e.relative_path.clone())
+                .collect();
+            for sub in subdirs {
+                if self.expand_all_budget == 0 {
+                    break;
+                }
+                let depth = sub.matches('/').count();
+                if depth >= max_depth {
+                    continue;
+                }
+                if self.expanded.insert(sub.clone()) {
+                    self.expand_all_budget = self.expand_all_budget.saturating_sub(1);
+                }
+                if self.children.contains_key(&sub) {
+                    queue.push_back(sub);
+                } else if !self.loading.contains(&sub) {
+                    to_load.push(sub);
+                }
+            }
+        }
+
+        to_load
     }
 
     /// Directories whose listings should be refreshed: the root plus every
@@ -736,13 +844,19 @@ impl NavigationHistory {
 mod tests {
     use super::*;
 
-    fn entry(path: &str, kind: DirectoryEntryKind, modified: Option<i64>) -> DirectoryEntry {
+    fn entry(
+        path: &str,
+        kind: DirectoryEntryKind,
+        modified: Option<i64>,
+        created: Option<i64>,
+    ) -> DirectoryEntry {
         DirectoryEntry {
             relative_path: path.to_string(),
             name: path.rsplit('/').next().unwrap_or(path).to_string(),
             kind,
             size_bytes: 0,
             modified_unix_ms: modified,
+            created_unix_ms: created,
         }
     }
 
@@ -753,11 +867,11 @@ mod tests {
     #[test]
     fn sort_keeps_folders_first_in_every_order() {
         let base = vec![
-            entry("b.md", DirectoryEntryKind::MarkdownFile, Some(30)),
-            entry("Zeta", DirectoryEntryKind::Directory, Some(10)),
-            entry("a.md", DirectoryEntryKind::MarkdownFile, Some(10)),
-            entry("alpha", DirectoryEntryKind::Directory, Some(20)),
-            entry("信息熵.md", DirectoryEntryKind::MarkdownFile, None),
+            entry("b.md", DirectoryEntryKind::MarkdownFile, Some(30), Some(5)),
+            entry("Zeta", DirectoryEntryKind::Directory, Some(10), Some(50)),
+            entry("a.md", DirectoryEntryKind::MarkdownFile, Some(10), Some(40)),
+            entry("alpha", DirectoryEntryKind::Directory, Some(20), Some(15)),
+            entry("信息熵.md", DirectoryEntryKind::MarkdownFile, None, None),
         ];
         let mut v = base.clone();
         FileSortOrder::NameAsc.sort(&mut v);
@@ -771,22 +885,34 @@ mod tests {
         FileSortOrder::ModifiedNewest.sort(&mut v);
         assert_eq!(names(&v), ["alpha", "Zeta", "b.md", "a.md", "信息熵.md"]);
 
-        let mut v = base;
+        let mut v = base.clone();
         FileSortOrder::ModifiedOldest.sort(&mut v);
         assert_eq!(names(&v), ["Zeta", "alpha", "信息熵.md", "a.md", "b.md"]);
+
+        let mut v = base.clone();
+        FileSortOrder::CreatedNewest.sort(&mut v);
+        assert_eq!(names(&v), ["Zeta", "alpha", "a.md", "b.md", "信息熵.md"]);
+
+        let mut v = base;
+        FileSortOrder::CreatedOldest.sort(&mut v);
+        assert_eq!(names(&v), ["alpha", "Zeta", "信息熵.md", "b.md", "a.md"]);
     }
 
     #[test]
-    fn sort_order_cycles_through_all_variants() {
+    fn sort_order_groups_and_cycle_cover_all_six_variants() {
         let mut o = FileSortOrder::default();
         let mut seen = vec![o];
-        for _ in 0..3 {
+        for _ in 0..5 {
             o = o.cycle();
             seen.push(o);
         }
         assert_eq!(o.cycle(), FileSortOrder::NameAsc);
-        seen.dedup();
-        assert_eq!(seen.len(), 4);
+        let grouped: Vec<FileSortOrder> = FileSortOrder::GROUPS
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .collect();
+        assert_eq!(seen, grouped);
+        assert_eq!(grouped.len(), 6);
     }
 
     #[test]
@@ -805,12 +931,17 @@ mod tests {
         let mut tree = FileTree::default();
         tree.insert_listing(
             String::new(),
-            vec![entry("docs", DirectoryEntryKind::Directory, None)],
+            vec![entry("docs", DirectoryEntryKind::Directory, None, None)],
             FileSortOrder::NameAsc,
         );
         tree.insert_listing(
             "docs".to_string(),
-            vec![entry("docs/a.md", DirectoryEntryKind::MarkdownFile, None)],
+            vec![entry(
+                "docs/a.md",
+                DirectoryEntryKind::MarkdownFile,
+                None,
+                None,
+            )],
             FileSortOrder::NameAsc,
         );
         tree.set_expanded("docs", true);
@@ -840,12 +971,96 @@ mod tests {
     }
 
     #[test]
+    fn expand_all_cascades_lazily_respects_bounds_and_cancels_on_collapse() {
+        let mut tree = FileTree::default();
+        assert!(!tree.has_directories());
+
+        tree.insert_listing(
+            String::new(),
+            vec![entry(
+                "note.md",
+                DirectoryEntryKind::MarkdownFile,
+                None,
+                None,
+            )],
+            FileSortOrder::NameAsc,
+        );
+        assert!(!tree.has_directories());
+
+        tree.insert_listing(
+            String::new(),
+            vec![
+                entry("docs", DirectoryEntryKind::Directory, None, None),
+                entry("notes", DirectoryEntryKind::Directory, None, None),
+            ],
+            FileSortOrder::NameAsc,
+        );
+        assert!(tree.has_directories());
+
+        // First expand-all expands root dirs and requests their unloaded listings.
+        let to_load = tree.begin_expand_all(10, 4);
+        assert_eq!(to_load, vec!["docs".to_string(), "notes".to_string()]);
+        assert!(tree.is_expanded("docs"));
+        assert!(tree.is_expanded("notes"));
+        for dir in &to_load {
+            tree.mark_loading(dir);
+        }
+
+        // Loading `docs` reveals a nested `docs/sub` which continues the cascade.
+        tree.finish_loading("docs");
+        tree.insert_listing(
+            "docs".to_string(),
+            vec![entry("docs/sub", DirectoryEntryKind::Directory, None, None)],
+            FileSortOrder::NameAsc,
+        );
+        let nested = tree.continue_expand_all_for("docs", 4);
+        assert_eq!(nested, vec!["docs/sub".to_string()]);
+        assert!(tree.is_expanded("docs/sub"));
+        tree.mark_loading("docs/sub");
+
+        // Collapsing mid-flight cancels the cascade so late arrivals do not re-expand.
+        tree.collapse_all();
+        assert!(!tree.has_expanded());
+        tree.finish_loading("docs/sub");
+        tree.insert_listing(
+            "docs/sub".to_string(),
+            vec![entry(
+                "docs/sub/deep",
+                DirectoryEntryKind::Directory,
+                None,
+                None,
+            )],
+            FileSortOrder::NameAsc,
+        );
+        assert!(tree.continue_expand_all_for("docs/sub", 4).is_empty());
+        assert!(!tree.is_expanded("docs/sub/deep"));
+
+        // Expanding again reuses cached listings (`docs`, `docs/sub`) and only fetches `notes` + `docs/sub/deep`.
+        tree.finish_loading("notes");
+        let second_pass = tree.begin_expand_all(10, 4);
+        assert!(tree.is_expanded("docs"));
+        assert!(tree.is_expanded("docs/sub"));
+        assert!(tree.is_expanded("docs/sub/deep"));
+        assert!(tree.is_expanded("notes"));
+        assert_eq!(
+            second_pass,
+            vec!["notes".to_string(), "docs/sub/deep".to_string()]
+        );
+
+        // Max directory budget bounds expansion.
+        tree.collapse_all();
+        let bounded = tree.begin_expand_all(1, 4);
+        assert_eq!(tree.expanded.len(), 1);
+        assert!(bounded.is_empty()); // `docs` is already cached
+    }
+
+    #[test]
     fn natural_sort_orders_untitled_notes_numerically() {
         let mut entries = vec![
-            entry("未命名 10.md", DirectoryEntryKind::MarkdownFile, None),
-            entry("未命名 2.md", DirectoryEntryKind::MarkdownFile, None),
-            entry("未命名.md", DirectoryEntryKind::MarkdownFile, None),
-            entry("未命名 1.md", DirectoryEntryKind::MarkdownFile, None),
+            entry("未命名 10.md", DirectoryEntryKind::MarkdownFile, None, None),
+            entry("未命名 2.md", DirectoryEntryKind::MarkdownFile, None, None),
+            entry("未命名.md", DirectoryEntryKind::MarkdownFile, None, None),
+            entry("未命名 1.md", DirectoryEntryKind::MarkdownFile, None, None),
         ];
         FileSortOrder::NameAsc.sort(&mut entries);
         assert_eq!(

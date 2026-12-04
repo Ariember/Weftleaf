@@ -314,7 +314,11 @@ impl WeftleafApp {
             .child(
                 toolbar_icon_button(
                     "outline-collapse-all",
-                    WeftleafIcon::ChevronsDownUp,
+                    if all_collapsed {
+                        WeftleafIcon::ChevronsUpDown
+                    } else {
+                        WeftleafIcon::ChevronsDownUp
+                    },
                     if all_collapsed {
                         "全部展开"
                     } else {

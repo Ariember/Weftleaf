@@ -439,6 +439,11 @@ impl VaultStoragePort for LocalVaultStorage {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+            let created_unix_ms = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
 
             entries.push(DirectoryEntry {
                 relative_path: entry_rel,
@@ -446,6 +451,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 kind,
                 size_bytes: if meta.is_file() { meta.len() } else { 0 },
                 modified_unix_ms,
+                created_unix_ms,
             });
         }
 
@@ -2892,6 +2898,14 @@ mod tests {
         let listing = storage.list_directory(opened.vault_id, "", 0, 50).unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].name, "hello.md");
+        assert!(listing.entries[0].modified_unix_ms.is_some());
+        if std::fs::metadata(existing_dir.join("hello.md"))
+            .unwrap()
+            .created()
+            .is_ok()
+        {
+            assert!(listing.entries[0].created_unix_ms.is_some());
+        }
 
         // 2. Creating a brand-new local vault initializes the folder and `.weftleaf/vault.json`.
         let created = storage

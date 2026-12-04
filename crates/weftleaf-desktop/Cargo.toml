@@ -18,3 +18,7 @@ uuid.workspace = true
 weftleaf-core.workspace = true
 weftleaf-markdown.workspace = true
 weftleaf-protocol.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Opt-in remote image preview uses the system WinHTTP stack (system proxy + Schannel TLS).
+windows-sys.workspace = true

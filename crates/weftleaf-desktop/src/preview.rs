@@ -1,29 +1,48 @@
 //! Weftleaf Desktop preview adapter built on the standalone [`weftleaf_markdown`] component kit.
 //!
-//! Strictly read-only, zero WebView, remote images are NEVER auto-loaded, raw HTML is rendered as
-//! literal text (never executed), and local images are fetched via daemon IPC with a 16 MiB cache cap.
+//! Strictly read-only and zero WebView. Raw HTML is rendered as literal text (never executed).
+//! Local images are fetched via daemon IPC; remote images are only fetched when the user opted in
+//! (settings switch) or explicitly loaded one image from its context menu. Both share one bounded
+//! 16 MiB decoded-bytes cache.
 
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Image, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
+    AnyElement, App, ClipboardItem, Context, Div, Hsla, Image, ImageFormat, ImageSource,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Stateful,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity, Window, div, img,
+    px, relative,
 };
 use weftleaf_core::{
-    BufferRevision, LinkKind, LocalImageAsset, LocalImageFormat, SourceId, VaultId,
+    BufferRevision, ImageDimensions, LinkKind, LocalImageFormat, SourceId, VaultId,
+    inspect_image_dimensions, is_image_path, validate_image_dimensions,
 };
-use weftleaf_markdown::{Block, ImageRenderRequest, MarkdownDocument, MarkdownTheme, MarkdownView};
+use weftleaf_markdown::{
+    Block, ImageRenderRequest, MarkdownDocument, MarkdownTheme, MarkdownView, MdIcon,
+};
 
+use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
+use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
 use crate::theme::radius;
 use crate::view_models::ViewMode;
 use crate::views::WeftleafApp;
 
 /// Maximum cached parsed documents (spec section 19.5: bounded derived preview cache).
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 12;
-/// Maximum in-memory local image cache budget (spec section 19.5: 16 MiB cap).
+/// Maximum in-memory decoded image budget shared by local and remote images (spec 19.5: 16 MiB).
 const MAX_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded number of "released" markers kept so evicted images are not reloaded in a loop.
+const MAX_EVICTED_MARKERS: usize = 256;
+/// Tallest an inline preview image is drawn before it is scaled down (keeps aspect ratio).
+const MAX_INLINE_IMAGE_HEIGHT: f32 = 560.0;
+/// Width cap for placeholder / status cards so they read as compact inline objects.
+const STATUS_CARD_MAX_WIDTH: f32 = 520.0;
+/// Shared hover group for the inline image frame.
+const IMAGE_FRAME_GROUP: &str = "weftleaf-preview-image";
 
 #[derive(Default)]
 pub struct PreviewCache {
@@ -60,88 +79,190 @@ impl PreviewCache {
     }
 }
 
+/// Identity of a cached preview image.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImageKey {
+    /// A vault attachment resolved by the daemon relative to the referencing note.
+    Local {
+        vault_id: VaultId,
+        from: String,
+        target: String,
+    },
+    /// An opt-in `http(s)` image URL.
+    Remote(String),
+}
+
+impl ImageKey {
+    pub fn local(vault_id: VaultId, from: &str, target: &str) -> Self {
+        Self::Local {
+            vault_id,
+            from: from.to_string(),
+            target: target.to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct LoadedImage {
+    pub image: Arc<Image>,
+    /// Vault-relative path for local attachments (used to open the full-size file preview).
+    pub relative_path: Option<String>,
+    pub byte_len: usize,
+    pub dimensions: Option<ImageDimensions>,
+}
+
 #[derive(Clone)]
 pub enum CachedImageState {
-    Loading,
-    Loaded {
-        image: Arc<Image>,
-        relative_path: String,
-        byte_len: usize,
-    },
+    /// In flight; the token rejects stale completions after a retry or cache clear.
+    Loading(u64),
+    Loaded(LoadedImage),
     Failed(String),
+    /// Released to honour the byte budget. Never reloaded automatically (prevents load/evict
+    /// churn when one document references more than the budget); the user can reload it.
+    Evicted,
 }
 
+/// Bounded LRU cache for decoded preview images (local and remote share one byte budget).
 #[derive(Default)]
-pub struct LocalImageCache {
+pub struct ImageCache {
     total_bytes: usize,
-    order: VecDeque<(VaultId, String)>,
-    entries: HashMap<(VaultId, String), CachedImageState>,
+    next_token: u64,
+    /// Loaded entries only, least recently used first.
+    order: VecDeque<ImageKey>,
+    evicted: VecDeque<ImageKey>,
+    entries: HashMap<ImageKey, CachedImageState>,
 }
 
-impl LocalImageCache {
-    pub fn get(&self, vault_id: VaultId, key: &str) -> Option<&CachedImageState> {
-        self.entries.get(&(vault_id, key.to_string()))
+impl ImageCache {
+    pub fn get(&self, key: &ImageKey) -> Option<&CachedImageState> {
+        self.entries.get(key)
     }
 
-    pub fn mark_loading(&mut self, vault_id: VaultId, key: String) {
-        self.entries
-            .insert((vault_id, key), CachedImageState::Loading);
+    /// Marks `key` as loading and returns the token the completion must present.
+    pub fn begin_load(&mut self, key: ImageKey) -> u64 {
+        self.remove_entry(&key);
+        self.next_token = self.next_token.wrapping_add(1);
+        let token = self.next_token;
+        self.entries.insert(key, CachedImageState::Loading(token));
+        token
     }
 
-    pub fn insert_asset(&mut self, vault_id: VaultId, key: String, asset: LocalImageAsset) {
-        let fmt = match asset.format {
-            LocalImageFormat::Png => ImageFormat::Png,
-            LocalImageFormat::Jpeg => ImageFormat::Jpeg,
-            LocalImageFormat::Gif => ImageFormat::Gif,
-            LocalImageFormat::Webp => ImageFormat::Webp,
-            LocalImageFormat::Bmp => ImageFormat::Bmp,
-            LocalImageFormat::Svg => ImageFormat::Svg,
-            LocalImageFormat::Ico => ImageFormat::Ico,
-            LocalImageFormat::Tiff => ImageFormat::Tiff,
-        };
-        let byte_len = asset.bytes.len();
-        let gpui_img = Arc::new(Image::from_bytes(fmt, asset.bytes));
-        let cache_key = (vault_id, key);
+    fn is_current(&self, key: &ImageKey, token: u64) -> bool {
+        matches!(self.entries.get(key), Some(CachedImageState::Loading(t)) if *t == token)
+    }
 
-        if let Some(CachedImageState::Loaded { byte_len: old, .. }) =
-            self.entries.remove(&cache_key)
-        {
-            self.total_bytes = self.total_bytes.saturating_sub(old);
+    pub fn finish_loaded(
+        &mut self,
+        key: &ImageKey,
+        token: u64,
+        format: LocalImageFormat,
+        bytes: Vec<u8>,
+        relative_path: Option<String>,
+        dimensions: Option<ImageDimensions>,
+    ) {
+        if !self.is_current(key, token) {
+            return;
         }
-
+        let byte_len = bytes.len();
+        let image = Arc::new(Image::from_bytes(gpui_format(format), bytes));
         self.entries.insert(
-            cache_key.clone(),
-            CachedImageState::Loaded {
-                image: gpui_img,
-                relative_path: asset.relative_path,
+            key.clone(),
+            CachedImageState::Loaded(LoadedImage {
+                image,
+                relative_path,
                 byte_len,
-            },
+                dimensions,
+            }),
         );
-        self.order.push_back(cache_key);
+        self.order.push_back(key.clone());
         self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.evict_over_budget(key);
+    }
 
-        while self.total_bytes > MAX_IMAGE_CACHE_BYTES {
-            let Some(evict_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(CachedImageState::Loaded {
-                byte_len: ev_len, ..
-            }) = self.entries.remove(&evict_key)
-            {
-                self.total_bytes = self.total_bytes.saturating_sub(ev_len);
-            }
+    pub fn finish_failed(&mut self, key: &ImageKey, token: u64, reason: String) {
+        if self.is_current(key, token) {
+            self.entries
+                .insert(key.clone(), CachedImageState::Failed(reason));
         }
     }
 
-    pub fn mark_failed(&mut self, vault_id: VaultId, key: String, reason: String) {
-        self.entries
-            .insert((vault_id, key), CachedImageState::Failed(reason));
+    /// Drops an in-flight marker without recording a failure (e.g. fetch queue busy).
+    pub fn cancel(&mut self, key: &ImageKey, token: u64) {
+        if self.is_current(key, token) {
+            self.entries.remove(key);
+        }
+    }
+
+    /// Forgets any state for `key` so the next request loads it again.
+    pub fn forget(&mut self, key: &ImageKey) {
+        self.remove_entry(key);
+    }
+
+    /// Marks a loaded entry as most recently used (visible images survive eviction longest).
+    pub fn touch(&mut self, key: &ImageKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key)
+            && pos + 1 != self.order.len()
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
+        }
     }
 
     pub fn clear(&mut self) {
         self.total_bytes = 0;
         self.order.clear();
+        self.evicted.clear();
         self.entries.clear();
+    }
+
+    fn remove_entry(&mut self, key: &ImageKey) {
+        if let Some(CachedImageState::Loaded(loaded)) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(loaded.byte_len);
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn evict_over_budget(&mut self, newest: &ImageKey) {
+        while self.total_bytes > MAX_IMAGE_CACHE_BYTES && self.order.len() > 1 {
+            let Some(victim) = self.order.pop_front() else {
+                break;
+            };
+            if &victim == newest {
+                self.order.push_back(victim);
+                continue;
+            }
+            if let Some(CachedImageState::Loaded(loaded)) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(loaded.byte_len);
+            }
+            self.entries
+                .insert(victim.clone(), CachedImageState::Evicted);
+            self.evicted.push_back(victim);
+        }
+        while self.evicted.len() > MAX_EVICTED_MARKERS {
+            if let Some(old) = self.evicted.pop_front()
+                && matches!(self.entries.get(&old), Some(CachedImageState::Evicted))
+            {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+fn gpui_format(format: LocalImageFormat) -> ImageFormat {
+    match format {
+        LocalImageFormat::Png => ImageFormat::Png,
+        LocalImageFormat::Jpeg => ImageFormat::Jpeg,
+        LocalImageFormat::Gif => ImageFormat::Gif,
+        LocalImageFormat::Webp => ImageFormat::Webp,
+        LocalImageFormat::Bmp => ImageFormat::Bmp,
+        LocalImageFormat::Svg => ImageFormat::Svg,
+        LocalImageFormat::Ico => ImageFormat::Ico,
+        LocalImageFormat::Tiff => ImageFormat::Tiff,
     }
 }
 
@@ -167,29 +288,36 @@ impl WeftleafApp {
         vault_id: VaultId,
         from_relative_path: String,
         raw_target: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cache_key = format!("{from_relative_path}::{raw_target}");
-        if self.image_cache.get(vault_id, &cache_key).is_some() {
+        let key = ImageKey::local(vault_id, &from_relative_path, &raw_target);
+        if self.image_cache.get(&key).is_some() {
             return;
         }
-        self.image_cache.mark_loading(vault_id, cache_key.clone());
+        let token = self.image_cache.begin_load(key.clone());
         let client = self.service_client.clone();
-        let target_for_req = raw_target.clone();
-        let from_for_req = from_relative_path.clone();
 
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let res = client
-                .read_local_image(vault_id, from_for_req, target_for_req)
+                .read_local_image(vault_id, from_relative_path, raw_target)
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match res {
-                    Ok(asset) => view.image_cache.insert_asset(vault_id, cache_key, asset),
-                    Err(err) => {
-                        view.image_cache
-                            .mark_failed(vault_id, cache_key, err.message);
+                    Ok(asset) => {
+                        let dims = inspect_image_dimensions(asset.format, &asset.bytes);
+                        match validate_image_dimensions(dims) {
+                            Ok(()) => view.image_cache.finish_loaded(
+                                &key,
+                                token,
+                                asset.format,
+                                asset.bytes,
+                                Some(asset.relative_path),
+                                dims,
+                            ),
+                            Err(reason) => view.image_cache.finish_failed(&key, token, reason),
+                        }
                     }
+                    Err(err) => view.image_cache.finish_failed(&key, token, err.message),
                 }
                 cx.notify();
             });
@@ -197,9 +325,100 @@ impl WeftleafApp {
         .detach();
     }
 
+    /// Starts a remote fetch unless one is loaded or in flight. `Err` means the bounded queue is
+    /// busy; nothing was recorded, so a later render (or the user) can simply try again.
+    pub(crate) fn trigger_remote_image_load(
+        &mut self,
+        url: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let key = ImageKey::Remote(url.clone());
+        if matches!(
+            self.image_cache.get(&key),
+            Some(CachedImageState::Loading(_) | CachedImageState::Loaded(_))
+        ) {
+            return Ok(());
+        }
+        let token = self.image_cache.begin_load(key.clone());
+        match self.remote_images.fetch(&url) {
+            Err(FetchError::Busy) => {
+                self.image_cache.cancel(&key, token);
+                Err(FetchError::Busy.message())
+            }
+            Err(err) => {
+                self.image_cache.finish_failed(&key, token, err.message());
+                Ok(())
+            }
+            Ok(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let res = rx.await.unwrap_or_else(|_| {
+                        Err(FetchError::Failed("远程图片加载任务已取消".to_string()))
+                    });
+                    let _ = this.update(cx, |view, cx| {
+                        match res {
+                            Ok(image) => view.image_cache.finish_loaded(
+                                &key,
+                                token,
+                                image.format,
+                                image.bytes,
+                                None,
+                                image.dimensions,
+                            ),
+                            Err(err) => {
+                                view.image_cache.finish_failed(&key, token, err.message());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                Ok(())
+            }
+        }
+    }
+
+    /// Explicit user action ("加载此图片" / "重试"): loads one remote image regardless of the
+    /// global auto-load preference.
+    pub(crate) fn load_remote_image_once(&mut self, url: String, cx: &mut Context<Self>) {
+        let key = ImageKey::Remote(url.clone());
+        if matches!(
+            self.image_cache.get(&key),
+            Some(CachedImageState::Failed(_) | CachedImageState::Evicted)
+        ) {
+            self.image_cache.forget(&key);
+        }
+        if let Err(message) = self.trigger_remote_image_load(url, cx) {
+            self.info_notice = Some(message);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_local_image(
+        &mut self,
+        vault_id: VaultId,
+        from_relative_path: String,
+        raw_target: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_cache
+            .forget(&ImageKey::local(vault_id, &from_relative_path, &raw_target));
+        self.trigger_local_image_load(vault_id, from_relative_path, raw_target, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_remote_image_autoload(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_config.preview_load_remote_images = enabled;
+        self.apply_runtime_preferences(window, cx);
+    }
+
     pub(crate) fn render_preview_pane(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -222,27 +441,47 @@ impl WeftleafApp {
         let (scope_hi, scope_lo) = session.source_id.as_uuid().as_u64_pair();
         let mermaid_scope = scope_hi ^ scope_lo;
 
-        // Collect local image targets and kick off bounded lazy IPC loads via daemon.
+        // Local attachments: bounded lazy IPC loads via the daemon.
         let local_targets = parsed.collect_local_image_targets();
         for target in &local_targets {
-            if weftleaf_core::is_image_path(target) {
-                self.trigger_local_image_load(
-                    vault_id,
-                    from_rel.clone(),
-                    target.clone(),
-                    window,
-                    cx,
-                );
+            if is_image_path(target) {
+                self.trigger_local_image_load(vault_id, from_rel.clone(), target.clone(), cx);
             }
         }
 
-        // Snapshot cached states for any referenced local attachments so the image_renderer
-        // closure stays lightweight and owned.
-        let mut image_states: HashMap<String, CachedImageState> = HashMap::new();
+        // Remote images: only when the user opted in globally. Failed / released entries stay
+        // put until the user retries, so this never loops on the network.
+        let auto_remote = self.user_config.preview_load_remote_images;
+        let remote_targets = parsed.collect_remote_image_targets();
+        if auto_remote {
+            for url in &remote_targets {
+                if validate_remote_url(url).is_ok()
+                    && self
+                        .image_cache
+                        .get(&ImageKey::Remote(url.clone()))
+                        .is_none()
+                {
+                    // A busy queue is retried on a later render triggered by completions.
+                    let _ = self.trigger_remote_image_load(url.clone(), cx);
+                }
+            }
+        }
+
+        // Snapshot states (and refresh LRU order) so the renderer closure stays owned and cheap.
+        let mut local_states: HashMap<String, CachedImageState> = HashMap::new();
         for target in &local_targets {
-            let cache_key = format!("{from_rel}::{target}");
-            if let Some(state) = self.image_cache.get(vault_id, &cache_key) {
-                image_states.insert(target.clone(), state.clone());
+            let key = ImageKey::local(vault_id, &from_rel, target);
+            self.image_cache.touch(&key);
+            if let Some(state) = self.image_cache.get(&key) {
+                local_states.insert(target.clone(), state.clone());
+            }
+        }
+        let mut remote_states: HashMap<String, CachedImageState> = HashMap::new();
+        for url in &remote_targets {
+            let key = ImageKey::Remote(url.clone());
+            self.image_cache.touch(&key);
+            if let Some(state) = self.image_cache.get(&key) {
+                remote_states.insert(url.clone(), state.clone());
             }
         }
 
@@ -265,7 +504,14 @@ impl WeftleafApp {
         let weak_tag = cx.entity().downgrade();
         let weak_block = cx.entity().downgrade();
         let weak_copy = cx.entity().downgrade();
-        let weak_img = cx.entity().downgrade();
+        let attachments = AttachmentContext {
+            local: local_states,
+            remote: remote_states,
+            auto_remote,
+            vault_id,
+            from_rel: from_rel.clone(),
+            app: cx.entity().downgrade(),
+        };
 
         let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
             .compact_padding(compact)
@@ -302,9 +548,7 @@ impl WeftleafApp {
                     cx.notify();
                 });
             })
-            .image_renderer(move |req, theme| {
-                render_desktop_attachment(req, &image_states, theme, weak_img.clone())
-            });
+            .image_renderer(move |req, theme| render_desktop_attachment(req, &attachments, theme));
 
         if let Some(title) = note_title {
             view = view.document_title(title);
@@ -367,139 +611,730 @@ fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<
     }
 }
 
+/// Owned per-render snapshot handed to the Markdown image renderer.
+struct AttachmentContext {
+    local: HashMap<String, CachedImageState>,
+    remote: HashMap<String, CachedImageState>,
+    auto_remote: bool,
+    vault_id: VaultId,
+    from_rel: String,
+    app: WeakEntity<WeftleafApp>,
+}
+
+type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
 fn render_desktop_attachment(
     req: ImageRenderRequest,
-    image_states: &HashMap<String, CachedImageState>,
+    ctx: &AttachmentContext,
     theme: &MarkdownTheme,
-    weak_app: gpui_kit::WeakEntity<WeftleafApp>,
 ) -> AnyElement {
     if req.is_remote {
-        let remote_url = req.target.clone();
-        return div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .my(px(4.0))
-            .rounded(radius::LG)
-            .bg(theme.surface_subtle)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.5))
-                    .text_color(theme.text_secondary)
-                    .child(format!(
-                        "远程图片未自动加载（默认隐私保护）：{}",
-                        if req.alt.is_empty() {
-                            req.target.as_str()
-                        } else {
-                            req.alt.as_str()
-                        }
-                    )),
+        render_remote_image(&req, ctx, theme)
+    } else {
+        render_local_image(&req, ctx, theme)
+    }
+}
+
+/// Caption shown under a loaded image: the alt text, unless it merely repeats the target.
+fn image_caption(req: &ImageRenderRequest) -> Option<String> {
+    let alt = req.alt.trim();
+    if alt.is_empty() || alt == req.target.trim() {
+        return None;
+    }
+    let file_name = req.target.rsplit(['/', '\\']).next().unwrap_or_default();
+    (alt != file_name).then(|| alt.to_string())
+}
+
+fn render_remote_image(
+    req: &ImageRenderRequest,
+    ctx: &AttachmentContext,
+    theme: &MarkdownTheme,
+) -> AnyElement {
+    let url = req.target.clone();
+    let id = req.id_index;
+    let state = ctx.remote.get(&url).cloned();
+    let loadable = validate_remote_url(&url).is_ok();
+    let host = display_host(&url).unwrap_or("远程地址").to_string();
+    let title = if !req.alt.trim().is_empty() {
+        req.alt.trim().to_string()
+    } else {
+        display_file_name(&url).unwrap_or(&url).to_string()
+    };
+
+    let load_action: UiAction = {
+        let app = ctx.app.clone();
+        let url = url.clone();
+        Rc::new(move |_window, cx| {
+            let _ = app.update(cx, |view, cx| view.load_remote_image_once(url.clone(), cx));
+        })
+    };
+    let open_action: UiAction = {
+        let url = url.clone();
+        Rc::new(move |_window, cx| cx.open_url(&url))
+    };
+
+    let menu = RemoteMenu {
+        url: url.clone(),
+        app: ctx.app.clone(),
+        auto_remote: ctx.auto_remote,
+        load_label: match &state {
+            None if loadable => Some("加载此图片"),
+            Some(CachedImageState::Failed(_) | CachedImageState::Evicted) if loadable => {
+                Some("重新加载此图片")
+            }
+            _ => None,
+        },
+    };
+
+    let body: Stateful<Div> = match &state {
+        Some(CachedImageState::Loaded(loaded)) => {
+            image_frame(id, loaded, image_caption(req), theme, None)
+        }
+        Some(CachedImageState::Loading(_)) => status_card(
+            ("md-remote-img", id),
+            theme,
+            theme.text_muted,
+            title,
+            format!("{host} · 正在加载远程图片…"),
+            vec![CardAction::icon(
+                "md-remote-open",
+                WeftleafIcon::ExternalLink,
+                "在浏览器中打开",
+                open_action,
+            )],
+            id,
+        ),
+        Some(CachedImageState::Failed(reason)) => status_card(
+            ("md-remote-img", id),
+            theme,
+            theme.text_muted,
+            title,
+            format!("{host} · 加载失败：{reason}"),
+            vec![
+                CardAction::text("md-remote-retry", "重试", false, load_action),
+                CardAction::icon(
+                    "md-remote-open",
+                    WeftleafIcon::ExternalLink,
+                    "在浏览器中打开",
+                    open_action,
+                ),
+            ],
+            id,
+        ),
+        Some(CachedImageState::Evicted) => status_card(
+            ("md-remote-img", id),
+            theme,
+            theme.text_muted,
+            title,
+            format!("{host} · 已释放以控制内存占用"),
+            vec![CardAction::text(
+                "md-remote-retry",
+                "重新加载",
+                false,
+                load_action,
+            )],
+            id,
+        ),
+        None => {
+            let (subtitle, mut actions) = if loadable {
+                (
+                    format!("{host} · 远程图片未加载（隐私保护），可右键选择加载"),
+                    vec![CardAction::text(
+                        "md-remote-load",
+                        "加载图片",
+                        true,
+                        load_action,
+                    )],
+                )
+            } else {
+                (format!("{host} · 仅支持预览 http / https 图片"), Vec::new())
+            };
+            actions.push(CardAction::icon(
+                "md-remote-open",
+                WeftleafIcon::ExternalLink,
+                "在浏览器中打开",
+                open_action,
+            ));
+            status_card(
+                ("md-remote-img", id),
+                theme,
+                theme.text_muted,
+                title,
+                subtitle,
+                actions,
+                id,
             )
-            .child(
-                Button::new(("open-remote-img", req.id_index))
-                    .outline()
-                    .compact()
-                    .label("在浏览器打开")
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_url(&remote_url);
-                    }),
+        }
+    };
+
+    body.context_menu(move |popup, _window, _cx| menu.build(popup))
+        .into_any_element()
+}
+
+fn render_local_image(
+    req: &ImageRenderRequest,
+    ctx: &AttachmentContext,
+    theme: &MarkdownTheme,
+) -> AnyElement {
+    let id = req.id_index;
+    let target = req.target.clone();
+    let state = ctx.local.get(&target).cloned();
+    let title = image_caption(req).unwrap_or_else(|| target.clone());
+
+    let reload_action: UiAction = {
+        let app = ctx.app.clone();
+        let (vault_id, from, target) = (ctx.vault_id, ctx.from_rel.clone(), target.clone());
+        Rc::new(move |_window, cx| {
+            let _ = app.update(cx, |view, cx| {
+                view.reload_local_image(vault_id, from.clone(), target.clone(), cx);
+            });
+        })
+    };
+
+    let mut menu = LocalMenu {
+        copy_text: target.clone(),
+        open: None,
+        reload: None,
+        app: ctx.app.clone(),
+    };
+
+    let body: Stateful<Div> = match &state {
+        Some(CachedImageState::Loaded(loaded)) => {
+            let open = loaded.relative_path.clone().map(|rel| {
+                menu.copy_text = rel.clone();
+                let app = ctx.app.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let _ = app.update(cx, |view, cx| {
+                        view.request_open_path(rel.clone(), None, true, window, cx);
+                    });
+                }) as UiAction
+            });
+            menu.open = open.clone();
+            image_frame(id, loaded, image_caption(req), theme, open)
+        }
+        Some(CachedImageState::Loading(_)) => status_card(
+            ("md-local-img", id),
+            theme,
+            theme.text_muted,
+            title,
+            "正在读取本地图片…".to_string(),
+            Vec::new(),
+            id,
+        ),
+        Some(CachedImageState::Failed(reason)) => {
+            menu.reload = Some(reload_action.clone());
+            status_card(
+                ("md-local-img", id),
+                theme,
+                theme.text_muted,
+                title,
+                format!("本地图片暂不可预览：{reason}"),
+                vec![CardAction::text(
+                    "md-local-retry",
+                    "重试",
+                    false,
+                    reload_action,
+                )],
+                id,
             )
-            .into_any_element();
+        }
+        Some(CachedImageState::Evicted) => {
+            menu.reload = Some(reload_action.clone());
+            status_card(
+                ("md-local-img", id),
+                theme,
+                theme.text_muted,
+                title,
+                "已释放以控制内存占用（16 MiB 上限）".to_string(),
+                vec![CardAction::text(
+                    "md-local-retry",
+                    "重新加载",
+                    false,
+                    reload_action,
+                )],
+                id,
+            )
+        }
+        None => status_card(
+            ("md-local-img", id),
+            theme,
+            theme.text_muted,
+            if req.is_wiki_embed {
+                format!("![[{target}]]")
+            } else {
+                title
+            },
+            if is_image_path(&target) {
+                "等待加载本地图片…".to_string()
+            } else {
+                "该嵌入内容暂不支持内联预览".to_string()
+            },
+            Vec::new(),
+            id,
+        ),
+    };
+
+    body.context_menu(move |popup, _window, _cx| menu.build(popup))
+        .into_any_element()
+}
+
+/// Borderless inline picture: natural size up to the reading width (aspect ratio preserved, tall
+/// images capped at [`MAX_INLINE_IMAGE_HEIGHT`]), soft rounded corners, hairline + accent ring on
+/// hover, optional muted caption.
+fn image_frame(
+    id: usize,
+    loaded: &LoadedImage,
+    caption: Option<String>,
+    theme: &MarkdownTheme,
+    on_open: Option<UiAction>,
+) -> Stateful<Div> {
+    let ring = theme.link.opacity(0.6);
+    let hairline = theme.border.opacity(0.55);
+    let fallback_color = theme.text_muted;
+
+    let mut picture = img(ImageSource::Image(Arc::clone(&loaded.image)))
+        .id(("md-img", id))
+        .rounded(radius::MD)
+        .with_fallback(move || {
+            div()
+                .px(px(12.0))
+                .py(px(10.0))
+                .text_size(px(12.5))
+                .text_color(fallback_color)
+                .child("图片解码失败")
+                .into_any_element()
+        });
+
+    let mut frame = div()
+        .id(("md-img-frame", id))
+        .group(IMAGE_FRAME_GROUP)
+        .relative()
+        .flex_none()
+        .max_w(relative(1.0))
+        .rounded(radius::MD);
+
+    match loaded.dimensions {
+        Some(dims) if dims.width > 0 && dims.height > 0 => {
+            let ratio = dims.width as f32 / dims.height as f32;
+            let cap_w = (dims.width as f32)
+                .min(MAX_INLINE_IMAGE_HEIGHT * ratio)
+                .max(1.0);
+            frame = frame.w_full().max_w(px(cap_w)).aspect_ratio(ratio);
+            picture = picture.size_full();
+        }
+        _ => {
+            picture = picture
+                .max_w(relative(1.0))
+                .max_h(px(MAX_INLINE_IMAGE_HEIGHT))
+                .object_fit(ObjectFit::Contain);
+        }
     }
 
-    match image_states.get(&req.target) {
-        Some(CachedImageState::Loaded {
-            image,
-            relative_path,
-            ..
-        }) => {
-            let rel_for_click = relative_path.clone();
-            let img_id = image.id();
-            let hover_border = theme.link;
-            let caption = if req.alt.is_empty() {
-                req.target.as_str()
-            } else {
-                req.alt.as_str()
-            };
-            div()
-                .id(("prev-local-img-card", req.id_index))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .my(px(6.0))
-                .p(px(10.0))
-                .rounded(radius::LG)
-                .bg(theme.surface_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .cursor_pointer()
-                .hover(move |s| s.border_color(hover_border))
+    frame = frame.child(picture).child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded(radius::MD)
+            .border_1()
+            .border_color(hairline)
+            .group_hover(IMAGE_FRAME_GROUP, move |s| s.border_color(ring)),
+    );
+
+    if let Some(open) = on_open {
+        frame = frame.cursor_pointer().on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            open(window, cx);
+        });
+    }
+
+    div()
+        .id(("md-img-wrap", id))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .w_full()
+        .my(px(6.0))
+        .child(frame)
+        .when_some(caption, |el, caption| {
+            el.child(
+                div()
+                    .max_w(relative(1.0))
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .text_color(theme.text_muted)
+                    .child(caption),
+            )
+        })
+}
+
+struct CardAction {
+    id: &'static str,
+    label: Option<&'static str>,
+    icon: Option<(WeftleafIcon, &'static str)>,
+    primary: bool,
+    on_click: UiAction,
+}
+
+impl CardAction {
+    fn text(id: &'static str, label: &'static str, primary: bool, on_click: UiAction) -> Self {
+        Self {
+            id,
+            label: Some(label),
+            icon: None,
+            primary,
+            on_click,
+        }
+    }
+
+    fn icon(
+        id: &'static str,
+        icon: WeftleafIcon,
+        tooltip: &'static str,
+        on_click: UiAction,
+    ) -> Self {
+        Self {
+            id,
+            label: None,
+            icon: Some((icon, tooltip)),
+            primary: false,
+            on_click,
+        }
+    }
+
+    fn render(self, id_index: usize, theme: &MarkdownTheme) -> AnyElement {
+        let on_click = self.on_click;
+        if let (None, Some((icon, tooltip))) = (self.label, self.icon) {
+            return compact_icon_button((self.id, id_index), icon, tooltip)
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let _ = weak_app.update(cx, |view, cx| {
-                        view.request_open_path(rel_for_click.clone(), None, true, window, cx);
-                    });
+                    on_click(window, cx);
                 })
+                .into_any_element();
+        }
+        let accent = theme.link;
+        let hover_bg = if self.primary {
+            accent.opacity(0.18)
+        } else {
+            theme.code_copy_hover_bg
+        };
+        div()
+            .id((self.id, id_index))
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px(px(11.0))
+            .rounded(radius::SM)
+            .text_size(px(12.5))
+            .cursor_pointer()
+            .when(self.primary, |el| {
+                el.bg(accent.opacity(0.10)).text_color(accent)
+            })
+            .when(!self.primary, |el| {
+                el.border_1()
+                    .border_color(theme.border)
+                    .text_color(theme.text_primary)
+            })
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            })
+            .child(self.label.unwrap_or_default())
+            .into_any_element()
+    }
+}
+
+/// Compact inline object card used for every non-loaded image state.
+fn status_card(
+    id: (&'static str, usize),
+    theme: &MarkdownTheme,
+    icon_color: Hsla,
+    title: String,
+    subtitle: String,
+    actions: Vec<CardAction>,
+    id_index: usize,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .w_full()
+        .max_w(px(STATUS_CARD_MAX_WIDTH))
+        .my(px(4.0))
+        .pl(px(10.0))
+        .pr(px(8.0))
+        .py(px(8.0))
+        .rounded(radius::LG)
+        .bg(theme.surface_subtle)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex_none()
+                .size(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius::MD)
+                .bg(theme.bg)
+                .border_1()
+                .border_color(theme.border)
+                .child(MdIcon::Image.render(18.0, icon_color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
                 .child(
-                    img(ImageSource::Image(Arc::clone(image)))
-                        .id(("prev-local-img", img_id))
-                        .max_w(px(640.0))
-                        .max_h(px(400.0))
-                        .rounded(radius::SM),
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
+                        .line_height(px(16.0))
                         .text_color(theme.text_muted)
-                        .child(format!("{caption} ({relative_path}) · 点击查看大图")),
-                )
-                .into_any_element()
+                        .truncate()
+                        .child(subtitle),
+                ),
+        )
+        .children(
+            actions
+                .into_iter()
+                .map(|action| action.render(id_index, theme)),
+        )
+}
+
+/// Right-click menu for remote images.
+struct RemoteMenu {
+    url: String,
+    app: WeakEntity<WeftleafApp>,
+    auto_remote: bool,
+    load_label: Option<&'static str>,
+}
+
+impl RemoteMenu {
+    fn build(&self, mut popup: PopupMenu) -> PopupMenu {
+        if let Some(label) = self.load_label {
+            let app = self.app.clone();
+            let url = self.url.clone();
+            popup = popup.item(
+                PopupMenuItem::new(label)
+                    .icon(sized_icon(WeftleafIcon::Eye, 14.0))
+                    .on_click(move |_, _window, cx| {
+                        let _ =
+                            app.update(cx, |view, cx| view.load_remote_image_once(url.clone(), cx));
+                    }),
+            );
         }
-        Some(CachedImageState::Loading) => div()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(radius::LG)
-            .bg(theme.surface_subtle)
-            .border_1()
-            .border_color(theme.border)
-            .text_size(px(12.5))
-            .text_color(theme.text_secondary)
-            .child(format!("正在加载本地附件：{}…", req.target))
-            .into_any_element(),
-        Some(CachedImageState::Failed(reason)) => div()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(radius::LG)
-            .bg(theme.surface_subtle)
-            .border_1()
-            .border_color(theme.border)
-            .text_size(px(12.5))
-            .text_color(theme.text_secondary)
-            .child(format!("本地附件 `{}` 暂不可预览（{reason}）", req.target))
-            .into_any_element(),
-        None => div()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(radius::LG)
-            .bg(theme.surface_subtle)
-            .border_1()
-            .border_color(theme.border)
-            .text_size(px(12.5))
-            .text_color(theme.text_secondary)
-            .child(if req.is_wiki_embed {
-                format!("![[{}]]", req.target)
-            } else {
-                format!("本地附件：{}", req.target)
-            })
-            .into_any_element(),
+        let app = self.app.clone();
+        let enabled = !self.auto_remote;
+        popup = popup
+            .item(
+                PopupMenuItem::new("始终自动加载远程图片")
+                    .checked(self.auto_remote)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.set_remote_image_autoload(enabled, window, cx);
+                        });
+                    }),
+            )
+            .separator();
+        let url = self.url.clone();
+        popup = popup.item(
+            PopupMenuItem::new("在浏览器中打开")
+                .icon(sized_icon(WeftleafIcon::ExternalLink, 14.0))
+                .on_click(move |_, _window, cx| cx.open_url(&url)),
+        );
+        let url = self.url.clone();
+        let app = self.app.clone();
+        popup.item(
+            PopupMenuItem::new("复制图片地址")
+                .icon(sized_icon(WeftleafIcon::Copy, 14.0))
+                .on_click(move |_, _window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    let _ = app.update(cx, |view, cx| {
+                        view.info_notice = Some("已复制图片地址".to_string());
+                        cx.notify();
+                    });
+                }),
+        )
+    }
+}
+
+/// Right-click menu for local attachments.
+struct LocalMenu {
+    copy_text: String,
+    open: Option<UiAction>,
+    reload: Option<UiAction>,
+    app: WeakEntity<WeftleafApp>,
+}
+
+impl LocalMenu {
+    fn build(&self, mut popup: PopupMenu) -> PopupMenu {
+        if let Some(open) = self.open.clone() {
+            popup = popup.item(
+                PopupMenuItem::new("查看大图")
+                    .icon(sized_icon(WeftleafIcon::Maximize, 14.0))
+                    .on_click(move |_, window, cx| open(window, cx)),
+            );
+        }
+        if let Some(reload) = self.reload.clone() {
+            popup = popup.item(
+                PopupMenuItem::new("重新加载")
+                    .icon(sized_icon(WeftleafIcon::RotateCw, 14.0))
+                    .on_click(move |_, window, cx| reload(window, cx)),
+            );
+        }
+        let text = self.copy_text.clone();
+        let app = self.app.clone();
+        popup.item(
+            PopupMenuItem::new("复制图片路径")
+                .icon(sized_icon(WeftleafIcon::Copy, 14.0))
+                .on_click(move |_, _window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    let _ = app.update(cx, |view, cx| {
+                        view.info_notice = Some("已复制图片路径".to_string());
+                        cx.notify();
+                    });
+                }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_bytes(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.resize(len, 0);
+        bytes
+    }
+
+    fn remote(n: usize) -> ImageKey {
+        ImageKey::Remote(format!("https://example.com/{n}.png"))
+    }
+
+    #[test]
+    fn stale_tokens_are_ignored_after_retry_or_clear() {
+        let mut cache = ImageCache::default();
+        let key = remote(1);
+        let first = cache.begin_load(key.clone());
+        let second = cache.begin_load(key.clone());
+        cache.finish_loaded(
+            &key,
+            first,
+            LocalImageFormat::Png,
+            png_bytes(64),
+            None,
+            None,
+        );
+        assert!(matches!(cache.get(&key), Some(CachedImageState::Loading(t)) if *t == second));
+
+        cache.clear();
+        cache.finish_failed(&key, second, "late".to_string());
+        assert!(
+            cache.get(&key).is_none(),
+            "completion after clear must not resurrect state"
+        );
+    }
+
+    #[test]
+    fn over_budget_entries_become_evicted_markers_and_are_not_reloaded() {
+        let mut cache = ImageCache::default();
+        let chunk = 6 * 1024 * 1024;
+        for n in 0..3 {
+            let key = remote(n);
+            let token = cache.begin_load(key.clone());
+            cache.finish_loaded(
+                &key,
+                token,
+                LocalImageFormat::Png,
+                png_bytes(chunk),
+                None,
+                None,
+            );
+        }
+        assert!(cache.total_bytes() <= MAX_IMAGE_CACHE_BYTES);
+        assert!(matches!(
+            cache.get(&remote(0)),
+            Some(CachedImageState::Evicted)
+        ));
+        assert!(matches!(
+            cache.get(&remote(2)),
+            Some(CachedImageState::Loaded(_))
+        ));
+
+        cache.forget(&remote(0));
+        assert!(cache.get(&remote(0)).is_none());
+    }
+
+    #[test]
+    fn touch_protects_recently_rendered_images_from_eviction() {
+        let mut cache = ImageCache::default();
+        let chunk = 6 * 1024 * 1024;
+        for n in 0..2 {
+            let key = remote(n);
+            let token = cache.begin_load(key.clone());
+            cache.finish_loaded(
+                &key,
+                token,
+                LocalImageFormat::Png,
+                png_bytes(chunk),
+                None,
+                None,
+            );
+        }
+        cache.touch(&remote(0));
+        let key = remote(2);
+        let token = cache.begin_load(key.clone());
+        cache.finish_loaded(
+            &key,
+            token,
+            LocalImageFormat::Png,
+            png_bytes(chunk),
+            None,
+            None,
+        );
+        assert!(matches!(
+            cache.get(&remote(0)),
+            Some(CachedImageState::Loaded(_))
+        ));
+        assert!(matches!(
+            cache.get(&remote(1)),
+            Some(CachedImageState::Evicted)
+        ));
+    }
+
+    #[test]
+    fn caption_skips_alt_that_repeats_target_or_file_name() {
+        let req = |target: &str, alt: &str| ImageRenderRequest {
+            id_index: 1,
+            target: target.to_string(),
+            alt: alt.to_string(),
+            is_remote: false,
+            is_wiki_embed: false,
+        };
+        assert_eq!(image_caption(&req("assets/a.png", "")), None);
+        assert_eq!(image_caption(&req("assets/a.png", "a.png")), None);
+        assert_eq!(image_caption(&req("assets/a.png", "assets/a.png")), None);
+        assert_eq!(
+            image_caption(&req("assets/a.png", "笺织标识")),
+            Some("笺织标识".to_string())
+        );
     }
 }

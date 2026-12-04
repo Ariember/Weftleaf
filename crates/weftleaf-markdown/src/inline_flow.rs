@@ -11,21 +11,22 @@ use std::rc::Rc;
 use gpui_kit::{
     App, AvailableSpace, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element,
     ElementId, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseDownEvent, MouseUpEvent, Pixels,
-    ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, point, px, quad, size, transparent_black,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent,
+    Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, point, px, quad, size, transparent_black,
 };
 
 use crate::latex::{MathBox, MathStyle, layout_math, paint_math_box, parse_latex};
 use crate::parser::Inline;
 use crate::theme::MarkdownTheme;
 
-/// Clickable action associated with an inline span (link, wikilink, or tag).
+/// Clickable action associated with an inline span (link, wikilink, tag, or inline math).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineAction {
     Link { url: String, is_external: bool },
     WikiLink { raw_target: String },
     Tag(String),
+    InlineMath { latex: String, occurrence: usize },
 }
 
 pub type InlineClickHandler = Rc<dyn Fn(InlineAction, &mut Window, &mut App) + 'static>;
@@ -137,6 +138,7 @@ pub struct InlineFlowElement {
     base_weight: FontWeight,
     base_color: Hsla,
     align: FlowAlign,
+    inline_math_clickable: bool,
     on_click: Option<InlineClickHandler>,
     cache: Rc<RefCell<Option<FlowLayoutCache>>>,
 }
@@ -173,6 +175,7 @@ impl InlineFlowElement {
             base_weight,
             base_color,
             align: FlowAlign::Left,
+            inline_math_clickable: false,
             on_click,
             cache: Rc::new(RefCell::new(None)),
         }
@@ -185,6 +188,12 @@ impl InlineFlowElement {
 
     pub fn with_align(mut self, align: FlowAlign) -> Self {
         self.align = align;
+        self
+    }
+
+    /// Enables emitting [`InlineAction::InlineMath`] when clicking rendered `$...$` spans.
+    pub fn with_inline_math_click(mut self, enabled: bool) -> Self {
+        self.inline_math_clickable = enabled;
         self
     }
 
@@ -257,6 +266,8 @@ impl InlineFlowElement {
                 descent: f32,
             },
             Math {
+                latex: String,
+                occurrence: usize,
                 mbox: MathBox,
                 left_margin: f32,
                 right_margin: f32,
@@ -265,6 +276,7 @@ impl InlineFlowElement {
         }
 
         let mut measured = Vec::with_capacity(self.atoms.len());
+        let mut seen_math: Vec<(String, usize)> = Vec::new();
         for (atom_idx, atom) in self.atoms.iter().enumerate() {
             let next_is_punct = matches!(
                 self.atoms.get(atom_idx + 1),
@@ -456,12 +468,25 @@ impl InlineFlowElement {
                     });
                 }
                 FlowAtom::Math { latex, scale } => {
+                    let key = latex.trim();
+                    let occurrence = if let Some((_, count)) =
+                        seen_math.iter_mut().find(|(k, _)| k.as_str() == key)
+                    {
+                        let idx = *count;
+                        *count += 1;
+                        idx
+                    } else {
+                        seen_math.push((key.to_string(), 1));
+                        0
+                    };
                     let ast = parse_latex(latex);
                     let math_fs =
                         (self.font_size * self.theme.math.inline_scale * *scale).max(11.0);
                     let mbox =
                         layout_math(&ast, math_fs, MathStyle::Text, &self.theme.math, window);
                     measured.push(MeasuredAtom::Math {
+                        latex: latex.clone(),
+                        occurrence,
                         mbox,
                         left_margin: 2.0,
                         right_margin: if next_is_punct { 0.5 } else { 2.0 },
@@ -493,6 +518,7 @@ impl InlineFlowElement {
                     mbox,
                     left_margin,
                     right_margin,
+                    ..
                 } => (mbox.width + *left_margin + *right_margin, false, false),
                 MeasuredAtom::HardBreak => (0.0, false, false),
             };
@@ -678,6 +704,8 @@ impl InlineFlowElement {
                                 x += total_w;
                             }
                             MeasuredAtom::Math {
+                                latex,
+                                occurrence,
                                 mbox,
                                 left_margin,
                                 right_margin,
@@ -686,7 +714,9 @@ impl InlineFlowElement {
                                 placed.push(PlacedItem {
                                     x: x + left_margin,
                                     width: w,
-                                    action: None,
+                                    action: self
+                                        .inline_math_clickable
+                                        .then_some(InlineAction::InlineMath { latex, occurrence }),
                                     kind: PlacedKind::Math { mbox },
                                 });
                                 x += w + left_margin + right_margin;
@@ -752,6 +782,7 @@ impl Element for InlineFlowElement {
         let base_weight = self.base_weight;
         let base_color = self.base_color;
         let align = self.align;
+        let inline_math_clickable = self.inline_math_clickable;
         let id = self.id.clone();
 
         let mut style = Style::default();
@@ -785,6 +816,7 @@ impl Element for InlineFlowElement {
                     base_weight,
                     base_color,
                     align,
+                    inline_math_clickable,
                     on_click: None,
                     cache: cache.clone(),
                 };
@@ -874,7 +906,10 @@ impl Element for InlineFlowElement {
             None
         };
 
-        if hovered_action.is_some() {
+        if matches!(
+            hovered_action,
+            Some(InlineAction::Link { .. } | InlineAction::WikiLink { .. } | InlineAction::Tag(_))
+        ) {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
 
@@ -1001,6 +1036,7 @@ impl Element for InlineFlowElement {
             let hitbox_down = hitbox.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
                     && hitbox_down.is_hovered(window)
                     && targets_down
                         .iter()
@@ -1019,6 +1055,7 @@ impl Element for InlineFlowElement {
             let hitbox_up = hitbox.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
                     && hitbox_up.is_hovered(window)
                     && let Some((_, action)) =
                         targets_up.iter().find(|(b, _)| b.contains(&event.position))

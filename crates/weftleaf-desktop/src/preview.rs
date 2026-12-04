@@ -436,6 +436,8 @@ impl WeftleafApp {
         let Some(session) = self.session.as_ref() else {
             return div().id("preview-none").into_any_element();
         };
+        let source_id = session.source_id;
+        let readonly = session.is_readonly();
         let vault_id = session.vault_id;
         let from_rel = session.relative_path.clone();
         let (scope_hi, scope_lo) = session.source_id.as_uuid().as_u64_pair();
@@ -503,6 +505,7 @@ impl WeftleafApp {
         let weak_wiki = cx.entity().downgrade();
         let weak_tag = cx.entity().downgrade();
         let weak_block = cx.entity().downgrade();
+        let weak_bg = cx.entity().downgrade();
         let weak_copy = cx.entity().downgrade();
         let attachments = AttachmentContext {
             local: local_states,
@@ -512,6 +515,8 @@ impl WeftleafApp {
             from_rel: from_rel.clone(),
             app: cx.entity().downgrade(),
         };
+
+        let active_inline_editor = self.render_inline_block_editor(source_id, &md_theme, readonly);
 
         let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
             .compact_padding(compact)
@@ -537,9 +542,14 @@ impl WeftleafApp {
                     this.open_search_with_tag(tag.clone(), window, cx);
                 });
             })
-            .on_block_click(move |line, window, cx| {
+            .on_block_activate(move |activation, window, cx| {
                 let _ = weak_block.update(cx, |this, cx| {
-                    this.jump_editor_to_line(line, window, cx);
+                    this.activate_inline_block_edit(activation, window, cx);
+                });
+            })
+            .on_background_mouse_down(move |window, cx| {
+                let _ = weak_bg.update(cx, |this, cx| {
+                    this.close_inline_block_edit(window, cx);
                 });
             })
             .on_copy_code(move |_code, _window, cx| {
@@ -549,6 +559,10 @@ impl WeftleafApp {
                 });
             })
             .image_renderer(move |req, theme| render_desktop_attachment(req, &attachments, theme));
+
+        if let Some((span, editor_el)) = active_inline_editor {
+            view = view.active_edit_span(span, editor_el);
+        }
 
         if let Some(title) = note_title {
             view = view.document_title(title);

@@ -50,6 +50,7 @@ impl Default for EditorPrefs {
 }
 
 type ChangeCallback<V> = Rc<dyn Fn(&mut V, SourceId, &mut Window, &mut Context<V>)>;
+type FocusCallback<V> = Rc<dyn Fn(&mut V, SourceId, &mut Window, &mut Context<V>)>;
 type BlurCallback<V> = Rc<dyn Fn(&mut V, SourceId, &mut Window, &mut Context<V>)>;
 
 /// Thin adapter isolating GPUI Kit's `EditorState` / `Editor` API from Weftleaf's views and file model.
@@ -64,6 +65,7 @@ pub struct EditorAdapter<V: 'static> {
     placeholder: String,
     prefs: EditorPrefs,
     on_change: ChangeCallback<V>,
+    on_focus: FocusCallback<V>,
     on_blur: BlurCallback<V>,
 }
 
@@ -74,6 +76,7 @@ impl<V: 'static> EditorAdapter<V> {
         window: &mut Window,
         cx: &mut Context<V>,
         on_change: impl Fn(&mut V, SourceId, &mut Window, &mut Context<V>) + 'static,
+        on_focus: impl Fn(&mut V, SourceId, &mut Window, &mut Context<V>) + 'static,
         on_blur: impl Fn(&mut V, SourceId, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
         let prefs = EditorPrefs::default();
@@ -89,6 +92,7 @@ impl<V: 'static> EditorAdapter<V> {
             placeholder: placeholder_str,
             prefs,
             on_change: Rc::new(on_change),
+            on_focus: Rc::new(on_focus),
             on_blur: Rc::new(on_blur),
         }
     }
@@ -166,6 +170,7 @@ impl<V: 'static> EditorAdapter<V> {
 
         let state = Self::build_editor_state(text, &self.placeholder, self.prefs, window, cx);
         let on_change = Rc::clone(&self.on_change);
+        let on_focus = Rc::clone(&self.on_focus);
         let on_blur = Rc::clone(&self.on_blur);
         let subscription =
             cx.subscribe_in(
@@ -173,6 +178,7 @@ impl<V: 'static> EditorAdapter<V> {
                 window,
                 move |view, _, event, window, cx| match event {
                     InputEvent::Change => on_change(view, source_id, window, cx),
+                    InputEvent::Focus => on_focus(view, source_id, window, cx),
                     InputEvent::Blur => on_blur(view, source_id, window, cx),
                     _ => {}
                 },
@@ -283,6 +289,36 @@ impl<V: 'static> EditorAdapter<V> {
 
     pub fn current_text(&self, cx: &App) -> String {
         self.active_state().read(cx).value().to_string()
+    }
+
+    /// Surgically replaces a UTF-8 byte range in the active document while preserving its native
+    /// undo/redo history and without stealing focus from an inline preview editor.
+    ///
+    /// Returns `false` if `range` is out of bounds or does not land on UTF-8 character boundaries.
+    pub fn replace_byte_range(
+        &self,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let state_entity = self.active_state();
+        let valid = {
+            let text = state_entity.read(cx).value();
+            range.start <= range.end
+                && range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+        };
+        if !valid {
+            return false;
+        }
+        let owned = replacement.to_string();
+        state_entity.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            state.replace(owned, window, cx);
+        });
+        true
     }
 
     pub fn is_composing(&self, cx: &App) -> bool {

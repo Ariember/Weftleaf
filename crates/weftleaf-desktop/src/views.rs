@@ -36,6 +36,7 @@ use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, ribbon_icon_button,
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
+use crate::inline_edit::InlineBlockEdit;
 use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
@@ -105,6 +106,7 @@ pub struct WeftleafApp {
 
     // Active editing session & preview/metadata state
     pub(crate) editor: EditorAdapter<Self>,
+    pub(crate) inline_edit: Option<InlineBlockEdit>,
     pub(crate) session: Option<EditorSession>,
     pub(crate) file_preview: Option<FilePreviewSession>,
     preview_loading: bool,
@@ -219,6 +221,9 @@ impl WeftleafApp {
             cx,
             |view, source_id, window, cx| {
                 view.on_editor_text_changed(source_id, window, cx);
+            },
+            |view, source_id, _window, cx| {
+                view.on_main_editor_focus(source_id, cx);
             },
             |view, source_id, window, cx| {
                 view.on_editor_blur(source_id, window, cx);
@@ -426,6 +431,7 @@ impl WeftleafApp {
             sidebar_filter_items: Vec::new(),
             sidebar_filter_loading: false,
             editor,
+            inline_edit: None,
             session: None,
             file_preview: None,
             preview_loading: false,
@@ -673,6 +679,16 @@ impl WeftleafApp {
     /// `Ctrl+Shift+F`, `Esc`, etc.) continue to dispatch even when no text editor
     /// is mounted (empty state, preview-only mode, graph view, or file preview).
     pub(crate) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.graph_open
+            && self.active_overlay.is_none()
+            && self.session.is_some()
+            && let Some(inline) = &self.inline_edit
+        {
+            inline.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+            });
+            return;
+        }
         let editor_mounted = !self.graph_open
             && self.active_overlay.is_none()
             && self.session.is_some()
@@ -689,6 +705,7 @@ impl WeftleafApp {
             self.close_active_overlay(window, cx);
             return;
         }
+        self.dismiss_inline_block_edit();
         self.active_overlay = Some(ActiveOverlay::Settings);
         self.settings_reset_confirm = false;
         window.focus(&self.focus_handle, cx);
@@ -995,6 +1012,7 @@ impl WeftleafApp {
                         view.sidebar_filter_input.update(cx, |input, cx| {
                             input.set_value("", window, cx);
                         });
+                        view.dismiss_inline_block_edit();
                         view.session = None;
                         view.file_preview = None;
                         view.preview_loading = false;
@@ -1401,6 +1419,7 @@ impl WeftleafApp {
                 self.history.push_visit(NavTarget::Note(prev));
             }
         }
+        self.dismiss_inline_block_edit();
         self.graph_open = false;
         self.graph.interaction.reset();
 
@@ -1468,6 +1487,7 @@ impl WeftleafApp {
                 self.history.push_visit(NavTarget::Note(prev));
             }
         }
+        self.dismiss_inline_block_edit();
         self.graph_open = false;
         self.graph.interaction.reset();
 
@@ -1513,6 +1533,7 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_inline_block_edit();
         if self.view_mode == ViewMode::Preview {
             self.view_mode = ViewMode::Split;
         }
@@ -1595,6 +1616,7 @@ impl WeftleafApp {
             cx.notify();
             return;
         }
+        self.dismiss_inline_block_edit();
         self.quick_open_selected = 0;
         self.active_overlay = Some(ActiveOverlay::QuickOpen);
         self.quick_open_input.update(cx, |input, cx| {
@@ -1658,6 +1680,7 @@ impl WeftleafApp {
             cx.notify();
             return;
         }
+        self.dismiss_inline_block_edit();
         self.search_tag_filter = tag_filter;
         self.search_selected = 0;
         self.active_overlay = Some(ActiveOverlay::GlobalSearch);
@@ -1758,6 +1781,7 @@ impl WeftleafApp {
             self.close_active_overlay(window, cx);
             return;
         }
+        self.dismiss_inline_block_edit();
         self.command_selected = 0;
         self.active_overlay = Some(ActiveOverlay::CommandPalette);
         self.command_input.update(cx, |input, cx| {
@@ -2007,6 +2031,7 @@ impl WeftleafApp {
                         } else if let Some(prev) = view.active_path().map(str::to_string) {
                             view.history.push_visit(NavTarget::Note(prev));
                         }
+                        view.dismiss_inline_block_edit();
                         view.file_preview = None;
                         view.preview_loading = false;
                         let buf_rev = view
@@ -2030,7 +2055,7 @@ impl WeftleafApp {
     }
 
     fn can_auto_save_active_session(&self, cx: &gpui_kit::App) -> bool {
-        if self.editor.is_composing(cx) {
+        if self.is_any_editor_composing(cx) {
             return false;
         }
         self.session.as_ref().is_some_and(|session| {
@@ -2045,7 +2070,11 @@ impl WeftleafApp {
         })
     }
 
-    fn flush_active_document_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn flush_active_document_if_dirty(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let is_dirty = self
             .session
             .as_ref()
@@ -2118,8 +2147,9 @@ impl WeftleafApp {
         {
             return;
         }
+        self.sync_or_dismiss_inline_edit_after_main_change(cx);
         let new_rev = self.editor.bump_revision(source_id);
-        let is_composing = self.editor.is_composing(cx);
+        let is_composing = self.is_any_editor_composing(cx);
 
         if let Some(session) = self.session.as_mut() {
             session.buffer_revision = new_rev;
@@ -2169,7 +2199,7 @@ impl WeftleafApp {
             cx.background_executor().timer(delay).await;
 
             let _ = this.update_in(cx, |view, window, cx| {
-                if view.editor.is_composing(cx) {
+                if view.is_any_editor_composing(cx) {
                     return;
                 }
                 let should_save = view.session.as_ref().is_some_and(|session| {
@@ -2254,7 +2284,7 @@ impl WeftleafApp {
 
             let maybe_req = this
                 .update(cx, |view, cx| {
-                    if view.editor.is_composing(cx) {
+                    if view.is_any_editor_composing(cx) {
                         return None;
                     }
                     let session = view.session.as_ref()?;
@@ -2302,7 +2332,7 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editor.is_composing(cx) {
+        if self.is_any_editor_composing(cx) {
             self.info_notice = Some("输入法正在组合中，请先提交候选词再保存".to_string());
             cx.notify();
             return;
@@ -2427,9 +2457,11 @@ impl WeftleafApp {
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
 
                         if !is_clean {
-                            if (want_continue_nav || want_close) && !view.editor.is_composing(cx) {
+                            if (want_continue_nav || want_close)
+                                && !view.is_any_editor_composing(cx)
+                            {
                                 view.save_active_document(want_continue_nav, window, cx);
-                            } else if !view.editor.is_composing(cx) {
+                            } else if !view.is_any_editor_composing(cx) {
                                 view.schedule_auto_save(next_rev, window, cx);
                             }
                         } else if want_close {
@@ -2541,6 +2573,7 @@ impl WeftleafApp {
                         let source_id = doc.source_id;
                         let revision = doc.revision.clone();
                         let created_path = doc.relative_path.clone();
+                        view.dismiss_inline_block_edit();
                         view.info_notice =
                             Some(format!("已另存为独立副本：`{}`", doc.relative_path));
                         let buf_rev = view
@@ -2630,6 +2663,7 @@ impl WeftleafApp {
                                     {
                                         let text = reloaded.content.clone();
                                         let new_rev = reloaded.revision.clone();
+                                        view.dismiss_inline_block_edit();
                                         view.session = Some(EditorSession::from_opened(reloaded));
                                         view.editor.reload_preserving_cursor(
                                             source_id, new_rev, &text, window, cx,
@@ -2758,6 +2792,7 @@ impl WeftleafApp {
             self.graph_open = false;
             self.graph.interaction.reset();
         }
+        self.dismiss_inline_block_edit();
         self.view_mode = mode;
         self.restore_focus(window, cx);
         cx.notify();
@@ -4242,14 +4277,17 @@ impl WeftleafApp {
                     .flex_row()
                     .items_center()
                     .gap(px(16.0))
-                    .when(metrics.is_composing, |el| {
-                        el.child(
-                            div()
-                                .text_color(p.accent)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("输入法组合中"),
-                        )
-                    })
+                    .when(
+                        metrics.is_composing || self.is_inline_edit_composing(cx),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_color(p.accent)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("输入法组合中"),
+                            )
+                        },
+                    )
                     .when(self.session.is_some(), |el| {
                         el.child(format!("行 {}，列 {}", metrics.line, metrics.column))
                             .child(format!("{} 字", metrics.char_count))
@@ -4465,6 +4503,8 @@ impl Render for WeftleafApp {
                     view.graph.settings_open = false;
                     view.graph.active_color_picker = None;
                     cx.notify();
+                } else if view.inline_edit.is_some() {
+                    view.close_inline_block_edit(window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
@@ -4474,6 +4514,8 @@ impl Render for WeftleafApp {
                     view.graph.settings_open = false;
                     view.graph.active_color_picker = None;
                     cx.notify();
+                } else if view.inline_edit.is_some() {
+                    view.close_inline_block_edit(window, cx);
                 }
             }))
             .child(self.render_top_bar(cx))

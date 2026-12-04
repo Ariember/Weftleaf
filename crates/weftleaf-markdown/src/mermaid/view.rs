@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use gpui_kit::{
     App, AvailableSpace, Bounds, ClipboardItem, Element, ElementId, FontWeight, GlobalElementId,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Style, Styled as _, StyledText,
-    ViewElement, Window, div, point, px, relative, rgb, size, transparent_black,
+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
+    ParentElement as _, Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _, Style,
+    Styled as _, StyledText, ViewElement, Window, div, point, px, relative, rgb, size,
+    transparent_black,
 };
 
 use super::ast::{MermaidDiagram, MermaidParseError};
@@ -981,9 +982,14 @@ impl RenderOnce for MermaidBlockView {
         }
 
         if let Some(click_cb) = self.on_click {
-            card = card.on_click(move |_, window, cx| {
-                click_cb(window, cx);
-            });
+            card = card
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    click_cb(window, cx);
+                });
         }
 
         card

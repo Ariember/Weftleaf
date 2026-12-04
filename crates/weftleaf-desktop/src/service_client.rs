@@ -133,6 +133,10 @@ impl ServiceClientHandle {
         &self.profile_display
     }
 
+    pub fn profile_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(self.profile_display.as_str())
+    }
+
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
     }

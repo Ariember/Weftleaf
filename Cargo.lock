@@ -7765,6 +7765,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "gpui-kit",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

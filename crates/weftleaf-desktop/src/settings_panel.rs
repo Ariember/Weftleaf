@@ -11,9 +11,10 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
@@ -21,12 +22,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb,
 };
 use weftleaf_core::{
-    AUTO_SAVE_DELAY_MS_MIN, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, EDITOR_LINE_HEIGHT_MAX,
-    EDITOR_LINE_HEIGHT_MIN, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, IndexState,
-    PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX, PREVIEW_LINE_HEIGHT_MIN,
-    PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, UI_ZOOM_MAX, UI_ZOOM_MIN, UserConfig,
+    AUTO_SAVE_DELAY_MS_MIN, AutoUpdateMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
+    EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN,
+    IndexState, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX,
+    PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, UI_ZOOM_MAX,
+    UI_ZOOM_MIN, UpdateDownloadSource, UserConfig, format_relative_check_time,
+    format_transfer_bytes,
 };
-use weftleaf_markdown::MarkdownTheme;
+use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView};
 
 use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
@@ -38,6 +41,7 @@ use crate::theme::{
     radius, resolve_mono_font, resolve_text_font, resolve_ui_font, ui_rem,
 };
 use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, mix, motion};
+use crate::updater::{GITHUB_RELEASES_PAGE_URL, UpdateState, current_app_version, now_unix_secs};
 use crate::view_models::{SettingsSection, ViewMode};
 use crate::views::{WeftleafApp, app_logo, kbd_hint};
 
@@ -158,10 +162,45 @@ impl FontSlot {
     }
 }
 
-/// Interactive state for the settings panel (all continuous sliders + font picker drill-down).
+/// Select option wrapper for [`AutoUpdateMode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateModeOption(pub AutoUpdateMode);
+
+impl SelectItem for UpdateModeOption {
+    type Value = AutoUpdateMode;
+
+    fn title(&self) -> SharedString {
+        self.0.label().into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.0
+    }
+}
+
+/// Select option wrapper for [`UpdateDownloadSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSourceOption(pub UpdateDownloadSource);
+
+impl SelectItem for UpdateSourceOption {
+    type Value = UpdateDownloadSource;
+
+    fn title(&self) -> SharedString {
+        self.0.label().into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.0
+    }
+}
+
+/// Interactive state for the settings panel (all continuous sliders, update selects, and drill-downs).
 pub struct SettingsViewState {
     pub active_font_picker: Option<FontSlot>,
+    pub active_release_notes: bool,
     pub font_search_input: Entity<InputState>,
+    pub select_update_mode: Entity<SelectState<SearchableVec<UpdateModeOption>>>,
+    pub select_update_source: Entity<SelectState<SearchableVec<UpdateSourceOption>>>,
     pub slider_font_size: Entity<SliderState>,
     pub slider_ui_zoom: Entity<SliderState>,
     pub slider_editor_font_size: Entity<SliderState>,
@@ -179,6 +218,47 @@ impl SettingsViewState {
     pub fn new(initial: &UserConfig, window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
         let font_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索已安装的系统字体…"));
+
+        let initial_update_mode = AutoUpdateMode::from_config_str(&initial.update_auto_mode);
+        let initial_mode_idx = AutoUpdateMode::ALL
+            .iter()
+            .position(|&m| m == initial_update_mode)
+            .unwrap_or(0);
+        let select_update_mode = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(
+                    AutoUpdateMode::ALL
+                        .iter()
+                        .copied()
+                        .map(UpdateModeOption)
+                        .collect::<Vec<_>>(),
+                ),
+                Some(IndexPath::new(initial_mode_idx)),
+                window,
+                cx,
+            )
+        });
+
+        let initial_update_source =
+            UpdateDownloadSource::from_config_str(&initial.update_download_source);
+        let initial_source_idx = UpdateDownloadSource::ALL
+            .iter()
+            .position(|&s| s == initial_update_source)
+            .unwrap_or(0);
+        let select_update_source = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(
+                    UpdateDownloadSource::ALL
+                        .iter()
+                        .copied()
+                        .map(UpdateSourceOption)
+                        .collect::<Vec<_>>(),
+                ),
+                Some(IndexPath::new(initial_source_idx)),
+                window,
+                cx,
+            )
+        });
 
         let slider_font_size = cx.new(|_| {
             SliderState::new()
@@ -253,7 +333,41 @@ impl SettingsViewState {
                 )
         });
 
-        let mut subs = Vec::with_capacity(11);
+        let mut subs = Vec::with_capacity(13);
+
+        subs.push(cx.subscribe_in(
+            &select_update_mode,
+            window,
+            |view, _, event: &SelectEvent<SearchableVec<UpdateModeOption>>, window, cx| {
+                let SelectEvent::Confirm(Some(mode)) = *event else {
+                    return;
+                };
+                view.user_config.update_auto_mode = mode.as_config_str().to_string();
+                view.persist_user_config(cx);
+                if mode.auto_downloads()
+                    && let UpdateState::Available { release } = &view.update_state
+                    && release.asset_url.is_some()
+                {
+                    let release = release.clone();
+                    view.start_update_download(release, window, cx);
+                    return;
+                }
+                cx.notify();
+            },
+        ));
+
+        subs.push(cx.subscribe_in(
+            &select_update_source,
+            window,
+            |view, _, event: &SelectEvent<SearchableVec<UpdateSourceOption>>, _window, cx| {
+                let SelectEvent::Confirm(Some(source)) = *event else {
+                    return;
+                };
+                view.user_config.update_download_source = source.as_config_str().to_string();
+                view.persist_user_config(cx);
+                cx.notify();
+            },
+        ));
 
         subs.push(
             cx.subscribe_in(&font_search_input, window, |_view, _, event, _, cx| {
@@ -425,7 +539,10 @@ impl SettingsViewState {
 
         Self {
             active_font_picker: None,
+            active_release_notes: false,
             font_search_input,
+            select_update_mode,
+            select_update_source,
             slider_font_size,
             slider_ui_zoom,
             slider_editor_font_size,
@@ -441,6 +558,12 @@ impl SettingsViewState {
     }
 
     pub fn sync_from_config(&self, cfg: &UserConfig, window: &mut Window, cx: &mut App) {
+        let mode = AutoUpdateMode::from_config_str(&cfg.update_auto_mode);
+        self.select_update_mode
+            .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
+        let source = UpdateDownloadSource::from_config_str(&cfg.update_download_source);
+        self.select_update_source
+            .update(cx, |s, cx| s.set_selected_value(&source, window, cx));
         self.slider_font_size.update(cx, |s, cx| {
             s.set_value(cfg.editor_font_size.round(), window, cx)
         });
@@ -551,6 +674,21 @@ impl WeftleafApp {
         }
     }
 
+    pub(crate) fn open_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.active_font_picker = None;
+        self.settings.active_release_notes = true;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.active_release_notes {
+            self.settings.active_release_notes = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn select_font_for_slot(
         &mut self,
         slot: FontSlot,
@@ -569,6 +707,7 @@ impl WeftleafApp {
     ) -> AnyElement {
         let section = self.settings_section;
         let active_picker = self.settings.active_font_picker;
+        let active_release_notes = self.settings.active_release_notes;
         // GPUI's `overflow_hidden()` clips to a rectangular mask rather than a
         // rounded rect, so child panes sitting flush against the modal's 1px
         // outer border must carry the matching concentric inner corner radii.
@@ -580,6 +719,8 @@ impl WeftleafApp {
                 self.render_font_picker_subview(slot, p, cx),
                 100 + slot as usize,
             )
+        } else if active_release_notes {
+            (self.render_release_notes_subview(p, cx), 200)
         } else {
             let body = match section {
                 SettingsSection::About => self.render_settings_about(p, cx),
@@ -639,6 +780,77 @@ impl WeftleafApp {
                         .text_size(ui_rem(12.5))
                         .text_color(p.text_secondary)
                         .child(slot.description()),
+                )
+                .into_any_element()
+        } else if active_release_notes {
+            let release_title = self
+                .update_state
+                .latest_release()
+                .map(|r| format!("更新内容 · v{}", r.version))
+                .unwrap_or_else(|| format!("更新内容 · v{}", current_app_version()));
+            let release_desc = self
+                .update_state
+                .latest_release()
+                .and_then(|r| r.published_at.as_deref())
+                .map(|ts| {
+                    format!(
+                        "发布时间：{} · 当前运行 v{}",
+                        ts.split('T').next().unwrap_or(ts),
+                        current_app_version()
+                    )
+                })
+                .unwrap_or_else(|| {
+                    format!(
+                        "当前运行版本 v{} · 发布源 GitHub Ariember/Weftleaf",
+                        current_app_version()
+                    )
+                });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            labeled_icon_button(
+                                "release-notes-back-btn",
+                                WeftleafIcon::ChevronLeft,
+                                "返回关于",
+                                15.0,
+                                false,
+                            )
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.close_release_notes(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.5))
+                                .text_color(p.text_secondary.opacity(0.6))
+                                .child("/ 更新内容"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(release_title),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.5))
+                        .text_color(p.text_secondary)
+                        .child(release_desc),
                 )
                 .into_any_element()
         } else {
@@ -813,6 +1025,7 @@ impl WeftleafApp {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.settings_section = sec;
                     view.settings.active_font_picker = None;
+                    view.settings.active_release_notes = false;
                     view.settings_reset_confirm = false;
                     match sec {
                         SettingsSection::FilesAndLinks => {
@@ -837,10 +1050,15 @@ impl WeftleafApp {
                 .child(
                     div()
                         .min_w_0()
+                        .flex_1()
                         .truncate()
                         .text_size(ui_rem(13.5))
                         .text_color(text_color)
                         .child(sec.label()),
+                )
+                .when(
+                    sec == SettingsSection::About && self.update_state.has_actionable_update(),
+                    |el| el.child(div().flex_none().size(px(7.0)).rounded_full().bg(p.accent)),
                 );
 
             let hover = if selected { clear } else { p.hover_bg };
@@ -2444,6 +2662,7 @@ impl WeftleafApp {
             .flex_col()
             .gap(px(26.0))
             .child(settings_section_card("应用", None, p, vec![about_card]))
+            .child(self.render_update_section_card(p, cx))
             .child(settings_section_card(
                 "语言",
                 None,
@@ -2491,6 +2710,503 @@ impl WeftleafApp {
                     reset_control,
                     p,
                 )],
+            ))
+            .into_any_element()
+    }
+
+    fn render_update_section_card(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> Div {
+        let now = now_unix_secs();
+        let relative_checked =
+            format_relative_check_time(self.user_config.update_last_checked_unix_secs, now);
+        let auto_mode = AutoUpdateMode::from_config_str(&self.user_config.update_auto_mode);
+
+        let (status_title, status_subtitle, status_color, progress_fraction): (
+            String,
+            String,
+            gpui_kit::Hsla,
+            Option<f32>,
+        ) = match &self.update_state {
+            UpdateState::Idle => {
+                let title = if self.user_config.update_last_checked_unix_secs.is_some() {
+                    "已是最新版本".to_string()
+                } else {
+                    format!("当前版本 v{}", current_app_version())
+                };
+                (title, relative_checked, p.text_primary, None)
+            }
+            UpdateState::Checking => (
+                "正在检查更新…".to_string(),
+                "正在向 GitHub Releases 查询最新版本信息".to_string(),
+                p.text_primary,
+                None,
+            ),
+            UpdateState::UpToDate { note, .. } => {
+                let subtitle = match note {
+                    Some(extra) => format!("{relative_checked} · {extra}"),
+                    None => relative_checked,
+                };
+                ("已是最新版本".to_string(), subtitle, p.text_primary, None)
+            }
+            UpdateState::Available { release } => {
+                let size_hint = release
+                    .asset_size
+                    .map(|bytes| format!(" · {}", format_transfer_bytes(bytes)))
+                    .unwrap_or_default();
+                (
+                    format!("发现新版本 v{}", release.version),
+                    format!(
+                        "{relative_checked} · 发布标签 {}{size_hint}",
+                        release.tag_name
+                    ),
+                    p.accent,
+                    None,
+                )
+            }
+            UpdateState::Downloading { release, progress } => {
+                let downloaded = progress.downloaded_bytes();
+                let frac = progress.fraction();
+                let pct_text = frac
+                    .map(|f| format!("（{}%）", (f * 100.0).round() as u32))
+                    .unwrap_or_default();
+                let transfer_text = match progress.total_bytes() {
+                    Some(total) => format!(
+                        "{} / {}",
+                        format_transfer_bytes(downloaded),
+                        format_transfer_bytes(total)
+                    ),
+                    None if downloaded > 0 => format_transfer_bytes(downloaded),
+                    None => "正在连接…".to_string(),
+                };
+                let route = progress.active_route();
+                (
+                    format!("正在下载 v{}{pct_text}", release.version),
+                    format!("{route} · {transfer_text}"),
+                    p.accent,
+                    Some(frac.unwrap_or(0.0)),
+                )
+            }
+            UpdateState::ReadyToInstall { staged } => {
+                let timing = if auto_mode.installs_on_exit() {
+                    "已通过校验，退出应用时将自动安装，也可立即重启安装"
+                } else {
+                    "已通过校验，点击右侧「立即重启安装」完成更新"
+                };
+                (
+                    format!("新版本 v{} 已就绪", staged.release.version),
+                    format!("{timing}（来源：{}）", staged.used_route),
+                    p.status_ok,
+                    None,
+                )
+            }
+            UpdateState::Installing { version, relaunch } => (
+                format!("正在准备安装 v{version}…"),
+                if *relaunch {
+                    "正在保存笔记并重启以替换程序文件".to_string()
+                } else {
+                    "退出后将在后台完成程序文件更新".to_string()
+                },
+                p.accent,
+                None,
+            ),
+            UpdateState::Failed {
+                message,
+                failed_release,
+            } => (
+                if failed_release.is_some() {
+                    "下载更新失败".to_string()
+                } else {
+                    "检查更新失败".to_string()
+                },
+                format!("{message} · {relative_checked}"),
+                p.status_err,
+                None,
+            ),
+        };
+
+        let release_notes_btn = Button::new("update-release-notes-btn")
+            .small()
+            .outline()
+            .label("更新内容")
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.open_release_notes(window, cx);
+            }));
+
+        let action_controls: AnyElement = match &self.update_state {
+            UpdateState::Idle
+            | UpdateState::Checking
+            | UpdateState::UpToDate { .. }
+            | UpdateState::Failed {
+                failed_release: None,
+                ..
+            } => {
+                let checking = matches!(self.update_state, UpdateState::Checking);
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(release_notes_btn)
+                    .child(
+                        Button::new("update-check-btn")
+                            .small()
+                            .outline()
+                            .loading(checking)
+                            .label(if checking {
+                                "检查中…"
+                            } else {
+                                "检查更新"
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.check_for_updates(true, window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Available { release }
+            | UpdateState::Failed {
+                failed_release: Some(release),
+                ..
+            } => {
+                let release_for_dl = release.clone();
+                let html_url = release.html_url.clone();
+                let has_asset = release.asset_url.is_some();
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(release_notes_btn)
+                    .child(if has_asset {
+                        Button::new("update-download-btn")
+                            .small()
+                            .primary()
+                            .label("下载更新")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.start_update_download(release_for_dl.clone(), window, cx);
+                            }))
+                    } else {
+                        Button::new("update-open-github-btn")
+                            .small()
+                            .primary()
+                            .label("前往 GitHub")
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&html_url);
+                            })
+                    })
+                    .child(
+                        compact_icon_button(
+                            "update-recheck-btn",
+                            WeftleafIcon::RefreshCw,
+                            "重新检查更新",
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.check_for_updates(true, window, cx);
+                        })),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Downloading { progress, .. } => {
+                let cancelling = progress.is_cancelled();
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(release_notes_btn)
+                    .child(
+                        Button::new("update-cancel-download-btn")
+                            .small()
+                            .outline()
+                            .disabled(cancelling)
+                            .label(if cancelling {
+                                "取消中…"
+                            } else {
+                                "取消下载"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.cancel_update_download(cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::ReadyToInstall { staged } => {
+                let zip_path = staged.zip_path.clone();
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(release_notes_btn)
+                    .child(
+                        Button::new("update-install-restart-btn")
+                            .small()
+                            .primary()
+                            .label("立即重启安装")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.trigger_restart_and_install_update(window, cx);
+                            })),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "update-reveal-zip-btn",
+                            WeftleafIcon::FolderOpen,
+                            "在资源管理器中显示安装包",
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.reveal_path(&zip_path);
+                        }),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Installing { .. } => div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    Button::new("update-installing-btn")
+                        .small()
+                        .primary()
+                        .loading(true)
+                        .disabled(true)
+                        .label("正在安装…"),
+                )
+                .into_any_element(),
+        };
+
+        let status_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(20.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(ui_rem(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(status_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .text_color(
+                                if matches!(self.update_state, UpdateState::Failed { .. }) {
+                                    p.status_err.opacity(0.9)
+                                } else {
+                                    p.text_secondary
+                                },
+                            )
+                            .child(status_subtitle),
+                    )
+                    .when_some(progress_fraction, |el, frac| {
+                        let fill_w = (frac.clamp(0.04, 1.0) * 240.0).round();
+                        el.child(
+                            div()
+                                .mt(px(5.0))
+                                .w(px(240.0))
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(p.border_subtle)
+                                .overflow_hidden()
+                                .child(div().h_full().w(px(fill_w)).rounded_full().bg(p.accent)),
+                        )
+                    }),
+            )
+            .child(action_controls)
+            .into_any_element();
+
+        let auto_update_row = setting_row(
+            "自动更新",
+            "新版本何时下载、何时安装。",
+            Select::new(&self.settings.select_update_mode)
+                .id("select-update-mode")
+                .small()
+                .w(px(236.0))
+                .menu_width(px(236.0))
+                .accessibility_label("自动更新策略"),
+            p,
+        );
+
+        let download_source_row = setting_row(
+            "下载来源",
+            "按可用线路优先下载，连不上或校验失败时自动退回 GitHub 官方源。",
+            Select::new(&self.settings.select_update_source)
+                .id("select-update-source")
+                .small()
+                .w(px(236.0))
+                .menu_width(px(236.0))
+                .accessibility_label("更新下载来源"),
+            p,
+        );
+
+        settings_section_card(
+            "更新",
+            None,
+            p,
+            vec![status_row, auto_update_row, download_source_row],
+        )
+    }
+
+    fn render_release_notes_subview(
+        &self,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let latest = self.update_state.latest_release().cloned();
+        let github_url = latest
+            .as_ref()
+            .map(|r| r.html_url.clone())
+            .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string());
+
+        let notes_card: AnyElement = if let Some(release) = &latest {
+            let md_source = if release.notes_markdown.trim().is_empty() {
+                format!(
+                    "### {}\n\n该发布版本未附带详细说明文字，可点击下方按钮在 GitHub 查看完整提交与发行记录。",
+                    release.name
+                )
+            } else {
+                release.notes_markdown.clone()
+            };
+            let parsed = MarkdownDocument::parse(&md_source);
+            let body_font = resolve_text_font(&self.user_config, cx);
+            let mono_font = resolve_mono_font(&self.user_config, cx);
+            let mut md_theme = MarkdownTheme::for_dark(p.is_dark)
+                .with_bg(p.surface)
+                .with_body_font_family(body_font)
+                .with_mono_font_family(mono_font)
+                .with_base_font_size(13.5 * self.user_config.ui_zoom)
+                .with_max_reading_width(680.0)
+                .with_code_line_numbers(false);
+            md_theme.link = p.accent;
+            md_theme.link_hover = p.accent;
+            md_theme.link_underline = p.accent.opacity(0.45);
+            md_theme.blockquote_bar = p.accent.opacity(0.65);
+
+            let md_view = MarkdownView::new("settings-release-notes-md", &parsed, &md_theme)
+                .compact_padding(true)
+                .on_link(|url, is_external, _window, cx| {
+                    if is_external || url.starts_with("https://") || url.starts_with("http://") {
+                        cx.open_url(&url);
+                    }
+                });
+
+            div()
+                .flex()
+                .flex_col()
+                .h(px(360.0))
+                .w_full()
+                .child(md_view)
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .px(px(20.0))
+                .py(px(22.0))
+                .child(
+                    div()
+                        .text_size(ui_rem(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(format!("笺织 Weftleaf v{}", current_app_version())),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.5))
+                        .text_color(p.text_secondary)
+                        .child("尚未获取到远程发行说明。你可以立即检查更新，或前往 GitHub Releases 查看完整版本历史。"),
+                )
+                .into_any_element()
+        };
+
+        let mut footer_actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(12.0))
+            .child(
+                labeled_icon_button(
+                    "release-notes-open-github",
+                    WeftleafIcon::ExternalLink,
+                    "在 GitHub 查看发行页",
+                    icon_size::BUTTON_LABEL,
+                    false,
+                )
+                .small()
+                .ghost()
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&github_url);
+                }),
+            );
+
+        let right_cta: AnyElement = match &self.update_state {
+            UpdateState::Available { release } => {
+                let rel = release.clone();
+                Button::new("release-notes-download")
+                    .small()
+                    .primary()
+                    .label("下载此更新")
+                    .disabled(release.asset_url.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_update_download(rel.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            }
+            UpdateState::ReadyToInstall { .. } => Button::new("release-notes-install")
+                .small()
+                .primary()
+                .label("立即重启安装")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.trigger_restart_and_install_update(window, cx);
+                }))
+                .into_any_element(),
+            _ => {
+                let checking = matches!(self.update_state, UpdateState::Checking);
+                Button::new("release-notes-check")
+                    .small()
+                    .outline()
+                    .loading(checking)
+                    .label(if checking {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    })
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.check_for_updates(true, window, cx);
+                    }))
+                    .into_any_element()
+            }
+        };
+        footer_actions = footer_actions.child(right_cta);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(settings_section_card(
+                "发行说明",
+                None,
+                p,
+                vec![notes_card, footer_actions.into_any_element()],
             ))
             .into_any_element()
     }
@@ -3172,6 +3888,22 @@ mod tests {
             assert!(!group.title.is_empty());
             assert!(!group.subtitle.is_empty());
             assert!(!group.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn update_select_options_cover_all_modes_and_sources() {
+        assert_eq!(AutoUpdateMode::ALL.len(), 4);
+        for &mode in AutoUpdateMode::ALL {
+            let opt = UpdateModeOption(mode);
+            assert_eq!(opt.value(), &mode);
+            assert!(!opt.title().is_empty());
+        }
+        assert_eq!(UpdateDownloadSource::ALL.len(), 3);
+        for &source in UpdateDownloadSource::ALL {
+            let opt = UpdateSourceOption(source);
+            assert_eq!(opt.value(), &source);
+            assert!(!opt.title().is_empty());
         }
     }
 }

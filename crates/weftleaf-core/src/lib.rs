@@ -10,6 +10,7 @@ pub mod ports;
 pub mod status;
 pub mod text;
 pub mod tokenizer;
+pub mod update;
 pub mod vault;
 
 pub use config::{
@@ -59,6 +60,10 @@ pub use status::{DaemonStatus, DiagnosticsReport, HealthInfo};
 pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,
     READ_ONLY_HARD_MAX_BYTES, decode_utf8_document, encode_utf8_document,
+};
+pub use update::{
+    AppVersion, AutoUpdateMode, PreReleaseId, UpdateDownloadSource, format_relative_check_time,
+    format_transfer_bytes,
 };
 pub use vault::{
     CreateVaultRequest, DirectoryEntry, DirectoryEntryKind, DirectoryListing, VAULT_MANIFEST_FILE,

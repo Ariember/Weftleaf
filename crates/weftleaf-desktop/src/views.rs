@@ -52,6 +52,7 @@ use crate::theme::{
     ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius, resolve_text_font, ui_rem,
 };
 use crate::ui::HoverFill;
+use crate::updater::UpdateState;
 use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
@@ -141,7 +142,7 @@ pub struct WeftleafApp {
     pub(crate) note_metadata: Option<NoteMetadata>,
     pub(crate) pending_navigation: Option<PendingNavigation>,
     save_in_flight_continue_nav: bool,
-    pending_window_close: bool,
+    pub(crate) pending_window_close: bool,
 
     // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
@@ -180,6 +181,12 @@ pub struct WeftleafApp {
     pub(crate) index_status: Option<IndexStatus>,
     pub(crate) index_rebuilding: bool,
 
+    // Software updater state
+    pub(crate) update_state: UpdateState,
+    pub(crate) update_request_seq: u64,
+    pub(crate) pending_update_relaunch: bool,
+    pub(crate) update_installer_launched: bool,
+
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
     latest_diagnostics_seq: u64,
@@ -216,6 +223,9 @@ pub struct WeftleafApp {
     _index_task: Option<Task<()>>,
     _link_task: Option<Task<()>>,
     _locate_task: Option<Task<()>>,
+    pub(crate) _update_check_task: Option<Task<()>>,
+    pub(crate) _update_download_task: Option<Task<()>>,
+    pub(crate) _update_scheduler_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -537,6 +547,10 @@ impl WeftleafApp {
             daemon_error: None,
             index_status: None,
             index_rebuilding: false,
+            update_state: UpdateState::Idle,
+            update_request_seq: 0,
+            pending_update_relaunch: false,
+            update_installer_launched: false,
             latest_status_seq: 0,
             latest_diagnostics_seq: 0,
             latest_open_seq: 0,
@@ -568,6 +582,9 @@ impl WeftleafApp {
             _index_task: None,
             _link_task: None,
             _locate_task: None,
+            _update_check_task: None,
+            _update_download_task: None,
+            _update_scheduler_task: None,
             _subscriptions: vec![
                 sidebar_filter_sub,
                 outline_filter_sub,
@@ -660,6 +677,7 @@ impl WeftleafApp {
                     view.open_vault_path(path, window, cx);
                 }
                 view.refresh_known_vaults(window, cx);
+                view.start_update_scheduler(window, cx);
                 cx.notify();
             });
         });
@@ -776,6 +794,7 @@ impl WeftleafApp {
         self.dismiss_inline_block_edit();
         self.active_overlay = Some(ActiveOverlay::Settings);
         self.settings.active_font_picker = None;
+        self.settings.active_release_notes = false;
         self.settings
             .sync_from_config(&self.user_config, window, cx);
         self.settings_reset_confirm = false;
@@ -790,6 +809,7 @@ impl WeftleafApp {
 
     pub(crate) fn close_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.active_font_picker = None;
+        self.settings.active_release_notes = false;
         self.settings_reset_confirm = false;
         self.vault_manager.page = VaultManagerPage::Home;
         self.vault_manager.error_message = None;
@@ -2399,7 +2419,7 @@ impl WeftleafApp {
         self._doc_task = Some(task);
     }
 
-    fn can_auto_save_active_session(&self, cx: &gpui_kit::App) -> bool {
+    pub(crate) fn can_auto_save_active_session(&self, cx: &gpui_kit::App) -> bool {
         if self.is_any_editor_composing(cx) {
             return false;
         }
@@ -2453,12 +2473,12 @@ impl WeftleafApp {
     }
 
     fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(session) = &self.session else {
-            return true;
-        };
-        let needs_flush = session.dirty || matches!(session.save_state, SaveState::Saving);
-        if !needs_flush || !self.can_auto_save_active_session(cx) {
-            return true;
+        let needs_flush = self.session.as_ref().is_some_and(|session| {
+            (session.dirty || matches!(session.save_state, SaveState::Saving))
+                && self.can_auto_save_active_session(cx)
+        });
+        if !needs_flush {
+            return self.maybe_launch_exit_update_installer(cx);
         }
         if !self.pending_window_close {
             self.pending_window_close = true;
@@ -2705,7 +2725,9 @@ impl WeftleafApp {
         if !session.dirty {
             if self.pending_window_close {
                 self.pending_window_close = false;
-                window.remove_window();
+                if self.maybe_launch_exit_update_installer(cx) {
+                    window.remove_window();
+                }
             } else if then_continue_nav && let Some(nav) = self.pending_navigation.take() {
                 self.execute_pending_navigation(nav, window, cx);
             }
@@ -2820,7 +2842,9 @@ impl WeftleafApp {
                             }
                         } else if want_close {
                             view.pending_window_close = false;
-                            window.remove_window();
+                            if view.maybe_launch_exit_update_installer(cx) {
+                                window.remove_window();
+                            }
                             return;
                         } else if want_continue_nav
                             && let Some(nav) = view.pending_navigation.take()
@@ -3371,19 +3395,40 @@ impl WeftleafApp {
                 )),
             )
             .child(
-                ribbon_icon_button(
-                    "open-settings",
-                    WeftleafIcon::Settings,
-                    "管理面板与设置 (Ctrl+,)",
-                )
-                .selected(matches!(self.active_overlay, Some(ActiveOverlay::Settings)))
-                .when(
-                    matches!(self.active_overlay, Some(ActiveOverlay::Settings)),
-                    |b| b.text_color(p.icon_active),
-                )
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.open_settings_panel(window, cx);
-                })),
+                div()
+                    .relative()
+                    .child(
+                        ribbon_icon_button(
+                            "open-settings",
+                            WeftleafIcon::Settings,
+                            if self.update_state.has_actionable_update() {
+                                "管理面板与设置 (Ctrl+,) · 有可用更新"
+                            } else {
+                                "管理面板与设置 (Ctrl+,)"
+                            },
+                        )
+                        .selected(matches!(self.active_overlay, Some(ActiveOverlay::Settings)))
+                        .when(
+                            matches!(self.active_overlay, Some(ActiveOverlay::Settings)),
+                            |b| b.text_color(p.icon_active),
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_settings_panel(window, cx);
+                        })),
+                    )
+                    .when(self.update_state.has_actionable_update(), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(5.0))
+                                .right(px(5.0))
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .border_1()
+                                .border_color(p.sidebar_bg),
+                        )
+                    }),
             )
     }
 
@@ -4584,6 +4629,29 @@ impl WeftleafApp {
                                     view.refresh_daemon_status(cx);
                                 })),
                         )
+                    })
+                    .when_some(self.status_bar_update_badge_label(), |el, label| {
+                        el.child(
+                            div()
+                                .id("status-update-pill")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(7.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(p.accent_soft)
+                                .text_size(ui_rem(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_settings_about_updates(window, cx);
+                                }))
+                                .child(div().size(px(5.0)).rounded_full().bg(p.accent))
+                                .child(label),
+                        )
                     }),
             )
             .child(
@@ -4836,6 +4904,10 @@ impl Render for WeftleafApp {
                     && view.settings.active_font_picker.is_some()
                 {
                     view.close_font_picker(window, cx);
+                } else if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
+                    && view.settings.active_release_notes
+                {
+                    view.close_release_notes(window, cx);
                 } else if matches!(view.active_overlay, Some(ActiveOverlay::VaultManager))
                     && view.vault_manager.page == VaultManagerPage::Create
                 {
@@ -4859,6 +4931,10 @@ impl Render for WeftleafApp {
                     && view.settings.active_font_picker.is_some()
                 {
                     view.close_font_picker(window, cx);
+                } else if matches!(view.active_overlay, Some(ActiveOverlay::Settings))
+                    && view.settings.active_release_notes
+                {
+                    view.close_release_notes(window, cx);
                 } else if matches!(view.active_overlay, Some(ActiveOverlay::VaultManager))
                     && view.vault_manager.page == VaultManagerPage::Create
                 {

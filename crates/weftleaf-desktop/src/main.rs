@@ -17,6 +17,7 @@ mod tabs;
 mod tabs_ui;
 mod theme;
 mod ui;
+mod updater;
 mod vault_manager;
 mod view_models;
 mod views;

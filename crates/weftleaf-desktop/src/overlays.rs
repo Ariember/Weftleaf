@@ -39,6 +39,7 @@ pub enum PaletteCommandId {
     ToggleMermaidMode,
     CycleTheme,
     OpenSettings,
+    CheckForUpdates,
     TriggerIndexScan,
     RebuildIndex,
     RefreshDaemon,
@@ -179,6 +180,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "settings config preferences options management 管理面板 设置 偏好 配置 诊断",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::CheckForUpdates,
+        label: "检查软件更新",
+        shortcut: "",
+        keywords: "update upgrade release version check 更新 升级 检查 版本",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::TriggerIndexScan,
         label: "增量扫描当前库",
         shortcut: "",
@@ -255,6 +262,10 @@ impl WeftleafApp {
             }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
             PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),
+            PaletteCommandId::CheckForUpdates => {
+                self.open_settings_about_updates(window, cx);
+                self.check_for_updates(true, window, cx);
+            }
             PaletteCommandId::TriggerIndexScan => self.trigger_active_vault_scan(window, cx),
             PaletteCommandId::RebuildIndex => self.rebuild_active_vault_index(window, cx),
             PaletteCommandId::RefreshDaemon => self.refresh_daemon_status(cx),

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::update::{AutoUpdateMode, UpdateDownloadSource};
+
 pub const UI_FONT_SIZE_MIN: f32 = 12.0;
 pub const UI_FONT_SIZE_MAX: f32 = 16.0;
 pub const UI_ZOOM_MIN: f32 = 0.75;
@@ -192,6 +194,10 @@ pub struct UserConfig {
     pub sync_filename_with_title: bool,
     pub recovery_drafts_enabled: bool,
     pub idle_shutdown_secs: u64,
+    pub update_auto_mode: String,
+    pub update_download_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_last_checked_unix_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_vault_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +238,9 @@ impl Default for UserConfig {
             sync_filename_with_title: true,
             recovery_drafts_enabled: true,
             idle_shutdown_secs: 60,
+            update_auto_mode: AutoUpdateMode::default().as_config_str().to_string(),
+            update_download_source: UpdateDownloadSource::default().as_config_str().to_string(),
+            update_last_checked_unix_secs: None,
             last_vault_path: None,
             window_width: None,
             window_height: None,
@@ -269,6 +278,14 @@ impl UserConfig {
             "preview" => "preview".to_string(),
             _ => "source".to_string(),
         };
+
+        self.update_auto_mode = AutoUpdateMode::from_config_str(&self.update_auto_mode)
+            .as_config_str()
+            .to_string();
+        self.update_download_source =
+            UpdateDownloadSource::from_config_str(&self.update_download_source)
+                .as_config_str()
+                .to_string();
 
         self.ui_font_size = clamp_finite(
             self.ui_font_size,
@@ -338,15 +355,17 @@ impl UserConfig {
     }
 
     /// Resets user-facing preferences to defaults while keeping workspace session state
-    /// (`last_vault_path`, `window_width`, `window_height`).
+    /// (`last_vault_path`, `window_width`, `window_height`, `update_last_checked_unix_secs`).
     pub fn reset_preferences(&mut self) {
         let last_vault_path = self.last_vault_path.clone();
         let window_width = self.window_width;
         let window_height = self.window_height;
+        let update_last_checked_unix_secs = self.update_last_checked_unix_secs;
         *self = Self {
             last_vault_path,
             window_width,
             window_height,
+            update_last_checked_unix_secs,
             ..Self::default()
         };
     }
@@ -399,6 +418,8 @@ mod tests {
             preview_max_width: 200.0,
             auto_save_file: false,
             auto_save_delay_ms: 10,
+            update_auto_mode: "ASK_BEFORE_DOWNLOAD".to_string(),
+            update_download_source: "INVALID_SOURCE".to_string(),
             window_width: Some(100.0),
             window_height: Some(f32::INFINITY),
             ..UserConfig::default()
@@ -422,6 +443,8 @@ mod tests {
         assert_eq!(cfg.preview_max_width, PREVIEW_MAX_WIDTH_MIN);
         assert!(cfg.auto_save_file);
         assert_eq!(cfg.auto_save_delay_ms, AUTO_SAVE_DELAY_MS_MIN);
+        assert_eq!(cfg.update_auto_mode, "ask_before_download");
+        assert_eq!(cfg.update_download_source, "auto");
         assert_eq!(cfg.window_width, None);
         assert_eq!(cfg.window_height, None);
     }
@@ -439,6 +462,9 @@ mod tests {
             auto_save_file: false,
             auto_save_delay_ms: 3000,
             editor_font_size: 20.0,
+            update_auto_mode: "manual_only".to_string(),
+            update_download_source: "github".to_string(),
+            update_last_checked_unix_secs: Some(1_796_379_000),
             last_vault_path: Some("C:/notes".to_string()),
             window_width: Some(1440.0),
             window_height: Some(900.0),
@@ -456,6 +482,9 @@ mod tests {
         assert!(cfg.auto_save_file);
         assert_eq!(cfg.auto_save_delay_ms, 200);
         assert_eq!(cfg.editor_font_size, 16.0);
+        assert_eq!(cfg.update_auto_mode, "auto_install_on_exit");
+        assert_eq!(cfg.update_download_source, "auto");
+        assert_eq!(cfg.update_last_checked_unix_secs, Some(1_796_379_000));
         assert_eq!(cfg.last_vault_path.as_deref(), Some("C:/notes"));
         assert_eq!(cfg.window_width, Some(1440.0));
         assert_eq!(cfg.window_height, Some(900.0));

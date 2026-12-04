@@ -42,6 +42,7 @@
 | 独立派生索引库 `profile/index.sqlite`（FTS5 建表/写入/查询/删除/重建）与双库隔离 | 已验证 | `schema_version = 2`（`content='', contentless_delete=1, detail=column`，`rowid = chunk_id` 精确删除），独立 1 writer + 2 read-only 连接池（每连接 4 MiB cache 上限）；实测物理删除 `index.sqlite` 并重建后 `state.sqlite` 与恢复记录 100% 保留 |
 | 增量扫描器与 `notify 9.0.0` watcher（防抖去重、溢出协调、删除与重命名收敛） | 已验证 | 跨进程 Windows 集成测试实测外部新建、修改、重命名、删除后搜索结果与反链自动收敛；后台 2 并发上限 + 64 篇小批提交与 `state.sqlite` 批量事务不阻塞并发读写 |
 | 无词典中文（单字+双字）与代码符号词法检索、安全查询转义、原文高亮与绑定分页 cursor | 已验证 | 覆盖单/双字中文、`snake_case`/`PascalCase`/`C++`、FTS5 运算符安全转义、跨 vault 越权 cursor 返回 `PermissionDenied`、generation 推进返回 `StaleRevision` |
+| 全文检索候选排序优化 | 已验证 | SQLite 在排序时按候选上限保留分块，同分按分块 ID 排序。万篇库热 IPC 检索 P95 从 84.49 ms 降至 46.94 ms，旧索引和分页游标通过跨版本验证。见 [全文检索候选排序验证](verification/s2-verification.md#全文检索候选排序验证2026-12-04) |
 | `[[wikilink]]`、普通 Markdown 内链、标题锚点、歧义列表与反向链接 | 已验证 | 明确路径优先、唯一文件名解析、多候选同名显式返回 `Ambiguous`（绝不随机选择）、缺失目标返回 `Unresolved` 支持一键创建、越界相对路径返回 `Blocked` |
 | 旧来源定位过期校验（`locate_source`） | 已验证 | 磁盘修改后返回 `StaleRevision` + 新版本摘要 + 标题重定位行号，删除文件返回 `deleted = true`，UI 显式横幅提示 |
 | 命令行索引重建与检索（`weftleaf-cli index rebuild --vault <id>` / `status` / `scan` / `search` / `vaults`） | 已验证 | 跨进程实测 CLI 重建与检索通过，且 `weftleaf-cli` 保持零 GPUI/SQLite/pulldown-cmark/notify 依赖 |

@@ -155,6 +155,32 @@
 | Windows 11 真机窗口渲染实测（`weftleaf.exe --vault ... --file ...` + Per-Monitor DPI 感知 `PrintWindow` 截图 `1543×1022`） | 已验证（静态渲染） | 实测打开 PNG（浅色）、SVG（深色）、CSV（深色）、JSON（浅色）、PDF（浅色）均正常渲染、零缺失图标、状态栏/缩放工具栏/元信息栏完整对齐且 `WM_CLOSE` 均干净退出（`exit_code = 0`）；同时通过截图复核发现并修复了 CSV 末尾空行多计 1 行的问题 |
 | 键鼠缩放按钮点击、底色切换、SVG/CSV/JSON 视图切换、`Alt+←/→`、系统默认应用打开及 100%/150%/200% 多档 DPI 交互 | **未验证** | 需人工在 Windows 真机前台窗口交互操作复核 |
 
+## 全文检索候选排序验证（2026-12-04）
+
+SQLite 3.54.1 的 `EXPLAIN QUERY PLAN` 对照显示，`ORDER BY rank` 由 FTS5 对匹配分块排序，`ORDER BY rank, rowid` 交由 SQLite 在候选 `LIMIT` 内排序。同分候选按分块 ID 递增，后续仍使用原文计算结果分数和高亮。
+
+在 Windows 11 26200、Intel Core i9-14900HX、Rust 1.100.1 上，以 `ee2fa0d` 为基线。两轮均运行 `cargo build --workspace --release --locked` 与 [S2 基准脚本](../../scripts/bench-s2.ps1)，复用同一桌面端和 CLI 二进制，分别采用优化前后的 `weftleafd.exe`。两轮的语料清单、分块数和每类查询命中数相同。每库用同一条热 Named Pipe 连接执行 8 类查询各 20 次。
+
+| 数据集 | P50 | P95 | P95 降幅 | 最慢样本 |
+| --- | --- | --- | --- | --- |
+| V1（2,000 篇） | 16.97 → 13.65 ms | 22.38 → 17.92 ms | 19.9% | 24.92 → 20.24 ms |
+| V2（10,000 篇） | 27.54 → 14.43 ms | 84.49 → 46.94 ms | 44.4% | 96.36 → 53.48 ms |
+
+V2 双字查询 `索引` 的 P95 从 95.78 ms 降至 53.07 ms。V1 和 V2 冷建索引分别为 8.60 → 8.67 s 和 50.52 → 52.94 s。V2 检索后 daemon 的 Private Bytes 为 25.70 → 25.33 MiB，Working Set 为 34.57 → 33.97 MiB。
+
+| 已索引 V1 单次采样 | 基线 | 优化后 |
+| --- | --- | --- |
+| 首次可见窗口 | 1,557 ms | 329 ms |
+| 桌面端 Private Bytes / Working Set | 100.84 / 96.62 MiB | 117.50 / 118.82 MiB |
+| daemon Private Bytes / Working Set | 9.42 / 18.43 MiB | 10.25 / 19.14 MiB |
+| 双进程合计 Private Bytes | 110.26 MiB | 127.75 MiB |
+| 桌面端 GPU Dedicated / Shared | 78.77 / 2.45 MiB | 53.66 / 4.25 MiB |
+| 关闭桌面端后 daemon Private Bytes / Working Set | 9.45 / 18.43 MiB | 10.45 / 19.13 MiB |
+
+启动、冷建索引和进程资源为单次采样，检索收益以合成库的热 IPC 数据为准。本轮未测试真实笔记库、编辑帧率、IME 或多档 DPI。
+
+格式检查、storage/daemon Clippy（`-D warnings`）与 core/storage/daemon 的 64 项测试通过。新增测试覆盖普通和标签检索的同分候选截取。以基线 daemon 生成索引和分页游标，分别重启基线与优化版 daemon 后，全文结果、高亮、标签过滤和分页响应逐字段一致。
+
 ## 下一阶段入口（S3）
 
 1. 先由人工在 Windows 真机打开 `fixtures/demo-vault` 复核 S0–S2 交互清单（中文 IME、100%/150%/200% 缩放、编辑/分栏/预览切换、本地图片 `weftleaf-mark.png` 展示、歧义链接 `[[架构]]` 弹窗、`Ctrl+P` / `Ctrl+Shift+F` / `Ctrl+Shift+P`）。

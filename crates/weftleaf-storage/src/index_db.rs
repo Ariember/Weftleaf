@@ -1712,12 +1712,13 @@ fn query_fts_candidates(
     tag_filter_lower: Option<&str>,
     max_candidates: usize,
 ) -> Result<Vec<FtsCandidate>, CoreError> {
+    // Breaking ties by rowid lets SQLite apply LIMIT during the sort.
     let sql = if tag_filter_lower.is_some() {
         "WITH top_hits AS MATERIALIZED (
             SELECT rowid AS chunk_id, rank
             FROM fts_chunks
             WHERE fts_chunks MATCH ?1
-            ORDER BY rank
+            ORDER BY rank, rowid
             LIMIT ?4
          )
          SELECT s.source_id, s.relative_path, s.title, s.revision,
@@ -1737,7 +1738,7 @@ fn query_fts_candidates(
             SELECT rowid AS chunk_id, rank
             FROM fts_chunks
             WHERE fts_chunks MATCH ?1
-            ORDER BY rank
+            ORDER BY rank, rowid
             LIMIT ?3
          )
          SELECT s.source_id, s.relative_path, s.title, s.revision,
@@ -3168,4 +3169,42 @@ fn map_index_sql_err(err: rusqlite::Error) -> CoreError {
         ErrorCode::IndexUnavailable,
         format!("derived index database error: {err}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weftleaf_core::markdown::parse_markdown;
+
+    #[test]
+    fn fts_candidate_limit_keeps_first_chunks_with_equal_rank() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IndexDb::open(&dir.path().join("index.sqlite")).unwrap();
+        let vault_id = VaultId::new();
+        let text = "---\ntags: [rust]\n---\n\n索引\n";
+        let batch = ["z.md", "a.md", "b.md"].map(|path| {
+            prepare_source_index(
+                vault_id,
+                SourceId::new(),
+                path.into(),
+                SourceRevision::from_bytes(text.as_bytes()),
+                text.len() as u64,
+                None,
+                parse_markdown(text),
+            )
+        });
+        index.upsert_source_batch(&batch).unwrap();
+
+        let conn = index.lock_reader().unwrap();
+        let tagged_query = format!("tag_tokens : \"{}\" \"索引\"", tag_fts_token("rust"));
+        for (query, tag_filter) in [("\"索引\"", None), (tagged_query.as_str(), Some("rust"))] {
+            let candidates =
+                query_fts_candidates(&conn, &vault_id.to_string(), query, tag_filter, 2).unwrap();
+            let paths: Vec<_> = candidates
+                .iter()
+                .map(|c| c.relative_path.as_str())
+                .collect();
+            assert_eq!(paths, ["z.md", "a.md"]);
+        }
+    }
 }

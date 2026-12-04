@@ -19,6 +19,58 @@ pub struct LineRange {
     pub end_line: u32,
 }
 
+/// Half-open UTF-8 byte span (`start..end`) in the original Markdown source passed to
+/// [`MarkdownDocument::parse`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SourceSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl SourceSpan {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end: end.max(start),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    pub fn range(self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+
+    /// Returns `true` if `self` and `other` share at least one byte (or are both empty at the
+    /// exact same offset).
+    pub fn overlaps(self, other: Self) -> bool {
+        if self.is_empty() && other.is_empty() {
+            self.start == other.start
+        } else if self.is_empty() {
+            self.start >= other.start && self.start < other.end
+        } else if other.is_empty() {
+            other.start >= self.start && other.start < self.end
+        } else {
+            self.start < other.end && other.start < self.end
+        }
+    }
+
+    /// Safely slices `source` if both bounds lie within `source` on UTF-8 character boundaries.
+    pub fn slice(self, source: &str) -> Option<&str> {
+        if self.start <= self.end
+            && self.end <= source.len()
+            && source.is_char_boundary(self.start)
+            && source.is_char_boundary(self.end)
+        {
+            Some(&source[self.start..self.end])
+        } else {
+            None
+        }
+    }
+}
+
 /// Column text alignment for Markdown tables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TableAlign {
@@ -61,6 +113,7 @@ pub struct Frontmatter {
     pub tags: Vec<String>,
     pub properties: Vec<FrontmatterProperty>,
     pub range: LineRange,
+    pub span: SourceSpan,
 }
 
 /// Inline content nodes inside paragraphs, headings, callout titles, and table cells.
@@ -118,6 +171,7 @@ pub struct FootnoteDef {
     pub label: String,
     pub blocks: Vec<Block>,
     pub range: LineRange,
+    pub span: SourceSpan,
 }
 
 /// Block-level AST nodes of a parsed Markdown document.
@@ -128,24 +182,29 @@ pub enum Block {
         plain_text: String,
         inlines: Vec<Inline>,
         range: LineRange,
+        span: SourceSpan,
     },
     Paragraph {
         inlines: Vec<Inline>,
         range: LineRange,
+        span: SourceSpan,
     },
     DisplayMath {
         latex: String,
         range: LineRange,
+        span: SourceSpan,
     },
     Mermaid {
         code: String,
         range: LineRange,
+        span: SourceSpan,
     },
     CodeBlock {
         language: Option<String>,
         code: String,
         notice: Option<String>,
         range: LineRange,
+        span: SourceSpan,
     },
     Callout {
         kind: CalloutKind,
@@ -154,29 +213,73 @@ pub enum Block {
         foldable: Option<bool>,
         blocks: Vec<Block>,
         range: LineRange,
+        span: SourceSpan,
     },
     BlockQuote {
         blocks: Vec<Block>,
         range: LineRange,
+        span: SourceSpan,
     },
     List {
         ordered_start: Option<u64>,
         items: Vec<ListItem>,
         range: LineRange,
+        span: SourceSpan,
     },
     Table {
         alignments: Vec<TableAlign>,
         headers: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
         range: LineRange,
+        span: SourceSpan,
     },
     ThematicBreak {
         range: LineRange,
+        span: SourceSpan,
     },
     RawHtml {
         raw: String,
         range: LineRange,
+        span: SourceSpan,
     },
+}
+
+impl Block {
+    pub fn range(&self) -> LineRange {
+        match self {
+            Self::Heading { range, .. }
+            | Self::Paragraph { range, .. }
+            | Self::DisplayMath { range, .. }
+            | Self::Mermaid { range, .. }
+            | Self::CodeBlock { range, .. }
+            | Self::Callout { range, .. }
+            | Self::BlockQuote { range, .. }
+            | Self::List { range, .. }
+            | Self::Table { range, .. }
+            | Self::ThematicBreak { range, .. }
+            | Self::RawHtml { range, .. } => *range,
+        }
+    }
+
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Self::Heading { span, .. }
+            | Self::Paragraph { span, .. }
+            | Self::DisplayMath { span, .. }
+            | Self::Mermaid { span, .. }
+            | Self::CodeBlock { span, .. }
+            | Self::Callout { span, .. }
+            | Self::BlockQuote { span, .. }
+            | Self::List { span, .. }
+            | Self::Table { span, .. }
+            | Self::ThematicBreak { span, .. }
+            | Self::RawHtml { span, .. } => *span,
+        }
+    }
+
+    pub fn is_display_math(&self) -> bool {
+        matches!(self, Self::DisplayMath { .. })
+    }
 }
 
 /// Extracted heading item for table-of-contents / outline panels.
@@ -199,9 +302,10 @@ pub struct MarkdownDocument {
 impl MarkdownDocument {
     /// Parses a UTF-8 Markdown document (tolerating an optional leading UTF-8 BOM).
     pub fn parse(input: &str) -> Self {
-        let text = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+        let bom_len = if input.starts_with('\u{FEFF}') { 3 } else { 0 };
+        let text = &input[bom_len..];
         let line_index = LineIndex::new(text);
-        let (frontmatter, body_start) = extract_frontmatter(text, &line_index);
+        let (frontmatter, body_start) = extract_frontmatter(input, bom_len, text, &line_index);
         let body = &text[body_start..];
 
         let mut opts = Options::empty();
@@ -213,7 +317,7 @@ impl MarkdownDocument {
         opts.insert(Options::ENABLE_SUPERSCRIPT);
         opts.insert(Options::ENABLE_SUBSCRIPT);
 
-        let mut builder = DocBuilder::new(&line_index);
+        let mut builder = DocBuilder::new(input, bom_len, &line_index);
         for (event, rel_range) in Parser::new_ext(body, opts).into_offset_iter() {
             let abs_start = body_start + rel_range.start;
             let abs_end = body_start + rel_range.end;
@@ -420,7 +524,44 @@ impl LineIndex {
     }
 }
 
-fn extract_frontmatter(text: &str, line_index: &LineIndex) -> (Option<Frontmatter>, usize) {
+/// Trims leading and trailing line terminators (`\r\n` / `\n`) that `pulldown-cmark` attaches
+/// around block boundaries, while keeping horizontal indentation and interior newlines intact.
+fn normalize_block_span(input: &str, bom_len: usize, start: usize, end: usize) -> SourceSpan {
+    let mut s = (bom_len + start).min(input.len());
+    let mut e = (bom_len + end).min(input.len()).max(s);
+    while s < input.len() && !input.is_char_boundary(s) {
+        s += 1;
+    }
+    while e > s && !input.is_char_boundary(e) {
+        e -= 1;
+    }
+    while s < e {
+        if input[s..e].starts_with("\r\n") {
+            s += 2;
+        } else if input[s..e].starts_with('\n') {
+            s += 1;
+        } else {
+            break;
+        }
+    }
+    while s < e {
+        if input[s..e].ends_with("\r\n") {
+            e -= 2;
+        } else if input[s..e].ends_with('\n') {
+            e -= 1;
+        } else {
+            break;
+        }
+    }
+    SourceSpan::new(s, e)
+}
+
+fn extract_frontmatter(
+    input: &str,
+    bom_len: usize,
+    text: &str,
+    line_index: &LineIndex,
+) -> (Option<Frontmatter>, usize) {
     let first_line_end = if text.starts_with("---\r\n") {
         5
     } else if text.starts_with("---\n") {
@@ -584,6 +725,7 @@ fn extract_frontmatter(text: &str, line_index: &LineIndex) -> (Option<Frontmatte
         tags,
         properties,
         range: line_index.range(0, body_start),
+        span: normalize_block_span(input, bom_len, 0, body_start),
     };
     (Some(fm), body_start)
 }
@@ -729,6 +871,8 @@ enum Container {
 }
 
 struct DocBuilder<'a> {
+    input: &'a str,
+    bom_len: usize,
     line_index: &'a LineIndex,
     stack: Vec<Container>,
     footnotes: Vec<FootnoteDef>,
@@ -736,13 +880,19 @@ struct DocBuilder<'a> {
 }
 
 impl<'a> DocBuilder<'a> {
-    fn new(line_index: &'a LineIndex) -> Self {
+    fn new(input: &'a str, bom_len: usize, line_index: &'a LineIndex) -> Self {
         Self {
+            input,
+            bom_len,
             line_index,
             stack: vec![Container::Root(Vec::new())],
             footnotes: Vec::new(),
             pending_text: String::new(),
         }
+    }
+
+    fn span(&self, start: usize, end: usize) -> SourceSpan {
+        normalize_block_span(self.input, self.bom_len, start, end)
     }
 
     fn flush_pending_text(&mut self) {
@@ -900,11 +1050,13 @@ impl<'a> DocBuilder<'a> {
                         plain_text,
                     }) = self.stack.pop()
                     {
+                        let span = self.span(h_start, end);
                         self.push_block(Block::Heading {
                             level,
                             plain_text: plain_text.trim().to_string(),
                             inlines,
                             range: self.line_index.range(h_start, end),
+                            span,
                         });
                     }
                 }
@@ -916,9 +1068,11 @@ impl<'a> DocBuilder<'a> {
                     {
                         let trimmed = trim_edge_breaks(inlines);
                         if !trimmed.is_empty() {
+                            let span = self.span(p_start, end);
                             self.push_block(Block::Paragraph {
                                 inlines: trimmed,
                                 range: self.line_index.range(p_start, end),
+                                span,
                             });
                         }
                     }
@@ -931,6 +1085,7 @@ impl<'a> DocBuilder<'a> {
                     }) = self.stack.pop()
                     {
                         let range = self.line_index.range(c_start, end);
+                        let span = self.span(c_start, end);
                         let lower_lang = language.as_deref().map(str::to_ascii_lowercase);
                         if matches!(
                             lower_lang.as_deref(),
@@ -939,15 +1094,17 @@ impl<'a> DocBuilder<'a> {
                             self.push_block(Block::DisplayMath {
                                 latex: code.trim().to_string(),
                                 range,
+                                span,
                             });
                         } else if matches!(lower_lang.as_deref(), Some("mermaid") | Some("mmd")) {
-                            self.push_block(Block::Mermaid { code, range });
+                            self.push_block(Block::Mermaid { code, range, span });
                         } else {
                             self.push_block(Block::CodeBlock {
                                 language,
                                 code,
                                 notice: None,
                                 range,
+                                span,
                             });
                         }
                     }
@@ -959,7 +1116,8 @@ impl<'a> DocBuilder<'a> {
                     }) = self.stack.pop()
                     {
                         let range = self.line_index.range(q_start, end);
-                        let block = try_upgrade_callout(blocks, range);
+                        let span = self.span(q_start, end);
+                        let block = try_upgrade_callout(blocks, range, span);
                         self.push_block(block);
                     }
                 }
@@ -970,10 +1128,12 @@ impl<'a> DocBuilder<'a> {
                         items,
                     }) = self.stack.pop()
                     {
+                        let span = self.span(l_start, end);
                         self.push_block(Block::List {
                             ordered_start,
                             items,
                             range: self.line_index.range(l_start, end),
+                            span,
                         });
                     }
                 }
@@ -986,6 +1146,7 @@ impl<'a> DocBuilder<'a> {
                     }) = self.stack.pop()
                     {
                         let range = self.line_index.range(i_start, end);
+                        let span = self.span(i_start, end);
                         let trimmed = trim_edge_breaks(inline_buf);
                         if !trimmed.is_empty() {
                             blocks.insert(
@@ -993,6 +1154,7 @@ impl<'a> DocBuilder<'a> {
                                 Block::Paragraph {
                                     inlines: trimmed,
                                     range,
+                                    span,
                                 },
                             );
                         }
@@ -1046,11 +1208,13 @@ impl<'a> DocBuilder<'a> {
                         ..
                     }) = self.stack.pop()
                     {
+                        let span = self.span(t_start, end);
                         self.push_block(Block::Table {
                             alignments,
                             headers,
                             rows,
                             range: self.line_index.range(t_start, end),
+                            span,
                         });
                     }
                 }
@@ -1061,10 +1225,12 @@ impl<'a> DocBuilder<'a> {
                         blocks,
                     }) = self.stack.pop()
                     {
+                        let span = self.span(f_start, end);
                         self.footnotes.push(FootnoteDef {
                             label,
                             blocks,
                             range: self.line_index.range(f_start, end),
+                            span,
                         });
                     }
                 }
@@ -1074,9 +1240,11 @@ impl<'a> DocBuilder<'a> {
                         raw,
                     }) = self.stack.pop()
                     {
+                        let span = self.span(h_start, end);
                         self.push_block(Block::RawHtml {
                             raw,
                             range: self.line_index.range(h_start, end),
+                            span,
                         });
                     }
                 }
@@ -1162,6 +1330,7 @@ impl<'a> DocBuilder<'a> {
             }
             Event::DisplayMath(math) => {
                 let range = self.line_index.range(start, end);
+                let span = self.span(start, end);
                 let latex = math.trim().to_string();
                 // pulldown-cmark frequently emits `DisplayMath` inside an open `Paragraph`.
                 // Split the paragraph around the centered DisplayMath block cleanly.
@@ -1173,28 +1342,32 @@ impl<'a> DocBuilder<'a> {
                     {
                         let before = trim_edge_breaks(inlines);
                         if !before.is_empty() {
+                            let before_span = self.span(p_start, start);
                             self.push_block(Block::Paragraph {
                                 inlines: before,
                                 range: self.line_index.range(p_start, start),
+                                span: before_span,
                             });
                         }
-                        self.push_block(Block::DisplayMath { latex, range });
+                        self.push_block(Block::DisplayMath { latex, range, span });
                         self.stack.push(Container::Paragraph {
                             start: end,
                             inlines: Vec::new(),
                         });
                     }
                 } else {
-                    self.push_block(Block::DisplayMath { latex, range });
+                    self.push_block(Block::DisplayMath { latex, range, span });
                 }
             }
             Event::Html(html) => {
                 if let Some(Container::HtmlBlock { raw, .. }) = self.stack.last_mut() {
                     raw.push_str(&html);
                 } else {
+                    let span = self.span(start, end);
                     self.push_block(Block::RawHtml {
                         raw: html.to_string(),
                         range: self.line_index.range(start, end),
+                        span,
                     });
                 }
             }
@@ -1214,8 +1387,10 @@ impl<'a> DocBuilder<'a> {
                 }
             }
             Event::Rule => {
+                let span = self.span(start, end);
                 self.push_block(Block::ThematicBreak {
                     range: self.line_index.range(start, end),
+                    span,
                 });
             }
             Event::TaskListMarker(checked) => {
@@ -1267,6 +1442,7 @@ impl<'a> DocBuilder<'a> {
                     blocks.push(Block::Paragraph {
                         inlines: flushed,
                         range: LineRange::default(),
+                        span: SourceSpan::default(),
                     });
                 }
                 blocks.push(block);
@@ -1296,30 +1472,51 @@ fn trim_edge_breaks(mut inlines: Vec<Inline>) -> Vec<Inline> {
 }
 
 /// Detects Obsidian / GitHub callout syntax (`> [!type][+-]? Optional Title`) on a blockquote.
-fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange) -> Block {
+fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange, span: SourceSpan) -> Block {
     let Some(Block::Paragraph {
         inlines: first_inlines,
         range: first_range,
+        span: first_span,
     }) = blocks.first()
     else {
-        return Block::BlockQuote { blocks, range };
+        return Block::BlockQuote {
+            blocks,
+            range,
+            span,
+        };
     };
 
     let Some(Inline::Text(first_text)) = first_inlines.first() else {
-        return Block::BlockQuote { blocks, range };
+        return Block::BlockQuote {
+            blocks,
+            range,
+            span,
+        };
     };
 
     let trimmed = first_text.trim_start();
     let Some(after_open) = trimmed.strip_prefix("[!") else {
-        return Block::BlockQuote { blocks, range };
+        return Block::BlockQuote {
+            blocks,
+            range,
+            span,
+        };
     };
     let Some(close_idx) = after_open.find(']') else {
-        return Block::BlockQuote { blocks, range };
+        return Block::BlockQuote {
+            blocks,
+            range,
+            span,
+        };
     };
 
     let raw_type = after_open[..close_idx].trim();
     if raw_type.is_empty() || raw_type.contains('\n') {
-        return Block::BlockQuote { blocks, range };
+        return Block::BlockQuote {
+            blocks,
+            range,
+            span,
+        };
     }
 
     let raw_type_owned = raw_type.to_string();
@@ -1338,7 +1535,11 @@ fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange) -> Block {
 
     // Only accept valid marker boundary: end-of-text, whitespace, or newline.
     if !after_bracket.is_empty() && !after_bracket.starts_with(char::is_whitespace) {
-        return Block::BlockQuote { blocks, range };
+        return Block::BlockQuote {
+            blocks,
+            range,
+            span,
+        };
     }
 
     let first_line_rest = after_bracket.trim_start_matches([' ', '\t']);
@@ -1351,6 +1552,7 @@ fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange) -> Block {
     }
 
     let first_range = *first_range;
+    let first_span = *first_span;
     let orig_first_inlines = match blocks.remove(0) {
         Block::Paragraph { inlines, .. } => inlines,
         _ => Vec::new(),
@@ -1380,6 +1582,7 @@ fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange) -> Block {
             Block::Paragraph {
                 inlines: body_first_inlines,
                 range: first_range,
+                span: first_span,
             },
         );
     }
@@ -1391,6 +1594,7 @@ fn try_upgrade_callout(mut blocks: Vec<Block>, range: LineRange) -> Block {
         foldable,
         blocks,
         range,
+        span,
     }
 }
 
@@ -1682,5 +1886,70 @@ $$
 
         let plain = MarkdownDocument::parse("# 标题\n\n```rust\nfn main() {}\n```\n");
         assert!(!plain.has_mermaid());
+    }
+
+    #[test]
+    fn records_exact_utf8_source_spans_for_all_top_level_blocks_and_bom_crlf() {
+        let md = "\u{FEFF}---\r\ntags: [信息论, 例题]\r\n---\r\n\r\n\
+                  # 二元对称信道\r\n\r\n\
+                  > [!abstract] 题目\r\n\
+                  > 码字 $x_1 = 000$ 与 $x_2 = 111$。\r\n\r\n\
+                  $$\r\n\
+                  p(01\\mid x_2) = P(1-P).\r\n\
+                  $$\r\n\r\n\
+                  前文\r\n\
+                  $$\r\n\
+                  E = mc^2\r\n\
+                  $$\r\n\
+                  后文\r\n\r\n\
+                  - 项目一\r\n\
+                  - 项目二\r\n\r\n\
+                  | 列一 | 列二 |\r\n\
+                  | --- | --- |\r\n\
+                  | 甲 | 乙 |\r\n\r\n\
+                  ---\r\n\r\n\
+                  ```rust\r\n\
+                  let x = 1;\r\n\
+                  ```\r\n\r\n\
+                  [^1]: 脚注说明\r\n";
+
+        let doc = MarkdownDocument::parse(md);
+        let fm = doc.frontmatter.as_ref().expect("frontmatter");
+        assert_eq!(
+            fm.span.slice(md),
+            Some("---\r\ntags: [信息论, 例题]\r\n---")
+        );
+
+        let slices: Vec<&str> = doc
+            .blocks
+            .iter()
+            .map(|b| b.span().slice(md).expect("valid UTF-8 block span"))
+            .collect();
+        assert_eq!(slices[0], "# 二元对称信道");
+        assert_eq!(
+            slices[1],
+            "> [!abstract] 题目\r\n> 码字 $x_1 = 000$ 与 $x_2 = 111$。"
+        );
+        assert_eq!(slices[2], "$$\r\np(01\\mid x_2) = P(1-P).\r\n$$");
+        assert_eq!(slices[3], "前文");
+        assert_eq!(slices[4], "$$\r\nE = mc^2\r\n$$");
+        assert_eq!(slices[5], "后文");
+        assert_eq!(slices[6], "- 项目一\r\n- 项目二");
+        assert_eq!(slices[7], "| 列一 | 列二 |\r\n| --- | --- |\r\n| 甲 | 乙 |");
+        assert_eq!(slices[8], "---");
+        assert_eq!(slices[9], "```rust\r\nlet x = 1;\r\n```");
+
+        // All top-level block spans must be strictly non-overlapping and monotonically ordered.
+        for pair in doc.blocks.windows(2) {
+            assert!(
+                pair[0].span().end <= pair[1].span().start,
+                "overlapping block spans: {:?} vs {:?}",
+                pair[0].span(),
+                pair[1].span()
+            );
+        }
+
+        assert_eq!(doc.footnotes.len(), 1);
+        assert_eq!(doc.footnotes[0].span.slice(md), Some("[^1]: 脚注说明"));
     }
 }

@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, ClipboardItem, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    App, ClipboardItem, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
     Window, div, px, relative,
 };
@@ -229,9 +229,14 @@ impl IntoElement for CodeBlockView {
         );
 
         if let Some(click_cb) = self.on_click {
-            card = card.on_click(move |_, window, cx| {
-                click_cb(window, cx);
-            });
+            card = card
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    click_cb(window, cx);
+                });
         }
 
         card.into_any_element()

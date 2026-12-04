@@ -13,17 +13,18 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px, relative,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px, relative,
 };
 
-use crate::code_block::{CodeBlockView, CodeCopyCallback};
+use crate::code_block::{CodeBlockView, CodeClickCallback, CodeCopyCallback};
 use crate::icons::MdIcon;
 use crate::inline_flow::{FlowAlign, InlineAction, InlineClickHandler, InlineFlowElement};
 use crate::latex::MathView;
 use crate::mermaid::{MermaidBlockView, MermaidDisplayMode};
 use crate::parser::{
-    Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, TableAlign,
+    Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, SourceSpan,
+    TableAlign,
 };
 use crate::theme::{CalloutKind, MarkdownTheme, radius};
 
@@ -37,10 +38,24 @@ pub struct ImageRenderRequest {
     pub is_wiki_embed: bool,
 }
 
+/// Metadata delivered when the user clicks a top-level rendered block (e.g. to open inline
+/// source editing in place).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockActivation {
+    pub span: SourceSpan,
+    pub line: u32,
+    pub is_display_math: bool,
+    /// Present when the click landed directly on an inline `$...$` formula inside the block:
+    /// `(latex, zero_based_occurrence)`.
+    pub clicked_inline_math: Option<(String, usize)>,
+}
+
 pub type LinkCallback = Rc<dyn Fn(String, bool, &mut Window, &mut App) + 'static>;
 pub type WikiLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 pub type TagCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 pub type BlockClickCallback = Rc<dyn Fn(u32, &mut Window, &mut App) + 'static>;
+pub type BlockActivateCallback = Rc<dyn Fn(BlockActivation, &mut Window, &mut App) + 'static>;
+pub type BackgroundMouseDownCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type ImageRenderer = Rc<dyn Fn(ImageRenderRequest, &MarkdownTheme) -> AnyElement + 'static>;
 
 /// Standalone reusable GPUI Markdown + LaTeX + Syntax-Highlighted Code viewer component.
@@ -58,6 +73,9 @@ pub struct MarkdownView<'a> {
     on_wikilink: Option<WikiLinkCallback>,
     on_tag: Option<TagCallback>,
     on_block_click: Option<BlockClickCallback>,
+    on_block_activate: Option<BlockActivateCallback>,
+    on_background_mouse_down: Option<BackgroundMouseDownCallback>,
+    active_edit: Option<(SourceSpan, AnyElement)>,
     on_copy_code: Option<CodeCopyCallback>,
     image_renderer: Option<ImageRenderer>,
 }
@@ -82,6 +100,9 @@ impl<'a> MarkdownView<'a> {
             on_wikilink: None,
             on_tag: None,
             on_block_click: None,
+            on_block_activate: None,
+            on_background_mouse_down: None,
+            active_edit: None,
             on_copy_code: None,
             image_renderer: None,
         }
@@ -146,6 +167,30 @@ impl<'a> MarkdownView<'a> {
         self
     }
 
+    /// Invoked when the user single-clicks a top-level rendered block (frontmatter, heading,
+    /// paragraph, math, callout, blockquote, list, table, code, mermaid, rule, HTML, or footnote).
+    pub fn on_block_activate(
+        mut self,
+        f: impl Fn(BlockActivation, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_block_activate = Some(Rc::new(f));
+        self
+    }
+
+    /// Invoked on left mouse-down on the blank preview background outside clickable blocks and the
+    /// active inline editor (used to exit inline block editing).
+    pub fn on_background_mouse_down(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_background_mouse_down = Some(Rc::new(f));
+        self
+    }
+
+    /// Replaces the top-level block(s) overlapping `span` with a host-provided inline editor
+    /// element (or inserts it at `span.start` when `span` currently matches no parsed block).
+    pub fn active_edit_span(mut self, span: SourceSpan, editor: AnyElement) -> Self {
+        self.active_edit = Some((span, editor));
+        self
+    }
+
     pub fn on_copy_code(mut self, f: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
         self.on_copy_code = Some(Rc::new(f));
         self
@@ -159,12 +204,20 @@ impl<'a> MarkdownView<'a> {
         self
     }
 
-    fn inline_click_handler(&self) -> Option<InlineClickHandler> {
+    fn inline_click_handler(
+        &self,
+        block_activation: Option<(SourceSpan, u32, bool)>,
+    ) -> Option<InlineClickHandler> {
         let on_link = self.on_link.clone();
         let on_wikilink = self.on_wikilink.clone();
         let on_tag = self.on_tag.clone();
+        let on_activate = self.on_block_activate.clone();
 
-        if on_link.is_none() && on_wikilink.is_none() && on_tag.is_none() {
+        if on_link.is_none()
+            && on_wikilink.is_none()
+            && on_tag.is_none()
+            && (on_activate.is_none() || block_activation.is_none())
+        {
             // Still handle external links via default browser in standalone mode!
             return Some(Rc::new(|action, _window, cx| {
                 if let InlineAction::Link {
@@ -195,14 +248,69 @@ impl<'a> MarkdownView<'a> {
                     cb(tag, window, cx);
                 }
             }
+            InlineAction::InlineMath { latex, occurrence } => {
+                if let (Some(cb), Some((span, line, is_display_math))) =
+                    (&on_activate, block_activation)
+                {
+                    cb(
+                        BlockActivation {
+                            span,
+                            line,
+                            is_display_math,
+                            clicked_inline_math: Some((latex, occurrence)),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
         }))
+    }
+
+    fn top_level_click_callback(
+        &self,
+        span: SourceSpan,
+        line: u32,
+        is_display_math: bool,
+    ) -> Option<CodeClickCallback> {
+        if let Some(cb) = &self.on_block_activate {
+            let cb = cb.clone();
+            return Some(Rc::new(move |window, cx| {
+                cb(
+                    BlockActivation {
+                        span,
+                        line,
+                        is_display_math,
+                        clicked_inline_math: None,
+                    },
+                    window,
+                    cx,
+                );
+            }));
+        }
+        if let Some(cb) = &self.on_block_click
+            && line > 0
+        {
+            let cb = cb.clone();
+            return Some(Rc::new(move |window, cx| {
+                cb(line, window, cx);
+            }));
+        }
+        None
+    }
+
+    fn inline_math_click_enabled(&self) -> bool {
+        self.on_block_activate.is_some()
     }
 
     fn render_frontmatter(&self, fm: &Frontmatter, id_counter: &mut usize) -> AnyElement {
         let t = &self.theme;
         let on_tag = self.on_tag.clone();
 
+        *id_counter += 1;
+        let fm_id = *id_counter;
         let mut panel = div()
+            .id(("md-frontmatter", fm_id))
             .flex()
             .flex_col()
             .w_full()
@@ -268,12 +376,17 @@ impl<'a> MarkdownView<'a> {
                             .hover(move |s| s.bg(hover_bg))
                             .child(tag.clone());
                         if tag_cb.is_some() {
-                            pill = pill.cursor_pointer().on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(cb) = &tag_cb {
-                                    cb(tag_val.clone(), window, cx);
-                                }
-                            });
+                            pill = pill
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(cb) = &tag_cb {
+                                        cb(tag_val.clone(), window, cx);
+                                    }
+                                });
                         }
                         values_wrap = values_wrap.child(pill);
                     }
@@ -333,6 +446,17 @@ impl<'a> MarkdownView<'a> {
             panel = panel.child(row);
         }
 
+        if let Some(cb) = self.top_level_click_callback(fm.span, fm.range.start_line, false) {
+            panel = panel
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cb(window, cx);
+                });
+        }
+
         panel.into_any_element()
     }
 
@@ -340,20 +464,26 @@ impl<'a> MarkdownView<'a> {
         &self,
         block: &Block,
         list_depth: usize,
+        top_level: bool,
         id_counter: &mut usize,
         inline_handler: &Option<InlineClickHandler>,
     ) -> AnyElement {
         *id_counter += 1;
         let block_id = *id_counter;
         let t = &self.theme;
+        let inline_math_click = self.inline_math_click_enabled();
+        let top_click = if top_level {
+            self.top_level_click_callback(
+                block.span(),
+                block.range().start_line,
+                block.is_display_math(),
+            )
+        } else {
+            None
+        };
 
         match block {
-            Block::Heading {
-                level,
-                inlines,
-                range,
-                ..
-            } => {
+            Block::Heading { level, inlines, .. } => {
                 let h1_scale = if self.compact_padding { 1.46 } else { 1.56 };
                 let (font_px, mt_px, mb_px, weight) = match level {
                     1 => (t.base_font_size * h1_scale, 18.0, 8.0, FontWeight::BOLD),
@@ -377,7 +507,8 @@ impl<'a> MarkdownView<'a> {
                     weight,
                     inline_handler.clone(),
                 )
-                .with_line_height(1.38);
+                .with_line_height(1.38)
+                .with_inline_math_click(inline_math_click);
 
                 let mut el = div()
                     .id(("md-h", block_id))
@@ -386,16 +517,19 @@ impl<'a> MarkdownView<'a> {
                     .mb(px(mb_px))
                     .child(flow);
 
-                if let Some(cb) = &self.on_block_click
-                    && range.start_line > 0
-                {
-                    let line = range.start_line;
-                    let cb = cb.clone();
-                    el = el.on_click(move |_, window, cx| cb(line, window, cx));
+                if let Some(cb) = top_click {
+                    el = el
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
                 }
                 el.into_any_element()
             }
-            Block::Paragraph { inlines, range } => {
+            Block::Paragraph { inlines, .. } => {
                 let media_items = extract_media_inlines(inlines);
                 let has_non_media = has_visible_non_media(inlines);
 
@@ -416,7 +550,8 @@ impl<'a> MarkdownView<'a> {
                         t.text_primary,
                         FontWeight::NORMAL,
                         inline_handler.clone(),
-                    );
+                    )
+                    .with_inline_math_click(inline_math_click);
                     col = col.child(flow);
                 }
 
@@ -432,22 +567,27 @@ impl<'a> MarkdownView<'a> {
                     }));
                 }
 
-                if let Some(cb) = &self.on_block_click
-                    && range.start_line > 0
-                {
-                    let line = range.start_line;
-                    let cb = cb.clone();
-                    col = col.on_click(move |_, window, cx| cb(line, window, cx));
+                if let Some(cb) = top_click {
+                    col = col
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
                 }
                 col.into_any_element()
             }
-            Block::DisplayMath { latex, range } => {
+            Block::DisplayMath { latex, .. } => {
                 let math_view = MathView::display(latex, t.math.clone());
+                let hover_bg = t.surface_subtle;
                 let mut container = div()
                     .id(("md-math", block_id))
                     .w_full()
                     .my(px(8.0))
-                    .py(px(4.0))
+                    .py(px(6.0))
+                    .rounded(radius::MD)
                     .overflow_x_scroll()
                     .child(
                         div()
@@ -459,16 +599,21 @@ impl<'a> MarkdownView<'a> {
                             .child(math_view),
                     );
 
-                if let Some(cb) = &self.on_block_click
-                    && range.start_line > 0
-                {
-                    let line = range.start_line;
-                    let cb = cb.clone();
-                    container = container.on_click(move |_, window, cx| cb(line, window, cx));
+                if let Some(cb) = top_click {
+                    container = container
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
                 }
                 container.into_any_element()
             }
-            Block::Mermaid { code, range } => {
+            Block::Mermaid { code, .. } => {
                 let mut view = MermaidBlockView::new(("md-mermaid", block_id), code.clone(), t)
                     .state_scope(self.mermaid_scope)
                     .default_mode(self.mermaid_default_mode)
@@ -477,12 +622,8 @@ impl<'a> MarkdownView<'a> {
                 if let Some(cb) = &self.on_copy_code {
                     view = view.on_copy(cb.clone());
                 }
-                if let Some(cb) = &self.on_block_click
-                    && range.start_line > 0
-                {
-                    let line = range.start_line;
-                    let cb = cb.clone();
-                    view = view.on_click(Rc::new(move |window, cx| cb(line, window, cx)));
+                if let Some(cb) = top_click {
+                    view = view.on_click(cb);
                 }
                 view.into_any_element()
             }
@@ -490,7 +631,7 @@ impl<'a> MarkdownView<'a> {
                 language,
                 code,
                 notice,
-                range,
+                ..
             } => {
                 let mut view =
                     CodeBlockView::new(("md-code", block_id), language.clone(), code.clone(), t)
@@ -499,12 +640,8 @@ impl<'a> MarkdownView<'a> {
                 if let Some(cb) = &self.on_copy_code {
                     view = view.on_copy(cb.clone());
                 }
-                if let Some(cb) = &self.on_block_click
-                    && range.start_line > 0
-                {
-                    let line = range.start_line;
-                    let cb = cb.clone();
-                    view = view.on_click(Rc::new(move |window, cx| cb(line, window, cx)));
+                if let Some(cb) = top_click {
+                    view = view.on_click(cb);
                 }
                 view.into_element()
             }
@@ -526,7 +663,8 @@ impl<'a> MarkdownView<'a> {
                     FontWeight::SEMIBOLD,
                     inline_handler.clone(),
                 )
-                .with_line_height(1.4);
+                .with_line_height(1.4)
+                .with_inline_math_click(inline_math_click);
 
                 let header = div()
                     .flex()
@@ -557,11 +695,23 @@ impl<'a> MarkdownView<'a> {
                         body = body.child(self.render_block(
                             child,
                             list_depth,
+                            false,
                             id_counter,
                             inline_handler,
                         ));
                     }
                     card = card.child(body);
+                }
+
+                if let Some(cb) = top_click {
+                    card = card
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
                 }
 
                 card.into_any_element()
@@ -578,7 +728,7 @@ impl<'a> MarkdownView<'a> {
                     ));
                 }
 
-                div()
+                let mut bq = div()
                     .id(("md-bq", block_id))
                     .flex()
                     .flex_row()
@@ -592,8 +742,20 @@ impl<'a> MarkdownView<'a> {
                     .bg(t.blockquote_bg)
                     .border_l_4()
                     .border_color(t.blockquote_bar)
-                    .child(inner)
-                    .into_any_element()
+                    .child(inner);
+
+                if let Some(cb) = top_click {
+                    bq = bq
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
+                }
+
+                bq.into_any_element()
             }
             Block::List {
                 ordered_start,
@@ -601,6 +763,7 @@ impl<'a> MarkdownView<'a> {
                 ..
             } => {
                 let mut list = div()
+                    .id(("md-list", block_id))
                     .flex()
                     .flex_col()
                     .w_full()
@@ -616,6 +779,16 @@ impl<'a> MarkdownView<'a> {
                         inline_handler,
                     ));
                 }
+                if let Some(cb) = top_click {
+                    list = list
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
+                }
                 list.into_any_element()
             }
             Block::Table {
@@ -625,6 +798,7 @@ impl<'a> MarkdownView<'a> {
                 ..
             } => {
                 let mut table = div()
+                    .id(("md-table", block_id))
                     .flex()
                     .flex_col()
                     .w_full()
@@ -657,7 +831,8 @@ impl<'a> MarkdownView<'a> {
                             inline_handler.clone(),
                         )
                         .with_align(align)
-                        .with_line_height(1.45);
+                        .with_line_height(1.45)
+                        .with_inline_math_click(inline_math_click);
                         let mut cdiv = div()
                             .flex_1()
                             .min_w(px(60.0))
@@ -695,7 +870,8 @@ impl<'a> MarkdownView<'a> {
                             inline_handler.clone(),
                         )
                         .with_align(align)
-                        .with_line_height(1.5);
+                        .with_line_height(1.5)
+                        .with_inline_math_click(inline_math_click);
                         let mut cdiv = div()
                             .flex_1()
                             .min_w(px(60.0))
@@ -710,41 +886,78 @@ impl<'a> MarkdownView<'a> {
                     table = table.child(rdiv);
                 }
 
+                if let Some(cb) = top_click {
+                    table = table
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
+                }
+
                 table.into_any_element()
             }
-            Block::ThematicBreak { .. } => div()
-                .w_full()
-                .my(px(18.0))
-                .h(px(1.0))
-                .bg(t.border)
-                .into_any_element(),
-            Block::RawHtml { raw, .. } => div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .my(px(8.0))
-                .p(px(12.0))
-                .gap(px(4.0))
-                .rounded(radius::LG)
-                .bg(t.surface_subtle)
-                .border_1()
-                .border_color(t.border)
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_muted)
-                        .child("HTML 原文（安全隔离，未执行）"),
-                )
-                .child(
-                    div()
-                        .font_family(t.mono_font_family.clone())
-                        .text_size(px(12.5))
-                        .line_height(relative(1.5))
-                        .text_color(t.text_secondary)
-                        .child(raw.trim_end().to_string()),
-                )
-                .into_any_element(),
+            Block::ThematicBreak { .. } => {
+                let mut hr = div()
+                    .id(("md-hr", block_id))
+                    .w_full()
+                    .my(px(10.0))
+                    .py(px(8.0))
+                    .child(div().w_full().h(px(1.0)).bg(t.border));
+                if let Some(cb) = top_click {
+                    hr = hr
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
+                }
+                hr.into_any_element()
+            }
+            Block::RawHtml { raw, .. } => {
+                let mut html_card = div()
+                    .id(("md-raw-html", block_id))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .my(px(8.0))
+                    .p(px(12.0))
+                    .gap(px(4.0))
+                    .rounded(radius::LG)
+                    .bg(t.surface_subtle)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_muted)
+                            .child("HTML 原文（安全隔离，未执行）"),
+                    )
+                    .child(
+                        div()
+                            .font_family(t.mono_font_family.clone())
+                            .text_size(px(12.5))
+                            .line_height(relative(1.5))
+                            .text_color(t.text_secondary)
+                            .child(raw.trim_end().to_string()),
+                    );
+                if let Some(cb) = top_click {
+                    html_card = html_card
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
+                }
+                html_card.into_any_element()
+            }
         }
     }
 
@@ -768,9 +981,10 @@ impl<'a> MarkdownView<'a> {
                 FontWeight::NORMAL,
                 inline_handler.clone(),
             )
+            .with_inline_math_click(self.inline_math_click_enabled())
             .into_any_element();
         }
-        self.render_block(block, list_depth, id_counter, inline_handler)
+        self.render_block(block, list_depth, false, id_counter, inline_handler)
     }
 
     fn render_list_item(
@@ -832,8 +1046,13 @@ impl<'a> MarkdownView<'a> {
 
         let mut content = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
         for child in &item.blocks {
-            content =
-                content.child(self.render_block(child, list_depth + 1, id_counter, inline_handler));
+            content = content.child(self.render_block(
+                child,
+                list_depth + 1,
+                false,
+                id_counter,
+                inline_handler,
+            ));
         }
 
         div()
@@ -944,9 +1163,18 @@ impl<'a> MarkdownView<'a> {
 impl<'a> IntoElement for MarkdownView<'a> {
     type Element = AnyElement;
 
-    fn into_element(self) -> Self::Element {
+    fn into_element(mut self) -> Self::Element {
+        let mut active_edit = self.active_edit.take();
+        let active_span = active_edit.as_ref().map(|(span, _)| *span);
+        let active_targets_footnote = active_span.is_some_and(|span| {
+            self.document
+                .footnotes
+                .iter()
+                .any(|def| def.span.overlaps(span))
+        });
+        let bg_mouse_down = self.on_background_mouse_down.take();
+
         let t = &self.theme;
-        let inline_handler = self.inline_click_handler();
         let mut id_counter = 0usize;
 
         let (pad_x, pad_top, pad_bottom) = if self.compact_padding {
@@ -979,17 +1207,80 @@ impl<'a> IntoElement for MarkdownView<'a> {
             );
         }
 
-        // Frontmatter "笔记属性" panel
+        // Frontmatter "笔记属性" panel (or inline source editor when active)
         if self.show_frontmatter
             && let Some(fm) = &self.document.frontmatter
-            && !fm.properties.is_empty()
         {
-            column = column.child(self.render_frontmatter(fm, &mut id_counter));
+            if active_span.is_some_and(|span| fm.span.overlaps(span)) {
+                if let Some((_, editor_el)) = active_edit.take() {
+                    column = column.child(editor_el);
+                }
+            } else if !fm.properties.is_empty() {
+                column = column.child(self.render_frontmatter(fm, &mut id_counter));
+            }
         }
 
-        // Main document blocks
+        // Main document blocks (replacing any block(s) overlapping `active_span`, or inserting the
+        // inline editor at `active_span.start` if the user cleared a block to empty text)
         for block in &self.document.blocks {
-            column = column.child(self.render_block(block, 0, &mut id_counter, &inline_handler));
+            let b_span = block.span();
+            if let Some(span) = active_span
+                && !active_targets_footnote
+            {
+                if b_span.overlaps(span) {
+                    if let Some((_, editor_el)) = active_edit.take() {
+                        column = column.child(editor_el);
+                    }
+                    continue;
+                }
+                if active_edit.is_some()
+                    && b_span.start >= span.start
+                    && let Some((_, editor_el)) = active_edit.take()
+                {
+                    column = column.child(editor_el);
+                }
+            }
+
+            let block_inline_handler = self.inline_click_handler(Some((
+                b_span,
+                block.range().start_line,
+                block.is_display_math(),
+            )));
+            column = column.child(self.render_block(
+                block,
+                0,
+                true,
+                &mut id_counter,
+                &block_inline_handler,
+            ));
+        }
+
+        // If the inline editor targets a position past all body blocks (or an emptied document),
+        // mount it before footnotes so it never disappears mid-edit.
+        if !active_targets_footnote && let Some((_, editor_el)) = active_edit.take() {
+            column = column.child(editor_el);
+        } else if self.document.blocks.is_empty()
+            && self.document.frontmatter.is_none()
+            && active_span.is_none()
+            && let Some(cb) = self.top_level_click_callback(SourceSpan::new(0, 0), 1, false)
+        {
+            column = column.child(
+                div()
+                    .id("md-empty-note-activate")
+                    .w_full()
+                    .py(px(12.0))
+                    .text_size(px(t.base_font_size))
+                    .text_color(t.text_muted)
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cb(window, cx);
+                    })
+                    .child("点击此处开始输入 Markdown 内容…"),
+            );
         }
 
         // Optional Footnotes footer
@@ -1013,36 +1304,68 @@ impl<'a> IntoElement for MarkdownView<'a> {
                 );
 
             for def in &self.document.footnotes {
+                if active_span.is_some_and(|span| def.span.overlaps(span)) {
+                    if let Some((_, editor_el)) = active_edit.take() {
+                        fn_section = fn_section.child(editor_el);
+                    }
+                    continue;
+                }
+
+                id_counter += 1;
+                let fn_id = id_counter;
+                let fn_inline_handler =
+                    self.inline_click_handler(Some((def.span, def.range.start_line, false)));
                 let mut fn_body = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
                 for blk in &def.blocks {
-                    fn_body =
-                        fn_body.child(self.render_block(blk, 0, &mut id_counter, &inline_handler));
+                    fn_body = fn_body.child(self.render_block(
+                        blk,
+                        0,
+                        false,
+                        &mut id_counter,
+                        &fn_inline_handler,
+                    ));
                 }
-                fn_section = fn_section.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .mt(px(4.0))
-                                .rounded(radius::XS)
-                                .bg(t.tag_bg)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.tag_text)
-                                .child(def.label.clone()),
-                        )
-                        .child(fn_body),
-                );
+                let mut fn_row = div()
+                    .id(("md-footnote", fn_id))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .mt(px(4.0))
+                            .rounded(radius::XS)
+                            .bg(t.tag_bg)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.tag_text)
+                            .child(def.label.clone()),
+                    )
+                    .child(fn_body);
+                if let Some(cb) =
+                    self.top_level_click_callback(def.span, def.range.start_line, false)
+                {
+                    fn_row = fn_row
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            cb(window, cx);
+                        });
+                }
+                fn_section = fn_section.child(fn_row);
             }
             column = column.child(fn_section);
         }
 
-        div()
+        if let Some((_, editor_el)) = active_edit.take() {
+            column = column.child(editor_el);
+        }
+
+        let mut root = div()
             .id(self.id)
             .flex()
             .flex_col()
@@ -1057,8 +1380,15 @@ impl<'a> IntoElement for MarkdownView<'a> {
             .px(px(pad_x))
             .pt(px(pad_top))
             .pb(px(pad_bottom))
-            .child(column)
-            .into_any_element()
+            .child(column);
+
+        if let Some(bg_cb) = bg_mouse_down {
+            root = root.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                bg_cb(window, cx);
+            });
+        }
+
+        root.into_any_element()
     }
 }
 

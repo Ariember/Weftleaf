@@ -665,6 +665,7 @@ impl WeftleafApp {
             self.history.push_visit(NavTarget::Note(prev));
         }
 
+        self.dismiss_inline_block_edit();
         self.graph_open = true;
         self.active_overlay = None;
         self.info_notice = None;

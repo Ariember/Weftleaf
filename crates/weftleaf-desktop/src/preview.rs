@@ -898,6 +898,17 @@ fn render_local_image(
         .into_any_element()
 }
 
+/// Computes `(max_width, max_height, aspect_ratio)` for an inline preview image so it displays at
+/// natural size while capping height at [`MAX_INLINE_IMAGE_HEIGHT`] and preserving aspect ratio.
+fn inline_image_bounds(dims: ImageDimensions) -> (f32, f32, f32) {
+    let ratio = dims.width as f32 / dims.height as f32;
+    let cap_w = (dims.width as f32)
+        .min(MAX_INLINE_IMAGE_HEIGHT * ratio)
+        .max(1.0);
+    let cap_h = (cap_w / ratio).clamp(1.0, MAX_INLINE_IMAGE_HEIGHT);
+    (cap_w, cap_h, ratio)
+}
+
 /// Borderless inline picture: natural size up to the reading width (aspect ratio preserved, tall
 /// images capped at [`MAX_INLINE_IMAGE_HEIGHT`]), soft rounded corners, hairline + accent ring on
 /// hover, optional muted caption.
@@ -933,13 +944,16 @@ fn image_frame(
         .max_w(relative(1.0))
         .rounded(radius::MD);
 
+    let mut has_known_dimensions = false;
     match loaded.dimensions {
         Some(dims) if dims.width > 0 && dims.height > 0 => {
-            let ratio = dims.width as f32 / dims.height as f32;
-            let cap_w = (dims.width as f32)
-                .min(MAX_INLINE_IMAGE_HEIGHT * ratio)
-                .max(1.0);
-            frame = frame.w_full().max_w(px(cap_w)).aspect_ratio(ratio);
+            has_known_dimensions = true;
+            let (cap_w, cap_h, ratio) = inline_image_bounds(dims);
+            frame = frame
+                .w_full()
+                .max_w(px(cap_w))
+                .max_h(px(cap_h))
+                .aspect_ratio(ratio);
             picture = picture.size_full();
         }
         _ => {
@@ -969,6 +983,16 @@ fn image_frame(
         });
     }
 
+    // Wrap aspect-ratio frames in a Block container so taffy computes the frame height after
+    // clamping `w_full()` by `max_w`/`max_h`. Directly placing a `w_full().max_w(...).aspect_ratio`
+    // item inside a `flex_col` lets taffy 0.15 size the flex container from the unclamped
+    // `flex_basis = container_width / ratio`, leaving a large empty gap below the caption.
+    let frame_slot = if has_known_dimensions {
+        div().w_full().flex_none().child(frame).into_any_element()
+    } else {
+        frame.into_any_element()
+    };
+
     div()
         .id(("md-img-wrap", id))
         .flex()
@@ -977,7 +1001,7 @@ fn image_frame(
         .gap(px(6.0))
         .w_full()
         .my(px(6.0))
-        .child(frame)
+        .child(frame_slot)
         .when_some(caption, |el, caption| {
             el.child(
                 div()
@@ -1356,5 +1380,30 @@ mod tests {
             image_caption(&req("assets/a.png", "笺织标识")),
             Some("笺织标识".to_string())
         );
+    }
+
+    #[test]
+    fn inline_image_bounds_preserve_aspect_ratio_and_cap_height() {
+        let (w, h, ratio) = inline_image_bounds(ImageDimensions {
+            width: 256,
+            height: 256,
+        });
+        assert_eq!((w, h, ratio), (256.0, 256.0, 1.0));
+
+        let (w, h, ratio) = inline_image_bounds(ImageDimensions {
+            width: 200,
+            height: 1120,
+        });
+        assert!((w - 100.0).abs() < 0.01);
+        assert!((h - MAX_INLINE_IMAGE_HEIGHT).abs() < 0.01);
+        assert!((ratio - (200.0 / 1120.0)).abs() < 0.0001);
+
+        let (w, h, ratio) = inline_image_bounds(ImageDimensions {
+            width: 1200,
+            height: 600,
+        });
+        assert!((w - 1120.0).abs() < 0.01);
+        assert!((h - MAX_INLINE_IMAGE_HEIGHT).abs() < 0.01);
+        assert!((ratio - 2.0).abs() < 0.0001);
     }
 }

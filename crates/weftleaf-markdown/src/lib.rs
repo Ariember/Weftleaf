@@ -33,6 +33,7 @@ pub mod live_math;
 pub mod mermaid;
 pub mod parser;
 pub mod render;
+pub mod scroll;
 pub mod syntax;
 pub mod theme;
 
@@ -53,5 +54,6 @@ pub use parser::{
     ListItem, MarkdownDocument, OutlineHeading, SourceSpan, TableAlign,
 };
 pub use render::{BlockActivation, ImageRenderRequest, MarkdownView};
+pub use scroll::MarkdownScrollController;
 pub use syntax::{HighlightedLine, Language, TokenKind, highlight_code};
 pub use theme::{CalloutColors, CalloutKind, MarkdownTheme, MathTheme, MermaidTheme, SyntaxTheme};

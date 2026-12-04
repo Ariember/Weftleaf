@@ -224,6 +224,11 @@ impl<V: 'static> EditorAdapter<V> {
         });
     }
 
+    /// Returns the editor's current 1-based cursor line number.
+    pub fn cursor_line(&self, cx: &App) -> u32 {
+        self.active_state().read(cx).cursor_position().line + 1
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.active_state().update(cx, |state, cx| {
             state.focus(window, cx);

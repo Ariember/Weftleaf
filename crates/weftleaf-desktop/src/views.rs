@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -9,9 +11,9 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, div, img, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Point, Render,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, img, px,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
@@ -22,7 +24,7 @@ use weftleaf_core::{
     SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision,
     TagSummary, UserConfig, VaultId, VaultSummary, is_markdown_path,
 };
-use weftleaf_markdown::MermaidDisplayMode;
+use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
 use crate::commands::{
     CloseOverlay, CommandPalette, GlobalSearch, NavigateBack, NavigateForward, NewDocument,
@@ -37,6 +39,7 @@ use crate::icons::{
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
 use crate::inline_edit::InlineBlockEdit;
+use crate::outline::{ancestor_indices_of, build_outline_tree, first_matching_heading};
 use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
@@ -45,8 +48,8 @@ use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, apply_theme, r
 use crate::ui::{HoverFill, Segmented};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
-    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
-    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
+    FileTree, NavTarget, NavigationHistory, PendingNavigation, SaveState, SettingsSection,
+    SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -84,7 +87,11 @@ pub struct WeftleafApp {
     pub(crate) graph_open: bool,
     pub(crate) graph: GraphViewState,
     pub(crate) inspector_open: bool,
-    pub(crate) inspector_tab: InspectorTab,
+    pub(crate) outline_scroll: ScrollHandle,
+    pub(crate) outline_scroll_to_active_pending: Rc<Cell<bool>>,
+    pub(crate) outline_collapsed: HashSet<usize>,
+    pub(crate) outline_search_open: bool,
+    pub(crate) outline_filter_input: Entity<InputState>,
 
     // Vault & directory navigation state
     pub(crate) vault: Option<VaultSummary>,
@@ -110,13 +117,13 @@ pub struct WeftleafApp {
     pub(crate) session: Option<EditorSession>,
     pub(crate) file_preview: Option<FilePreviewSession>,
     preview_loading: bool,
+    pub(crate) preview_scroll: MarkdownScrollController,
     pub(crate) preview_cache: PreviewCache,
     pub(crate) image_cache: ImageCache,
     pub(crate) remote_images: RemoteImageFetcher,
     pub(crate) mermaid_preview_mode: MermaidDisplayMode,
     pub(crate) mermaid_mode_generation: u64,
     pub(crate) note_metadata: Option<NoteMetadata>,
-    pub(crate) metadata_loading: bool,
     pending_navigation: Option<PendingNavigation>,
     save_in_flight_continue_nav: bool,
     pending_window_close: bool,
@@ -232,6 +239,8 @@ impl WeftleafApp {
 
         let sidebar_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入并开始搜索…"));
+        let outline_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选标题…"));
         let quick_open_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入文件名、路径、标题或标签…"));
         let search_input = cx.new(|cx| {
@@ -255,6 +264,28 @@ impl WeftleafApp {
                             window,
                             cx,
                         );
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let outline_filter_sub = cx.subscribe_in(
+            &outline_filter_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = view.outline_filter_input.read(cx).value().to_string();
+                    let headings = view
+                        .current_parsed_markdown(cx)
+                        .map(|parsed| parsed.headings.clone())
+                        .unwrap_or_default();
+                    let tree = build_outline_tree(&headings);
+                    if let Some((idx, line)) = first_matching_heading(&tree, &query) {
+                        view.jump_to_outline_heading(idx, line, window, cx);
                     }
                 }
                 _ => {}
@@ -417,7 +448,11 @@ impl WeftleafApp {
             graph_open: startup.open_graph,
             graph,
             inspector_open: startup.inspector_open,
-            inspector_tab: InspectorTab::Outline,
+            outline_scroll: ScrollHandle::new(),
+            outline_scroll_to_active_pending: Rc::new(Cell::new(false)),
+            outline_collapsed: HashSet::new(),
+            outline_search_open: false,
+            outline_filter_input,
             vault: None,
             pending_startup_file: startup.file,
             current_dir: String::new(),
@@ -435,13 +470,13 @@ impl WeftleafApp {
             session: None,
             file_preview: None,
             preview_loading: false,
+            preview_scroll: MarkdownScrollController::new(),
             preview_cache: PreviewCache::default(),
             image_cache: ImageCache::default(),
             remote_images: RemoteImageFetcher::default(),
             mermaid_preview_mode: startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram),
             mermaid_mode_generation: 0,
             note_metadata: None,
-            metadata_loading: false,
             pending_navigation: None,
             save_in_flight_continue_nav: false,
             pending_window_close: false,
@@ -508,6 +543,7 @@ impl WeftleafApp {
             _locate_task: None,
             _subscriptions: vec![
                 sidebar_filter_sub,
+                outline_filter_sub,
                 quick_open_sub,
                 search_sub,
                 command_sub,
@@ -1013,6 +1049,7 @@ impl WeftleafApp {
                             input.set_value("", window, cx);
                         });
                         view.dismiss_inline_block_edit();
+                        view.reset_outline_for_document_switch(window, cx);
                         view.session = None;
                         view.file_preview = None;
                         view.preview_loading = false;
@@ -1266,7 +1303,6 @@ impl WeftleafApp {
         let source_id = session.source_id;
         self.latest_metadata_seq = self.latest_metadata_seq.saturating_add(1);
         let seq = self.latest_metadata_seq;
-        self.metadata_loading = true;
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -1275,7 +1311,6 @@ impl WeftleafApp {
                 if seq != view.latest_metadata_seq {
                     return;
                 }
-                view.metadata_loading = false;
                 if view
                     .session
                     .as_ref()
@@ -1450,6 +1485,7 @@ impl WeftleafApp {
                             .editor
                             .open_document(source_id, revision, &text, window, cx);
                         view.file_preview = None;
+                        view.reset_outline_for_document_switch(window, cx);
                         let mut session = EditorSession::from_opened(doc);
                         session.buffer_revision = buf_rev;
                         view.session = Some(session);
@@ -1527,17 +1563,113 @@ impl WeftleafApp {
         self._doc_task = Some(task);
     }
 
+    pub(crate) fn reset_outline_for_document_switch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_scroll.reset();
+        self.outline_scroll.set_offset(Point::default());
+        self.outline_scroll_to_active_pending.set(false);
+        self.outline_collapsed.clear();
+        self.outline_search_open = false;
+        self.outline_filter_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+    }
+
+    pub(crate) fn toggle_outline_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_search_open = !self.outline_search_open;
+        if self.outline_search_open {
+            self.outline_filter_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        } else {
+            self.outline_filter_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn locate_active_outline_heading(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let headings = self
+            .current_parsed_markdown(cx)
+            .map(|parsed| parsed.headings.clone())
+            .unwrap_or_default();
+        let Some(active_idx) = self.current_active_outline_heading(&headings, cx) else {
+            return;
+        };
+        let tree = build_outline_tree(&headings);
+        for ancestor in ancestor_indices_of(&tree, active_idx) {
+            self.outline_collapsed.remove(&ancestor);
+        }
+        if !self.outline_filter_input.read(cx).value().trim().is_empty() {
+            self.outline_filter_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        self.outline_scroll_to_active_pending.set(true);
+        if let Some(heading) = headings.get(active_idx) {
+            self.jump_to_outline_heading(active_idx, heading.range.start_line, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn jump_to_outline_heading(
+        &mut self,
+        heading_index: usize,
+        line_1based: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_inline_edit = self.inline_edit.is_some();
+        self.dismiss_inline_block_edit();
+        let line = line_1based.max(1);
+        match self.view_mode {
+            ViewMode::Preview => {
+                self.preview_scroll
+                    .scroll_to_heading(heading_index, had_inline_edit);
+            }
+            ViewMode::Split => {
+                self.editor.jump_to_line(line, window, cx);
+                self.preview_scroll
+                    .scroll_to_heading(heading_index, had_inline_edit);
+            }
+            ViewMode::Source => {
+                self.editor.jump_to_line(line, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn jump_editor_to_line(
         &mut self,
         line_1based: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_inline_edit = self.inline_edit.is_some();
         self.dismiss_inline_block_edit();
-        if self.view_mode == ViewMode::Preview {
-            self.view_mode = ViewMode::Split;
+        let line = line_1based.max(1);
+        match self.view_mode {
+            ViewMode::Preview => {
+                self.preview_scroll.scroll_to_line(line, had_inline_edit);
+            }
+            ViewMode::Split => {
+                self.editor.jump_to_line(line, window, cx);
+                self.preview_scroll.scroll_to_line(line, had_inline_edit);
+            }
+            ViewMode::Source => {
+                self.editor.jump_to_line(line, window, cx);
+            }
         }
-        self.editor.jump_to_line(line_1based.max(1), window, cx);
         cx.notify();
     }
 
@@ -2032,6 +2164,7 @@ impl WeftleafApp {
                             view.history.push_visit(NavTarget::Note(prev));
                         }
                         view.dismiss_inline_block_edit();
+                        view.reset_outline_for_document_switch(window, cx);
                         view.file_preview = None;
                         view.preview_loading = false;
                         let buf_rev = view
@@ -2574,6 +2707,7 @@ impl WeftleafApp {
                         let revision = doc.revision.clone();
                         let created_path = doc.relative_path.clone();
                         view.dismiss_inline_block_edit();
+                        view.reset_outline_for_document_switch(window, cx);
                         view.info_notice =
                             Some(format!("已另存为独立副本：`{}`", doc.relative_path));
                         let buf_rev = view
@@ -2969,7 +3103,7 @@ impl WeftleafApp {
                         } else {
                             WeftleafIcon::PanelRightOpen
                         },
-                        "大纲 / 反链 (Ctrl+Shift+O)",
+                        "大纲预览 (Ctrl+Shift+O)",
                     )
                     .selected(self.inspector_open)
                     .when(self.inspector_open, |b| b.text_color(p.icon_active))
@@ -3180,9 +3314,7 @@ impl WeftleafApp {
             Input::new(&self.sidebar_filter_input)
                 .cleanable(true)
                 .disabled(!has_vault)
-                .prefix(
-                    sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
-                ),
+                .prefix(sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon)),
         );
 
         // ── Body ──
@@ -4289,7 +4421,12 @@ impl WeftleafApp {
                         },
                     )
                     .when(self.session.is_some(), |el| {
-                        el.child(format!("行 {}，列 {}", metrics.line, metrics.column))
+                        let backlink_badge = self
+                            .note_metadata
+                            .as_ref()
+                            .map(|meta| format!("{} 条反向链接", meta.backlinks.len()));
+                        el.when_some(backlink_badge, |el, badge| el.child(badge))
+                            .child(format!("行 {}，列 {}", metrics.line, metrics.column))
                             .child(format!("{} 字", metrics.char_count))
                             .child(encoding_text)
                     })
@@ -4436,7 +4573,7 @@ impl Render for WeftleafApp {
             None
         };
         let inspector_pane = if show_inspector {
-            Some(self.render_inspector_panel(cx))
+            Some(self.render_outline_panel(cx))
         } else {
             None
         };
@@ -4505,6 +4642,8 @@ impl Render for WeftleafApp {
                     cx.notify();
                 } else if view.inline_edit.is_some() {
                     view.close_inline_block_edit(window, cx);
+                } else if view.outline_search_open {
+                    view.toggle_outline_search(window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &InputEscape, window, cx| {
@@ -4516,6 +4655,8 @@ impl Render for WeftleafApp {
                     cx.notify();
                 } else if view.inline_edit.is_some() {
                     view.close_inline_block_edit(window, cx);
+                } else if view.outline_search_open {
+                    view.toggle_outline_search(window, cx);
                 }
             }))
             .child(self.render_top_bar(cx))

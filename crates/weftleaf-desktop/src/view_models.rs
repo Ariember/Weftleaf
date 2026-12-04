@@ -566,13 +566,6 @@ pub fn ancestor_dirs(relative_path: &str) -> Vec<String> {
     dirs
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InspectorTab {
-    #[default]
-    Outline,
-    Backlinks,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
     Interface,

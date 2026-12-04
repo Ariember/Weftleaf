@@ -65,3 +65,26 @@
 
 - 参考图「高级」中出现的「原生菜单」「窗口边框样式」「在新窗口中打开设置」在当前阶段尚未有对应桌面框架能力支持；遵循项目规则未放置空壳假控件，仅展示并实现了真实生效的「缩放比例」滑动条。
 - 界面语言目前内置简体中文（`zh-CN`），保留多语言配置扩展结构。
+
+## 管理面板与弹窗滚轮穿透修复（2026-12-05）
+
+### 问题原因
+
+在 `gpui-pre 0.3.15` 中，命中测试（`hit_test`）仅在遇到 `HitboxBehavior::BlockMouse`（由 `.occlude()` 设置）时才会停止继续向后穿透底层元素的 hitbox，且 `overflow_y_scroll()` 容器在 `Bubble` 阶段处理 `ScrollEvent` 时默认不阻断冒泡。此前全局弹窗遮罩 `weftleaf-overlay-backdrop`、管理面板 `settings-modal-card` 及其他弹窗/笔记库切换浮层均未调用 `.occlude()` 与 `.on_scroll` 阻断，导致在管理面板内上下滚动时底层编辑器、Markdown 预览、侧栏等区域一并收到滚轮事件并同步滚动。
+
+### 修复内容
+
+- `crates/weftleaf-desktop/src/overlays.rs`：为 `weftleaf-overlay-backdrop` 以及 `quick-open-card`、`global-search-card`、`command-palette-card`、`ambig-link-card`、`unresolved-link-card` 添加 `.occlude()` 与 `.on_scroll(|_, _, cx| cx.stop_propagation())`。
+- `crates/weftleaf-desktop/src/settings_panel.rs`：为 `settings-modal-card` 添加 `.occlude()` 与 `.on_scroll(|_, _, cx| cx.stop_propagation())`（内部 `settings-content-scroll` 与 `settings-nav-scroll` 位于卡片子层，仍正常独立滚动）。
+- `crates/weftleaf-desktop/src/vault_manager.rs`：为 `vault-switcher-backdrop`、`vault-switcher-popover-card` 与 `vault-manager-modal-card` 添加 `.occlude()` 与 `.on_scroll(|_, _, cx| cx.stop_propagation())`。
+- `crates/weftleaf-desktop/src/views.rs`：为编辑区 `Ctrl + 滚轮` / 双指捏合快捷字号调节补充 `!self.vault_switcher_open` / `!view.vault_switcher_open` 门控。
+
+### 验证记录
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过（0 diffs） |
+| `cargo clippy -p weftleaf-desktop --all-targets --locked -- -D warnings` | 通过（0 warnings） |
+| `cargo test -p weftleaf-desktop --locked` | 通过（74 passed, 0 failed, 1 ignored） |
+
+- **Windows 真机交互状态（未验证）**：尚未在可见桌面会话中人工实测鼠标滚轮/触控板滚动管理面板、遮罩点击关闭、管理面板内 `Select` 下拉框滚动及笔记库切换浮层滚动，待真机人工复核。

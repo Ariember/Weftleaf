@@ -320,6 +320,8 @@ impl WeftleafApp {
                 .top_0()
                 .left_0()
                 .size_full()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.close_active_overlay(window, cx);
                 }))
@@ -459,6 +461,8 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if view.quick_open_input.read(cx).is_composing()
@@ -609,6 +613,8 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if view.search_input.read(cx).is_composing() || event.keystroke.modifiers.modified()
@@ -862,6 +868,8 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if view.command_input.read(cx).is_composing()
@@ -984,6 +992,8 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.status_warn_border)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -1034,6 +1044,8 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()

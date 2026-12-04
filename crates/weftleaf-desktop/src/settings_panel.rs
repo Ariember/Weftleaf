@@ -954,6 +954,8 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.border_subtle)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(nav_column)
             .child(content_column)

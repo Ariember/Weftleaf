@@ -5061,7 +5061,8 @@ impl Render for WeftleafApp {
                                     .child({
                                         let quick_font_enabled =
                                             self.user_config.quick_font_size_adjustment
-                                                && self.active_overlay.is_none();
+                                                && self.active_overlay.is_none()
+                                                && !self.vault_switcher_open;
                                         let editor_font_family =
                                             resolve_text_font(&self.user_config, cx);
                                         let editor_font_size = self.user_config.editor_font_size
@@ -5082,6 +5083,7 @@ impl Render for WeftleafApp {
                                                             .user_config
                                                             .quick_font_size_adjustment
                                                             && view.active_overlay.is_none()
+                                                            && !view.vault_switcher_open
                                                             && event.delta.abs() >= 0.04
                                                         {
                                                             let step = if event.delta > 0.0 {
@@ -5192,6 +5194,8 @@ impl Render for WeftleafApp {
                                                                                         && view
                                                                                             .active_overlay
                                                                                             .is_none()
+                                                                                        && !view
+                                                                                            .vault_switcher_open
                                                                                         && !view
                                                                                             .graph_open
                                                                                     {

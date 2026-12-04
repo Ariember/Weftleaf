@@ -577,6 +577,8 @@ impl WeftleafApp {
             .shadow(elevation::floating(&p))
             .flex()
             .flex_col()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| {
                 cx.stop_propagation();
             })
@@ -591,6 +593,8 @@ impl WeftleafApp {
                 .top_0()
                 .left_0()
                 .size_full()
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.close_vault_switcher(cx);
                 }))
@@ -707,6 +711,8 @@ impl WeftleafApp {
             .border_color(p.border)
             .rounded(radius::XL)
             .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| {
                 cx.stop_propagation();
             })

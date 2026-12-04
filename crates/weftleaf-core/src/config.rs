@@ -172,6 +172,9 @@ pub struct UserConfig {
     pub preview_line_height: f32,
     pub preview_max_width: f32,
     pub preview_code_line_numbers: bool,
+    /// Privacy opt-in: when `false` (default) remote `http(s)` images in the preview are never
+    /// fetched unless the user explicitly loads a single image from its context menu.
+    pub preview_load_remote_images: bool,
     pub auto_save_file: bool,
     pub auto_save_delay_ms: u64,
     pub sync_filename_with_title: bool,
@@ -206,6 +209,7 @@ impl Default for UserConfig {
             preview_line_height: 1.72,
             preview_max_width: 780.0,
             preview_code_line_numbers: true,
+            preview_load_remote_images: false,
             auto_save_file: true,
             auto_save_delay_ms: 200,
             sync_filename_with_title: true,

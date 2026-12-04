@@ -8,6 +8,7 @@ mod graph_view;
 mod icons;
 mod overlays;
 mod preview;
+mod remote_image;
 mod service_client;
 mod settings_panel;
 mod theme;

@@ -7772,6 +7772,7 @@ dependencies = [
  "weftleaf-core",
  "weftleaf-markdown",
  "weftleaf-protocol",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -233,10 +233,20 @@ impl MarkdownDocument {
 
     /// Collects all non-remote local image and embed paths referenced anywhere in the document.
     pub fn collect_local_image_targets(&self) -> Vec<String> {
+        self.collect_image_targets(false)
+    }
+
+    /// Collects all distinct remote (`http(s)://`, `ftp://`, ...) image URLs referenced anywhere in
+    /// the document. Embeds (`![[...]]`) are always vault-local and never included.
+    pub fn collect_remote_image_targets(&self) -> Vec<String> {
+        self.collect_image_targets(true)
+    }
+
+    fn collect_image_targets(&self, remote: bool) -> Vec<String> {
         let mut out = Vec::new();
-        collect_block_images(&self.blocks, &mut out);
+        collect_block_images(&self.blocks, remote, &mut out);
         for f in &self.footnotes {
-            collect_block_images(&f.blocks, &mut out);
+            collect_block_images(&f.blocks, remote, &mut out);
         }
         out
     }
@@ -288,29 +298,29 @@ fn collect_outline_headings(blocks: &[Block], out: &mut Vec<OutlineHeading>) {
     }
 }
 
-fn collect_block_images(blocks: &[Block], out: &mut Vec<String>) {
+fn collect_block_images(blocks: &[Block], remote: bool, out: &mut Vec<String>) {
     for block in blocks {
         match block {
             Block::Heading { inlines, .. } | Block::Paragraph { inlines, .. } => {
-                collect_inline_images(inlines, out);
+                collect_inline_images(inlines, remote, out);
             }
             Block::Callout { title, blocks, .. } => {
-                collect_inline_images(title, out);
-                collect_block_images(blocks, out);
+                collect_inline_images(title, remote, out);
+                collect_block_images(blocks, remote, out);
             }
-            Block::BlockQuote { blocks, .. } => collect_block_images(blocks, out),
+            Block::BlockQuote { blocks, .. } => collect_block_images(blocks, remote, out),
             Block::List { items, .. } => {
                 for item in items {
-                    collect_block_images(&item.blocks, out);
+                    collect_block_images(&item.blocks, remote, out);
                 }
             }
             Block::Table { headers, rows, .. } => {
                 for cell in headers {
-                    collect_inline_images(cell, out);
+                    collect_inline_images(cell, remote, out);
                 }
                 for row in rows {
                     for cell in row {
-                        collect_inline_images(cell, out);
+                        collect_inline_images(cell, remote, out);
                     }
                 }
             }
@@ -319,20 +329,16 @@ fn collect_block_images(blocks: &[Block], out: &mut Vec<String>) {
     }
 }
 
-fn collect_inline_images(inlines: &[Inline], out: &mut Vec<String>) {
+fn collect_inline_images(inlines: &[Inline], remote: bool, out: &mut Vec<String>) {
     for inline in inlines {
         match inline {
-            Inline::Image {
-                url,
-                is_remote: false,
-                ..
-            } => {
-                if !out.contains(url) {
+            Inline::Image { url, is_remote, .. } => {
+                if *is_remote == remote && !out.contains(url) {
                     out.push(url.clone());
                 }
             }
             Inline::WikiEmbed { target_path, .. } => {
-                if !out.contains(target_path) {
+                if !remote && !out.contains(target_path) {
                     out.push(target_path.clone());
                 }
             }
@@ -342,7 +348,7 @@ fn collect_inline_images(inlines: &[Inline], out: &mut Vec<String>) {
             | Inline::Highlight(c)
             | Inline::Superscript(c)
             | Inline::Subscript(c)
-            | Inline::Link { inlines: c, .. } => collect_inline_images(c, out),
+            | Inline::Link { inlines: c, .. } => collect_inline_images(c, remote, out),
             _ => {}
         }
     }
@@ -1565,6 +1571,25 @@ fn parse_inline_tag(text: &str, hash_idx: usize) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_local_and_remote_image_targets_without_duplicates() {
+        let md = "- 本地：![[assets/a.png|标识]]\n- 远程：![远程](https://example.com/图.png)\n\n\
+                  > ![again](https://example.com/图.png) ![l](img/b.jpg)\n\n\
+                  | c |\n|---|\n| ![t](HTTP://cdn.test/x.webp) |\n";
+        let doc = MarkdownDocument::parse(md);
+        assert_eq!(
+            doc.collect_local_image_targets(),
+            vec!["assets/a.png".to_string(), "img/b.jpg".to_string()]
+        );
+        assert_eq!(
+            doc.collect_remote_image_targets(),
+            vec![
+                "https://example.com/图.png".to_string(),
+                "HTTP://cdn.test/x.webp".to_string()
+            ]
+        );
+    }
 
     #[test]
     fn parses_reference_style_note_with_frontmatter_callouts_math_and_wikilinks() {

@@ -1048,6 +1048,15 @@ impl WeftleafApp {
                 view.apply_runtime_preferences(window, cx);
             }));
 
+        let remote_images_switch = Switch::new("set-pv-remote-img")
+            .small()
+            .checked(cfg.preview_load_remote_images)
+            .color(p.accent)
+            .accessibility_label("自动加载远程图片")
+            .on_change(cx.listener(|view, checked: &bool, window, cx| {
+                view.set_remote_image_autoload(*checked, window, cx);
+            }));
+
         div()
             .flex()
             .flex_col()
@@ -1093,6 +1102,18 @@ impl WeftleafApp {
                         true,
                     ),
                 ],
+            ))
+            .child(settings_group(
+                "图片与外部资源",
+                Some("本地图片始终经 daemon 授权读取；远程图片默认不联网"),
+                p,
+                vec![setting_row(
+                    "自动加载远程图片",
+                    "开启后预览会自动请求 http/https 图片（会向图片服务器暴露 IP）。关闭时可在预览中右键单独加载某张图片",
+                    remote_images_switch,
+                    p,
+                    false,
+                )],
             ))
             .into_any_element()
     }

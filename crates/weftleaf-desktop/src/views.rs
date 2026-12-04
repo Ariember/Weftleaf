@@ -37,7 +37,8 @@ use crate::icons::{
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
 use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
-use crate::preview::{LocalImageCache, PreviewCache};
+use crate::preview::{ImageCache, PreviewCache};
+use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::theme::{ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius};
 use crate::ui::{HoverFill, Segmented};
@@ -108,7 +109,8 @@ pub struct WeftleafApp {
     pub(crate) file_preview: Option<FilePreviewSession>,
     preview_loading: bool,
     pub(crate) preview_cache: PreviewCache,
-    pub(crate) image_cache: LocalImageCache,
+    pub(crate) image_cache: ImageCache,
+    pub(crate) remote_images: RemoteImageFetcher,
     pub(crate) mermaid_preview_mode: MermaidDisplayMode,
     pub(crate) mermaid_mode_generation: u64,
     pub(crate) note_metadata: Option<NoteMetadata>,
@@ -428,7 +430,8 @@ impl WeftleafApp {
             file_preview: None,
             preview_loading: false,
             preview_cache: PreviewCache::default(),
-            image_cache: LocalImageCache::default(),
+            image_cache: ImageCache::default(),
+            remote_images: RemoteImageFetcher::default(),
             mermaid_preview_mode: startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram),
             mermaid_mode_generation: 0,
             note_metadata: None,

@@ -343,8 +343,8 @@ pub fn sanitize_heading_for_filename(heading: &str) -> Option<String> {
     let mut char_count = 0usize;
 
     for ch in heading.trim().chars() {
-        let forbidden =
-            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (ch as u32) < 0x20;
+        let forbidden = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || (ch as u32) < 0x20;
         let normalized = if forbidden || ch.is_whitespace() {
             ' '
         } else {

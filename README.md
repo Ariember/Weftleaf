@@ -73,6 +73,8 @@ cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked 
 
 ## 验证与基准脚本
 
+每次推送分支或标签，GitHub Actions 都会在 Windows x64 上运行格式检查、Clippy 和工作区测试。推送任意标签后，检查通过才会构建 Release 并将 `Weftleaf-windows-x64.zip` 附到同名 GitHub Release。解压到同一目录后运行 `weftleaf.exe`。
+
 ```powershell
 cargo fmt --all -- --check
 cargo check --workspace --locked

@@ -1,7 +1,9 @@
 # Weftleaf 实施状态追踪
 
 > 状态口径严格遵循 [WEFTLEAF_SPEC.md](WEFTLEAF_SPEC.md) 第 24.3 节：`未开始` / `进行中` / `已实现待验证` / `已验证` / `阻塞` / `暂缓`。  
-> 最后更新：2026-12-03
+> 最后更新：2026-12-04
+
+推送检查与 Windows x64 标签发布已配置，见 [CI 与发布验证](verification/ci-release.md)。
 
 ## S0：技术基线与最小运行架构
 

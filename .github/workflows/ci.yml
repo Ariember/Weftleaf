@@ -1,0 +1,42 @@
+name: Check and release
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: ${{ !github.event.deleted }}
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+  release:
+    needs: check
+    if: github.ref_type == 'tag' && !github.event.deleted
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build release binaries
+        run: cargo build --workspace --bins --release --locked
+      - name: Package Windows x64 binaries
+        working-directory: target/release
+        run: Compress-Archive -LiteralPath weftleaf.exe, weftleafd.exe, weftleaf-cli.exe -DestinationPath Weftleaf-windows-x64.zip
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create --verify-tag --generate-notes --title "$env:GITHUB_REF_NAME" -- "$env:GITHUB_REF_NAME" target/release/Weftleaf-windows-x64.zip

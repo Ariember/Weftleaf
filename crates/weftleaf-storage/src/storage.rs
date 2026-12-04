@@ -452,7 +452,8 @@ impl VaultStoragePort for LocalVaultStorage {
 
         let vault = self.state_db.get_vault(req.vault_id)?;
         let requested_normalized = validate_relative_path(&req.relative_path, false)?;
-        let initial_abs_path = resolve_within_vault(&vault.root_path, &requested_normalized, false)?;
+        let initial_abs_path =
+            resolve_within_vault(&vault.root_path, &requested_normalized, false)?;
 
         if let Some(parent) = initial_abs_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
@@ -467,7 +468,11 @@ impl VaultStoragePort for LocalVaultStorage {
         }
 
         let (dir_prefix, base_stem, base_ext) = split_relative_dir_stem_ext(&requested_normalized);
-        let max_attempts: u32 = if req.auto_rename_on_conflict { 10_000 } else { 1 };
+        let max_attempts: u32 = if req.auto_rename_on_conflict {
+            10_000
+        } else {
+            1
+        };
 
         let mut chosen_rel = requested_normalized.clone();
         let mut chosen_abs = initial_abs_path;

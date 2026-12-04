@@ -18,6 +18,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build CLI for daemon integration tests
+        run: cargo build -p weftleaf-cli --locked
       - name: Test workspace
         run: cargo test --workspace --locked
 

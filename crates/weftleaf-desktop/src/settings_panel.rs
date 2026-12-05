@@ -2808,9 +2808,9 @@ impl WeftleafApp {
             UpdateState::Installing { version, relaunch } => (
                 format!("正在准备安装 v{version}…"),
                 if *relaunch {
-                    "正在保存笔记并重启以替换程序文件".to_string()
+                    "正在保存笔记并启动安装程序完成更新".to_string()
                 } else {
-                    "退出后将在后台完成程序文件更新".to_string()
+                    "退出后将在后台启动安装程序完成更新".to_string()
                 },
                 p.accent,
                 None,
@@ -2940,7 +2940,7 @@ impl WeftleafApp {
                     .into_any_element()
             }
             UpdateState::ReadyToInstall { staged } => {
-                let zip_path = staged.zip_path.clone();
+                let installer_path = staged.installer_path.clone();
                 div()
                     .flex()
                     .flex_row()
@@ -2959,12 +2959,12 @@ impl WeftleafApp {
                     )
                     .child(
                         compact_icon_button(
-                            "update-reveal-zip-btn",
+                            "update-reveal-installer-btn",
                             WeftleafIcon::FolderOpen,
                             "在资源管理器中显示安装包",
                         )
                         .on_click(move |_, _, cx| {
-                            cx.reveal_path(&zip_path);
+                            cx.reveal_path(&installer_path);
                         }),
                     )
                     .into_any_element()

@@ -8,11 +8,11 @@
 //!   version numbers, release notes, and official SHA-256 asset digests are authoritative.
 //! - Download acceleration mirrors are only used in `Auto` mode when an official SHA-256 digest is
 //!   available to verify integrity; any network/HTTP/checksum error falls back to official GitHub.
-//! - Staged ZIP packages live strictly under `<profile_dir>/updates/` and never modify user vaults,
-//!   `config.toml`, `state.sqlite`, or `index.sqlite`.
+//! - Staged installer packages live strictly under `<profile_dir>/updates/` and never modify user
+//!   vaults, `config.toml`, `state.sqlite`, or `index.sqlite`.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use crate::views::WeftleafApp;
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/Ariember/Weftleaf/releases";
 const GITHUB_LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/Ariember/Weftleaf/releases/latest";
-const DEFAULT_WINDOWS_ASSET_NAME: &str = "Weftleaf-windows-x64.zip";
+const DEFAULT_WINDOWS_ASSET_NAME: &str = "Weftleaf-windows-x64-setup.exe";
 const MIRROR_PREFIXES: &[(&str, &str)] = &[
     ("加速镜像 (ghfast.top)", "https://ghfast.top/"),
     ("加速镜像 (gh-proxy.org)", "https://gh-proxy.org/"),
@@ -73,11 +73,12 @@ pub enum CheckOutcome {
     },
 }
 
-/// A verified release ZIP already downloaded into `<profile_dir>/updates/staged/`.
+/// A verified Windows installer already downloaded into `<profile_dir>/updates/staged/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedUpdate {
     pub release: ReleaseInfo,
-    pub zip_path: PathBuf,
+    #[serde(alias = "zip_path")]
+    pub installer_path: PathBuf,
     pub sha256_hex: String,
     pub downloaded_at_unix_secs: u64,
     pub used_route: String,
@@ -221,8 +222,9 @@ pub fn current_app_version() -> &'static str {
 
 /// Checks `<profile_dir>/updates/staged/staged.json` on startup.
 ///
-/// If the staged release is already installed (`<= current_version`) or its ZIP file is missing,
-/// cleans up stale staging artifacts and returns `None`.
+/// If the staged release is already installed (`<= current_version`), its installer is missing,
+/// or it fails Windows PE header validation (including legacy `.zip` staged artifacts), cleans up
+/// stale staging files and returns `None`.
 pub fn inspect_staged_update(profile_dir: &Path, current_version: &str) -> Option<StagedUpdate> {
     let meta_path = staged_meta_path(profile_dir);
     let raw = fs::read_to_string(&meta_path).ok()?;
@@ -230,13 +232,13 @@ pub fn inspect_staged_update(profile_dir: &Path, current_version: &str) -> Optio
 
     let current = AppVersion::parse(current_version)?;
     let staged_ver = AppVersion::parse(&staged.release.version)?;
-    if !staged_ver.is_newer_than(&current) || !staged.zip_path.is_file() {
+    if !staged_ver.is_newer_than(&current) || !staged.installer_path.is_file() {
         cleanup_staged_files(profile_dir);
         return None;
     }
 
-    // Quick magic-byte sanity check so a truncated/corrupt file is never treated as ready.
-    if !file_has_zip_magic(&staged.zip_path) {
+    // Quick PE header sanity check so a truncated/corrupt/legacy file is never treated as ready.
+    if !file_has_pe_magic(&staged.installer_path) {
         cleanup_staged_files(profile_dir);
         return None;
     }
@@ -258,12 +260,28 @@ fn staged_meta_path(profile_dir: &Path) -> PathBuf {
         .join("staged.json")
 }
 
-fn file_has_zip_magic(path: &Path) -> bool {
+fn file_has_pe_magic(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04"
+    let mut dos_header = [0u8; 64];
+    if f.read_exact(&mut dos_header).is_err() || &dos_header[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes([
+        dos_header[60],
+        dos_header[61],
+        dos_header[62],
+        dos_header[63],
+    ]) as u64;
+    if !(64..=16 * 1024 * 1024).contains(&pe_offset) {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(pe_offset)).is_err() {
+        return false;
+    }
+    let mut pe_sig = [0u8; 4];
+    f.read_exact(&mut pe_sig).is_ok() && pe_sig == *b"PE\0\0"
 }
 
 /// Blocking update check against GitHub Releases API (must run off the UI thread).
@@ -398,13 +416,28 @@ fn select_windows_x64_asset(assets: &[GithubAssetPayload]) -> Option<&GithubAsse
         .or_else(|| {
             assets.iter().find(|a| {
                 let lower = a.name.to_ascii_lowercase();
-                lower.ends_with(".zip") && lower.contains("windows") && lower.contains("x64")
+                lower.ends_with(".exe")
+                    && lower.contains("windows")
+                    && lower.contains("x64")
+                    && (lower.contains("setup") || lower.contains("installer"))
+            })
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".exe") && lower.contains("windows") && lower.contains("x64")
+            })
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
             })
         })
         .or_else(|| {
             assets
                 .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
 }
 
@@ -498,8 +531,8 @@ pub fn download_release_blocking(
         .map_err(|err| DownloadError::Failed(format!("无法创建更新就绪目录：{err}")))?;
 
     let safe_version = sanitize_file_token(&release.version);
-    let part_path = staging_dir.join(format!("Weftleaf-{safe_version}.zip.part"));
-    let final_zip_path = staged_dir.join(format!("Weftleaf-{safe_version}.zip"));
+    let part_path = staging_dir.join(format!("Weftleaf-{safe_version}-setup.exe.part"));
+    let final_installer_path = staged_dir.join(format!("Weftleaf-{safe_version}-setup.exe"));
 
     let custom_mirror = std::env::var("WEFTLEAF_UPDATE_MIRROR_URL").ok();
     let routes = build_download_routes(
@@ -523,9 +556,9 @@ pub fn download_release_blocking(
 
         match session.download_to_file(&url, &part_path, MAX_ARCHIVE_BYTES, progress) {
             Ok(sha256_hex) => {
-                if !file_has_zip_magic(&part_path) {
+                if !file_has_pe_magic(&part_path) {
                     let _ = fs::remove_file(&part_path);
-                    last_err = format!("{route_label}返回的文件不是有效的 ZIP 安装包");
+                    last_err = format!("{route_label}返回的文件不是有效的 Windows 安装包");
                     continue;
                 }
                 if let Some(expected_sha) = release.asset_sha256.as_deref()
@@ -536,21 +569,21 @@ pub fn download_release_blocking(
                     continue;
                 }
 
-                // Clear older staged zip files before promoting the newly verified package.
+                // Clear older staged installer files before promoting the newly verified package.
                 if let Ok(entries) = fs::read_dir(&staged_dir) {
                     for entry in entries.flatten() {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
 
-                fs::rename(&part_path, &final_zip_path).map_err(|err| {
+                fs::rename(&part_path, &final_installer_path).map_err(|err| {
                     let _ = fs::remove_file(&part_path);
-                    DownloadError::Failed(format!("保存更新包失败：{err}"))
+                    DownloadError::Failed(format!("保存安装包失败：{err}"))
                 })?;
 
                 let staged = StagedUpdate {
                     release: release.clone(),
-                    zip_path: final_zip_path,
+                    installer_path: final_installer_path,
                     sha256_hex,
                     downloaded_at_unix_secs: now_unix_secs(),
                     used_route: route_label,
@@ -576,9 +609,12 @@ pub fn download_release_blocking(
     Err(DownloadError::Failed(last_err))
 }
 
-/// Validates that the installation directory is writable and launches a detached Windows
-/// PowerShell updater that replaces `weftleaf.exe`, `weftleafd.exe`, and `weftleaf-cli.exe`
-/// once the current process exits.
+/// Launches a detached Windows PowerShell handoff script that waits for the current process
+/// (and its adjacent `weftleafd.exe`) to exit, then executes the verified Inno Setup installer
+/// silently against the current installation directory.
+///
+/// For read-only per-machine directories (such as `Program Files`), passes `/ALLUSERS` so Inno
+/// Setup requests UAC elevation cleanly instead of failing.
 ///
 /// Never touches user vaults, `config.toml`, `state.sqlite`, or `index.sqlite`.
 #[cfg(windows)]
@@ -593,8 +629,8 @@ pub fn launch_windows_update_installer(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    if !staged.zip_path.is_file() || !file_has_zip_magic(&staged.zip_path) {
-        return Err("已下载的更新包不存在或已损坏，请重新下载".to_string());
+    if !staged.installer_path.is_file() || !file_has_pe_magic(&staged.installer_path) {
+        return Err("已下载的安装包不存在或已损坏，请重新下载".to_string());
     }
 
     let current_exe =
@@ -603,17 +639,14 @@ pub fn launch_windows_update_installer(
         .parent()
         .ok_or_else(|| "无法确定当前程序安装目录".to_string())?;
 
-    verify_directory_writable(install_dir)?;
+    let force_all_users = !is_directory_writable(install_dir);
 
     let updates_dir = profile_dir.join("updates");
     fs::create_dir_all(&updates_dir).map_err(|err| format!("无法创建更新工作目录：{err}"))?;
 
     let script_path = updates_dir.join("apply-update.ps1");
-    let extract_dir = updates_dir.join(format!(
-        "extract-{}",
-        sanitize_file_token(&staged.release.version)
-    ));
     let log_path = updates_dir.join("last-install.log");
+    let inno_log_path = updates_dir.join("inno-install.log");
     let meta_path = staged_meta_path(profile_dir);
 
     let script_body = build_windows_apply_script();
@@ -636,15 +669,16 @@ pub fn launch_windows_update_installer(
     .args(["-ParentPid", &pid])
     .arg("-InstallDir")
     .arg(install_dir)
-    .arg("-ZipPath")
-    .arg(&staged.zip_path)
-    .arg("-ExtractDir")
-    .arg(&extract_dir)
+    .arg("-InstallerPath")
+    .arg(&staged.installer_path)
     .arg("-StagedMetaPath")
     .arg(&meta_path)
     .arg("-LogPath")
     .arg(&log_path)
+    .arg("-InnoLogPath")
+    .arg(&inno_log_path)
     .args(["-Relaunch", if relaunch { "1" } else { "0" }])
+    .args(["-ForceAllUsers", if force_all_users { "1" } else { "0" }])
     .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 
     cmd.spawn()
@@ -658,22 +692,19 @@ pub fn launch_windows_update_installer(
     _staged: &StagedUpdate,
     _relaunch: bool,
 ) -> Result<(), String> {
-    Err("自动安装更新仅支持 Windows 平台，请手动解压安装包".to_string())
+    Err("自动安装更新仅支持 Windows 平台，请手动运行安装包".to_string())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn verify_directory_writable(dir: &Path) -> Result<(), String> {
+fn is_directory_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".weftleaf-update-probe-{}.tmp", std::process::id()));
-    let mut file = File::create(&probe).map_err(|_| {
-        format!(
-            "当前安装目录（{}）无写入权限，无法自动替换程序；请手动解压更新包或以管理员权限更新。",
-            dir.display()
-        )
-    })?;
-    let _ = file.write_all(b"ok");
+    let Ok(mut file) = File::create(&probe) else {
+        return false;
+    };
+    let ok = file.write_all(b"ok").is_ok();
     drop(file);
     let _ = fs::remove_file(&probe);
-    Ok(())
+    ok
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -681,11 +712,12 @@ fn build_windows_apply_script() -> &'static str {
     r#"param(
     [Parameter(Mandatory=$true)][int]$ParentPid,
     [Parameter(Mandatory=$true)][string]$InstallDir,
-    [Parameter(Mandatory=$true)][string]$ZipPath,
-    [Parameter(Mandatory=$true)][string]$ExtractDir,
+    [Parameter(Mandatory=$true)][string]$InstallerPath,
     [Parameter(Mandatory=$true)][string]$StagedMetaPath,
     [Parameter(Mandatory=$true)][string]$LogPath,
-    [Parameter(Mandatory=$true)][string]$Relaunch
+    [Parameter(Mandatory=$true)][string]$InnoLogPath,
+    [Parameter(Mandatory=$true)][string]$Relaunch,
+    [Parameter(Mandatory=$true)][string]$ForceAllUsers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -696,7 +728,12 @@ function Write-Log([string]$Msg) {
 }
 
 try {
-    Write-Log "Updater started (ParentPid=$ParentPid, InstallDir=$InstallDir, Relaunch=$Relaunch)"
+    $normalizedInstallDir = $InstallDir.TrimEnd('\')
+    if ($normalizedInstallDir.EndsWith(':')) {
+        $normalizedInstallDir += '\'
+    }
+
+    Write-Log "Updater started (ParentPid=$ParentPid, InstallDir=$normalizedInstallDir, Relaunch=$Relaunch, ForceAllUsers=$ForceAllUsers)"
 
     # Wait up to 30 seconds for the desktop app to finish flushing notes and exit.
     for ($i = 0; $i -lt 150; $i++) {
@@ -706,8 +743,8 @@ try {
         Start-Sleep -Milliseconds 200
     }
 
-    # Stop any weftleafd.exe running from this exact InstallDir so the binary can be replaced safely.
-    $daemonTarget = Join-Path $InstallDir 'weftleafd.exe'
+    # Stop any weftleafd.exe running from this exact InstallDir so Inno Setup can replace it cleanly.
+    $daemonTarget = Join-Path $normalizedInstallDir 'weftleafd.exe'
     $daemons = Get-Process -Name 'weftleafd' -ErrorAction SilentlyContinue
     foreach ($proc in $daemons) {
         try {
@@ -719,77 +756,37 @@ try {
     }
     Start-Sleep -Milliseconds 300
 
-    if (Test-Path -LiteralPath $ExtractDir) {
-        Remove-Item -LiteralPath $ExtractDir -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
-
-    $extractedExe = Join-Path $ExtractDir 'weftleaf.exe'
-    if (-not (Test-Path -LiteralPath $extractedExe)) {
-        throw "Extracted archive does not contain weftleaf.exe"
+    if (-not (Test-Path -LiteralPath $InstallerPath)) {
+        throw "Installer executable not found: $InstallerPath"
     }
 
-    $binaries = @('weftleaf.exe', 'weftleafd.exe', 'weftleaf-cli.exe')
-    $backedUp = @()
-    try {
-        foreach ($bin in $binaries) {
-            $src = Join-Path $ExtractDir $bin
-            if (-not (Test-Path -LiteralPath $src)) {
-                continue
-            }
-            $dst = Join-Path $InstallDir $bin
-            $bak = "$dst.update-old"
-            if (Test-Path -LiteralPath $bak) {
-                Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path -LiteralPath $dst) {
-                $moved = $false
-                for ($try = 0; $try -lt 15; $try++) {
-                    try {
-                        Move-Item -LiteralPath $dst -Destination $bak -Force
-                        $moved = $true
-                        break
-                    } catch {
-                        Start-Sleep -Milliseconds 300
-                    }
-                }
-                if (-not $moved) {
-                    throw "Failed to stage backup for $bin"
-                }
-                $backedUp += [PSCustomObject]@{ Dst = $dst; Bak = $bak }
-            }
-            Copy-Item -LiteralPath $src -Destination $dst -Force
-            Write-Log "Updated $bin"
-        }
-    } catch {
-        Write-Log "Update failed mid-swap, rolling back: $_"
-        foreach ($entry in $backedUp) {
-            try {
-                if (Test-Path -LiteralPath $entry.Dst) {
-                    Remove-Item -LiteralPath $entry.Dst -Force -ErrorAction SilentlyContinue
-                }
-                if (Test-Path -LiteralPath $entry.Bak) {
-                    Move-Item -LiteralPath $entry.Bak -Destination $entry.Dst -Force
-                }
-            } catch {}
-        }
-        throw
+    $innoArgs = @(
+        '/VERYSILENT',
+        '/SUPPRESSMSGBOXES',
+        '/NORESTART',
+        '/SP-',
+        '/CLOSEAPPLICATIONS',
+        "/DIR=`"$normalizedInstallDir`"",
+        "/LOG=`"$InnoLogPath`""
+    )
+    if ($ForceAllUsers -eq '1') {
+        $innoArgs += '/ALLUSERS'
     }
 
-    foreach ($entry in $backedUp) {
-        Remove-Item -LiteralPath $entry.Bak -Force -ErrorAction SilentlyContinue
+    Write-Log "Launching Inno Setup installer: $InstallerPath"
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $innoArgs -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        throw "Installer exited with code $($proc.ExitCode) (see $InnoLogPath)"
     }
-    Remove-Item -LiteralPath $ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+
+    Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $StagedMetaPath -Force -ErrorAction SilentlyContinue
-
-    Write-Log "Update applied cleanly"
+    Write-Log "Installer completed cleanly"
 
     if ($Relaunch -eq '1') {
-        $newExe = Join-Path $InstallDir 'weftleaf.exe'
+        $newExe = Join-Path $normalizedInstallDir 'weftleaf.exe'
         if (Test-Path -LiteralPath $newExe) {
-            Start-Process -FilePath $newExe -WorkingDirectory $InstallDir
+            Start-Process -FilePath $newExe -WorkingDirectory $normalizedInstallDir
             Write-Log "Relaunched $newExe"
         }
     }
@@ -1656,7 +1653,8 @@ impl WeftleafApp {
 
                         if let Some(staged) = prev_staged
                             && staged.release.version == release.version
-                            && staged.zip_path.is_file()
+                            && staged.installer_path.is_file()
+                            && file_has_pe_magic(&staged.installer_path)
                         {
                             view.update_state = UpdateState::ReadyToInstall { staged };
                             cx.notify();
@@ -1911,6 +1909,14 @@ mod tests {
         );
     }
 
+    fn minimal_pe_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 68];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes
+    }
+
     #[test]
     fn parses_github_release_json_and_detects_newer_version_and_digest() {
         let json = r###"{
@@ -1929,7 +1935,12 @@ mod tests {
                 {
                     "name": "Weftleaf-windows-x64.zip",
                     "browser_download_url": "https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64.zip",
-                    "size": 24500000,
+                    "size": 24500000
+                },
+                {
+                    "name": "Weftleaf-windows-x64-setup.exe",
+                    "browser_download_url": "https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64-setup.exe",
+                    "size": 18200000,
                     "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 }
             ]
@@ -1945,7 +1956,7 @@ mod tests {
                 assert_eq!(release.version, "0.2.0");
                 assert_eq!(
                     release.asset_name.as_deref(),
-                    Some("Weftleaf-windows-x64.zip")
+                    Some("Weftleaf-windows-x64-setup.exe")
                 );
                 assert_eq!(
                     release.asset_sha256.as_deref(),
@@ -1967,7 +1978,7 @@ mod tests {
 
     #[test]
     fn download_routes_respect_source_policy_and_digest_guard() {
-        let asset = "https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64.zip";
+        let asset = "https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64-setup.exe";
 
         // Auto without SHA-256 uses direct GitHub for binary integrity.
         let auto_no_sha = build_download_routes(asset, UpdateDownloadSource::Auto, false, None);
@@ -1997,7 +2008,31 @@ mod tests {
     }
 
     #[test]
-    fn staged_update_cleanup_drops_already_installed_packages() {
+    fn pe_magic_validation_accepts_pe_and_rejects_zip_or_html() {
+        let tmp = std::env::temp_dir().join(format!(
+            "weftleaf-pe-magic-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let pe_path = tmp.join("setup.exe");
+        fs::write(&pe_path, minimal_pe_bytes()).unwrap();
+        assert!(file_has_pe_magic(&pe_path));
+
+        let zip_path = tmp.join("archive.zip");
+        fs::write(&zip_path, b"PK\x03\x04fake-zip-header").unwrap();
+        assert!(!file_has_pe_magic(&zip_path));
+
+        let html_path = tmp.join("error.html");
+        fs::write(&html_path, b"<!doctype html><html>404</html>").unwrap();
+        assert!(!file_has_pe_magic(&html_path));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staged_update_cleanup_drops_already_installed_and_legacy_zip_packages() {
         let tmp = std::env::temp_dir().join(format!(
             "weftleaf-staged-test-{}-{}",
             std::process::id(),
@@ -2005,8 +2040,8 @@ mod tests {
         ));
         let staged_dir = tmp.join("updates").join("staged");
         fs::create_dir_all(&staged_dir).unwrap();
-        let zip_path = staged_dir.join("Weftleaf-0.2.0.zip");
-        fs::write(&zip_path, b"PK\x03\x04fake-zip-header").unwrap();
+        let installer_path = staged_dir.join("Weftleaf-0.2.0-setup.exe");
+        fs::write(&installer_path, minimal_pe_bytes()).unwrap();
         let staged = StagedUpdate {
             release: ReleaseInfo {
                 tag_name: "v0.2.0".to_string(),
@@ -2015,12 +2050,12 @@ mod tests {
                 notes_markdown: "notes".to_string(),
                 html_url: GITHUB_RELEASES_PAGE_URL.to_string(),
                 published_at: None,
-                asset_name: Some("Weftleaf-windows-x64.zip".to_string()),
-                asset_url: Some("https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64.zip".to_string()),
-                asset_size: Some(20),
+                asset_name: Some("Weftleaf-windows-x64-setup.exe".to_string()),
+                asset_url: Some("https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64-setup.exe".to_string()),
+                asset_size: Some(68),
                 asset_sha256: None,
             },
-            zip_path: zip_path.clone(),
+            installer_path: installer_path.clone(),
             sha256_hex: "abc".to_string(),
             downloaded_at_unix_secs: 1000,
             used_route: "GitHub 官方源".to_string(),
@@ -2038,7 +2073,26 @@ mod tests {
         // Already running 0.2.0 -> automatically cleaned up.
         let cleaned = inspect_staged_update(&tmp, "0.2.0");
         assert!(cleaned.is_none());
-        assert!(!zip_path.exists());
+        assert!(!installer_path.exists());
+
+        // Legacy staged.json pointing to a .zip via `zip_path` -> rejected & cleaned up.
+        fs::create_dir_all(&staged_dir).unwrap();
+        let legacy_zip = staged_dir.join("Weftleaf-0.2.0.zip");
+        fs::write(&legacy_zip, b"PK\x03\x04legacy-zip").unwrap();
+        let legacy_json = serde_json::json!({
+            "release": staged.release,
+            "zip_path": legacy_zip,
+            "sha256_hex": "abc",
+            "downloaded_at_unix_secs": 1000,
+            "used_route": "GitHub 官方源",
+        });
+        fs::write(
+            staged_meta_path(&tmp),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        assert!(inspect_staged_update(&tmp, "0.1.0").is_none());
+        assert!(!legacy_zip.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

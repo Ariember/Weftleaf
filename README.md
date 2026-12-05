@@ -217,7 +217,7 @@ cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked 
 <details>
 <summary><strong>全量校验、测试与可复现基准脚本</strong></summary>
 
-每次推送分支或标签，GitHub Actions 都会在 Windows x64 上运行格式检查、Clippy 和工作区测试。推送任意标签后，检查通过才会构建 Release 并将 `Weftleaf-windows-x64.zip` 附到同名 GitHub Release。解压到同一目录后运行 `weftleaf.exe`。
+每次推送分支或标签，GitHub Actions 都会在 Windows x64 上运行格式检查、Clippy、工作区测试与 Inno Setup 安装脚本编译校验。推送任意标签后，检查通过才会构建 Release 并将 Windows 安装包 `Weftleaf-windows-x64-setup.exe` 附到同名 GitHub Release（默认安装至当前用户目录免 UAC，可选全机安装、创建桌面快捷方式与将 `weftleaf-cli` 加入 `PATH`，卸载时不删除用户笔记库与配置）。本地已安装 Inno Setup 6 时也可运行 `.\scripts\build-installer.ps1` 构建安装包。
 
 ```powershell
 # 代码格式、静态检查、全量测试与 Release 构建

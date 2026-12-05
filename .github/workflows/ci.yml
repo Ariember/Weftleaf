@@ -26,6 +26,15 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
         run: cargo test --workspace --locked
+      - name: Validate Windows installer script
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "weftleaf-iss-check"
+          $out = Join-Path $env:RUNNER_TEMP "weftleaf-iss-out"
+          New-Item -ItemType Directory -Path $stage, $out -Force | Out-Null
+          Set-Content -Path (Join-Path $stage "weftleaf.exe") -Value "dummy"
+          Set-Content -Path (Join-Path $stage "weftleafd.exe") -Value "dummy"
+          Set-Content -Path (Join-Path $stage "weftleaf-cli.exe") -Value "dummy"
+          .\scripts\build-installer.ps1 -SourceDir $stage -OutputDir $out
 
   release:
     needs: check
@@ -39,10 +48,9 @@ jobs:
           persist-credentials: false
       - name: Build release binaries
         run: cargo build --workspace --bins --release --locked
-      - name: Package Windows x64 binaries
-        working-directory: target/release
-        run: Compress-Archive -LiteralPath weftleaf.exe, weftleafd.exe, weftleaf-cli.exe -DestinationPath Weftleaf-windows-x64.zip
+      - name: Build Windows x64 installer
+        run: .\scripts\build-installer.ps1 -Version "$env:GITHUB_REF_NAME" -SourceDir target\release -OutputDir target\release
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create --verify-tag --generate-notes --title "$env:GITHUB_REF_NAME" -- "$env:GITHUB_REF_NAME" target/release/Weftleaf-windows-x64.zip
+        run: gh release create --verify-tag --generate-notes --title "$env:GITHUB_REF_NAME" -- "$env:GITHUB_REF_NAME" target/release/Weftleaf-windows-x64-setup.exe

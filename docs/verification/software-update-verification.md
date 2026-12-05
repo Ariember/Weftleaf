@@ -68,4 +68,12 @@
 ## 已知限制
 
 - 自动替换可执行文件依赖对当前安装目录的写权限；若程序被手动部署在只读目录（例如未提权的 `Program Files`），更新器会提前校验失败并给出明确提示及「打开安装包位置」入口，不会静默失败或损坏原程序。
-- 尚未对发布包执行 Authenticode 数字签名校验（当前校验基于官方 GitHub Releases API 返回的 SHA-256 摘要与 ZIP 结构检查）；后续引入代码签名证书后可在安装前追加签名校验。
+- 尚未对发布包执行 Authenticode 数字签名校验（当前校验基于官方 GitHub Releases API 返回的 SHA-256 摘要与 PE 可执行头检查）；后续引入代码签名证书后可在安装前追加签名校验。
+
+## 安装包模式迁移更新（2026-12-05）
+
+配合 `.github/workflows/ci.yml` 切换为仅发布 Inno Setup 6 安装包 `Weftleaf-windows-x64-setup.exe`（移除 `.zip`），本轮同步改造 `crates/weftleaf-desktop/src/updater.rs` 与 `settings_panel.rs`：
+
+- **资产选择与文件校验**：`DEFAULT_WINDOWS_ASSET_NAME` 更新为 `Weftleaf-windows-x64-setup.exe`（回退按 `windows` + `x64` `.exe` 匹配）；下载暂存为 `<profile_dir>/updates/staging/Weftleaf-<ver>-setup.exe.part`，校验 Windows PE 头部（`MZ` + `e_lfanew` + `PE\0\0`）与官方 SHA-256 摘要后原子晋升至 `<profile_dir>/updates/staged/`；`StagedUpdate.installer_path` 保留 `#[serde(alias = "zip_path")]`，启动时若检测到旧版 `.zip` 暂存记录则自动清理。
+- **静默升级与权限处理**：退出/重启安装时分离启动 `apply-update.ps1`，等待主进程退出并结束同目录 `weftleafd.exe` 后调用 Inno Setup 静默升级参数 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /DIR="..." /LOG="..."`；若检测到当前安装目录不可写（例如 `Program Files`），自动追加 `/ALLUSERS` 由 Inno Setup 触发标准 UAC 提权，不再硬报错阻断更新。安装失败时保留安装包与 `inno-install.log` 供排障，成功后按模式自动清理并重启新版 `weftleaf.exe`。
+- **验证状态**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test -p weftleaf-desktop --locked`（83/83 通过，新增 `pe_magic_validation_accepts_pe_and_rejects_zip_or_html` 与旧版 `.zip` 暂存清理断言）与 `apply-update.ps1` AST 语法解析全部通过；真实 Inno Setup `.exe` 安装包下载与静默覆盖升级闭环待首个安装包 Release 发布后在 Windows 真机验证。

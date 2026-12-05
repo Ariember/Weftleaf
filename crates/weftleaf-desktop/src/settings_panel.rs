@@ -728,6 +728,7 @@ impl WeftleafApp {
                 SettingsSection::Interface => self.render_settings_interface(p, cx),
                 SettingsSection::Editor => self.render_settings_editor(p, cx),
                 SettingsSection::FilesAndLinks => self.render_settings_files_and_links(p, cx),
+                SettingsSection::AiAndMemory => self.render_settings_ai_and_memory(p, cx),
                 SettingsSection::Shortcuts => self.render_settings_shortcuts(p),
             };
             (body, section.index())
@@ -1034,6 +1035,10 @@ impl WeftleafApp {
                             if view.vault.is_some() {
                                 view.refresh_daemon_status(cx);
                             }
+                        }
+                        SettingsSection::AiAndMemory => {
+                            view.refresh_known_vaults(window, cx);
+                            view.refresh_ai_bindings_data(cx);
                         }
                         SettingsSection::About => {
                             if view.diagnostics_report.is_none() && !view.diagnostics_loading {
@@ -3446,6 +3451,7 @@ fn section_icon(sec: SettingsSection) -> WeftleafIcon {
         SettingsSection::Interface => WeftleafIcon::Monitor,
         SettingsSection::Editor => WeftleafIcon::PenLine,
         SettingsSection::FilesAndLinks => WeftleafIcon::FolderCog,
+        SettingsSection::AiAndMemory => WeftleafIcon::SquareTerminal,
         SettingsSection::Shortcuts => WeftleafIcon::Command,
     }
 }
@@ -3470,7 +3476,7 @@ fn section_heading(title: &'static str, p: WeftleafPalette) -> Div {
 
 /// A bold-titled rounded settings card with inset hairline dividers between rows,
 /// matching the visual hierarchy of the reference settings screens.
-fn settings_section_card(
+pub(crate) fn settings_section_card(
     title: &'static str,
     subtitle: Option<&'static str>,
     p: WeftleafPalette,
@@ -3760,7 +3766,11 @@ where
     control.selected(selected)
 }
 
-fn pill_badge(label: impl Into<SharedString>, bg: gpui_kit::Hsla, fg: gpui_kit::Hsla) -> Div {
+pub(crate) fn pill_badge(
+    label: impl Into<SharedString>,
+    bg: gpui_kit::Hsla,
+    fg: gpui_kit::Hsla,
+) -> Div {
     div()
         .flex_none()
         .px(px(8.0))
@@ -3862,7 +3872,7 @@ mod tests {
             }
             prev_offset = Some(offset);
         }
-        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsSection::ALL.len(), 7);
         assert_eq!(SettingsSection::default(), SettingsSection::Appearance);
     }
 

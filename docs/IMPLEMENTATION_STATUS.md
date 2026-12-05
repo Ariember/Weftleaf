@@ -81,11 +81,19 @@
 | 人工管理 CLI（`vault`/`project`/`binding`/`memory`）与受限 Agent CLI（`agent --binding <id> context/search/read/write`） | 已验证 | `weftleaf-daemon` `s3_integration` 实测真实 `weftleaf-cli.exe` 跨进程写入与查询；`cargo tree -p weftleaf-cli --locked --depth 2` 保持零 GPUI/SQLite/`pulldown-cmark`/`notify` 依赖 |
 | 桌面端「笔记 / 记忆库」双域切换、三类仓库创建与域徽标、记忆库文件树优先展示 `# H1` 标题与编辑区顶部记忆治理条（批准确认 / 升格硬规范含作用域确认 / 停用规则 / 提升至全局 / 回滚上版 / 归档） | 已实现待验证 | 全仓 `cargo fmt --check`、`clippy -D warnings` 零警告、`cargo test --workspace --locked` **200/200 通过**（见 [s3-phase1-verification.md](verification/s3-phase1-verification.md)）；桌面窗口视觉、点击治理交互、中文 IME 与 100%–200% 多档 DPI 体验待关闭旧版 `weftleaf.exe` 后人工真机复核 |
 
+## S4：官方 `rmcp` MCP 四工具与真实 Codex 跨会话闭环（Phase 2）
+
+| 交付项 | 状态 | 说明与证据 |
+| --- | --- | --- |
+| 官方 `rmcp = "=3.12.1"` stdio 桥（`weftleaf-cli mcp serve --binding <id>`）、四个核心记忆工具（`get_project_context` / `search_memory` / `read_source` / `memory_write`）与 `ServerConfig.instructions` 行为契约 | 已验证 | `weftleaf-cli` 引入 `rmcp 3.12.1`（关闭默认 `chrono` feature），`cargo tree -p weftleaf-cli --locked` 保持零 GPUI/SQLite/`pulldown-cmark`/`notify`/`chrono`/`weftleaf-daemon` 依赖；stdout 仅承载 MCP JSON-RPC，四工具声明只读/写入/幂等注解并在同一响应对象上输出简洁文本与 `structured_content` |
+| 官方 `rmcp` SDK 客户端跨进程集成验证（协议协商、四工具渐进披露、幂等与自纠错写入、全局只读硬拒、跨项目/笔记零泄漏、双桥共用单后台、在线即时撤权与空闲退出） | 已验证 | `weftleaf-daemon` `s4_mcp_integration` 2/2 通过，全工作区 `cargo fmt --check`、`clippy -D warnings` 零警告、`cargo test --workspace --locked` **211/211 通过**（0 失败，2 ignored） |
+| 桌面端 **设置 → AI 与记忆**（项目与记忆库关联、可撤销客户端绑定与权限开关、一键复制 Codex TOML / `codex mcp add` / 通用 JSON / 薄 `AGENTS.md` 片段、结构化读写审计流水）与 `weftleaf-cli binding config` | 已实现待验证 | `weftleaf-desktop` 82/82 项 `--locked` 单测与隔离 profile `weftleaf.exe --settings` 冒烟启动通过，复制片段绝不含明文凭据且不改写外部文件；桌面设置页视觉布局、键鼠点击、目录选择器、中文 IME 与 100%–200% 多档 DPI 体验待人工真机复核 |
+| 本机真实 `codex-cli 0.173.0` 三段跨会话自主读写闭环验收（关闭 GUI、MCP `2026-07-28` 内联生命周期协商、三层规则命中、自主写入与幂等/自纠错、跨会话 `ai_unreviewed` 召回、全局库写硬拒与跨项目/笔记零泄漏） | 已验证 | 通过临时 `-c mcp_servers.weftleaf=...` 零侵入完成 3 段真实 `codex exec --ephemeral` 会话验收与 `memory audit` 核验（见 [s4-phase2-verification.md](verification/s4-phase2-verification.md)）；Claude Code / Cursor 等其他客户端未实测，保持标记为「未验证」 |
+
 ## 后续阶段（本轮边界之外）
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
-| S4：官方 `rmcp` MCP stdio 桥、四个核心记忆工具、桌面端客户端绑定配置与真实 Codex 跨会话自主读写闭环 | 未开始 | S3 核心与连接鉴权已完成，可进入 Phase 2 实施 |
-| S4.5：本地版本文档包（`docpack` / `search_docs`） | 暂缓 | 按 2026-12-05 产品决策，拆至记忆库闭环验收后独立实施 |
-| S5：日常质量打磨、多宿主实测、完整性能基准（V1–V4）与便携发布验证 | 未开始 | S4 验收后启动 |
+| S4.5：本地版本文档包（`docpack` / `search_docs`） | 暂缓 | 按 2026-12-05 产品决策，拆至 S4 闭环验收后独立实施 |
+| S5：日常质量打磨、多宿主实测、完整性能基准（V1–V4）与便携发布验证 | 未开始 | S4 已完成，可按需启动 S4.5 或 S5 |
 | S6：按需扩展（Live Preview / 语义检索 / 同步等） | 暂缓 | 需独立需求与 ADR 评估 |

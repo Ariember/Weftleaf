@@ -9,14 +9,15 @@ use weftleaf_core::{
     CreatedClientBinding, DaemonStatus, DeactivateRuleRequest, DiagnosticsReport, DirectoryListing,
     DocumentExternalState, ErrorCode, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
     IndexStatus, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryEntryDetail, MemoryEntrySummary, MemoryScope, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
-    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
-    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
-    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultKind, VaultSummary,
+    LocateSourceResponse, MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryScope,
+    NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary,
+    PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
+    ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
+    UpdateClientBindingRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
@@ -322,7 +323,6 @@ impl ServiceClientHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn list_projects(&self) -> Result<Vec<ProjectSummary>, CoreError> {
         match self.await_call(ServiceRequest::ListProjects).await? {
             ServiceResponse::ProjectsListed(list) => Ok(list),
@@ -330,7 +330,6 @@ impl ServiceClientHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn create_project(
         &self,
         req: CreateProjectRequest,
@@ -341,7 +340,6 @@ impl ServiceClientHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn list_client_bindings(
         &self,
         project_id: Option<ProjectId>,
@@ -355,7 +353,6 @@ impl ServiceClientHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn create_client_binding(
         &self,
         req: CreateClientBindingRequest,
@@ -369,7 +366,19 @@ impl ServiceClientHandle {
         }
     }
 
-    #[allow(dead_code)]
+    pub async fn update_client_binding(
+        &self,
+        req: UpdateClientBindingRequest,
+    ) -> Result<ClientBindingSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::UpdateClientBinding(req))
+            .await?
+        {
+            ServiceResponse::ClientBindingUpdated(b) => Ok(b),
+            other => Err(protocol_mismatch("ClientBindingUpdated", other)),
+        }
+    }
+
     pub async fn revoke_client_binding(
         &self,
         binding_id: BindingId,
@@ -380,6 +389,20 @@ impl ServiceClientHandle {
         {
             ServiceResponse::ClientBindingRevoked(b) => Ok(b),
             other => Err(protocol_mismatch("ClientBindingRevoked", other)),
+        }
+    }
+
+    pub async fn list_memory_audit_log(
+        &self,
+        project_id: Option<ProjectId>,
+        limit: usize,
+    ) -> Result<Vec<MemoryAuditEntry>, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListMemoryAuditLog { project_id, limit })
+            .await?
+        {
+            ServiceResponse::MemoryAuditLogListed(entries) => Ok(entries),
+            other => Err(protocol_mismatch("MemoryAuditLogListed", other)),
         }
     }
 

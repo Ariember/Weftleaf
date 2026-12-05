@@ -39,6 +39,7 @@ pub enum PaletteCommandId {
     ToggleMermaidMode,
     CycleTheme,
     OpenSettings,
+    OpenAiMemoryBindings,
     CheckForUpdates,
     TriggerIndexScan,
     RebuildIndex,
@@ -180,6 +181,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "settings config preferences options management 管理面板 设置 偏好 配置 诊断",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::OpenAiMemoryBindings,
+        label: "配置 AI 记忆绑定与 MCP 客户端",
+        shortcut: "",
+        keywords: "ai mcp codex binding project agents memory 记忆 绑定 客户端 配置 复制",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::CheckForUpdates,
         label: "检查软件更新",
         shortcut: "",
@@ -262,6 +269,7 @@ impl WeftleafApp {
             }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
             PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),
+            PaletteCommandId::OpenAiMemoryBindings => self.open_settings_ai_bindings(window, cx),
             PaletteCommandId::CheckForUpdates => {
                 self.open_settings_about_updates(window, cx);
                 self.check_for_updates(true, window, cx);

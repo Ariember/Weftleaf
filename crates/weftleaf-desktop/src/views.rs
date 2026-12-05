@@ -31,6 +31,7 @@ use weftleaf_core::{
 };
 use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
+use crate::ai_bindings_ui::AiBindingsState;
 use crate::commands::{
     CloseOverlay, CloseTab, CommandPalette, GlobalSearch, NavigateBack, NavigateForward,
     NewDocument, NewTab, NextTab, OpenSettings, OpenVaultDialog, PrevTab, QuickOpen, SaveDocument,
@@ -117,6 +118,7 @@ pub struct WeftleafApp {
     // Vault & directory navigation state
     pub(crate) workspace_domain: WorkspaceDomain,
     pub(crate) memory_gov: MemoryGovernanceState,
+    pub(crate) ai_bindings: AiBindingsState,
     pub(crate) vault: Option<VaultSummary>,
     pub(crate) known_vaults: Vec<VaultSummary>,
     pub(crate) known_vaults_loading: bool,
@@ -210,6 +212,7 @@ pub struct WeftleafApp {
     latest_search_seq: u64,
     latest_metadata_seq: u64,
     pub(crate) latest_memory_seq: u64,
+    pub(crate) latest_ai_bindings_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
@@ -236,6 +239,7 @@ pub struct WeftleafApp {
     _search_task: Option<Task<()>>,
     _metadata_task: Option<Task<()>>,
     pub(crate) _memory_task: Option<Task<()>>,
+    pub(crate) _ai_bindings_task: Option<Task<()>>,
     _index_task: Option<Task<()>>,
     _link_task: Option<Task<()>>,
     _locate_task: Option<Task<()>>,
@@ -469,6 +473,7 @@ impl WeftleafApp {
         let settings = SettingsViewState::new(&defaults, window, cx);
         let vault_manager = VaultManagerState::new(window, cx);
         let memory_gov = MemoryGovernanceState::new(window, cx);
+        let ai_bindings = AiBindingsState::new(window, cx);
         let open_settings_on_start = startup.open_settings;
         let initial_view_mode = startup.mode.unwrap_or(ViewMode::Source);
         let initial_mermaid = startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram);
@@ -503,6 +508,7 @@ impl WeftleafApp {
             vault: None,
             workspace_domain: WorkspaceDomain::Notes,
             memory_gov,
+            ai_bindings,
             known_vaults: Vec::new(),
             known_vaults_loading: false,
             vault_switcher_open: false,
@@ -581,6 +587,7 @@ impl WeftleafApp {
             latest_search_seq: 0,
             latest_metadata_seq: 0,
             latest_memory_seq: 0,
+            latest_ai_bindings_seq: 0,
             _graph_task: None,
             _status_task: None,
             _diagnostics_task: None,
@@ -603,6 +610,7 @@ impl WeftleafApp {
             _search_task: None,
             _metadata_task: None,
             _memory_task: None,
+            _ai_bindings_task: None,
             _index_task: None,
             _link_task: None,
             _locate_task: None,

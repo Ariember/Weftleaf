@@ -120,6 +120,23 @@ pub enum BindingCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Print inspect-only MCP client configuration or thin AGENTS.md snippet (never embeds tokens or edits external files).
+    Config {
+        #[arg(long)]
+        binding: String,
+        /// Output format: `codex-toml` (default), `codex-cmd`, `json`, or `agents-md`.
+        #[arg(long, default_value = "codex-toml")]
+        format: String,
+        /// Optional override for the `weftleaf-cli` executable path shown in the snippet.
+        #[arg(long)]
+        cli_path: Option<String>,
+        /// Optional project name label (used for `agents-md` format).
+        #[arg(long)]
+        project_name: Option<String>,
+        /// Include `--profile-dir <profile>` in generated command arguments.
+        #[arg(long)]
+        include_profile_dir: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -534,6 +551,56 @@ pub async fn run_project_cmd(profile: &ProfilePaths, action: ProjectCommands) ->
 }
 
 pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) -> ExitCode {
+    if let BindingCommands::Config {
+        binding,
+        format,
+        cli_path,
+        project_name,
+        include_profile_dir,
+    } = action
+    {
+        let bid = match BindingId::from_str(binding.trim()) {
+            Ok(id) => id,
+            Err(err) => {
+                eprintln!("error: invalid --binding UUID: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let exe = cli_path.unwrap_or_else(|| {
+            std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "weftleaf-cli.exe".to_string())
+        });
+        let profile_arg =
+            include_profile_dir.then(|| profile.profile_dir.to_string_lossy().into_owned());
+        let snippet = match format.trim().to_ascii_lowercase().as_str() {
+            "codex-toml" | "codex" => {
+                weftleaf_core::format_codex_mcp_toml_snippet(&exe, bid, profile_arg.as_deref())
+            }
+            "codex-cmd" => {
+                weftleaf_core::format_codex_mcp_add_command(&exe, bid, profile_arg.as_deref())
+            }
+            "json" => {
+                weftleaf_core::format_generic_mcp_json_snippet(&exe, bid, profile_arg.as_deref())
+            }
+            "agents-md" | "agents" => {
+                let label = project_name.as_deref().unwrap_or("Weftleaf Project");
+                weftleaf_core::format_thin_agents_md_snippet(label)
+            }
+            other => {
+                eprintln!(
+                    "error: unsupported --format `{other}` (expected codex-toml, codex-cmd, json, or agents-md)"
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        print!("{snippet}");
+        if !snippet.ends_with('\n') {
+            println!();
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let mut client = match connect_cli(profile).await {
         Ok(c) => c,
         Err(code) => return code,
@@ -666,6 +733,7 @@ pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) ->
                 }
             }
         }
+        BindingCommands::Config { .. } => unreachable!("handled offline above"),
     }
 }
 

@@ -1,3 +1,4 @@
+mod mcp_bridge;
 mod memory_cmd;
 
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use weftleaf_protocol::{
     try_connect_existing,
 };
 
+use crate::mcp_bridge::McpCommands;
 use crate::memory_cmd::{
     AgentCommands, BindingCommands, MemoryCommands, ProjectCommands, VaultCommands,
 };
@@ -106,6 +108,11 @@ enum Commands {
         #[command(subcommand)]
         action: AgentCommands,
     },
+    /// Official rmcp stdio MCP bridge (`weftleaf-cli mcp serve --binding <id>`).
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -193,6 +200,7 @@ fn main() -> ExitCode {
                 token,
                 action,
             } => memory_cmd::run_agent_cmd(&profile, &binding, token.as_deref(), action).await,
+            Commands::Mcp { action } => mcp_bridge::run_mcp_cmd(&profile, action).await,
         }
     })
 }

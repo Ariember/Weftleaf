@@ -126,6 +126,7 @@ impl WeftleafApp {
                 view.known_vaults_loading = false;
                 if let Ok(vaults) = res {
                     view.known_vaults = vaults;
+                    view.ai_bindings.sync_defaults(&view.known_vaults);
                 }
                 cx.notify();
             });

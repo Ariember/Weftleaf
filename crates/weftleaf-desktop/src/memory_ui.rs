@@ -740,6 +740,21 @@ impl WeftleafApp {
             }
         }
 
+        right = right.child(
+            labeled_icon_button(
+                "mem-ai-bindings-btn",
+                WeftleafIcon::SquareTerminal,
+                "AI 接入",
+                14.0,
+                false,
+            )
+            .xsmall()
+            .ghost()
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.open_settings_ai_bindings(window, cx);
+            })),
+        );
+
         top_row = top_row.child(left).child(right);
         bar = bar.child(top_row);
 

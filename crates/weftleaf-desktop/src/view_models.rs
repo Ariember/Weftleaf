@@ -693,6 +693,7 @@ pub enum SettingsSection {
     Interface,
     Editor,
     FilesAndLinks,
+    AiAndMemory,
     Shortcuts,
 }
 
@@ -703,6 +704,7 @@ impl SettingsSection {
         Self::Interface,
         Self::Editor,
         Self::FilesAndLinks,
+        Self::AiAndMemory,
         Self::Shortcuts,
     ];
 
@@ -713,7 +715,8 @@ impl SettingsSection {
             Self::Interface => 2,
             Self::Editor => 3,
             Self::FilesAndLinks => 4,
-            Self::Shortcuts => 5,
+            Self::AiAndMemory => 5,
+            Self::Shortcuts => 6,
         }
     }
 
@@ -724,6 +727,7 @@ impl SettingsSection {
             Self::Interface => "界面",
             Self::Editor => "编辑器",
             Self::FilesAndLinks => "文件与链接",
+            Self::AiAndMemory => "AI 与记忆",
             Self::Shortcuts => "快捷键",
         }
     }
@@ -735,6 +739,9 @@ impl SettingsSection {
             Self::Interface => "工作区默认视图、侧栏布局与整体缩放比例",
             Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",
             Self::FilesAndLinks => "笔记库目录、实时自动保存、恢复草稿与派生索引",
+            Self::AiAndMemory => {
+                "代码项目关联、可撤销 MCP 客户端绑定、配置与薄 AGENTS.md 复制及审计流水"
+            }
             Self::Shortcuts => "按使用场景分组的全局与编辑器常用快捷键",
         }
     }

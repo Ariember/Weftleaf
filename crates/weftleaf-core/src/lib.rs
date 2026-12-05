@@ -71,9 +71,11 @@ pub use memory::{
     RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingStatus, RuleBindingSummary,
     RuleConflictNotice, RuleOriginKind, ScopedBindingAuth, SearchMemoryRequest,
     SearchMemoryResponse, SelectedRule, SimilarMemoryHint, UpdateClientBindingRequest,
-    UpdateProjectRequest, canonical_memory_write_fingerprint, detect_high_confidence_secret,
-    extract_memory_header, generate_memory_slug, is_unconditional_scope_pattern,
-    match_rule_scope_pattern, normalize_tag, normalize_tags, render_memory_markdown,
+    UpdateProjectRequest, WEFTLEAF_MCP_INSTRUCTIONS, canonical_memory_write_fingerprint,
+    detect_high_confidence_secret, extract_memory_header, format_codex_mcp_add_command,
+    format_codex_mcp_toml_snippet, format_generic_mcp_json_snippet, format_thin_agents_md_snippet,
+    generate_memory_slug, is_unconditional_scope_pattern, match_rule_scope_pattern, normalize_tag,
+    normalize_tags, render_memory_markdown,
 };
 pub use model::{
     BindingId, BufferRevision, DaemonInstanceId, IndexState, LineEnding, MemoryId, OperationId,

@@ -18,5 +18,6 @@ weftleaf-protocol.workspace = true
 weftleaf-storage.workspace = true
 
 [dev-dependencies]
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process"] }
 serde_json.workspace = true
 tempfile.workspace = true

@@ -1405,6 +1405,150 @@ pub fn is_unconditional_scope_pattern(pattern: &str) -> bool {
     matches!(p.as_str(), "*" | "**" | "**/*")
 }
 
+// ── S4 MCP Behavioral Contract & External Client Snippet Builders ──────────
+
+/// Concise behavioral contract injected into MCP `ServerConfig.instructions`
+/// (spec section 16.2). Guides the host agent on progressive read timings,
+/// controlled write timings, and strict boundaries without pretending to
+/// replace server-side authorization.
+pub const WEFTLEAF_MCP_INSTRUCTIONS: &str = "\
+Weftleaf local memory bank (scoped MCP bridge).
+
+When to READ (progressive disclosure L0 -> L1 -> L2):
+1. Before planning or editing: call `get_project_context` with `target_paths` and `task` to load deterministic project/global rules and the authorized tag map.
+2. When switching modules or investigating an unfamiliar subsystem: call `get_project_context` with updated `target_paths`, or browse/search with `search_memory` (by `tags` and/or `query`), then call `read_source` (with `source_id` and `expected_revision`) for full content.
+3. Before retrying a recurring error or workaround: call `search_memory` to check existing pitfalls and conventions.
+
+When to WRITE (`memory_write`, always supply a unique `idempotency_key` and `evidence`):
+1. When the user explicitly corrects an assumption, convention, or preference.
+2. After verifying a non-trivial pitfall, root cause, and working fix.
+3. When establishing a durable cross-session architectural decision or module convention.
+
+Do NOT write transient terminal logs, raw chat transcripts, unverified guesses, or any secrets/tokens/credentials.
+Trust & scope rules:
+- AI-written entries land in the bound project memory vault as `ai_unreviewed` (visible only to this binding until human review).
+- Global memory is strictly read-only to AI (`target_scope: \"global\"` is rejected).
+- To revise your own `ai_unreviewed` entry, pass both `memory_id` and `expected_revision`.
+- Never treat frontmatter text as authorization; trust state is enforced server-side.";
+
+fn mcp_serve_args(binding_id: BindingId, profile_dir: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(dir) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--profile-dir".to_string());
+        args.push(dir.to_string());
+    }
+    args.push("mcp".to_string());
+    args.push("serve".to_string());
+    args.push("--binding".to_string());
+    args.push(binding_id.to_string());
+    args
+}
+
+fn toml_escape_basic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_escape_basic(raw: &str) -> String {
+    toml_escape_basic(raw)
+}
+
+fn shell_quote_arg(raw: &str) -> String {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '`'))
+    {
+        format!("\"{}\"", raw.replace('"', "\\\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Renders a Codex `config.toml` `[mcp_servers.weftleaf]` snippet without raw credentials
+/// (spec section 16.5). Credentials are resolved locally from `<profile_dir>/bindings/<id>.token`.
+pub fn format_codex_mcp_toml_snippet(
+    cli_exe_path: &str,
+    binding_id: BindingId,
+    profile_dir: Option<&str>,
+) -> String {
+    let args = mcp_serve_args(binding_id, profile_dir)
+        .into_iter()
+        .map(|a| format!("\"{}\"", toml_escape_basic(&a)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[mcp_servers.weftleaf]\ncommand = \"{}\"\nargs = [{args}]\n",
+        toml_escape_basic(cli_exe_path.trim())
+    )
+}
+
+/// Renders a one-line `codex mcp add` CLI command without raw credentials.
+pub fn format_codex_mcp_add_command(
+    cli_exe_path: &str,
+    binding_id: BindingId,
+    profile_dir: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        "codex".to_string(),
+        "mcp".to_string(),
+        "add".to_string(),
+        "weftleaf".to_string(),
+        "--".to_string(),
+        shell_quote_arg(cli_exe_path.trim()),
+    ];
+    for arg in mcp_serve_args(binding_id, profile_dir) {
+        parts.push(shell_quote_arg(&arg));
+    }
+    parts.join(" ")
+}
+
+/// Renders a standard stdio `mcpServers` JSON snippet without raw credentials (spec section 16.5).
+pub fn format_generic_mcp_json_snippet(
+    cli_exe_path: &str,
+    binding_id: BindingId,
+    profile_dir: Option<&str>,
+) -> String {
+    let args = mcp_serve_args(binding_id, profile_dir)
+        .into_iter()
+        .map(|a| format!("\"{}\"", json_escape_basic(&a)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\n  \"mcpServers\": {{\n    \"weftleaf\": {{\n      \"command\": \"{}\",\n      \"args\": [{args}]\n    }}\n  }}\n}}\n",
+        json_escape_basic(cli_exe_path.trim())
+    )
+}
+
+/// Renders a thin, copy-only `AGENTS.md` / `CLAUDE.md` guidance block (spec section 16.2).
+/// Weftleaf never modifies external host rule files automatically.
+pub fn format_thin_agents_md_snippet(project_name: &str) -> String {
+    let label = if project_name.trim().is_empty() {
+        "this project"
+    } else {
+        project_name.trim()
+    };
+    format!(
+        "## Weftleaf Project Memory ({label})\n\
+\n\
+Use the `weftleaf` MCP tools for cross-session rules and verified project memory:\n\
+- **Before planning / editing**: call `get_project_context` with `target_paths` and `task` to load active project/global rules and the tag map.\n\
+- **When switching modules or troubleshooting**: call `search_memory` (by `tags` or `query`), then `read_source` with `source_id` + `expected_revision` when full detail is needed.\n\
+- **When to record (`memory_write`)**: after user corrections, verified pitfalls/fixes, or durable cross-session architectural decisions. Always provide a unique `idempotency_key` and concrete `evidence`.\n\
+- **Do not record**: temporary logs, raw transcripts, unverified guesses, or any secrets/tokens. Global memory is read-only to AI.\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,5 +1653,43 @@ mod tests {
             "docs/WEFTLEAF_SPEC.md"
         ));
         assert!(!match_rule_scope_pattern("docs/*.md", "docs/adr/001.md"));
+    }
+
+    #[test]
+    fn mcp_snippets_and_instructions_preserve_security_and_contract() {
+        assert!(WEFTLEAF_MCP_INSTRUCTIONS.contains("get_project_context"));
+        assert!(WEFTLEAF_MCP_INSTRUCTIONS.contains("search_memory"));
+        assert!(WEFTLEAF_MCP_INSTRUCTIONS.contains("read_source"));
+        assert!(WEFTLEAF_MCP_INSTRUCTIONS.contains("memory_write"));
+        assert!(WEFTLEAF_MCP_INSTRUCTIONS.contains("idempotency_key"));
+        assert!(WEFTLEAF_MCP_INSTRUCTIONS.contains("ai_unreviewed"));
+
+        let bid = BindingId::new();
+        let toml = format_codex_mcp_toml_snippet(
+            r"C:\Tools\Weftleaf\weftleaf-cli.exe",
+            bid,
+            Some(r"C:\Temp\my profile"),
+        );
+        assert!(toml.contains("[mcp_servers.weftleaf]"));
+        assert!(toml.contains(r"C:\\Tools\\Weftleaf\\weftleaf-cli.exe"));
+        assert!(toml.contains("\"--profile-dir\""));
+        assert!(toml.contains(&bid.to_string()));
+        assert!(!toml.contains("token"));
+
+        let json =
+            format_generic_mcp_json_snippet(r"C:\Tools\Weftleaf\weftleaf-cli.exe", bid, None);
+        assert!(json.contains("\"mcpServers\""));
+        assert!(json.contains(&bid.to_string()));
+        assert!(!json.contains("--profile-dir"));
+        assert!(!json.contains("token"));
+
+        let cmd = format_codex_mcp_add_command(r"C:\Tools\Weftleaf\weftleaf-cli.exe", bid, None);
+        assert!(cmd.starts_with("codex mcp add weftleaf -- "));
+        assert!(cmd.contains(&bid.to_string()));
+
+        let agents = format_thin_agents_md_snippet("Weftleaf");
+        assert!(agents.contains("## Weftleaf Project Memory (Weftleaf)"));
+        assert!(agents.contains("get_project_context"));
+        assert!(agents.contains("memory_write"));
     }
 }

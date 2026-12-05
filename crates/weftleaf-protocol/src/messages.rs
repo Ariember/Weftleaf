@@ -1,13 +1,22 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest,
-    DaemonInstanceId, DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument,
-    OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
-    RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest,
-    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
+    CoreError, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
+    CreateVaultRequest, CreatedClientBinding, DaemonInstanceId, DaemonStatus,
+    DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
+    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryWriteRequest,
+    MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId,
+    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem,
+    QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
+    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
+    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest,
+    SearchMemoryResponse, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
+    TagSummary, UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultKind, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -28,6 +37,9 @@ pub const CAPABILITY_WATCHER: &str = "watcher";
 pub const CAPABILITY_FILE_PREVIEW: &str = "file_preview";
 pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
 pub const CAPABILITY_IMPORT: &str = "import";
+pub const CAPABILITY_MEMORY: &str = "memory";
+pub const CAPABILITY_MEMORY_GOVERNANCE: &str = "memory_governance";
+pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -47,6 +59,9 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_FILE_PREVIEW,
     CAPABILITY_ATTACHMENTS,
     CAPABILITY_IMPORT,
+    CAPABILITY_MEMORY,
+    CAPABILITY_MEMORY_GOVERNANCE,
+    CAPABILITY_CONNECTION_AUTH,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +76,10 @@ pub enum ClientKind {
 pub struct HandshakeRequest {
     pub client_kind: ClientKind,
     pub client_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<BindingId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +112,10 @@ pub enum ServiceRequest {
     GetDiagnostics,
     OpenVault {
         root_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<VaultKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_scope: Option<MemoryScope>,
     },
     CreateVault(CreateVaultRequest),
     RemoveVault {
@@ -166,9 +189,58 @@ pub enum ServiceRequest {
         relative_path: String,
     },
     GetVaultGraph(VaultGraphRequest),
+    // S3 dual-domain memory bank, project/binding lifecycle, deterministic rules & governance
+    CreateProject(CreateProjectRequest),
+    UpdateProject(UpdateProjectRequest),
+    ListProjects,
+    CreateClientBinding(CreateClientBindingRequest),
+    UpdateClientBinding(UpdateClientBindingRequest),
+    RevokeClientBinding {
+        binding_id: BindingId,
+    },
+    ListClientBindings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+    },
+    GetProjectContext(GetProjectContextRequest),
+    SearchMemory(SearchMemoryRequest),
+    ReadSource(ReadSourceRequest),
+    MemoryWrite(MemoryWriteRequest),
+    GetMemoryEntry {
+        vault_id: VaultId,
+        source_id: SourceId,
+    },
+    GetMemoryEntryById {
+        memory_id: MemoryId,
+    },
+    ListMemoryEntries(ListMemoryEntriesRequest),
+    ReviewMemory(ReviewMemoryRequest),
+    ActivateRule(ActivateRuleRequest),
+    DeactivateRule(DeactivateRuleRequest),
+    PromoteMemoryToGlobal(PromoteMemoryToGlobalRequest),
+    RollbackMemory(RollbackMemoryRequest),
+    ListMemoryAuditLog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
+        #[serde(default)]
+        limit: usize,
+    },
 }
 
 impl ServiceRequest {
+    /// Strict whitelist of requests a `ScopedBinding` connection may invoke (spec section 17.1).
+    /// All administrative, notes, vault-management, config, and governance requests are hard-rejected.
+    pub fn is_allowed_for_scoped_binding(&self) -> bool {
+        matches!(
+            self,
+            Self::Health
+                | Self::GetProjectContext(_)
+                | Self::SearchMemory(_)
+                | Self::ReadSource(_)
+                | Self::MemoryWrite(_)
+        )
+    }
+
     /// Returns the daemon handshake capability required to serve this request.
     pub fn required_capability(&self) -> &'static str {
         match self {
@@ -200,6 +272,26 @@ impl ServiceRequest {
             Self::SaveLocalImage(_) => CAPABILITY_ATTACHMENTS,
             Self::ImportFiles(_) => CAPABILITY_IMPORT,
             Self::GetVaultGraph(_) => CAPABILITY_GRAPH,
+            Self::GetProjectContext(_)
+            | Self::SearchMemory(_)
+            | Self::ReadSource(_)
+            | Self::MemoryWrite(_) => CAPABILITY_MEMORY,
+            Self::CreateProject(_)
+            | Self::UpdateProject(_)
+            | Self::ListProjects
+            | Self::CreateClientBinding(_)
+            | Self::UpdateClientBinding(_)
+            | Self::RevokeClientBinding { .. }
+            | Self::ListClientBindings { .. }
+            | Self::GetMemoryEntry { .. }
+            | Self::GetMemoryEntryById { .. }
+            | Self::ListMemoryEntries(_)
+            | Self::ReviewMemory(_)
+            | Self::ActivateRule(_)
+            | Self::DeactivateRule(_)
+            | Self::PromoteMemoryToGlobal(_)
+            | Self::RollbackMemory(_)
+            | Self::ListMemoryAuditLog { .. } => CAPABILITY_MEMORY_GOVERNANCE,
         }
     }
 }
@@ -239,6 +331,26 @@ pub enum ServiceResponse {
     FilesImported(ImportFilesResponse),
     FilePreviewOpened(Box<OpenedFilePreview>),
     VaultGraphLoaded(Box<VaultGraph>),
+    // S3 memory responses
+    ProjectCreated(ProjectSummary),
+    ProjectUpdated(ProjectSummary),
+    ProjectsListed(Vec<ProjectSummary>),
+    ClientBindingCreated(Box<CreatedClientBinding>),
+    ClientBindingUpdated(ClientBindingSummary),
+    ClientBindingRevoked(ClientBindingSummary),
+    ClientBindingsListed(Vec<ClientBindingSummary>),
+    ProjectContextLoaded(Box<GetProjectContextResponse>),
+    MemorySearched(SearchMemoryResponse),
+    SourceRead(Box<ReadSourceResponse>),
+    MemoryWritten(Box<MemoryWriteResponse>),
+    MemoryEntryLoaded(Option<Box<MemoryEntryDetail>>),
+    MemoryEntriesListed(Vec<MemoryEntrySummary>),
+    MemoryReviewed(MemoryEntrySummary),
+    RuleActivated(RuleBindingSummary),
+    RuleDeactivated(RuleBindingSummary),
+    MemoryPromotedToGlobal(PromoteMemoryToGlobalResponse),
+    MemoryRolledBack(RollbackMemoryResponse),
+    MemoryAuditLogListed(Vec<MemoryAuditEntry>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +456,8 @@ mod tests {
             ServiceRequest::CreateVault(CreateVaultRequest {
                 parent_dir: ".".to_string(),
                 name: "demo".to_string(),
+                kind: VaultKind::Notes,
+                memory_scope: None,
             }),
             ServiceRequest::RemoveVault {
                 vault_id: VaultId::new(),

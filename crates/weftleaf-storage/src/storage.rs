@@ -12,18 +12,20 @@ use weftleaf_core::{
     FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, ImportFilesRequest,
     ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding, LocalImageAsset,
     LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
-    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MAX_PREVIEW_HASH_BYTES,
-    MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
-    MAX_PREVIEW_TEXT_SLICE_BYTES, OpenedDocument, OpenedFilePreview, OperationId,
-    RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
+    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
+    MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
+    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryAuthorKind,
+    MemoryId, MemoryKind, MemoryScope, MemoryTrustState, OpenedDocument, OpenedFilePreview,
+    OperationId, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
     SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SourceId,
     SourceRevision, TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE,
-    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultManifest, VaultStoragePort,
-    VaultSummary, can_open_with_system, decode_preview_text_bytes, decode_utf8_document,
-    detect_image_format_from_bytes_and_path, detect_image_format_strict, encode_utf8_document,
-    extension_lower, format_file_size, inspect_image_dimensions, inspect_pdf_version,
-    language_label_for_path, mime_hint_for_path, parse_delimited_table,
-    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
+    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind, VaultManifest,
+    VaultStoragePort, VaultSummary, can_open_with_system, decode_preview_text_bytes,
+    decode_utf8_document, detect_image_format_from_bytes_and_path, detect_image_format_strict,
+    encode_utf8_document, extension_lower, extract_memory_header, format_file_size,
+    inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
+    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
+    validate_image_dimensions, validate_vault_kind_and_scope,
 };
 
 use crate::config_store;
@@ -72,7 +74,7 @@ impl LocalVaultStorage {
         }
     }
 
-    fn source_mutex(&self, source_id: SourceId) -> Arc<Mutex<()>> {
+    pub(crate) fn source_mutex(&self, source_id: SourceId) -> Arc<Mutex<()>> {
         let mut map = self
             .source_locks
             .lock()
@@ -81,6 +83,17 @@ impl LocalVaultStorage {
             map.entry(source_id)
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
+    }
+
+    pub(crate) fn ensure_proposals_dir(vault_root: &Path) -> Result<PathBuf, CoreError> {
+        let dir = vault_root.join(VAULT_MARKER_DIR).join("proposals");
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed to create proposals directory: {err}"),
+            )
+        })?;
+        Ok(dir)
     }
 
     fn ensure_recovery_dir(vault_root: &Path) -> Result<PathBuf, CoreError> {
@@ -115,6 +128,8 @@ impl LocalVaultStorage {
             && cur.app == "weftleaf"
             && cur.vault_id == summary.vault_id
             && cur.display_name == summary.display_name
+            && cur.kind == summary.kind
+            && cur.memory_scope == summary.memory_scope
         {
             return Ok(());
         }
@@ -125,6 +140,8 @@ impl LocalVaultStorage {
             app: "weftleaf".to_string(),
             vault_id: summary.vault_id,
             display_name: summary.display_name.clone(),
+            kind: summary.kind,
+            memory_scope: summary.memory_scope,
             created_at_ms: existing.map(|m| m.created_at_ms).unwrap_or(now),
             updated_at_ms: now,
         };
@@ -164,7 +181,7 @@ impl LocalVaultStorage {
         Ok(())
     }
 
-    fn write_recovery_file(
+    pub(crate) fn write_recovery_file(
         vault_root: &Path,
         filename: &str,
         bytes: &[u8],
@@ -333,13 +350,35 @@ impl VaultStoragePort for LocalVaultStorage {
 
     fn open_vault(&self, root_path: &Path) -> Result<VaultSummary, CoreError> {
         let canonical = canonicalize_vault_root(root_path)?;
-        let mut summary = self.state_db.upsert_vault(&canonical)?;
+        // Respect existing `.weftleaf/vault.json` kind/scope when reopening by path alone.
+        let manifest_path = canonical.join(VAULT_MARKER_DIR).join(VAULT_MANIFEST_FILE);
+        let (kind, memory_scope) = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<VaultManifest>(&bytes).ok())
+            .filter(|m| validate_vault_kind_and_scope(m.kind, m.memory_scope).is_ok())
+            .map(|m| (m.kind, m.memory_scope))
+            .unwrap_or((VaultKind::Notes, None));
+        self.open_vault_with_kind(&canonical, kind, memory_scope)
+    }
+
+    fn open_vault_with_kind(
+        &self,
+        root_path: &Path,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+    ) -> Result<VaultSummary, CoreError> {
+        validate_vault_kind_and_scope(kind, memory_scope)?;
+        let canonical = canonicalize_vault_root(root_path)?;
+        let mut summary = self
+            .state_db
+            .upsert_vault_with_kind(&canonical, kind, memory_scope)?;
         Self::ensure_vault_marker(&canonical, &summary)?;
         summary.has_marker = true;
         Ok(summary)
     }
 
     fn create_vault(&self, req: &CreateVaultRequest) -> Result<VaultSummary, CoreError> {
+        validate_vault_kind_and_scope(req.kind, req.memory_scope)?;
         let clean_name = validate_vault_name(&req.name)?;
         let canonical_parent = canonicalize_vault_root(Path::new(&req.parent_dir))?;
         let target = canonical_parent.join(&clean_name);
@@ -355,10 +394,17 @@ impl VaultStoragePort for LocalVaultStorage {
         std::fs::create_dir(&target).map_err(|err| {
             CoreError::new(
                 ErrorCode::PermissionDenied,
-                format!("无法创建笔记库目录 `{}`: {err}", target.display()),
+                format!("无法创建仓库目录 `{}`: {err}", target.display()),
             )
         })?;
-        self.open_vault(&target)
+        match self.open_vault_with_kind(&target, req.kind, req.memory_scope) {
+            Ok(summary) => Ok(summary),
+            Err(err) => {
+                // Clean up newly created empty folder if overlap check failed.
+                let _ = std::fs::remove_dir(&target);
+                Err(err)
+            }
+        }
     }
 
     fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError> {
@@ -448,6 +494,17 @@ impl VaultStoragePort for LocalVaultStorage {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
 
+            let display_title =
+                if vault.kind == VaultKind::Memory && kind == DirectoryEntryKind::MarkdownFile {
+                    self.state_db
+                        .get_memory_title_by_path(vault_id, &entry_rel)
+                        .ok()
+                        .flatten()
+                        .or_else(|| read_first_h1_bounded(&abs_dir.join(&name)))
+                } else {
+                    None
+                };
+
             entries.push(DirectoryEntry {
                 relative_path: entry_rel,
                 name,
@@ -455,6 +512,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 size_bytes: if meta.is_file() { meta.len() } else { 0 },
                 modified_unix_ms,
                 created_unix_ms,
+                display_title,
             });
         }
 
@@ -735,6 +793,44 @@ impl VaultStoragePort for LocalVaultStorage {
             &chosen_rel,
             Some(&candidate_revision),
         )?;
+        // Register human-created Markdown files inside a Memory vault as approved & human_locked.
+        if vault.kind == VaultKind::Memory && is_markdown_filename(&chosen_rel) {
+            let header = extract_memory_header(&final_content);
+            let fallback_title = split_relative_dir_stem_ext(&chosen_rel).1.to_string();
+            let title = header.h1_title.unwrap_or(fallback_title);
+            let mem_kind = header.kind.unwrap_or(MemoryKind::Reference);
+            let scope = vault.memory_scope.unwrap_or(MemoryScope::Project);
+            let mem_id = MemoryId::new();
+            let _ = self.state_db.insert_memory_entry(
+                mem_id,
+                req.vault_id,
+                scope,
+                identity.source_id,
+                &chosen_rel,
+                mem_kind,
+                &title,
+                &header.tags,
+                MemoryTrustState::Approved,
+                MemoryAuthorKind::Human,
+                None,
+                &candidate_revision,
+                Some(&candidate_revision),
+                true,
+            );
+            let _ = self.state_db.record_memory_audit(
+                "human",
+                None,
+                None,
+                Some(req.vault_id),
+                Some(identity.source_id),
+                Some(mem_id),
+                "human_create_memory",
+                "ok",
+                None,
+                0,
+                1,
+            );
+        }
         let decoded = decode_utf8_document(&bytes)?;
         let opened = OpenedDocument {
             vault_id: req.vault_id,
@@ -906,25 +1002,63 @@ impl VaultStoragePort for LocalVaultStorage {
         // Spec section 8.2: do not rewrite file bytes unnecessarily when content is identical.
         if candidate_revision == observed_revision {
             let _ = self.state_db.resolve_drafts_for_source(req.source_id);
-            let new_relative_path = if req.options.sync_filename_with_title {
-                self.try_sync_filename_with_heading(
-                    &vault.root_path,
-                    req.vault_id,
-                    req.source_id,
-                    &identity.relative_path,
-                    &abs_path,
-                    &req.content,
-                    &observed_revision,
-                )
-            } else {
-                None
-            };
+            // ADR-010: Memory vaults NEVER auto-rename files when H1 changes.
+            let new_relative_path =
+                if vault.kind != VaultKind::Memory && req.options.sync_filename_with_title {
+                    self.try_sync_filename_with_heading(
+                        &vault.root_path,
+                        req.vault_id,
+                        req.source_id,
+                        &identity.relative_path,
+                        &abs_path,
+                        &req.content,
+                        &observed_revision,
+                    )
+                } else {
+                    None
+                };
             return Ok(SaveDocumentOutcome::Saved {
                 source_id: req.source_id,
                 new_revision: observed_revision,
                 index_state: IndexState::Unavailable,
                 new_relative_path,
             });
+        }
+
+        // ADR-007 & ADR-010: Preserve bounded pre-version snapshot before modifying a Memory vault document.
+        let existing_memory_entry = if vault.kind == VaultKind::Memory {
+            self.state_db
+                .get_memory_entry_by_source(req.source_id)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(ref mem) = existing_memory_entry {
+            let snap_file = format!(
+                "mem-snap-{}-{}-{}.md",
+                mem.memory_id,
+                now_unix_ms(),
+                uuid::Uuid::new_v4().simple()
+            );
+            if let Ok(snap_path) =
+                Self::write_recovery_file(&vault.root_path, &snap_file, &disk_bytes)
+            {
+                let snap_str = snap_path.to_string_lossy().into_owned();
+                if let Ok((_, pruned)) = self.state_db.insert_memory_snapshot(
+                    mem.memory_id,
+                    req.vault_id,
+                    req.source_id,
+                    &observed_revision,
+                    &snap_str,
+                    "human_edit_backup",
+                    MAX_MEMORY_SNAPSHOTS_PER_ENTRY,
+                ) {
+                    for old in pruned {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+            }
         }
 
         // Step 3: Persist recovery copy & operation journal intent before touching target.
@@ -1085,20 +1219,97 @@ impl VaultStoragePort for LocalVaultStorage {
             .update_source_revision(req.source_id, &candidate_revision);
         let _ = self.state_db.resolve_drafts_for_source(req.source_id);
 
-        // Step 9: Optionally synchronize filename on disk with the document's primary H1 heading.
-        let new_relative_path = if req.options.sync_filename_with_title {
-            self.try_sync_filename_with_heading(
-                &vault.root_path,
-                req.vault_id,
-                req.source_id,
-                &identity.relative_path,
-                &abs_path,
-                &req.content,
-                &candidate_revision,
-            )
-        } else {
-            None
-        };
+        // Step 9: Synchronize memory governance state (or filename for ordinary Notes vaults).
+        if vault.kind == VaultKind::Memory && is_markdown_filename(&identity.relative_path) {
+            let header = extract_memory_header(&req.content);
+            let fallback_title = split_relative_dir_stem_ext(&identity.relative_path)
+                .1
+                .to_string();
+            let title = header.h1_title.unwrap_or(fallback_title);
+            let mem_kind = header
+                .kind
+                .or_else(|| existing_memory_entry.as_ref().map(|m| m.kind))
+                .unwrap_or(MemoryKind::Reference);
+            if let Some(mem) = existing_memory_entry {
+                // Spec 14.3: human editing an approved ordinary memory keeps `approved` and updates
+                // `approved_revision`; editing an `active_rule` requires explicit re-confirmation.
+                // Setting `human_locked = true` immediately revokes AI self-correction overwrite.
+                let (next_state, next_approved) = match mem.trust_state {
+                    MemoryTrustState::Approved => {
+                        (MemoryTrustState::Approved, Some(candidate_revision.clone()))
+                    }
+                    MemoryTrustState::ActiveRule => {
+                        let _ = self
+                            .state_db
+                            .mark_memory_and_rules_pending_review(mem.memory_id, req.source_id);
+                        (
+                            MemoryTrustState::ChangedPendingReview,
+                            mem.approved_revision.clone(),
+                        )
+                    }
+                    other => (other, mem.approved_revision.clone()),
+                };
+                let _ = self.state_db.update_memory_entry_content_and_state(
+                    mem.memory_id,
+                    mem_kind,
+                    &title,
+                    &header.tags,
+                    next_state,
+                    &candidate_revision,
+                    next_approved.as_ref(),
+                    true,
+                    mem.superseded_by,
+                );
+                let _ = self.state_db.record_memory_audit(
+                    "human",
+                    None,
+                    None,
+                    Some(req.vault_id),
+                    Some(req.source_id),
+                    Some(mem.memory_id),
+                    "human_save_memory",
+                    "ok",
+                    None,
+                    0,
+                    1,
+                );
+            } else {
+                let scope = vault.memory_scope.unwrap_or(MemoryScope::Project);
+                let mem_id = MemoryId::new();
+                let _ = self.state_db.insert_memory_entry(
+                    mem_id,
+                    req.vault_id,
+                    scope,
+                    req.source_id,
+                    &identity.relative_path,
+                    mem_kind,
+                    &title,
+                    &header.tags,
+                    MemoryTrustState::Approved,
+                    MemoryAuthorKind::Human,
+                    None,
+                    &candidate_revision,
+                    Some(&candidate_revision),
+                    true,
+                );
+            }
+        }
+
+        // ADR-010: Memory vaults NEVER auto-rename files when H1 changes.
+        let new_relative_path =
+            if vault.kind != VaultKind::Memory && req.options.sync_filename_with_title {
+                self.try_sync_filename_with_heading(
+                    &vault.root_path,
+                    req.vault_id,
+                    req.source_id,
+                    &identity.relative_path,
+                    &abs_path,
+                    &req.content,
+                    &candidate_revision,
+                )
+            } else {
+                None
+            };
 
         let outcome = SaveDocumentOutcome::Saved {
             source_id: req.source_id,
@@ -1928,7 +2139,7 @@ impl VaultStoragePort for LocalVaultStorage {
     }
 }
 
-fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+pub(crate) fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1952,6 +2163,15 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         )
     })?;
     Ok(())
+}
+
+fn read_first_h1_bounded(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    extract_memory_header(&text).h1_title
 }
 
 fn is_markdown_filename(name: &str) -> bool {
@@ -3443,6 +3663,8 @@ mod tests {
             .create_vault(&CreateVaultRequest {
                 parent_dir: parent.to_string_lossy().into_owned(),
                 name: "新建研究库".to_string(),
+                kind: VaultKind::Notes,
+                memory_scope: None,
             })
             .unwrap();
         assert_eq!(created.display_name, "新建研究库");
@@ -3460,6 +3682,8 @@ mod tests {
             .create_vault(&CreateVaultRequest {
                 parent_dir: parent.to_string_lossy().into_owned(),
                 name: "新建研究库".to_string(),
+                kind: VaultKind::Notes,
+                memory_scope: None,
             })
             .unwrap_err();
         assert_eq!(dup_err.code, ErrorCode::InvalidPath);

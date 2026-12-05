@@ -14,9 +14,20 @@ use crate::index::{
     ResolvedLink, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse,
     TagSummary, VaultGraph, VaultGraphRequest,
 };
-use crate::model::{SourceId, SourceRevision, VaultId};
+use crate::memory::{
+    ActivateRuleRequest, AuthContext, ClientBindingSummary, CreateClientBindingRequest,
+    CreateProjectRequest, CreatedClientBinding, DeactivateRuleRequest, GetProjectContextRequest,
+    GetProjectContextResponse, ListMemoryEntriesRequest, MemoryAuditEntry, MemoryEntryDetail,
+    MemoryEntrySummary, MemoryWriteRequest, MemoryWriteResponse, ProjectSummary,
+    PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, ReadSourceRequest,
+    ReadSourceResponse, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
+    RuleBindingSummary, SearchMemoryRequest, SearchMemoryResponse, UpdateClientBindingRequest,
+    UpdateProjectRequest,
+};
+use crate::model::{BindingId, MemoryId, ProjectId, SourceId, SourceRevision, VaultId};
 use crate::vault::{
-    CreateVaultRequest, DirectoryListing, ImportFilesRequest, ImportFilesResponse, VaultSummary,
+    CreateVaultRequest, DirectoryListing, ImportFilesRequest, ImportFilesResponse, MemoryScope,
+    VaultKind, VaultSummary,
 };
 
 /// Core storage port implemented by `weftleaf-storage` and invoked exclusively by `weftleaf-daemon`.
@@ -25,6 +36,12 @@ pub trait VaultStoragePort: Send + Sync {
     fn startup_warnings(&self) -> Vec<String>;
 
     fn open_vault(&self, root_path: &Path) -> Result<VaultSummary, CoreError>;
+    fn open_vault_with_kind(
+        &self,
+        root_path: &Path,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+    ) -> Result<VaultSummary, CoreError>;
     fn create_vault(&self, req: &CreateVaultRequest) -> Result<VaultSummary, CoreError>;
     fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError>;
     fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError>;
@@ -110,4 +127,87 @@ pub trait VaultIndexPort: Send + Sync {
     fn resolve_link(&self, req: &ResolveLinkRequest) -> Result<ResolvedLink, CoreError>;
     fn locate_source(&self, req: &LocateSourceRequest) -> Result<LocateSourceResponse, CoreError>;
     fn get_vault_graph(&self, req: &VaultGraphRequest) -> Result<VaultGraph, CoreError>;
+}
+
+/// Dual-domain AI memory, project binding, deterministic rule selection, and governance port (S3).
+pub trait VaultMemoryPort: Send + Sync {
+    // Authentication & Binding validation
+    fn authenticate_binding(
+        &self,
+        binding_id: BindingId,
+        raw_token: &str,
+    ) -> Result<AuthContext, CoreError>;
+    fn refresh_binding_auth(&self, binding_id: BindingId) -> Result<AuthContext, CoreError>;
+
+    // Project & Client Binding lifecycle (DesktopAdmin only)
+    fn create_project(&self, req: &CreateProjectRequest) -> Result<ProjectSummary, CoreError>;
+    fn update_project(&self, req: &UpdateProjectRequest) -> Result<ProjectSummary, CoreError>;
+    fn list_projects(&self) -> Result<Vec<ProjectSummary>, CoreError>;
+    fn create_client_binding(
+        &self,
+        req: &CreateClientBindingRequest,
+    ) -> Result<CreatedClientBinding, CoreError>;
+    fn update_client_binding(
+        &self,
+        req: &UpdateClientBindingRequest,
+    ) -> Result<ClientBindingSummary, CoreError>;
+    fn revoke_client_binding(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<ClientBindingSummary, CoreError>;
+    fn list_client_bindings(
+        &self,
+        project_id: Option<ProjectId>,
+    ) -> Result<Vec<ClientBindingSummary>, CoreError>;
+
+    // Four core memory operations (enforcing server-side AuthContext)
+    fn get_project_context(
+        &self,
+        auth: &AuthContext,
+        req: &GetProjectContextRequest,
+    ) -> Result<GetProjectContextResponse, CoreError>;
+    fn search_memory(
+        &self,
+        auth: &AuthContext,
+        req: &SearchMemoryRequest,
+    ) -> Result<SearchMemoryResponse, CoreError>;
+    fn read_source(
+        &self,
+        auth: &AuthContext,
+        req: &ReadSourceRequest,
+    ) -> Result<ReadSourceResponse, CoreError>;
+    fn memory_write(
+        &self,
+        auth: &AuthContext,
+        req: &MemoryWriteRequest,
+    ) -> Result<MemoryWriteResponse, CoreError>;
+
+    // Human memory governance & audit (DesktopAdmin only)
+    fn get_memory_entry(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<Option<MemoryEntryDetail>, CoreError>;
+    fn get_memory_entry_by_id(&self, memory_id: MemoryId) -> Result<MemoryEntryDetail, CoreError>;
+    fn list_memory_entries(
+        &self,
+        req: &ListMemoryEntriesRequest,
+    ) -> Result<Vec<MemoryEntrySummary>, CoreError>;
+    fn review_memory(&self, req: &ReviewMemoryRequest) -> Result<MemoryEntrySummary, CoreError>;
+    fn activate_rule(&self, req: &ActivateRuleRequest) -> Result<RuleBindingSummary, CoreError>;
+    fn deactivate_rule(&self, req: &DeactivateRuleRequest)
+    -> Result<RuleBindingSummary, CoreError>;
+    fn promote_memory_to_global(
+        &self,
+        req: &PromoteMemoryToGlobalRequest,
+    ) -> Result<PromoteMemoryToGlobalResponse, CoreError>;
+    fn rollback_memory(
+        &self,
+        req: &RollbackMemoryRequest,
+    ) -> Result<RollbackMemoryResponse, CoreError>;
+    fn list_memory_audit_log(
+        &self,
+        project_id: Option<ProjectId>,
+        limit: usize,
+    ) -> Result<Vec<MemoryAuditEntry>, CoreError>;
 }

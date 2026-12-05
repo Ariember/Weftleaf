@@ -18,12 +18,14 @@ use gpui_kit::{
     transparent_black,
 };
 use weftleaf_core::{
-    CreateVaultRequest, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId, VaultSummary,
+    CreateVaultRequest, MemoryScope, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId, VaultKind,
+    VaultSummary,
 };
 
 use crate::icons::{
     WeftleafIcon, compact_icon_button, labeled_icon_button, sized_icon, status_bar_icon_button,
 };
+use crate::memory_ui::vault_domain_badge;
 use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::ui::{HoverFill, elevation, motion};
 use crate::view_models::ActiveOverlay;
@@ -42,6 +44,8 @@ pub struct VaultManagerState {
     pub page: VaultManagerPage,
     pub create_name_input: Entity<InputState>,
     pub create_parent_dir: Option<String>,
+    pub create_kind: VaultKind,
+    pub create_memory_scope: Option<MemoryScope>,
     pub create_busy: bool,
     pub error_message: Option<String>,
     /// Vault whose inline `⋮` action strip is currently expanded in the left list.
@@ -75,6 +79,8 @@ impl VaultManagerState {
             page: VaultManagerPage::Home,
             create_name_input,
             create_parent_dir: None,
+            create_kind: VaultKind::Notes,
+            create_memory_scope: None,
             create_busy: false,
             error_message: None,
             menu_vault_id: None,
@@ -260,7 +266,13 @@ impl WeftleafApp {
         cx.notify();
 
         let client = self.service_client.clone();
-        let req = CreateVaultRequest { parent_dir, name };
+        let req = CreateVaultRequest {
+            parent_dir,
+            name,
+            kind: self.vault_manager.create_kind,
+            memory_scope: self.vault_manager.create_memory_scope,
+        };
+        let created_badge = vault_domain_badge(req.kind, req.memory_scope);
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client.create_vault(req).await;
             let _ = this.update_in(cx, |view, window, cx| {
@@ -274,7 +286,7 @@ impl WeftleafApp {
                         view.active_overlay = None;
                         view.request_open_vault(root_path, window, cx);
                         view.info_notice = Some(format!(
-                            "已创建本地笔记库「{display_name}」并初始化 {VAULT_MARKER_DIR} 标记"
+                            "已创建{created_badge}「{display_name}」并初始化 {VAULT_MARKER_DIR} 标记"
                         ));
                     }
                     Err(err) => {
@@ -512,6 +524,25 @@ impl WeftleafApp {
                                 p.text_primary
                             })
                             .child(vault.display_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(radius::SM)
+                            .bg(if vault.kind == VaultKind::Memory {
+                                p.accent_soft
+                            } else {
+                                p.hover_bg
+                            })
+                            .text_size(ui_rem(10.0))
+                            .text_color(if vault.kind == VaultKind::Memory {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(vault_domain_badge(vault.kind, vault.memory_scope)),
                     )
                     .when(!available, |el| {
                         el.child(
@@ -1322,6 +1353,106 @@ impl WeftleafApp {
                     .justify_between()
                     .gap(px(16.0))
                     .px(px(20.0))
+                    .py(px(14.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(ui_rem(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("仓库类型"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.0))
+                                    .text_color(p.text_secondary)
+                                    .child("笔记库与 AI 记忆库严格隔离"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("vm-kind-notes")
+                                    .xsmall()
+                                    .when(self.vault_manager.create_kind == VaultKind::Notes, |b| {
+                                        b.primary()
+                                    })
+                                    .when(self.vault_manager.create_kind != VaultKind::Notes, |b| {
+                                        b.outline()
+                                    })
+                                    .label("普通笔记库")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.vault_manager.create_kind = VaultKind::Notes;
+                                        view.vault_manager.create_memory_scope = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("vm-kind-mem-project")
+                                    .xsmall()
+                                    .when(
+                                        self.vault_manager.create_kind == VaultKind::Memory
+                                            && self.vault_manager.create_memory_scope
+                                                == Some(MemoryScope::Project),
+                                        |b| b.primary(),
+                                    )
+                                    .when(
+                                        !(self.vault_manager.create_kind == VaultKind::Memory
+                                            && self.vault_manager.create_memory_scope
+                                                == Some(MemoryScope::Project)),
+                                        |b| b.outline(),
+                                    )
+                                    .label("项目记忆库")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.vault_manager.create_kind = VaultKind::Memory;
+                                        view.vault_manager.create_memory_scope =
+                                            Some(MemoryScope::Project);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("vm-kind-mem-global")
+                                    .xsmall()
+                                    .when(
+                                        self.vault_manager.create_kind == VaultKind::Memory
+                                            && self.vault_manager.create_memory_scope
+                                                == Some(MemoryScope::Global),
+                                        |b| b.primary(),
+                                    )
+                                    .when(
+                                        !(self.vault_manager.create_kind == VaultKind::Memory
+                                            && self.vault_manager.create_memory_scope
+                                                == Some(MemoryScope::Global)),
+                                        |b| b.outline(),
+                                    )
+                                    .label("全局记忆库")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.vault_manager.create_kind = VaultKind::Memory;
+                                        view.vault_manager.create_memory_scope =
+                                            Some(MemoryScope::Global);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(div().mx(px(18.0)).h(px(1.0)).bg(p.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .px(px(20.0))
                     .py(px(16.0))
                     .child(
                         div()
@@ -1453,6 +1584,7 @@ impl WeftleafApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use weftleaf_core::VaultStatus;
 
     #[test]
     fn preview_create_vault_path_trims_and_rejects_empty() {
@@ -1471,6 +1603,9 @@ mod tests {
             display_name: "A".to_string(),
             available: true,
             has_marker: true,
+            kind: VaultKind::Notes,
+            memory_scope: None,
+            status: VaultStatus::Active,
         };
         let v2 = VaultSummary {
             vault_id: VaultId::new(),
@@ -1478,6 +1613,9 @@ mod tests {
             display_name: "B".to_string(),
             available: true,
             has_marker: true,
+            kind: VaultKind::Memory,
+            memory_scope: Some(MemoryScope::Project),
+            status: VaultStatus::Active,
         };
 
         let merged = effective_vault_list(std::slice::from_ref(&v1), Some(&v2));

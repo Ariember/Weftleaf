@@ -1,13 +1,19 @@
+mod memory_cmd;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use weftleaf_core::{DiagnosticsReport, SearchNotesRequest, VaultId};
+use weftleaf_core::{DiagnosticsReport, SearchNotesRequest, VaultId, VaultKind};
 use weftleaf_protocol::{
     ClientKind, IpcClient, PROTOCOL_MAJOR_VERSION, ProfilePaths, ensure_daemon,
     try_connect_existing,
+};
+
+use crate::memory_cmd::{
+    AgentCommands, BindingCommands, MemoryCommands, ProjectCommands, VaultCommands,
 };
 
 #[derive(Debug, Parser)]
@@ -68,6 +74,37 @@ enum Commands {
         /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
+    },
+    /// Create, open, or remove/deactivate Notes and Memory vaults.
+    Vault {
+        #[command(subcommand)]
+        action: VaultCommands,
+    },
+    /// Manage dual-layer Memory projects (code root + project memory + optional global memory).
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommands,
+    },
+    /// Manage revocable AI client bindings.
+    Binding {
+        #[command(subcommand)]
+        action: BindingCommands,
+    },
+    /// Human memory governance: review, activate/deactivate rules, promote to global, rollback, audit.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommands,
+    },
+    /// Scoped Agent CLI connecting under connection-level binding authentication.
+    Agent {
+        /// Client binding UUID.
+        #[arg(long)]
+        binding: String,
+        /// Optional explicit binding token (defaults to reading local profile store).
+        #[arg(long)]
+        token: Option<String>,
+        #[command(subcommand)]
+        action: AgentCommands,
     },
 }
 
@@ -147,11 +184,20 @@ fn main() -> ExitCode {
                 cursor,
                 json,
             } => run_search(&profile, &vault, query, tag, limit, cursor, json).await,
+            Commands::Vault { action } => memory_cmd::run_vault_cmd(&profile, action).await,
+            Commands::Project { action } => memory_cmd::run_project_cmd(&profile, action).await,
+            Commands::Binding { action } => memory_cmd::run_binding_cmd(&profile, action).await,
+            Commands::Memory { action } => memory_cmd::run_memory_cmd(&profile, action).await,
+            Commands::Agent {
+                binding,
+                token,
+                action,
+            } => memory_cmd::run_agent_cmd(&profile, &binding, token.as_deref(), action).await,
         }
     })
 }
 
-async fn connect_cli(profile: &ProfilePaths) -> Result<IpcClient, ExitCode> {
+pub(crate) async fn connect_cli(profile: &ProfilePaths) -> Result<IpcClient, ExitCode> {
     match ensure_daemon(
         profile,
         ClientKind::Cli,
@@ -301,9 +347,14 @@ async fn run_vaults(profile: &ProfilePaths, json: bool) -> ExitCode {
             } else {
                 for v in vaults {
                     let avail = if v.available { "available" } else { "missing" };
+                    let domain = match (v.kind, v.memory_scope) {
+                        (VaultKind::Notes, _) => "notes".to_string(),
+                        (VaultKind::Memory, Some(s)) => format!("memory/{s}"),
+                        (VaultKind::Memory, None) => "memory".to_string(),
+                    };
                     println!(
-                        "{}  [{}]  {}  ({})",
-                        v.vault_id, avail, v.display_name, v.root_path
+                        "{}  [{}|{}]  {}  ({})",
+                        v.vault_id, domain, avail, v.display_name, v.root_path
                     );
                 }
             }
@@ -480,7 +531,7 @@ async fn run_search(
     }
 }
 
-fn print_json_result(res: Result<String, serde_json::Error>) -> ExitCode {
+pub(crate) fn print_json_result(res: Result<String, serde_json::Error>) -> ExitCode {
     match res {
         Ok(out) => {
             println!("{out}");

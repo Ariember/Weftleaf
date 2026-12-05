@@ -857,6 +857,7 @@ mod tests {
             size_bytes: 0,
             modified_unix_ms: modified,
             created_unix_ms: created,
+            display_title: None,
         }
     }
 

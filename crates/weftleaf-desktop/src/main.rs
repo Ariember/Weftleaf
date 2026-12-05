@@ -8,6 +8,7 @@ mod graph_view;
 mod icons;
 mod image_paste;
 mod inline_edit;
+mod memory_ui;
 mod outline;
 mod overlays;
 mod preview;

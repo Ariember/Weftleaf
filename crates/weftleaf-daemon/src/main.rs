@@ -11,14 +11,14 @@ use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 use weftleaf_core::{
-    CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, ErrorCode, HealthInfo,
-    IndexState, SaveDocumentOutcome, VaultIndexPort, VaultStoragePort,
+    AuthContext, CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, ErrorCode,
+    HealthInfo, IndexState, SaveDocumentOutcome, VaultIndexPort, VaultMemoryPort, VaultStoragePort,
 };
 use weftleaf_protocol::{
-    DAEMON_CAPABILITIES, Envelope, HandshakeResponse, MessagePayload, PROTOCOL_MAJOR_VERSION,
-    ProfilePaths, ServiceRequest, ServiceResponse, read_frame, write_frame,
+    ClientKind, DAEMON_CAPABILITIES, Envelope, HandshakeResponse, MessagePayload,
+    PROTOCOL_MAJOR_VERSION, ProfilePaths, ServiceRequest, ServiceResponse, read_frame, write_frame,
 };
-use weftleaf_storage::{LocalVaultIndex, LocalVaultStorage};
+use weftleaf_storage::{LocalMemoryService, LocalVaultIndex, LocalVaultStorage};
 
 use crate::indexer_worker::IndexerCoordinator;
 
@@ -47,6 +47,7 @@ struct DaemonState {
     started_at: Instant,
     profile: ProfilePaths,
     storage: Arc<dyn VaultStoragePort>,
+    memory: Arc<dyn VaultMemoryPort>,
     indexer: Option<Arc<IndexerCoordinator>>,
     index_init_error: Option<String>,
     idle_timeout_secs: AtomicU64,
@@ -60,6 +61,7 @@ impl DaemonState {
     fn new(
         profile: ProfilePaths,
         storage: Arc<dyn VaultStoragePort>,
+        memory: Arc<dyn VaultMemoryPort>,
         indexer: Option<Arc<IndexerCoordinator>>,
         index_init_error: Option<String>,
         idle_timeout_secs: u64,
@@ -70,6 +72,7 @@ impl DaemonState {
             started_at: Instant::now(),
             profile,
             storage,
+            memory,
             indexer,
             index_init_error,
             idle_timeout_secs: AtomicU64::new(idle_timeout_secs),
@@ -321,6 +324,10 @@ fn main() -> std::process::ExitCode {
             }
         };
 
+        let memory_service: Arc<dyn VaultMemoryPort> = Arc::new(LocalMemoryService::new(
+            Arc::clone(&local_storage),
+            local_index.clone(),
+        ));
         let storage: Arc<dyn VaultStoragePort> = local_storage;
 
         let _ = std::fs::write(&profile.pid_file_path, format!("{}\n", std::process::id()));
@@ -357,6 +364,7 @@ fn main() -> std::process::ExitCode {
             let state = Arc::new(DaemonState::new(
                 profile_for_server,
                 storage,
+                memory_service,
                 indexer,
                 index_init_error,
                 initial_idle_timeout,
@@ -548,11 +556,86 @@ async fn handle_connection(
         return;
     }
 
-    match first_frame.payload {
+    let auth_ctx = match first_frame.payload {
         MessagePayload::HandshakeRequest(hs) => {
+            // Establish server-verified connection AuthContext (spec section 17.1 & ADR-007).
+            // Self-reported ClientKind NEVER grants privilege when binding credentials are present,
+            // and McpBridge ALWAYS requires a valid revocable binding credential.
+            let requires_binding_auth = hs.client_kind == ClientKind::McpBridge
+                || hs.binding_id.is_some()
+                || hs.binding_token.is_some();
+            let resolved_auth = if requires_binding_auth {
+                match (hs.binding_id, hs.binding_token) {
+                    (Some(bid), Some(token)) => {
+                        let mem = Arc::clone(&state.memory);
+                        match tokio::task::spawn_blocking(move || {
+                            mem.authenticate_binding(bid, &token)
+                        })
+                        .await
+                        {
+                            Ok(Ok(ctx)) => ctx,
+                            Ok(Err(err)) => {
+                                warn!(
+                                    binding_id = %bid,
+                                    error_code = %err.code,
+                                    "IPC handshake rejected: binding auth failed"
+                                );
+                                let _ = write_frame(
+                                    &mut pipe,
+                                    &Envelope::new(
+                                        first_frame.request_id,
+                                        MessagePayload::Error(
+                                            err.with_request_id(first_frame.request_id),
+                                        ),
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                            Err(err) => {
+                                let core_err = CoreError::new(
+                                    ErrorCode::Internal,
+                                    format!("binding auth task failed: {err}"),
+                                )
+                                .with_request_id(first_frame.request_id);
+                                let _ = write_frame(
+                                    &mut pipe,
+                                    &Envelope::new(
+                                        first_frame.request_id,
+                                        MessagePayload::Error(core_err),
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        warn!(
+                            client_kind = ?hs.client_kind,
+                            "IPC handshake rejected: missing binding_id or binding_token for scoped connection"
+                        );
+                        let err = CoreError::new(
+                            ErrorCode::PermissionDenied,
+                            "scoped/MCP connection requires valid binding_id and binding_token",
+                        )
+                        .with_request_id(first_frame.request_id);
+                        let _ = write_frame(
+                            &mut pipe,
+                            &Envelope::new(first_frame.request_id, MessagePayload::Error(err)),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            } else {
+                AuthContext::DesktopAdmin
+            };
+
             info!(
                 client_kind = ?hs.client_kind,
                 client_version = %hs.client_version,
+                is_admin = resolved_auth.is_admin(),
                 request_id = %first_frame.request_id,
                 "IPC handshake accepted"
             );
@@ -572,6 +655,7 @@ async fn handle_connection(
                 warn!(error = %err, "failed to write handshake response");
                 return;
             }
+            resolved_auth
         }
         _ => {
             let err = CoreError::new(
@@ -586,7 +670,7 @@ async fn handle_connection(
             .await;
             return;
         }
-    }
+    };
 
     let _client_guard = ClientGuard::enter(Arc::clone(&state));
 
@@ -600,7 +684,8 @@ async fn handle_connection(
             frame_res = read_frame(&mut pipe) => {
                 match frame_res {
                     Ok(Some(frame)) => {
-                        let response = handle_envelope(Arc::clone(&state), frame).await;
+                        let response =
+                            handle_envelope(Arc::clone(&state), auth_ctx.clone(), frame).await;
                         if let Err(err) = write_frame(&mut pipe, &response).await {
                             warn!(error = %err, "failed to send IPC response");
                             break;
@@ -621,7 +706,7 @@ async fn handle_connection(
     }
 }
 
-async fn handle_envelope(state: Arc<DaemonState>, frame: Envelope) -> Envelope {
+async fn handle_envelope(state: Arc<DaemonState>, auth: AuthContext, frame: Envelope) -> Envelope {
     let request_id = frame.request_id;
     if frame.protocol_version != PROTOCOL_MAJOR_VERSION {
         return Envelope::new(
@@ -654,6 +739,26 @@ async fn handle_envelope(state: Arc<DaemonState>, frame: Envelope) -> Envelope {
             );
         }
     };
+
+    // Connection-level dispatcher hard guard (spec section 17.1 & ADR-007):
+    // ScopedBinding connections are strictly prohibited from calling any admin/notes IPC op.
+    if !auth.is_admin() && !req.is_allowed_for_scoped_binding() {
+        warn!(
+            request_id = %request_id,
+            binding_id = ?auth.scoped().map(|s| s.binding_id),
+            "rejected non-scoped IPC request on ScopedBinding connection"
+        );
+        return Envelope::new(
+            request_id,
+            MessagePayload::Error(
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    "受限绑定连接无权调用管理或普通笔记接口（服务端连接级鉴权已拦截）",
+                )
+                .with_request_id(request_id),
+            ),
+        );
+    }
 
     // Fast in-memory requests stay off the blocking thread pool.
     match req {
@@ -707,17 +812,18 @@ async fn handle_envelope(state: Arc<DaemonState>, frame: Envelope) -> Envelope {
     // All filesystem & SQLite work executes on bounded blocking threads under a pending-op guard.
     let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
     let state_for_blocking = Arc::clone(&state);
-    let outcome =
-        tokio::task::spawn_blocking(move || dispatch_storage_request(&state_for_blocking, req))
-            .await
-            .map_err(|err| {
-                CoreError::new(
-                    ErrorCode::Internal,
-                    format!("storage worker task failed: {err}"),
-                )
-                .with_request_id(request_id)
-            })
-            .and_then(|res| res.map_err(|err| err.with_request_id(request_id)));
+    let outcome = tokio::task::spawn_blocking(move || {
+        dispatch_storage_request(&state_for_blocking, &auth, req)
+    })
+    .await
+    .map_err(|err| {
+        CoreError::new(
+            ErrorCode::Internal,
+            format!("storage worker task failed: {err}"),
+        )
+        .with_request_id(request_id)
+    })
+    .and_then(|res| res.map_err(|err| err.with_request_id(request_id)));
 
     match outcome {
         Ok(resp) => Envelope::new(request_id, MessagePayload::Response(resp)),
@@ -727,15 +833,24 @@ async fn handle_envelope(state: Arc<DaemonState>, frame: Envelope) -> Envelope {
 
 fn dispatch_storage_request(
     state: &DaemonState,
+    auth: &AuthContext,
     req: ServiceRequest,
 ) -> Result<ServiceResponse, CoreError> {
     let storage = state.storage.as_ref();
+    let memory = state.memory.as_ref();
     match req {
         ServiceRequest::GetDiagnostics => {
             Ok(ServiceResponse::Diagnostics(Box::new(state.diagnostics())))
         }
-        ServiceRequest::OpenVault { root_path } => {
-            let summary = storage.open_vault(Path::new(&root_path))?;
+        ServiceRequest::OpenVault {
+            root_path,
+            kind,
+            memory_scope,
+        } => {
+            let summary = match kind {
+                Some(k) => storage.open_vault_with_kind(Path::new(&root_path), k, memory_scope)?,
+                None => storage.open_vault(Path::new(&root_path))?,
+            };
             if let Some(coord) = &state.indexer {
                 coord.ensure_vault_watched_and_scanned(
                     summary.vault_id,
@@ -957,6 +1072,113 @@ fn dispatch_storage_request(
             let coord = state.require_indexer()?;
             let graph = coord.index().get_vault_graph(&graph_req)?;
             Ok(ServiceResponse::VaultGraphLoaded(Box::new(graph)))
+        }
+        // S3 Memory, Project, Binding & Governance IPC
+        ServiceRequest::CreateProject(proj_req) => {
+            let proj = memory.create_project(&proj_req)?;
+            Ok(ServiceResponse::ProjectCreated(proj))
+        }
+        ServiceRequest::UpdateProject(proj_req) => {
+            let proj = memory.update_project(&proj_req)?;
+            Ok(ServiceResponse::ProjectUpdated(proj))
+        }
+        ServiceRequest::ListProjects => {
+            let projects = memory.list_projects()?;
+            Ok(ServiceResponse::ProjectsListed(projects))
+        }
+        ServiceRequest::CreateClientBinding(bind_req) => {
+            let created = memory.create_client_binding(&bind_req)?;
+            Ok(ServiceResponse::ClientBindingCreated(Box::new(created)))
+        }
+        ServiceRequest::UpdateClientBinding(bind_req) => {
+            let updated = memory.update_client_binding(&bind_req)?;
+            Ok(ServiceResponse::ClientBindingUpdated(updated))
+        }
+        ServiceRequest::RevokeClientBinding { binding_id } => {
+            let revoked = memory.revoke_client_binding(binding_id)?;
+            Ok(ServiceResponse::ClientBindingRevoked(revoked))
+        }
+        ServiceRequest::ListClientBindings { project_id } => {
+            let list = memory.list_client_bindings(project_id)?;
+            Ok(ServiceResponse::ClientBindingsListed(list))
+        }
+        ServiceRequest::GetProjectContext(ctx_req) => {
+            let resp = memory.get_project_context(auth, &ctx_req)?;
+            Ok(ServiceResponse::ProjectContextLoaded(Box::new(resp)))
+        }
+        ServiceRequest::SearchMemory(search_req) => {
+            let resp = memory.search_memory(auth, &search_req)?;
+            Ok(ServiceResponse::MemorySearched(resp))
+        }
+        ServiceRequest::ReadSource(read_req) => {
+            let resp = memory.read_source(auth, &read_req)?;
+            Ok(ServiceResponse::SourceRead(Box::new(resp)))
+        }
+        ServiceRequest::MemoryWrite(write_req) => {
+            let mut resp = memory.memory_write(auth, &write_req)?;
+            if resp.persisted && resp.source_id.is_some() {
+                if let Some(coord) = &state.indexer {
+                    coord.enqueue_high_priority_path(resp.vault_id, resp.relative_path.clone());
+                    resp.index_state = IndexState::Indexing;
+                } else {
+                    resp.index_state = IndexState::Unavailable;
+                }
+            }
+            Ok(ServiceResponse::MemoryWritten(Box::new(resp)))
+        }
+        ServiceRequest::GetMemoryEntry {
+            vault_id,
+            source_id,
+        } => {
+            let detail = memory.get_memory_entry(vault_id, source_id)?;
+            Ok(ServiceResponse::MemoryEntryLoaded(detail.map(Box::new)))
+        }
+        ServiceRequest::GetMemoryEntryById { memory_id } => {
+            let detail = memory.get_memory_entry_by_id(memory_id)?;
+            Ok(ServiceResponse::MemoryEntryLoaded(Some(Box::new(detail))))
+        }
+        ServiceRequest::ListMemoryEntries(list_req) => {
+            let list = memory.list_memory_entries(&list_req)?;
+            Ok(ServiceResponse::MemoryEntriesListed(list))
+        }
+        ServiceRequest::ReviewMemory(rev_req) => {
+            let entry = memory.review_memory(&rev_req)?;
+            Ok(ServiceResponse::MemoryReviewed(entry))
+        }
+        ServiceRequest::ActivateRule(act_req) => {
+            let rule = memory.activate_rule(&act_req)?;
+            Ok(ServiceResponse::RuleActivated(rule))
+        }
+        ServiceRequest::DeactivateRule(deact_req) => {
+            let rule = memory.deactivate_rule(&deact_req)?;
+            Ok(ServiceResponse::RuleDeactivated(rule))
+        }
+        ServiceRequest::PromoteMemoryToGlobal(prom_req) => {
+            let resp = memory.promote_memory_to_global(&prom_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(
+                    resp.global_entry.vault_id,
+                    resp.global_entry.relative_path.clone(),
+                );
+            }
+            Ok(ServiceResponse::MemoryPromotedToGlobal(resp))
+        }
+        ServiceRequest::RollbackMemory(rb_req) => {
+            let mut resp = memory.rollback_memory(&rb_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(
+                    resp.entry.vault_id,
+                    resp.entry.relative_path.clone(),
+                );
+                resp.index_state = IndexState::Indexing;
+            } else {
+                resp.index_state = IndexState::Unavailable;
+            }
+            Ok(ServiceResponse::MemoryRolledBack(resp))
+        }
+        ServiceRequest::ListMemoryAuditLog { project_id, limit } => {
+            let list = memory.list_memory_audit_log(project_id, limit)?;
+            Ok(ServiceResponse::MemoryAuditLogListed(list))
         }
         ServiceRequest::Health
         | ServiceRequest::GetStatus

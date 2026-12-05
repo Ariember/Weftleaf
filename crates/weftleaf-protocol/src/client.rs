@@ -4,14 +4,23 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 use weftleaf_core::{
-    BacklinkEntry, ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest,
-    DaemonStatus, DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode,
-    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OpenedDocument,
-    OpenedFilePreview, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
-    RequestId, ResolveLinkRequest, ResolvedLink, SaveDocumentOutcome, SaveDocumentRequest,
-    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SourceId,
-    SourceRevision, TagSummary, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
+    CoreError, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
+    CreateVaultRequest, CreatedClientBinding, DaemonStatus, DeactivateRuleRequest,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode,
+    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryWriteRequest,
+    MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId,
+    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem,
+    QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
+    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
+    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest,
+    SearchMemoryResponse, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
+    TagSummary, UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultKind, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -141,7 +150,33 @@ impl IpcClient {
 
     pub async fn open_vault(&mut self, root_path: String) -> Result<VaultSummary, CoreError> {
         match self
-            .send_request(ServiceRequest::OpenVault { root_path })
+            .send_request(ServiceRequest::OpenVault {
+                root_path,
+                kind: None,
+                memory_scope: None,
+            })
+            .await?
+        {
+            ServiceResponse::VaultOpened(vault) => Ok(vault),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultOpened response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn open_vault_with_kind(
+        &mut self,
+        root_path: String,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+    ) -> Result<VaultSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::OpenVault {
+                root_path,
+                kind: Some(kind),
+                memory_scope,
+            })
             .await?
         {
             ServiceResponse::VaultOpened(vault) => Ok(vault),
@@ -600,6 +635,316 @@ impl IpcClient {
             )),
         }
     }
+
+    // ── S3 Memory, Project, Binding & Governance IPC helpers ───────────────
+
+    pub async fn create_project(
+        &mut self,
+        req: CreateProjectRequest,
+    ) -> Result<ProjectSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::CreateProject(req))
+            .await?
+        {
+            ServiceResponse::ProjectCreated(p) => Ok(p),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ProjectCreated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn update_project(
+        &mut self,
+        req: UpdateProjectRequest,
+    ) -> Result<ProjectSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::UpdateProject(req))
+            .await?
+        {
+            ServiceResponse::ProjectUpdated(p) => Ok(p),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ProjectUpdated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_projects(&mut self) -> Result<Vec<ProjectSummary>, CoreError> {
+        match self.send_request(ServiceRequest::ListProjects).await? {
+            ServiceResponse::ProjectsListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ProjectsListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn create_client_binding(
+        &mut self,
+        req: CreateClientBindingRequest,
+    ) -> Result<CreatedClientBinding, CoreError> {
+        match self
+            .send_request(ServiceRequest::CreateClientBinding(req))
+            .await?
+        {
+            ServiceResponse::ClientBindingCreated(b) => Ok(*b),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ClientBindingCreated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn update_client_binding(
+        &mut self,
+        req: UpdateClientBindingRequest,
+    ) -> Result<ClientBindingSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::UpdateClientBinding(req))
+            .await?
+        {
+            ServiceResponse::ClientBindingUpdated(b) => Ok(b),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ClientBindingUpdated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn revoke_client_binding(
+        &mut self,
+        binding_id: BindingId,
+    ) -> Result<ClientBindingSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::RevokeClientBinding { binding_id })
+            .await?
+        {
+            ServiceResponse::ClientBindingRevoked(b) => Ok(b),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ClientBindingRevoked response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_client_bindings(
+        &mut self,
+        project_id: Option<ProjectId>,
+    ) -> Result<Vec<ClientBindingSummary>, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListClientBindings { project_id })
+            .await?
+        {
+            ServiceResponse::ClientBindingsListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ClientBindingsListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_project_context(
+        &mut self,
+        req: GetProjectContextRequest,
+    ) -> Result<GetProjectContextResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetProjectContext(req))
+            .await?
+        {
+            ServiceResponse::ProjectContextLoaded(resp) => Ok(*resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ProjectContextLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn search_memory(
+        &mut self,
+        req: SearchMemoryRequest,
+    ) -> Result<SearchMemoryResponse, CoreError> {
+        match self.send_request(ServiceRequest::SearchMemory(req)).await? {
+            ServiceResponse::MemorySearched(resp) => Ok(resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemorySearched response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn read_source(
+        &mut self,
+        req: ReadSourceRequest,
+    ) -> Result<ReadSourceResponse, CoreError> {
+        match self.send_request(ServiceRequest::ReadSource(req)).await? {
+            ServiceResponse::SourceRead(resp) => Ok(*resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SourceRead response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn memory_write(
+        &mut self,
+        req: MemoryWriteRequest,
+    ) -> Result<MemoryWriteResponse, CoreError> {
+        match self.send_request(ServiceRequest::MemoryWrite(req)).await? {
+            ServiceResponse::MemoryWritten(resp) => Ok(*resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryWritten response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_memory_entry(
+        &mut self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<Option<MemoryEntryDetail>, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetMemoryEntry {
+                vault_id,
+                source_id,
+            })
+            .await?
+        {
+            ServiceResponse::MemoryEntryLoaded(detail) => Ok(detail.map(|d| *d)),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryEntryLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_memory_entry_by_id(
+        &mut self,
+        memory_id: MemoryId,
+    ) -> Result<MemoryEntryDetail, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetMemoryEntryById { memory_id })
+            .await?
+        {
+            ServiceResponse::MemoryEntryLoaded(Some(detail)) => Ok(*detail),
+            ServiceResponse::MemoryEntryLoaded(None) => Err(CoreError::new(
+                ErrorCode::NotFound,
+                format!("memory entry {memory_id} not found"),
+            )),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryEntryLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_memory_entries(
+        &mut self,
+        req: ListMemoryEntriesRequest,
+    ) -> Result<Vec<MemoryEntrySummary>, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListMemoryEntries(req))
+            .await?
+        {
+            ServiceResponse::MemoryEntriesListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryEntriesListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn review_memory(
+        &mut self,
+        req: ReviewMemoryRequest,
+    ) -> Result<MemoryEntrySummary, CoreError> {
+        match self.send_request(ServiceRequest::ReviewMemory(req)).await? {
+            ServiceResponse::MemoryReviewed(entry) => Ok(entry),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryReviewed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn activate_rule(
+        &mut self,
+        req: ActivateRuleRequest,
+    ) -> Result<RuleBindingSummary, CoreError> {
+        match self.send_request(ServiceRequest::ActivateRule(req)).await? {
+            ServiceResponse::RuleActivated(rule) => Ok(rule),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected RuleActivated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn deactivate_rule(
+        &mut self,
+        req: DeactivateRuleRequest,
+    ) -> Result<RuleBindingSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::DeactivateRule(req))
+            .await?
+        {
+            ServiceResponse::RuleDeactivated(rule) => Ok(rule),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected RuleDeactivated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn promote_memory_to_global(
+        &mut self,
+        req: PromoteMemoryToGlobalRequest,
+    ) -> Result<PromoteMemoryToGlobalResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::PromoteMemoryToGlobal(req))
+            .await?
+        {
+            ServiceResponse::MemoryPromotedToGlobal(resp) => Ok(resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryPromotedToGlobal response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn rollback_memory(
+        &mut self,
+        req: RollbackMemoryRequest,
+    ) -> Result<RollbackMemoryResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::RollbackMemory(req))
+            .await?
+        {
+            ServiceResponse::MemoryRolledBack(resp) => Ok(resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryRolledBack response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_memory_audit_log(
+        &mut self,
+        project_id: Option<ProjectId>,
+        limit: usize,
+    ) -> Result<Vec<MemoryAuditEntry>, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListMemoryAuditLog { project_id, limit })
+            .await?
+        {
+            ServiceResponse::MemoryAuditLogListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryAuditLogListed response, got {other:?}"),
+            )),
+        }
+    }
 }
 
 /// Attempts to connect to an already-running daemon without spawning one.
@@ -608,11 +953,24 @@ pub async fn try_connect_existing(
     client_kind: ClientKind,
     client_version: &str,
 ) -> Result<Option<ConnectedClient>, CoreError> {
+    try_connect_existing_with_binding(profile, client_kind, client_version, None, None).await
+}
+
+/// Attempts to connect to an already-running daemon with optional scoped binding credentials.
+pub async fn try_connect_existing_with_binding(
+    profile: &ProfilePaths,
+    client_kind: ClientKind,
+    client_version: &str,
+    binding_id: Option<BindingId>,
+    binding_token: Option<&str>,
+) -> Result<Option<ConnectedClient>, CoreError> {
     #[cfg(windows)]
     {
         match open_pipe_with_busy_retry(&profile.pipe_name, Duration::from_millis(500)).await? {
             Some(pipe) => {
-                let connected = perform_handshake(pipe, client_kind, client_version).await?;
+                let connected =
+                    perform_handshake(pipe, client_kind, client_version, binding_id, binding_token)
+                        .await?;
                 Ok(Some(connected))
             }
             None => Ok(None),
@@ -620,7 +978,13 @@ pub async fn try_connect_existing(
     }
     #[cfg(not(windows))]
     {
-        let _ = (profile, client_kind, client_version);
+        let _ = (
+            profile,
+            client_kind,
+            client_version,
+            binding_id,
+            binding_token,
+        );
         Err(CoreError::new(
             ErrorCode::UnsupportedPlatform,
             "named pipe IPC is only implemented on Windows",
@@ -636,9 +1000,36 @@ pub async fn ensure_daemon(
     client_version: &str,
     startup_timeout: Duration,
 ) -> Result<ConnectedClient, CoreError> {
+    ensure_daemon_with_binding(
+        profile,
+        client_kind,
+        client_version,
+        None,
+        None,
+        startup_timeout,
+    )
+    .await
+}
+
+/// Connects to the single-instance daemon for `profile` with optional scoped binding credentials.
+pub async fn ensure_daemon_with_binding(
+    profile: &ProfilePaths,
+    client_kind: ClientKind,
+    client_version: &str,
+    binding_id: Option<BindingId>,
+    binding_token: Option<&str>,
+    startup_timeout: Duration,
+) -> Result<ConnectedClient, CoreError> {
     #[cfg(not(windows))]
     {
-        let _ = (profile, client_kind, client_version, startup_timeout);
+        let _ = (
+            profile,
+            client_kind,
+            client_version,
+            binding_id,
+            binding_token,
+            startup_timeout,
+        );
         Err(CoreError::new(
             ErrorCode::UnsupportedPlatform,
             "ensure_daemon is only implemented on Windows",
@@ -648,8 +1039,14 @@ pub async fn ensure_daemon(
     #[cfg(windows)]
     {
         // Fast path: daemon is already running.
-        if let Some(mut connected) =
-            try_connect_existing(profile, client_kind, client_version).await?
+        if let Some(mut connected) = try_connect_existing_with_binding(
+            profile,
+            client_kind,
+            client_version,
+            binding_id,
+            binding_token,
+        )
+        .await?
         {
             connected.client.health().await?;
             return Ok(connected);
@@ -664,8 +1061,14 @@ pub async fn ensure_daemon(
             crate::win_ipc::AsyncNamedMutexGuard::lock(startup_mutex_name, lock_timeout_ms).await?;
 
         // Re-check after acquiring startup lock in case another client just started the daemon.
-        if let Some(mut connected) =
-            try_connect_existing(profile, client_kind, client_version).await?
+        if let Some(mut connected) = try_connect_existing_with_binding(
+            profile,
+            client_kind,
+            client_version,
+            binding_id,
+            binding_token,
+        )
+        .await?
         {
             connected.client.health().await?;
             return Ok(connected);
@@ -679,7 +1082,15 @@ pub async fn ensure_daemon(
         let mut last_err: Option<CoreError> = None;
 
         while Instant::now() < deadline {
-            match try_connect_existing(profile, client_kind, client_version).await {
+            match try_connect_existing_with_binding(
+                profile,
+                client_kind,
+                client_version,
+                binding_id,
+                binding_token,
+            )
+            .await
+            {
                 Ok(Some(mut connected)) => match connected.client.health().await {
                     Ok(health) if health.ok => return Ok(connected),
                     Ok(_) => {
@@ -691,7 +1102,13 @@ pub async fn ensure_daemon(
                     Err(err) => last_err = Some(err),
                 },
                 Ok(None) => {}
-                Err(err) => last_err = Some(err),
+                Err(err) => {
+                    // Do not spin-retry an explicit PermissionDenied auth rejection!
+                    if err.code == ErrorCode::PermissionDenied {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                }
             }
 
             tokio::time::sleep(backoff).await;
@@ -749,6 +1166,8 @@ async fn perform_handshake(
     mut pipe: NamedPipeClient,
     client_kind: ClientKind,
     client_version: &str,
+    binding_id: Option<BindingId>,
+    binding_token: Option<&str>,
 ) -> Result<ConnectedClient, CoreError> {
     let req_id = RequestId::new();
     let req = Envelope::new(
@@ -756,6 +1175,8 @@ async fn perform_handshake(
         MessagePayload::HandshakeRequest(HandshakeRequest {
             client_kind,
             client_version: client_version.to_string(),
+            binding_id,
+            binding_token: binding_token.map(ToString::to_string),
         }),
     );
 

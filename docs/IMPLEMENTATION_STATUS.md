@@ -70,11 +70,22 @@
 | 弹出面板与浮层滚轮穿透修复（为全局弹窗遮罩 `weftleaf-overlay-backdrop`、管理面板 `settings-modal-card`、管理仓库 `vault-manager-modal-card`、快速打开/全库搜索/命令面板/链接弹窗卡片，以及笔记库切换浮层遮罩与卡片统一接入 `.occlude()` 与 `.on_scroll(|_, _, cx| cx.stop_propagation())`，并补齐笔记库切换浮层打开时的 `Ctrl+滚轮` 字号缩放门控，阻止弹窗上下滚动时连带滚动底层编辑区/预览区/侧栏） | 已实现待验证 | `cargo fmt --all -- --check`、`cargo clippy -p weftleaf-desktop --all-targets --locked -- -D warnings` 零警告、`cargo test -p weftleaf-desktop --locked` **74/74 通过**（1 项联网单测忽略）；Windows 真机实际滚动交互（含触控板/鼠标滚轮、遮罩点击关闭与下拉组件滚动）待人工真机复核（见 [settings-panel-verification.md](verification/settings-panel-verification.md#管理面板与弹窗滚轮穿透修复2026-12-05)） |
 | 左侧文件列表拖拽导入与视觉反馈（支持从系统资源管理器将单个/多个外部文件及文件夹直接拖拽至左侧文件列表区或任意具体文件夹/已展开子目录导入；经 `weftleafd` 新增 `ImportFiles` IPC 与 `import` 能力统一安全落盘，提供有界上限、Unicode 文件名保留、同名自动重命名防覆盖、跳过符号链接/NTFS 联接点与 `.weftleaf`/`.git`、阻止目录导入自身或子目录及导入后即时索引；拖拽悬停时展示非阻塞虚线强调边框、柔和底纹、悬浮目标提示卡，悬停具体文件夹时同步高亮目标文件夹行、「导入」徽章与展开子树缩进引导线，导入后自动展开刷新文件树并反馈明细） | 已实现待验证 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 零警告、`cargo build --workspace --locked` 与 `cargo test --workspace --locked` **187/187 通过**（1 项联网单测及 1 项 doc-test 忽略；新增存储 Unicode/冲突/递归/Windows NTFS 联接点防护单测、跨进程 daemon `ImportFiles`+即时索引集成测试及桌面端汇总/标签单测），`weftleaf-cli` 依赖边界保持洁净；Windows 真机从资源管理器发起的 OLE 拖拽视觉反馈、取消拖拽清理及 100%–200% 多档 DPI 缩放待人工真机复核（见 [sidebar-drag-import-verification.md](verification/sidebar-drag-import-verification.md)） |
 
+## S3：双域记忆库核心、连接级鉴权与桌面端治理（Phase 1）
+
+| 交付项 | 状态 | 说明与证据 |
+| --- | --- | --- |
+| 双域仓库模型（`VaultKind::Memory` + `MemoryScope::Global/Project`）、`vault.json` v2、跨库重叠根防护（含 Windows NTFS 联接点）与记忆库逻辑停用保留审计 | 已验证 | `weftleaf-core` + `weftleaf-storage`（`state.sqlite` v2 迁移）与 `weftleaf-daemon` 跨进程 `s3_integration`（含真实 `mklink /J` NTFS 联接点拦截测试）通过 |
+| `weftleafd` 握手级连接鉴权（`AuthContext::DesktopAdmin` vs `ScopedBinding`）、伪造 `ClientKind` 拦截、受限连接硬拒全部管理/普通笔记 IPC 与实时撤权 | 已验证 | `weftleaf-protocol` + `weftleaf-daemon` 跨进程 `s3_integration` 实测无凭据 `McpBridge` 拒握手、伪造 `Desktop` + 绑定凭据仍强受限、管理/笔记请求全拦截、撤销绑定在已连接管道立即生效 |
+| 记忆库受控自主写入（禁标题改名 + 前版本有上限快照 + `binding_id + idempotency_key` 幂等与冲突 + 8 KiB 上限 + 频控 + 高置信凭据不回显拒写 + 全局库对 AI 严格只读 + 三阶段故障恢复） | 已验证 | `weftleaf-storage::memory_store`（含 `AfterDiskBeforeStateCommit` 故障注入与 `StateDb` 重启对账）及 `s3_integration` 跨进程实测通过 |
+| 确定性 L0 规则选择（项目规则 > 宿主 `AGENTS.md` 祖先链 > 全局规则、冲突并列保留、外部修改自动降级 `changed_pending_review`、预算不足显式 `mandatory_rules_complete = false`）与 L0/L1/L2 标签+症状混合渐进披露 | 已验证 | 实测普通笔记库零泄漏至标签地图/搜索/读取/游标，跨绑定/跨项目 `ai_unreviewed` 严格隔离，删 `index.sqlite` 重建后项目、绑定、规则、批准与审计 100% 保留 |
+| 人工管理 CLI（`vault`/`project`/`binding`/`memory`）与受限 Agent CLI（`agent --binding <id> context/search/read/write`） | 已验证 | `weftleaf-daemon` `s3_integration` 实测真实 `weftleaf-cli.exe` 跨进程写入与查询；`cargo tree -p weftleaf-cli --locked --depth 2` 保持零 GPUI/SQLite/`pulldown-cmark`/`notify` 依赖 |
+| 桌面端「笔记 / 记忆库」双域切换、三类仓库创建与域徽标、记忆库文件树优先展示 `# H1` 标题与编辑区顶部记忆治理条（批准确认 / 升格硬规范含作用域确认 / 停用规则 / 提升至全局 / 回滚上版 / 归档） | 已实现待验证 | 全仓 `cargo fmt --check`、`clippy -D warnings` 零警告、`cargo test --workspace --locked` **200/200 通过**（见 [s3-phase1-verification.md](verification/s3-phase1-verification.md)）；桌面窗口视觉、点击治理交互、中文 IME 与 100%–200% 多档 DPI 体验待关闭旧版 `weftleaf.exe` 后人工真机复核 |
+
 ## 后续阶段（本轮边界之外）
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
-| S3：项目绑定、确定性规则选择、AI 项目记忆工作流、本地版本文档包 | 未开始 | S2 验收后启动 |
-| S4：官方 `rmcp` MCP stdio 桥与五个公开工具 | 未开始 | S3 验收后启动 |
-| S5：日常质量打磨、多标签页、完整性能基准（V1–V4）与便携发布验证 | 未开始 | S4 验收后启动 |
-| S6：按需扩展（Live Preview / 数学 / Mermaid / 语义检索 / 图谱 / 同步） | 暂缓 | 需独立需求与 ADR 评估 |
+| S4：官方 `rmcp` MCP stdio 桥、四个核心记忆工具、桌面端客户端绑定配置与真实 Codex 跨会话自主读写闭环 | 未开始 | S3 核心与连接鉴权已完成，可进入 Phase 2 实施 |
+| S4.5：本地版本文档包（`docpack` / `search_docs`） | 暂缓 | 按 2026-12-05 产品决策，拆至记忆库闭环验收后独立实施 |
+| S5：日常质量打磨、多宿主实测、完整性能基准（V1–V4）与便携发布验证 | 未开始 | S4 验收后启动 |
+| S6：按需扩展（Live Preview / 语义检索 / 同步等） | 暂缓 | 需独立需求与 ADR 评估 |

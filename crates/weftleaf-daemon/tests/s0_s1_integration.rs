@@ -90,12 +90,7 @@ async fn concurrent_clients_share_single_daemon_and_duplicate_exits() {
             Duration::from_secs(5)
         ),
         ensure_daemon(&profile, ClientKind::Cli, "0.1.0", Duration::from_secs(5)),
-        ensure_daemon(
-            &profile,
-            ClientKind::McpBridge,
-            "0.1.0",
-            Duration::from_secs(5)
-        ),
+        ensure_daemon(&profile, ClientKind::Cli, "0.1.0", Duration::from_secs(5)),
     );
     let c1 = r1.unwrap();
     let c2 = r2.unwrap();
@@ -139,6 +134,8 @@ async fn protocol_version_mismatch_returns_explicit_error() {
         payload: MessagePayload::HandshakeRequest(HandshakeRequest {
             client_kind: ClientKind::Cli,
             client_version: "9.9.9".to_string(),
+            binding_id: None,
+            binding_token: None,
         }),
     };
     write_frame(&mut pipe, &bad_env).await.unwrap();
@@ -332,7 +329,7 @@ async fn daemon_stays_alive_while_any_client_connected_and_exits_after_idle_time
     let mut guard = DaemonProcessGuard::spawn(&profile, 2);
 
     let client_a = wait_connect(&profile, ClientKind::Desktop).await;
-    let mut client_b = wait_connect(&profile, ClientKind::McpBridge).await;
+    let mut client_b = wait_connect(&profile, ClientKind::Cli).await;
 
     // Close GUI client A; daemon MUST stay alive because client B is still connected.
     drop(client_a);
@@ -377,7 +374,10 @@ async fn config_unknown_keys_and_diagnostics_schema_version_are_reported() {
 
     let diag = client.client.get_diagnostics().await.unwrap();
     assert!(diag.daemon_connected);
-    assert_eq!(diag.state_db_schema_version, Some(1));
+    assert_eq!(
+        diag.state_db_schema_version,
+        Some(weftleaf_storage::STATE_SCHEMA_VERSION)
+    );
     assert!(
         diag.recoverable_warnings
             .iter()

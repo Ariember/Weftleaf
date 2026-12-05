@@ -960,6 +960,8 @@ async fn daemon_create_list_and_remove_vault_preserves_files_and_writes_marker()
         .create_vault(weftleaf_core::CreateVaultRequest {
             parent_dir: parent_dir.to_string_lossy().into_owned(),
             name: "嵌入式笔记".to_string(),
+            kind: weftleaf_core::VaultKind::Notes,
+            memory_scope: None,
         })
         .await
         .unwrap();

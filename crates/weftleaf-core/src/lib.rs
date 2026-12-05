@@ -5,6 +5,7 @@ pub mod file_preview;
 pub mod index;
 #[cfg(feature = "markdown-parser")]
 pub mod markdown;
+pub mod memory;
 pub mod model;
 pub mod ports;
 pub mod status;
@@ -53,11 +54,32 @@ pub use index::{
     SearchHit, SearchNotesRequest, SearchNotesResponse, SourceRange, TagSummary, VaultGraph,
     VaultGraphRequest,
 };
-pub use model::{
-    BufferRevision, DaemonInstanceId, IndexState, LineEnding, OperationId, RequestId, SourceId,
-    SourceRevision, TextEncodingInfo, VaultId,
+pub use memory::{
+    ALL_MEMORY_TOOLS, ActivateRuleRequest, AuthContext, AuthorizedLinkedSource, BindingStatus,
+    ClientBindingSummary, CreateClientBindingRequest, CreateProjectRequest, CreatedClientBinding,
+    DEFAULT_MEMORY_MAX_OUTPUT_BYTES, DEFAULT_MEMORY_SEARCH_LIMIT, DEFAULT_MEMORY_WRITE_MAX_BYTES,
+    DEFAULT_READ_ONLY_MEMORY_TOOLS, DeactivateRuleRequest, GetProjectContextRequest,
+    GetProjectContextResponse, ListMemoryEntriesRequest, MAX_MEMORY_OUTPUT_BYTES,
+    MAX_MEMORY_SEARCH_LIMIT, MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_MEMORY_TAG_DEPTH,
+    MAX_MEMORY_TAG_LEN, MAX_MEMORY_TAGS, MEMORY_TOOL_GET_PROJECT_CONTEXT, MEMORY_TOOL_MEMORY_WRITE,
+    MEMORY_TOOL_READ_SOURCE, MEMORY_TOOL_SEARCH_MEMORY, MemoryAuditEntry, MemoryAuthorKind,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryEvidenceInput, MemoryEvidenceRecord, MemoryKind,
+    MemorySearchCard, MemorySnapshotSummary, MemoryTrustBadge, MemoryTrustState, MemoryWriteMode,
+    MemoryWriteRequest, MemoryWriteResponse, MemoryWriteVisibility, ParsedMemoryHeader,
+    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, ReadSourceRange,
+    ReadSourceRequest, ReadSourceResponse, ReviewMemoryAction, ReviewMemoryRequest,
+    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingStatus, RuleBindingSummary,
+    RuleConflictNotice, RuleOriginKind, ScopedBindingAuth, SearchMemoryRequest,
+    SearchMemoryResponse, SelectedRule, SimilarMemoryHint, UpdateClientBindingRequest,
+    UpdateProjectRequest, canonical_memory_write_fingerprint, detect_high_confidence_secret,
+    extract_memory_header, generate_memory_slug, is_unconditional_scope_pattern,
+    match_rule_scope_pattern, normalize_tag, normalize_tags, render_memory_markdown,
 };
-pub use ports::{VaultIndexPort, VaultStoragePort};
+pub use model::{
+    BindingId, BufferRevision, DaemonInstanceId, IndexState, LineEnding, MemoryId, OperationId,
+    ProjectId, RequestId, RuleId, SnapshotId, SourceId, SourceRevision, TextEncodingInfo, VaultId,
+};
+pub use ports::{VaultIndexPort, VaultMemoryPort, VaultStoragePort};
 pub use status::{DaemonStatus, DiagnosticsReport, HealthInfo};
 pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,
@@ -70,7 +92,7 @@ pub use update::{
 pub use vault::{
     CreateVaultRequest, DirectoryEntry, DirectoryEntryKind, DirectoryListing, ImportFilesRequest,
     ImportFilesResponse, ImportedFileEntry, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
-    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, SkippedImportEntry,
-    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultManifest,
-    VaultSummary,
+    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MemoryScope,
+    SkippedImportEntry, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR,
+    VaultKind, VaultManifest, VaultStatus, VaultSummary, validate_vault_kind_and_scope,
 };

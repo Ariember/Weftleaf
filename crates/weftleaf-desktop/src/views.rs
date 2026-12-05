@@ -23,10 +23,11 @@ use weftleaf_core::{
     DocumentExternalState, DocumentReadMode, DocumentWriteOptions, EDITOR_FONT_SIZE_MAX,
     EDITOR_FONT_SIZE_MIN, FilePreviewCategory, IndexGeneration, IndexState, IndexStatus,
     LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse,
-    NoteMetadata, OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem,
-    QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
+    MemoryKind, NoteMetadata, OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN,
+    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
     SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision,
-    TagSummary, UserConfig, VaultId, VaultSummary, is_markdown_path,
+    TagSummary, UserConfig, VaultId, VaultKind, VaultSummary, generate_memory_slug,
+    is_markdown_path, render_memory_markdown,
 };
 use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
@@ -44,6 +45,7 @@ use crate::icons::{
 };
 use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::InlineBlockEdit;
+use crate::memory_ui::{MemoryGovernanceState, WorkspaceDomain};
 use crate::outline::{ancestor_indices_of, build_outline_tree, first_matching_heading};
 use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
@@ -113,6 +115,8 @@ pub struct WeftleafApp {
     pub(crate) tab_bar_scroll: ScrollHandle,
 
     // Vault & directory navigation state
+    pub(crate) workspace_domain: WorkspaceDomain,
+    pub(crate) memory_gov: MemoryGovernanceState,
     pub(crate) vault: Option<VaultSummary>,
     pub(crate) known_vaults: Vec<VaultSummary>,
     pub(crate) known_vaults_loading: bool,
@@ -205,6 +209,7 @@ pub struct WeftleafApp {
     latest_quick_open_seq: u64,
     latest_search_seq: u64,
     latest_metadata_seq: u64,
+    pub(crate) latest_memory_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
@@ -230,6 +235,7 @@ pub struct WeftleafApp {
     _quick_open_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _metadata_task: Option<Task<()>>,
+    pub(crate) _memory_task: Option<Task<()>>,
     _index_task: Option<Task<()>>,
     _link_task: Option<Task<()>>,
     _locate_task: Option<Task<()>>,
@@ -462,6 +468,7 @@ impl WeftleafApp {
         let graph = GraphViewState::new(&defaults.graph, window, cx);
         let settings = SettingsViewState::new(&defaults, window, cx);
         let vault_manager = VaultManagerState::new(window, cx);
+        let memory_gov = MemoryGovernanceState::new(window, cx);
         let open_settings_on_start = startup.open_settings;
         let initial_view_mode = startup.mode.unwrap_or(ViewMode::Source);
         let initial_mermaid = startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram);
@@ -494,6 +501,8 @@ impl WeftleafApp {
             tabs: initial_tabs,
             tab_bar_scroll: ScrollHandle::new(),
             vault: None,
+            workspace_domain: WorkspaceDomain::Notes,
+            memory_gov,
             known_vaults: Vec::new(),
             known_vaults_loading: false,
             vault_switcher_open: false,
@@ -571,6 +580,7 @@ impl WeftleafApp {
             latest_quick_open_seq: 0,
             latest_search_seq: 0,
             latest_metadata_seq: 0,
+            latest_memory_seq: 0,
             _graph_task: None,
             _status_task: None,
             _diagnostics_task: None,
@@ -592,6 +602,7 @@ impl WeftleafApp {
             _quick_open_task: None,
             _search_task: None,
             _metadata_task: None,
+            _memory_task: None,
             _index_task: None,
             _link_task: None,
             _locate_task: None,
@@ -1177,6 +1188,11 @@ impl WeftleafApp {
                 match res {
                     Ok(vault) => {
                         let vault_id = vault.vault_id;
+                        view.workspace_domain = match vault.kind {
+                            VaultKind::Notes => WorkspaceDomain::Notes,
+                            VaultKind::Memory => WorkspaceDomain::Memory,
+                        };
+                        view.memory_gov.clear();
                         view.user_config.last_vault_path = Some(vault.root_path.clone());
                         view.persist_user_config(cx);
                         view.vault = Some(vault);
@@ -1497,10 +1513,12 @@ impl WeftleafApp {
     ) {
         let Some(session) = &self.session else {
             self.note_metadata = None;
+            self.memory_gov.clear();
             return;
         };
         let vault_id = session.vault_id;
         let source_id = session.source_id;
+        self.refresh_active_memory_detail(vault_id, source_id, window, cx);
         self.latest_metadata_seq = self.latest_metadata_seq.saturating_add(1);
         let seq = self.latest_metadata_seq;
         let client = self.service_client.clone();
@@ -2369,7 +2387,18 @@ impl WeftleafApp {
             return;
         }
         self.flush_active_document_if_dirty(window, cx);
-        let relative_path = if self.current_dir.is_empty() {
+        let is_memory_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == VaultKind::Memory);
+        let relative_path = if is_memory_vault {
+            let slug = generate_memory_slug(MemoryKind::Reference, "新记忆条目");
+            if self.current_dir.is_empty() {
+                slug
+            } else {
+                format!("{}/{slug}", self.current_dir)
+            }
+        } else if self.current_dir.is_empty() {
             "未命名.md".to_string()
         } else {
             format!("{}/未命名.md", self.current_dir)
@@ -2395,7 +2424,20 @@ impl WeftleafApp {
             .unwrap_or(&relative_path)
             .trim_end_matches(".md")
             .trim_end_matches(".markdown");
-        let initial_content = format!("# {stem}\n\n");
+        let is_memory_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == VaultKind::Memory);
+        let initial_content = if is_memory_vault {
+            render_memory_markdown(
+                MemoryKind::Reference,
+                "新记忆条目",
+                &[],
+                "## 何时触发\n\n## 下次怎么做\n\n## 依据\n",
+            )
+        } else {
+            format!("# {stem}\n\n")
+        };
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -2872,6 +2914,18 @@ impl WeftleafApp {
                         }
                         // Refresh derived metadata, tags, and index status shortly after commit.
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
+                        if view
+                            .vault
+                            .as_ref()
+                            .is_some_and(|v| v.kind == VaultKind::Memory)
+                        {
+                            view.refresh_active_memory_detail(
+                                target_vault,
+                                target_source,
+                                window,
+                                cx,
+                            );
+                        }
 
                         if !is_clean {
                             if (want_continue_nav || want_close)
@@ -3377,11 +3431,48 @@ impl WeftleafApp {
             .border_r_1()
             .border_color(p.border)
             .child(
-                ribbon_icon_button("rb-new-note", WeftleafIcon::FilePlus, "新建笔记 (Ctrl+N)")
-                    .disabled(!has_vault)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.create_untitled_note(window, cx);
-                    })),
+                ribbon_icon_button(
+                    "rb-domain-notes",
+                    WeftleafIcon::BookOpen,
+                    "笔记域（个人笔记）",
+                )
+                .selected(self.workspace_domain == WorkspaceDomain::Notes)
+                .when(self.workspace_domain == WorkspaceDomain::Notes, |b| {
+                    b.text_color(p.icon_active)
+                })
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.switch_workspace_domain(WorkspaceDomain::Notes, window, cx);
+                })),
+            )
+            .child(
+                ribbon_icon_button(
+                    "rb-domain-memory",
+                    WeftleafIcon::Database,
+                    "记忆库域（AI 记忆与开发规范）",
+                )
+                .selected(self.workspace_domain == WorkspaceDomain::Memory)
+                .when(self.workspace_domain == WorkspaceDomain::Memory, |b| {
+                    b.text_color(p.icon_active)
+                })
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.switch_workspace_domain(WorkspaceDomain::Memory, window, cx);
+                })),
+            )
+            .child(div().w(px(22.0)).h(px(1.0)).my(px(2.0)).bg(p.border))
+            .child(
+                ribbon_icon_button(
+                    "rb-new-note",
+                    WeftleafIcon::FilePlus,
+                    if self.workspace_domain == WorkspaceDomain::Memory {
+                        "新建记忆条目 (Ctrl+N)"
+                    } else {
+                        "新建笔记 (Ctrl+N)"
+                    },
+                )
+                .disabled(!has_vault)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.create_untitled_note(window, cx);
+                })),
             )
             .child(
                 ribbon_icon_button(
@@ -4031,7 +4122,10 @@ impl WeftleafApp {
                     let is_selected = active_path == Some(rel.as_str());
                     let is_markdown = entry.kind == DirectoryEntryKind::MarkdownFile;
                     let label = if is_markdown {
-                        display_note_name(&entry.name).to_string()
+                        entry
+                            .display_title
+                            .clone()
+                            .unwrap_or_else(|| display_note_name(&entry.name).to_string())
                     } else {
                         entry.name.clone()
                     };
@@ -5190,6 +5284,10 @@ impl Render for WeftleafApp {
                                         mermaid_mode,
                                         cx,
                                     ))
+                                    .when_some(
+                                        self.render_memory_governance_bar(session, cx),
+                                        |el, bar| el.child(bar),
+                                    )
                                     .child({
                                         let quick_font_enabled =
                                             self.user_config.quick_font_size_adjustment

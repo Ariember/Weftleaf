@@ -4,14 +4,19 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DaemonStatus,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, QuickOpenItem,
-    QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig,
-    VaultGraph, VaultGraphRequest, VaultId, VaultSummary,
+    ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome, CoreError,
+    CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest, CreateVaultRequest,
+    CreatedClientBinding, DaemonStatus, DeactivateRuleRequest, DiagnosticsReport, DirectoryListing,
+    DocumentExternalState, ErrorCode, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
+    IndexStatus, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, MemoryEntryDetail, MemoryEntrySummary, MemoryScope, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
+    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
+    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultKind, VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
@@ -201,11 +206,180 @@ impl ServiceClientHandle {
 
     pub async fn open_vault(&self, root_path: String) -> Result<VaultSummary, CoreError> {
         match self
-            .await_call(ServiceRequest::OpenVault { root_path })
+            .await_call(ServiceRequest::OpenVault {
+                root_path,
+                kind: None,
+                memory_scope: None,
+            })
             .await?
         {
             ServiceResponse::VaultOpened(vault) => Ok(vault),
             other => Err(protocol_mismatch("VaultOpened", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn open_vault_with_kind(
+        &self,
+        root_path: String,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+    ) -> Result<VaultSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::OpenVault {
+                root_path,
+                kind: Some(kind),
+                memory_scope,
+            })
+            .await?
+        {
+            ServiceResponse::VaultOpened(vault) => Ok(vault),
+            other => Err(protocol_mismatch("VaultOpened", other)),
+        }
+    }
+
+    pub async fn get_memory_entry(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<Option<MemoryEntryDetail>, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetMemoryEntry {
+                vault_id,
+                source_id,
+            })
+            .await?
+        {
+            ServiceResponse::MemoryEntryLoaded(detail) => Ok(detail.map(|d| *d)),
+            other => Err(protocol_mismatch("MemoryEntryLoaded", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_memory_entries(
+        &self,
+        req: ListMemoryEntriesRequest,
+    ) -> Result<Vec<MemoryEntrySummary>, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListMemoryEntries(req))
+            .await?
+        {
+            ServiceResponse::MemoryEntriesListed(list) => Ok(list),
+            other => Err(protocol_mismatch("MemoryEntriesListed", other)),
+        }
+    }
+
+    pub async fn review_memory(
+        &self,
+        req: ReviewMemoryRequest,
+    ) -> Result<MemoryEntrySummary, CoreError> {
+        match self.await_call(ServiceRequest::ReviewMemory(req)).await? {
+            ServiceResponse::MemoryReviewed(entry) => Ok(entry),
+            other => Err(protocol_mismatch("MemoryReviewed", other)),
+        }
+    }
+
+    pub async fn activate_rule(
+        &self,
+        req: ActivateRuleRequest,
+    ) -> Result<RuleBindingSummary, CoreError> {
+        match self.await_call(ServiceRequest::ActivateRule(req)).await? {
+            ServiceResponse::RuleActivated(rule) => Ok(rule),
+            other => Err(protocol_mismatch("RuleActivated", other)),
+        }
+    }
+
+    pub async fn deactivate_rule(
+        &self,
+        req: DeactivateRuleRequest,
+    ) -> Result<RuleBindingSummary, CoreError> {
+        match self.await_call(ServiceRequest::DeactivateRule(req)).await? {
+            ServiceResponse::RuleDeactivated(rule) => Ok(rule),
+            other => Err(protocol_mismatch("RuleDeactivated", other)),
+        }
+    }
+
+    pub async fn promote_memory_to_global(
+        &self,
+        req: PromoteMemoryToGlobalRequest,
+    ) -> Result<PromoteMemoryToGlobalResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::PromoteMemoryToGlobal(req))
+            .await?
+        {
+            ServiceResponse::MemoryPromotedToGlobal(resp) => Ok(resp),
+            other => Err(protocol_mismatch("MemoryPromotedToGlobal", other)),
+        }
+    }
+
+    pub async fn rollback_memory(
+        &self,
+        req: RollbackMemoryRequest,
+    ) -> Result<RollbackMemoryResponse, CoreError> {
+        match self.await_call(ServiceRequest::RollbackMemory(req)).await? {
+            ServiceResponse::MemoryRolledBack(resp) => Ok(resp),
+            other => Err(protocol_mismatch("MemoryRolledBack", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_projects(&self) -> Result<Vec<ProjectSummary>, CoreError> {
+        match self.await_call(ServiceRequest::ListProjects).await? {
+            ServiceResponse::ProjectsListed(list) => Ok(list),
+            other => Err(protocol_mismatch("ProjectsListed", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn create_project(
+        &self,
+        req: CreateProjectRequest,
+    ) -> Result<ProjectSummary, CoreError> {
+        match self.await_call(ServiceRequest::CreateProject(req)).await? {
+            ServiceResponse::ProjectCreated(p) => Ok(p),
+            other => Err(protocol_mismatch("ProjectCreated", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_client_bindings(
+        &self,
+        project_id: Option<ProjectId>,
+    ) -> Result<Vec<ClientBindingSummary>, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListClientBindings { project_id })
+            .await?
+        {
+            ServiceResponse::ClientBindingsListed(list) => Ok(list),
+            other => Err(protocol_mismatch("ClientBindingsListed", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn create_client_binding(
+        &self,
+        req: CreateClientBindingRequest,
+    ) -> Result<CreatedClientBinding, CoreError> {
+        match self
+            .await_call(ServiceRequest::CreateClientBinding(req))
+            .await?
+        {
+            ServiceResponse::ClientBindingCreated(b) => Ok(*b),
+            other => Err(protocol_mismatch("ClientBindingCreated", other)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn revoke_client_binding(
+        &self,
+        binding_id: BindingId,
+    ) -> Result<ClientBindingSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::RevokeClientBinding { binding_id })
+            .await?
+        {
+            ServiceResponse::ClientBindingRevoked(b) => Ok(b),
+            other => Err(protocol_mismatch("ClientBindingRevoked", other)),
         }
     }
 

@@ -6,11 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 use weftleaf_core::{
-    BufferRevision, CoreError, ErrorCode, OperationId, RecoveryDraftSummary, RecoveryKind,
-    SourceId, SourceRevision, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId, VaultSummary,
+    BufferRevision, CoreError, ErrorCode, MemoryScope, OperationId, RecoveryDraftSummary,
+    RecoveryKind, SourceId, SourceRevision, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId,
+    VaultKind, VaultStatus, VaultSummary, validate_vault_kind_and_scope,
 };
 
-pub const STATE_SCHEMA_VERSION: u32 = 1;
+use crate::path_security::{canonicalize_vault_root, path_is_within_root};
+
+pub const STATE_SCHEMA_VERSION: u32 = 2;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -22,6 +25,9 @@ pub struct VaultRecord {
     pub vault_id: VaultId,
     pub root_path: PathBuf,
     pub display_name: String,
+    pub kind: VaultKind,
+    pub memory_scope: Option<MemoryScope>,
+    pub status: VaultStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +81,25 @@ impl StateDb {
         self.startup_warnings.clone()
     }
 
+    pub(crate) fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let conn = self.lock_conn()?;
+        f(&conn)
+    }
+
     pub fn upsert_vault(&self, canonical_root: &Path) -> Result<VaultSummary, CoreError> {
+        self.upsert_vault_with_kind(canonical_root, VaultKind::Notes, None)
+    }
+
+    pub fn upsert_vault_with_kind(
+        &self,
+        canonical_root: &Path,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+    ) -> Result<VaultSummary, CoreError> {
+        validate_vault_kind_and_scope(kind, memory_scope)?;
         let root_str = canonical_root.to_string_lossy().into_owned();
         let display_name = canonical_root
             .file_name()
@@ -85,17 +109,44 @@ impl StateDb {
         let now = now_unix_ms();
 
         let conn = self.lock_conn()?;
-        if let Some((existing_id, existing_name)) = conn
-            .query_row(
-                "SELECT vault_id, display_name FROM vaults WHERE root_path = ?1",
+        if let Some((existing_id, existing_name, existing_kind_s, existing_scope_s, existing_status_s)) =
+            conn.query_row(
+                "SELECT vault_id, display_name, kind, memory_scope, status FROM vaults WHERE root_path = ?1",
                 params![&root_str],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
             )
             .optional()
             .map_err(map_sql_err)?
         {
+            let existing_kind = VaultKind::from_str(&existing_kind_s)?;
+            let existing_scope = existing_scope_s
+                .as_deref()
+                .map(MemoryScope::from_str)
+                .transpose()?;
+            if existing_kind != kind || existing_scope != memory_scope {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    format!(
+                        "目录 `{root_str}` 已注册为 {:?}/{:?}，禁止与 {:?}/{:?} 混用或重叠",
+                        existing_kind, existing_scope, kind, memory_scope
+                    ),
+                ));
+            }
+            let existing_status = VaultStatus::from_str(&existing_status_s)?;
+            if existing_status == VaultStatus::Inactive {
+                // Re-check overlap against other active vaults before reactivating.
+                check_no_overlapping_active_vaults(&conn, canonical_root, kind, Some(&existing_id))?;
+            }
             conn.execute(
-                "UPDATE vaults SET last_opened_at_ms = ?1 WHERE vault_id = ?2",
+                "UPDATE vaults SET last_opened_at_ms = ?1, status = 'active' WHERE vault_id = ?2",
                 params![now, &existing_id],
             )
             .map_err(map_sql_err)?;
@@ -110,14 +161,30 @@ impl StateDb {
                 display_name: existing_name,
                 available: true,
                 has_marker,
+                kind: existing_kind,
+                memory_scope: existing_scope,
+                status: VaultStatus::Active,
             });
         }
 
+        // Enforce ADR-010: forbid notes/memory root overlap (equal, ancestor/descendant, or via symlinks/junctions).
+        check_no_overlapping_active_vaults(&conn, canonical_root, kind, None)?;
+
         let vault_id = VaultId::new();
         conn.execute(
-            "INSERT INTO vaults (vault_id, root_path, display_name, created_at_ms, last_opened_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![vault_id.to_string(), &root_str, &display_name, now, now],
+            "INSERT INTO vaults (
+                vault_id, root_path, display_name, kind, memory_scope, status,
+                created_at_ms, last_opened_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+            params![
+                vault_id.to_string(),
+                &root_str,
+                &display_name,
+                kind.as_str(),
+                memory_scope.map(|s| s.as_str()),
+                now,
+                now
+            ],
         )
         .map_err(map_sql_err)?;
 
@@ -131,27 +198,69 @@ impl StateDb {
             display_name,
             available: true,
             has_marker,
+            kind,
+            memory_scope,
+            status: VaultStatus::Active,
         })
     }
 
-    /// Unregisters a vault from persistent `state.sqlite` without touching any files on disk.
+    /// Unregisters a Notes vault, or logically deactivates a Memory vault while preserving
+    /// persistent audit, recovery, snapshot, and operation history (ADR-010).
     pub fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError> {
         let vid = vault_id.to_string();
+        let now = now_unix_ms();
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
-        let exists: Option<String> = tx
+        let kind_opt: Option<String> = tx
             .query_row(
-                "SELECT vault_id FROM vaults WHERE vault_id = ?1",
+                "SELECT kind FROM vaults WHERE vault_id = ?1",
                 params![&vid],
                 |row| row.get(0),
             )
             .optional()
             .map_err(map_sql_err)?;
-        if exists.is_none() {
+        let Some(kind_str) = kind_opt else {
             return Err(CoreError::new(
                 ErrorCode::NotFound,
                 format!("unknown vault_id: {vault_id}"),
             ));
+        };
+        let kind = VaultKind::from_str(&kind_str)?;
+
+        if kind == VaultKind::Memory {
+            // ADR-010: Logical deactivation preserves memory_audit_log, operation_journal,
+            // recovery_records, memory_entries, and memory_snapshots.
+            tx.execute(
+                "UPDATE vaults SET status = 'inactive' WHERE vault_id = ?1",
+                params![&vid],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE rule_bindings SET status = 'disabled', updated_at_ms = ?1 WHERE vault_id = ?2",
+                params![now, &vid],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE projects SET status = 'inactive', updated_at_ms = ?1
+                 WHERE project_memory_vault_id = ?2",
+                params![now, &vid],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE projects SET global_memory_vault_id = NULL, updated_at_ms = ?1
+                 WHERE global_memory_vault_id = ?2",
+                params![now, &vid],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE client_bindings
+                 SET status = 'revoked', revoked_at_ms = COALESCE(revoked_at_ms, ?1), updated_at_ms = ?1
+                 WHERE binding_id IN (SELECT binding_id FROM binding_vault_grants WHERE vault_id = ?2)",
+                params![now, &vid],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            return Ok(());
         }
 
         tx.execute(
@@ -176,17 +285,36 @@ impl StateDb {
     }
 
     pub fn get_vault(&self, vault_id: VaultId) -> Result<VaultRecord, CoreError> {
+        let rec = self.get_vault_any_status(vault_id)?;
+        if rec.status != VaultStatus::Active {
+            return Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("vault {vault_id} is inactive"),
+            ));
+        }
+        Ok(rec)
+    }
+
+    pub fn get_vault_any_status(&self, vault_id: VaultId) -> Result<VaultRecord, CoreError> {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT root_path, display_name FROM vaults WHERE vault_id = ?1",
+                "SELECT root_path, display_name, kind, memory_scope, status FROM vaults WHERE vault_id = ?1",
                 params![vault_id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
             )
             .optional()
             .map_err(map_sql_err)?;
 
-        let Some((root_path, display_name)) = row else {
+        let Some((root_path, display_name, kind_s, scope_s, status_s)) = row else {
             return Err(CoreError::new(
                 ErrorCode::NotFound,
                 format!("unknown vault_id: {vault_id}"),
@@ -197,6 +325,9 @@ impl StateDb {
             vault_id,
             root_path: PathBuf::from(root_path),
             display_name,
+            kind: VaultKind::from_str(&kind_s)?,
+            memory_scope: scope_s.as_deref().map(MemoryScope::from_str).transpose()?,
+            status: VaultStatus::from_str(&status_s)?,
         })
     }
 
@@ -204,7 +335,10 @@ impl StateDb {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT vault_id, root_path, display_name FROM vaults ORDER BY last_opened_at_ms DESC",
+                "SELECT vault_id, root_path, display_name, kind, memory_scope, status
+                 FROM vaults
+                 WHERE status = 'active'
+                 ORDER BY last_opened_at_ms DESC",
             )
             .map_err(map_sql_err)?;
         let rows = stmt
@@ -213,13 +347,17 @@ impl StateDb {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })
             .map_err(map_sql_err)?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id_str, root_path, display_name) = row.map_err(map_sql_err)?;
+            let (id_str, root_path, display_name, kind_s, scope_s, status_s) =
+                row.map_err(map_sql_err)?;
             let vault_id = VaultId::from_str(&id_str)?;
             let available = Path::new(&root_path).is_dir();
             let has_marker = available
@@ -233,6 +371,9 @@ impl StateDb {
                 display_name,
                 available,
                 has_marker,
+                kind: VaultKind::from_str(&kind_s)?,
+                memory_scope: scope_s.as_deref().map(MemoryScope::from_str).transpose()?,
+                status: VaultStatus::from_str(&status_s)?,
             });
         }
         Ok(out)
@@ -800,6 +941,192 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         tx.commit().map_err(map_sql_err)?;
     }
 
+    if current < 2 {
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "ALTER TABLE vaults ADD COLUMN kind TEXT NOT NULL DEFAULT 'notes';
+            ALTER TABLE vaults ADD COLUMN memory_scope TEXT;
+            ALTER TABLE vaults ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
+
+            CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                code_root_path TEXT NOT NULL,
+                project_memory_vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                global_memory_vault_id TEXT REFERENCES vaults(vault_id),
+                status TEXT NOT NULL DEFAULT 'active',
+                config_version INTEGER NOT NULL DEFAULT 1,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE client_bindings (
+                binding_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(project_id),
+                display_name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                allow_project_write INTEGER NOT NULL DEFAULT 0,
+                allow_global_read INTEGER NOT NULL DEFAULT 0,
+                allowed_tools_json TEXT NOT NULL,
+                max_output_bytes INTEGER NOT NULL DEFAULT 32768,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER
+            );
+
+            CREATE TABLE binding_vault_grants (
+                binding_id TEXT NOT NULL REFERENCES client_bindings(binding_id),
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                access_mode TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (binding_id, vault_id)
+            );
+
+            CREATE TABLE rule_bindings (
+                rule_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                source_id TEXT NOT NULL,
+                project_id TEXT REFERENCES projects(project_id),
+                scope_pattern TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 0,
+                approved_revision TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE memory_entries (
+                memory_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                source_id TEXT NOT NULL UNIQUE,
+                relative_path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                trust_state TEXT NOT NULL,
+                author_kind TEXT NOT NULL,
+                source_binding_id TEXT,
+                current_revision TEXT NOT NULL,
+                approved_revision TEXT,
+                human_locked INTEGER NOT NULL DEFAULT 0,
+                superseded_by TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE memory_evidence (
+                evidence_id TEXT PRIMARY KEY,
+                memory_id TEXT NOT NULL REFERENCES memory_entries(memory_id),
+                source_path TEXT NOT NULL,
+                line_start INTEGER,
+                line_end INTEGER,
+                revision TEXT,
+                verification_note TEXT NOT NULL,
+                model_claimed INTEGER NOT NULL DEFAULT 1,
+                verified_exists INTEGER,
+                verified_match INTEGER,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE memory_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                memory_id TEXT NOT NULL REFERENCES memory_entries(memory_id),
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                source_id TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                snapshot_path TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE memory_idempotency_receipts (
+                binding_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                memory_id TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (binding_id, idempotency_key)
+            );
+
+            CREATE TABLE memory_audit_log (
+                audit_id TEXT PRIMARY KEY,
+                timestamp_ms INTEGER NOT NULL,
+                actor_kind TEXT NOT NULL,
+                binding_id TEXT,
+                project_id TEXT,
+                vault_id TEXT,
+                source_id TEXT,
+                memory_id TEXT,
+                action TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                detail_code TEXT,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                item_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX idx_projects_memory_vault ON projects(project_memory_vault_id);
+            CREATE INDEX idx_client_bindings_project ON client_bindings(project_id, status);
+            CREATE INDEX idx_rule_bindings_vault_status ON rule_bindings(vault_id, status);
+            CREATE INDEX idx_rule_bindings_project_status ON rule_bindings(project_id, status);
+            CREATE INDEX idx_memory_entries_vault_state ON memory_entries(vault_id, trust_state);
+            CREATE INDEX idx_memory_entries_source ON memory_entries(source_id);
+            CREATE INDEX idx_memory_snapshots_memory ON memory_snapshots(memory_id, created_at_ms DESC);
+            CREATE INDEX idx_memory_audit_project_time ON memory_audit_log(project_id, timestamp_ms DESC);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
+    Ok(())
+}
+
+/// Enforces ADR-010: refuses registering overlapping roots between Notes and Memory vaults
+/// (or between two Memory vaults), resolving symlinks/NTFS junctions via canonical paths.
+fn check_no_overlapping_active_vaults(
+    conn: &Connection,
+    canonical_root: &Path,
+    new_kind: VaultKind,
+    exclude_vault_id: Option<&str>,
+) -> Result<(), CoreError> {
+    let mut stmt = conn
+        .prepare("SELECT vault_id, root_path, kind FROM vaults WHERE status = 'active'")
+        .map_err(map_sql_err)?;
+    let existing: Vec<(String, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql_err)?;
+
+    for (vid, other_root_str, other_kind_s) in existing {
+        if exclude_vault_id == Some(vid.as_str()) {
+            continue;
+        }
+        let other_kind = VaultKind::from_str(&other_kind_s).unwrap_or(VaultKind::Notes);
+        let other_path = PathBuf::from(&other_root_str);
+        let other_canon = canonicalize_vault_root(&other_path).unwrap_or(other_path);
+
+        let overlaps = path_is_within_root(canonical_root, &other_canon)
+            || path_is_within_root(&other_canon, canonical_root);
+        if overlaps && (new_kind == VaultKind::Memory || other_kind == VaultKind::Memory) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                format!(
+                    "目录 `{}` 与已注册仓库 `{}`（{:?}）存在相同、父子包含或符号链接/联接点重叠，服务端拒绝注册",
+                    canonical_root.display(),
+                    other_root_str,
+                    other_kind
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -972,7 +1299,7 @@ fn parse_recovery_kind(raw: &str) -> RecoveryKind {
     }
 }
 
-fn map_sql_err(err: rusqlite::Error) -> CoreError {
+pub(crate) fn map_sql_err(err: rusqlite::Error) -> CoreError {
     CoreError::new(
         ErrorCode::Internal,
         format!("persistent state SQLite error: {err}"),

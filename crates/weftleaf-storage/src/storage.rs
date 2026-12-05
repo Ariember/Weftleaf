@@ -67,6 +67,34 @@ impl LocalVaultStorage {
         Arc::clone(&self.state_db)
     }
 
+    /// Default unified memory bank root directory (`<profile_dir>/memory`).
+    pub fn default_memory_root_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("memory")
+    }
+
+    pub fn open_vault_with_kind_and_name(
+        &self,
+        root_path: &Path,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+        display_name: Option<&str>,
+    ) -> Result<VaultSummary, CoreError> {
+        validate_vault_kind_and_scope(kind, memory_scope)?;
+        let canonical = canonicalize_vault_root(root_path)?;
+        let mut summary = self.state_db.upsert_vault_with_kind_and_name(
+            &canonical,
+            kind,
+            memory_scope,
+            display_name,
+        )?;
+        Self::ensure_vault_marker(&canonical, &summary)?;
+        summary.has_marker = true;
+        Ok(summary)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_before_replace_hook(&self, hook: Option<BeforeReplaceHook>) {
         if let Ok(mut guard) = self.before_replace_hook.lock() {

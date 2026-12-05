@@ -157,8 +157,9 @@ async fn s3_connection_auth_scoped_hard_rejection_and_live_revocation() {
         .create_project(CreateProjectRequest {
             name: "demo-proj".to_string(),
             code_root_path: repo_dir.to_string_lossy().into_owned(),
-            project_memory_vault_id: pmv.vault_id,
+            project_memory_vault_id: Some(pmv.vault_id),
             global_memory_vault_id: Some(gmv.vault_id),
+            attach_unified_global: None,
         })
         .await
         .unwrap();
@@ -170,6 +171,7 @@ async fn s3_connection_auth_scoped_hard_rejection_and_live_revocation() {
             display_name: "agent-1".to_string(),
             allow_project_write: true,
             allow_global_read: true,
+            write_policy: None,
             allowed_tools: Vec::new(),
             max_output_bytes: None,
         })
@@ -413,8 +415,9 @@ async fn s3_full_lifecycle_rules_drift_rollback_rebuild_and_cli_verification() {
         .create_project(CreateProjectRequest {
             name: "weftleaf-s3".to_string(),
             code_root_path: repo_dir.to_string_lossy().into_owned(),
-            project_memory_vault_id: pmv.vault_id,
+            project_memory_vault_id: Some(pmv.vault_id),
             global_memory_vault_id: Some(gmv.vault_id),
+            attach_unified_global: None,
         })
         .await
         .unwrap();
@@ -426,6 +429,7 @@ async fn s3_full_lifecycle_rules_drift_rollback_rebuild_and_cli_verification() {
             display_name: "cli-agent".to_string(),
             allow_project_write: true,
             allow_global_read: true,
+            write_policy: None,
             allowed_tools: Vec::new(),
             max_output_bytes: None,
         })

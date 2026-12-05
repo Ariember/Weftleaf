@@ -202,6 +202,10 @@ pub struct UserConfig {
     pub update_last_checked_unix_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_vault_path: Option<String>,
+    /// Optional custom root directory for the unified AI memory bank (`global/` + `projects/`).
+    /// When `None`, defaults to `<profile_dir>/memory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_root_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +249,7 @@ impl Default for UserConfig {
             update_download_source: UpdateDownloadSource::default().as_config_str().to_string(),
             update_last_checked_unix_secs: None,
             last_vault_path: None,
+            memory_root_dir: None,
             window_width: None,
             window_height: None,
             sidebar_open: true,
@@ -337,6 +342,7 @@ impl UserConfig {
         self.auto_save_delay_ms = self
             .auto_save_delay_ms
             .clamp(AUTO_SAVE_DELAY_MS_MIN, AUTO_SAVE_DELAY_MS_MAX);
+        self.memory_root_dir = normalize_optional_font(self.memory_root_dir.take());
 
         if let Some(w) = self.window_width
             && (!w.is_finite() || w < 300.0)
@@ -358,14 +364,16 @@ impl UserConfig {
     }
 
     /// Resets user-facing preferences to defaults while keeping workspace session state
-    /// (`last_vault_path`, `window_width`, `window_height`, `update_last_checked_unix_secs`).
+    /// (`last_vault_path`, `memory_root_dir`, `window_width`, `window_height`, `update_last_checked_unix_secs`).
     pub fn reset_preferences(&mut self) {
         let last_vault_path = self.last_vault_path.clone();
+        let memory_root_dir = self.memory_root_dir.clone();
         let window_width = self.window_width;
         let window_height = self.window_height;
         let update_last_checked_unix_secs = self.update_last_checked_unix_secs;
         *self = Self {
             last_vault_path,
+            memory_root_dir,
             window_width,
             window_height,
             update_last_checked_unix_secs,

@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use weftleaf_core::{
-    ActivateRuleRequest, BindingId, CreateClientBindingRequest, CreateProjectRequest,
-    CreateVaultRequest, DeactivateRuleRequest, GetProjectContextRequest, ListMemoryEntriesRequest,
-    MemoryId, MemoryKind, MemoryScope, MemoryTrustState, MemoryWriteMode, MemoryWriteRequest,
-    ProjectId, PromoteMemoryToGlobalRequest, ReadSourceRange, ReadSourceRequest,
-    ReadSourceResponse, ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest, RuleId,
-    SearchMemoryRequest, SnapshotId, SourceId, SourceRevision, UpdateProjectRequest, VaultId,
-    VaultKind,
+    ActivateRuleRequest, BindingId, ConfigureMemoryStorageRequest, CreateClientBindingRequest,
+    CreateProjectRequest, CreateVaultRequest, DeactivateRuleRequest, EnsureMemoryPartitionRequest,
+    GetProjectContextRequest, ListMemoryEntriesRequest, MemoryId, MemoryKind, MemoryScope,
+    MemoryTrustState, MemoryWriteMode, MemoryWritePolicy, MemoryWriteRequest, ProjectId,
+    PromoteMemoryToGlobalRequest, ReadSourceRange, ReadSourceRequest, ReadSourceResponse,
+    ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest, RuleId, SearchMemoryRequest,
+    SnapshotId, SourceId, SourceRevision, UpdateProjectRequest, VaultId, VaultKind,
 };
 use weftleaf_protocol::{ClientKind, IpcClient, ProfilePaths, ensure_daemon_with_binding};
 
@@ -57,14 +57,14 @@ pub enum VaultCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommands {
-    /// Register a project with its code root, project memory vault, and optional global memory vault.
+    /// Register a project with its code root (auto-creates project/global partitions under unified memory root when vault IDs are omitted).
     Create {
         #[arg(long)]
         name: String,
         #[arg(long)]
         code_root: String,
         #[arg(long)]
-        project_memory_vault: String,
+        project_memory_vault: Option<String>,
         #[arg(long)]
         global_memory_vault: Option<String>,
         #[arg(long)]
@@ -98,6 +98,9 @@ pub enum BindingCommands {
         allow_project_write: bool,
         #[arg(long)]
         allow_global_read: bool,
+        /// Write scope policy: `read_only`, `project_only`, `global_only`, or `ai_auto`.
+        #[arg(long)]
+        write_policy: Option<String>,
         #[arg(long)]
         max_output_bytes: Option<usize>,
         /// Include raw binding token in stdout output (otherwise saved only in local profile store).
@@ -229,6 +232,26 @@ pub enum MemoryCommands {
         project: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or configure the unified memory bank storage root (`global/` + `projects/`).
+    Storage {
+        /// Optional new unified memory root path (`--reset` reverts to `<profile>/memory`).
+        #[arg(long)]
+        set_root: Option<String>,
+        /// Reset unified memory root back to the default `<profile>/memory`.
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ensure (create or open) the global partition or a named project partition under the unified memory root.
+    Partition {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -434,7 +457,11 @@ pub async fn run_project_cmd(profile: &ProfilePaths, action: ProjectCommands) ->
             global_memory_vault,
             json,
         } => {
-            let pmv = match VaultId::from_str(&project_memory_vault) {
+            let pmv = match project_memory_vault
+                .as_deref()
+                .map(VaultId::from_str)
+                .transpose()
+            {
                 Ok(id) => id,
                 Err(err) => {
                     eprintln!("error: invalid project_memory_vault: {err}");
@@ -458,6 +485,7 @@ pub async fn run_project_cmd(profile: &ProfilePaths, action: ProjectCommands) ->
                     code_root_path: code_root,
                     project_memory_vault_id: pmv,
                     global_memory_vault_id: gmv,
+                    attach_unified_global: None,
                 })
                 .await
             {
@@ -611,6 +639,7 @@ pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) ->
             name,
             allow_project_write,
             allow_global_read,
+            write_policy,
             max_output_bytes,
             show_token,
             json,
@@ -622,12 +651,24 @@ pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) ->
                     return ExitCode::FAILURE;
                 }
             };
+            let parsed_policy = match write_policy
+                .as_deref()
+                .map(MemoryWritePolicy::from_str)
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match client
                 .create_client_binding(CreateClientBindingRequest {
                     project_id: pid,
                     display_name: name,
                     allow_project_write,
                     allow_global_read,
+                    write_policy: parsed_policy,
                     allowed_tools: Vec::new(),
                     max_output_bytes,
                 })
@@ -657,10 +698,10 @@ pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) ->
                         ));
                     }
                     println!(
-                        "Created binding {} ({}) [write={}, global_read={}]",
+                        "Created binding {} ({}) [policy={}, global_read={}]",
                         created.binding.binding_id,
                         created.binding.display_name,
-                        created.binding.allow_project_write,
+                        created.binding.write_policy,
                         created.binding.allow_global_read
                     );
                     println!(
@@ -1053,6 +1094,89 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
                             a.latency_ms
                         );
                     }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Storage {
+            set_root,
+            reset,
+            json,
+        } => {
+            let res = if reset {
+                client
+                    .configure_memory_storage(ConfigureMemoryStorageRequest {
+                        root_path: None,
+                        initialize: true,
+                    })
+                    .await
+            } else if let Some(root_path) = set_root {
+                client
+                    .configure_memory_storage(ConfigureMemoryStorageRequest {
+                        root_path: Some(root_path),
+                        initialize: true,
+                    })
+                    .await
+            } else {
+                client.get_memory_storage_status().await
+            };
+            match res {
+                Ok(status) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&status));
+                    }
+                    println!(
+                        "Unified memory root: {} ({})",
+                        status.root_path,
+                        if status.is_default {
+                            "default"
+                        } else {
+                            "custom"
+                        }
+                    );
+                    if let Some(g) = status.global_vault {
+                        println!("  global:  {} ({})", g.display_name, g.root_path);
+                    } else {
+                        println!("  global:  <not initialized>");
+                    }
+                    for pv in status.project_vaults {
+                        println!("  project: {} ({})", pv.display_name, pv.root_path);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Partition { scope, name, json } => {
+            let parsed_scope = match MemoryScope::from_str(&scope) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match client
+                .ensure_memory_partition(EnsureMemoryPartitionRequest {
+                    scope: parsed_scope,
+                    name,
+                })
+                .await
+            {
+                Ok(vault) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&vault));
+                    }
+                    println!(
+                        "Ensured {} partition: {} ({}) [{}]",
+                        parsed_scope, vault.display_name, vault.root_path, vault.vault_id
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

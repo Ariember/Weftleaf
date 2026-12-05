@@ -4,20 +4,21 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome, CoreError,
-    CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest, CreateVaultRequest,
-    CreatedClientBinding, DaemonStatus, DeactivateRuleRequest, DiagnosticsReport, DirectoryListing,
-    DocumentExternalState, ErrorCode, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
-    IndexStatus, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryScope,
-    NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary,
-    PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
-    ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
-    UpdateClientBindingRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome,
+    ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
+    CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonStatus,
+    DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
+    EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest, ImportFilesResponse,
+    IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest, LocalImageAsset,
+    LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry, MemoryEntryDetail,
+    MemoryEntrySummary, MemoryScope, MemoryStorageStatus, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
+    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
+    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
+    UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
@@ -334,6 +335,42 @@ impl ServiceClientHandle {
         match self.await_call(ServiceRequest::RollbackMemory(req)).await? {
             ServiceResponse::MemoryRolledBack(resp) => Ok(resp),
             other => Err(protocol_mismatch("MemoryRolledBack", other)),
+        }
+    }
+
+    pub async fn get_memory_storage_status(&self) -> Result<MemoryStorageStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetMemoryStorageStatus)
+            .await?
+        {
+            ServiceResponse::MemoryStorageStatusLoaded(status) => Ok(status),
+            other => Err(protocol_mismatch("MemoryStorageStatusLoaded", other)),
+        }
+    }
+
+    pub async fn configure_memory_storage(
+        &self,
+        req: ConfigureMemoryStorageRequest,
+    ) -> Result<MemoryStorageStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::ConfigureMemoryStorage(req))
+            .await?
+        {
+            ServiceResponse::MemoryStorageStatusLoaded(status) => Ok(status),
+            other => Err(protocol_mismatch("MemoryStorageStatusLoaded", other)),
+        }
+    }
+
+    pub async fn ensure_memory_partition(
+        &self,
+        req: EnsureMemoryPartitionRequest,
+    ) -> Result<VaultSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::EnsureMemoryPartition(req))
+            .await?
+        {
+            ServiceResponse::MemoryPartitionEnsured(vault) => Ok(vault),
+            other => Err(protocol_mismatch("MemoryPartitionEnsured", other)),
         }
     }
 

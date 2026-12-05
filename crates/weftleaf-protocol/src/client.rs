@@ -5,22 +5,23 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 use weftleaf_core::{
     ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
-    CoreError, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
-    CreateVaultRequest, CreatedClientBinding, DaemonStatus, DeactivateRuleRequest,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode,
-    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
-    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryWriteRequest,
-    MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId,
-    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem,
-    QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
-    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
-    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest,
-    SearchMemoryResponse, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
-    TagSummary, UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultKind, VaultSummary,
+    ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
+    CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonStatus,
+    DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
+    EnsureMemoryPartitionRequest, ErrorCode, GetProjectContextRequest, GetProjectContextResponse,
+    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
+    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
+    MemoryStorageStatus, MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
+    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, ReadSourceRequest,
+    ReadSourceResponse, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
+    ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
+    RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
+    SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
+    UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -632,6 +633,53 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected VaultGraphLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    // ── Unified Memory Storage & Partition IPC helpers ──────────────────────
+
+    pub async fn get_memory_storage_status(&mut self) -> Result<MemoryStorageStatus, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetMemoryStorageStatus)
+            .await?
+        {
+            ServiceResponse::MemoryStorageStatusLoaded(status) => Ok(status),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryStorageStatusLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn configure_memory_storage(
+        &mut self,
+        req: ConfigureMemoryStorageRequest,
+    ) -> Result<MemoryStorageStatus, CoreError> {
+        match self
+            .send_request(ServiceRequest::ConfigureMemoryStorage(req))
+            .await?
+        {
+            ServiceResponse::MemoryStorageStatusLoaded(status) => Ok(status),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryStorageStatusLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn ensure_memory_partition(
+        &mut self,
+        req: EnsureMemoryPartitionRequest,
+    ) -> Result<VaultSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::EnsureMemoryPartition(req))
+            .await?
+        {
+            ServiceResponse::MemoryPartitionEnsured(vault) => Ok(vault),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected MemoryPartitionEnsured response, got {other:?}"),
             )),
         }
     }

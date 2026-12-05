@@ -250,7 +250,7 @@ struct MemoryWriteParams {
     evidence: Vec<MemoryEvidenceParams>,
     /// Required idempotency key unique to this logical write (safe for retries).
     idempotency_key: String,
-    /// Optional explicit target scope (`\"project\"` or `\"global\"`). Global writes are hard-rejected by the server for AI bindings.
+    /// Target memory partition: `\"project\"` (repository-specific) or `\"global\"` (cross-project personal conventions/preferences). Enforced server-side by the binding's write policy (`ai_auto` / `project_only` / `global_only` / `read_only`).
     #[serde(default)]
     target_scope: Option<String>,
     /// Optional existing `memory_id` UUID when revising your own `ai_unreviewed` entry. Must be paired with `expected_revision`.
@@ -498,9 +498,9 @@ impl WeftleafMcpServer {
 
     #[tool(
         name = "memory_write",
-        description = "Write or revise a project memory entry in the bound project memory vault (ai_unreviewed, idempotent via idempotency_key; global memory is strictly read-only).",
+        description = "Write or revise a memory entry in the authorized project or global partition (ai_unreviewed, idempotent via idempotency_key; target_scope routing is enforced server-side by the binding policy).",
         annotations(
-            title = "Write Project Memory",
+            title = "Write Memory Entry",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,

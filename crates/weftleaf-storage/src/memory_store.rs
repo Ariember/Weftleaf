@@ -19,29 +19,34 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 use weftleaf_core::{
     ALL_MEMORY_TOOLS, ActivateRuleRequest, AuthContext, AuthorizedLinkedSource, BindingId,
-    BindingStatus, ClientBindingSummary, CoreError, CreateClientBindingRequest,
-    CreateProjectRequest, CreatedClientBinding, DEFAULT_MEMORY_MAX_OUTPUT_BYTES,
-    DEFAULT_MEMORY_WRITE_MAX_BYTES, DEFAULT_READ_ONLY_MEMORY_TOOLS, DeactivateRuleRequest,
-    ErrorCode, GetProjectContextRequest, GetProjectContextResponse, IndexGeneration, IndexState,
+    BindingStatus, ClientBindingSummary, ConfigureMemoryStorageRequest, CoreError,
+    CreateClientBindingRequest, CreateProjectRequest, CreatedClientBinding,
+    DEFAULT_MEMORY_MAX_OUTPUT_BYTES, DEFAULT_MEMORY_WRITE_MAX_BYTES,
+    DEFAULT_READ_ONLY_MEMORY_TOOLS, DeactivateRuleRequest, EnsureMemoryPartitionRequest, ErrorCode,
+    GetProjectContextRequest, GetProjectContextResponse, IndexGeneration, IndexState,
     LinkResolutionStatus, ListMemoryEntriesRequest, MAX_MEMORY_OUTPUT_BYTES,
     MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MEMORY_TOOL_GET_PROJECT_CONTEXT, MEMORY_TOOL_MEMORY_WRITE,
     MEMORY_TOOL_READ_SOURCE, MEMORY_TOOL_SEARCH_MEMORY, MemoryAuditEntry, MemoryAuthorKind,
     MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryKind, MemoryScope, MemorySearchCard,
-    MemoryTrustBadge, MemoryTrustState, MemoryWriteMode, MemoryWriteRequest, MemoryWriteResponse,
-    MemoryWriteVisibility, OperationId, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
-    PromoteMemoryToGlobalResponse, ReadSourceRequest, ReadSourceResponse, ReviewMemoryAction,
-    ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingStatus,
-    RuleBindingSummary, RuleConflictNotice, RuleOriginKind, ScopedBindingAuth, SearchMemoryRequest,
-    SearchMemoryResponse, SearchNotesRequest, SelectedRule, SimilarMemoryHint, SourceId,
-    SourceRevision, TagSummary, UpdateClientBindingRequest, UpdateProjectRequest, VaultId,
-    VaultIndexPort, VaultKind, VaultMemoryPort, VaultStatus, canonical_memory_write_fingerprint,
-    detect_high_confidence_secret, extract_memory_header, generate_memory_slug,
-    is_unconditional_scope_pattern, match_rule_scope_pattern, normalize_tags,
+    MemoryStorageStatus, MemoryTrustBadge, MemoryTrustState, MemoryWriteMode, MemoryWritePolicy,
+    MemoryWriteRequest, MemoryWriteResponse, MemoryWriteVisibility, OperationId, ProjectId,
+    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, ReadSourceRequest,
+    ReadSourceResponse, ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest,
+    RollbackMemoryResponse, RuleBindingStatus, RuleBindingSummary, RuleConflictNotice,
+    RuleOriginKind, ScopedBindingAuth, SearchMemoryRequest, SearchMemoryResponse,
+    SearchNotesRequest, SelectedRule, SimilarMemoryHint, SourceId, SourceRevision, TagSummary,
+    UpdateClientBindingRequest, UpdateProjectRequest, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR,
+    VaultId, VaultIndexPort, VaultKind, VaultManifest, VaultMemoryPort, VaultStatus,
+    VaultStoragePort, VaultSummary, canonical_memory_write_fingerprint,
+    detect_high_confidence_secret, extract_memory_header, generate_memory_partition_slug,
+    generate_memory_slug, is_unconditional_scope_pattern, match_rule_scope_pattern, normalize_tags,
     render_memory_markdown,
 };
 
 use crate::indexer::LocalVaultIndex;
-use crate::path_security::{canonicalize_vault_root, resolve_within_vault, validate_relative_path};
+use crate::path_security::{
+    canonicalize_vault_root, path_is_within_root, resolve_within_vault, validate_relative_path,
+};
 use crate::state_db::{StateDb, now_unix_ms};
 use crate::storage::{LocalVaultStorage, write_and_sync};
 use crate::win_replace::replace_existing_file_with_backup;
@@ -205,8 +210,9 @@ impl LocalMemoryService {
                         "bound project memory vault is unavailable or inactive",
                     ));
                 }
-                let allow_global =
-                    live_row.summary.allow_global_read && project.global_memory_vault_id.is_some();
+                let allow_global = (live_row.summary.allow_global_read
+                    || live_row.summary.write_policy.allows_global_write())
+                    && project.global_memory_vault_id.is_some();
                 Ok((
                     project,
                     allow_global,
@@ -527,9 +533,282 @@ impl LocalMemoryService {
             Err(_) => Vec::new(),
         }
     }
+    fn effective_memory_root(&self) -> Result<(PathBuf, bool), CoreError> {
+        let loaded = self.storage.load_user_config()?;
+        if let Some(custom) = loaded
+            .config
+            .memory_root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Ok((PathBuf::from(custom), false))
+        } else {
+            Ok((self.storage.default_memory_root_dir(), true))
+        }
+    }
+
+    fn ensure_unified_root_dir(&self) -> Result<(PathBuf, bool), CoreError> {
+        let (root, is_default) = self.effective_memory_root()?;
+        std::fs::create_dir_all(&root).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("无法创建统一记忆库目录 `{}`: {err}", root.display()),
+            )
+        })?;
+        let canonical = canonicalize_vault_root(&root)?;
+        self.state_db
+            .check_root_overlaps_active_notes_vault(&canonical)?;
+        Ok((canonical, is_default))
+    }
+
+    fn build_memory_storage_status(
+        &self,
+        root: &Path,
+        is_default: bool,
+    ) -> Result<MemoryStorageStatus, CoreError> {
+        let canonical_root = canonicalize_vault_root(root).unwrap_or_else(|_| root.to_path_buf());
+        let expected_global = canonical_root.join("global");
+        let vaults = self.state_db.list_vaults()?;
+
+        let mut global_vault: Option<VaultSummary> = None;
+        let mut fallback_global: Option<VaultSummary> = None;
+        let mut project_vaults: Vec<VaultSummary> = Vec::new();
+
+        for v in vaults {
+            if v.kind != VaultKind::Memory || v.status != VaultStatus::Active {
+                continue;
+            }
+            match v.memory_scope {
+                Some(MemoryScope::Global) => {
+                    let v_canon = canonicalize_vault_root(Path::new(&v.root_path))
+                        .unwrap_or_else(|_| PathBuf::from(&v.root_path));
+                    if v_canon == expected_global {
+                        global_vault = Some(v);
+                    } else if fallback_global.is_none() {
+                        fallback_global = Some(v);
+                    }
+                }
+                Some(MemoryScope::Project) => {
+                    project_vaults.push(v);
+                }
+                None => {}
+            }
+        }
+
+        Ok(MemoryStorageStatus {
+            root_path: canonical_root.to_string_lossy().into_owned(),
+            is_default,
+            global_vault: global_vault.or(fallback_global),
+            project_vaults,
+        })
+    }
 }
 
 impl VaultMemoryPort for LocalMemoryService {
+    fn get_memory_storage_status(&self) -> Result<MemoryStorageStatus, CoreError> {
+        let (root, is_default) = self.effective_memory_root()?;
+        self.build_memory_storage_status(&root, is_default)
+    }
+
+    fn configure_memory_storage(
+        &self,
+        req: &ConfigureMemoryStorageRequest,
+    ) -> Result<MemoryStorageStatus, CoreError> {
+        let (target_root, is_default) = match req
+            .root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(custom) => (PathBuf::from(custom), false),
+            None => (self.storage.default_memory_root_dir(), true),
+        };
+
+        std::fs::create_dir_all(&target_root).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("无法创建统一记忆库目录 `{}`: {err}", target_root.display()),
+            )
+        })?;
+        let canonical_root = canonicalize_vault_root(&target_root)?;
+        self.state_db
+            .check_root_overlaps_active_notes_vault(&canonical_root)?;
+
+        // Persist unified root in user config.toml.
+        let mut cfg = self.storage.load_user_config()?.config;
+        cfg.memory_root_dir = if is_default {
+            None
+        } else {
+            Some(canonical_root.to_string_lossy().into_owned())
+        };
+        self.storage.save_user_config(&cfg)?;
+
+        // Logically deactivate active memory vaults outside the newly selected root
+        // (without migrating or deleting files on disk, preserving state.sqlite audit history).
+        let existing_vaults = self.state_db.list_vaults()?;
+        for v in existing_vaults {
+            if v.kind != VaultKind::Memory || v.status != VaultStatus::Active {
+                continue;
+            }
+            let v_path = PathBuf::from(&v.root_path);
+            let v_canon = canonicalize_vault_root(&v_path).unwrap_or(v_path);
+            if !path_is_within_root(&v_canon, &canonical_root) {
+                let _ = self.state_db.remove_vault(v.vault_id);
+            }
+        }
+
+        if req.initialize {
+            let global_dir = canonical_root.join("global");
+            let projects_dir = canonical_root.join("projects");
+            std::fs::create_dir_all(&global_dir).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("无法初始化全局记忆分区 `{}`: {err}", global_dir.display()),
+                )
+            })?;
+            std::fs::create_dir_all(&projects_dir).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "无法初始化项目记忆分区目录 `{}`: {err}",
+                        projects_dir.display()
+                    ),
+                )
+            })?;
+            let _ = self.storage.open_vault_with_kind_and_name(
+                &global_dir,
+                VaultKind::Memory,
+                Some(MemoryScope::Global),
+                Some("全局记忆"),
+            )?;
+
+            // Discover any existing project partitions already present under `<root>/projects/*`.
+            if let Ok(entries) = std::fs::read_dir(&projects_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let manifest_path = path.join(VAULT_MARKER_DIR).join(VAULT_MANIFEST_FILE);
+                    let Ok(bytes) = std::fs::read(&manifest_path) else {
+                        continue;
+                    };
+                    let Ok(manifest) = serde_json::from_slice::<VaultManifest>(&bytes) else {
+                        continue;
+                    };
+                    if manifest.kind == VaultKind::Memory
+                        && manifest.memory_scope == Some(MemoryScope::Project)
+                    {
+                        let _ = self.storage.open_vault_with_kind_and_name(
+                            &path,
+                            VaultKind::Memory,
+                            Some(MemoryScope::Project),
+                            Some(&manifest.display_name),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.build_memory_storage_status(&canonical_root, is_default)
+    }
+
+    fn ensure_memory_partition(
+        &self,
+        req: &EnsureMemoryPartitionRequest,
+    ) -> Result<VaultSummary, CoreError> {
+        let (canonical_root, _) = self.ensure_unified_root_dir()?;
+        match req.scope {
+            MemoryScope::Global => {
+                let global_dir = canonical_root.join("global");
+                std::fs::create_dir_all(&global_dir).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("无法创建全局记忆分区 `{}`: {err}", global_dir.display()),
+                    )
+                })?;
+                self.storage.open_vault_with_kind_and_name(
+                    &global_dir,
+                    VaultKind::Memory,
+                    Some(MemoryScope::Global),
+                    Some("全局记忆"),
+                )
+            }
+            MemoryScope::Project => {
+                let clean_name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::new(
+                            ErrorCode::InvalidPath,
+                            "创建项目记忆分区必须提供非空项目名称",
+                        )
+                    })?;
+
+                let projects_dir = canonical_root.join("projects");
+                std::fs::create_dir_all(&projects_dir).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("无法创建项目分区目录 `{}`: {err}", projects_dir.display()),
+                    )
+                })?;
+
+                // Reuse an already-active project partition with the same display name under this root.
+                for existing in self.state_db.list_vaults()? {
+                    if existing.kind == VaultKind::Memory
+                        && existing.memory_scope == Some(MemoryScope::Project)
+                        && existing.status == VaultStatus::Active
+                        && existing.display_name.eq_ignore_ascii_case(clean_name)
+                    {
+                        let ex_path = PathBuf::from(&existing.root_path);
+                        let ex_canon = canonicalize_vault_root(&ex_path).unwrap_or(ex_path);
+                        if path_is_within_root(&ex_canon, &projects_dir) {
+                            return Ok(existing);
+                        }
+                    }
+                }
+
+                let base_slug = generate_memory_partition_slug(clean_name);
+                let mut chosen_dir = projects_dir.join(&base_slug);
+                for suffix in 2u32..=99 {
+                    if !chosen_dir.exists() {
+                        break;
+                    }
+                    // If folder already exists with matching manifest display_name, reuse it.
+                    let manifest_path = chosen_dir.join(VAULT_MARKER_DIR).join(VAULT_MANIFEST_FILE);
+                    let same_partition = std::fs::read(&manifest_path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<VaultManifest>(&b).ok())
+                        .is_some_and(|m| {
+                            m.kind == VaultKind::Memory
+                                && m.memory_scope == Some(MemoryScope::Project)
+                                && m.display_name.eq_ignore_ascii_case(clean_name)
+                        });
+                    if same_partition {
+                        break;
+                    }
+                    chosen_dir = projects_dir.join(format!("{base_slug}-{suffix}"));
+                }
+
+                std::fs::create_dir_all(&chosen_dir).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("无法创建项目记忆分区 `{}`: {err}", chosen_dir.display()),
+                    )
+                })?;
+                self.storage.open_vault_with_kind_and_name(
+                    &chosen_dir,
+                    VaultKind::Memory,
+                    Some(MemoryScope::Project),
+                    Some(clean_name),
+                )
+            }
+        }
+    }
+
     fn authenticate_binding(
         &self,
         binding_id: BindingId,
@@ -562,6 +841,7 @@ impl VaultMemoryPort for LocalMemoryService {
             global_memory_vault_id: row.global_memory_vault_id,
             allow_project_write: row.summary.allow_project_write,
             allow_global_read: row.summary.allow_global_read,
+            write_policy: row.summary.write_policy,
             allowed_tools: row.summary.allowed_tools,
             max_output_bytes: row.summary.max_output_bytes,
         }))
@@ -582,6 +862,7 @@ impl VaultMemoryPort for LocalMemoryService {
             global_memory_vault_id: row.global_memory_vault_id,
             allow_project_write: row.summary.allow_project_write,
             allow_global_read: row.summary.allow_global_read,
+            write_policy: row.summary.write_policy,
             allowed_tools: row.summary.allowed_tools,
             max_output_bytes: row.summary.max_output_bytes,
         }))
@@ -596,35 +877,68 @@ impl VaultMemoryPort for LocalMemoryService {
             ));
         }
         let code_root = canonicalize_vault_root(Path::new(&req.code_root_path))?;
-        let pmv = self.state_db.get_vault(req.project_memory_vault_id)?;
-        if pmv.kind != VaultKind::Memory || pmv.memory_scope != Some(MemoryScope::Project) {
-            return Err(CoreError::new(
-                ErrorCode::PermissionDenied,
-                "project_memory_vault_id must be an active Memory(Project) vault; Notes vaults cannot be bound to projects",
-            ));
-        }
-        if let Some(gvid) = req.global_memory_vault_id {
-            let gmv = self.state_db.get_vault(gvid)?;
-            if gmv.kind != VaultKind::Memory || gmv.memory_scope != Some(MemoryScope::Global) {
-                return Err(CoreError::new(
-                    ErrorCode::PermissionDenied,
-                    "global_memory_vault_id must be an active Memory(Global) vault",
-                ));
+        let project_memory_vault_id = match req.project_memory_vault_id {
+            Some(vid) => {
+                let pmv = self.state_db.get_vault(vid)?;
+                if pmv.kind != VaultKind::Memory || pmv.memory_scope != Some(MemoryScope::Project) {
+                    return Err(CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        "project_memory_vault_id must be an active Memory(Project) vault; Notes vaults cannot be bound to projects",
+                    ));
+                }
+                vid
             }
-        }
+            None => {
+                self.ensure_memory_partition(&EnsureMemoryPartitionRequest {
+                    scope: MemoryScope::Project,
+                    name: Some(name.to_string()),
+                })?
+                .vault_id
+            }
+        };
+
+        let global_memory_vault_id = match req.global_memory_vault_id {
+            Some(gvid) => {
+                let gmv = self.state_db.get_vault(gvid)?;
+                if gmv.kind != VaultKind::Memory || gmv.memory_scope != Some(MemoryScope::Global) {
+                    return Err(CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        "global_memory_vault_id must be an active Memory(Global) vault",
+                    ));
+                }
+                Some(gvid)
+            }
+            None => {
+                let should_attach_unified = req
+                    .attach_unified_global
+                    .unwrap_or(req.project_memory_vault_id.is_none());
+                if should_attach_unified {
+                    Some(
+                        self.ensure_memory_partition(&EnsureMemoryPartitionRequest {
+                            scope: MemoryScope::Global,
+                            name: None,
+                        })?
+                        .vault_id,
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+
         let project_id = ProjectId::new();
         let summary = self.state_db.insert_project(
             project_id,
             name,
             &code_root.to_string_lossy(),
-            req.project_memory_vault_id,
-            req.global_memory_vault_id,
+            project_memory_vault_id,
+            global_memory_vault_id,
         )?;
         let _ = self.state_db.record_memory_audit(
             "human",
             None,
             Some(project_id),
-            Some(req.project_memory_vault_id),
+            Some(project_memory_vault_id),
             None,
             None,
             "create_project",
@@ -669,12 +983,13 @@ impl VaultMemoryPort for LocalMemoryService {
             ));
         }
         let project = self.state_db.get_project(req.project_id)?;
+        let write_policy = req.effective_write_policy();
         let allowed_tools = if req.allowed_tools.is_empty() {
             let mut defaults: Vec<String> = DEFAULT_READ_ONLY_MEMORY_TOOLS
                 .iter()
                 .map(|t| (*t).to_string())
                 .collect();
-            if req.allow_project_write {
+            if write_policy.allows_any_write() {
                 defaults.push(MEMORY_TOOL_MEMORY_WRITE.to_string());
             }
             defaults
@@ -699,7 +1014,7 @@ impl VaultMemoryPort for LocalMemoryService {
             &project,
             display_name,
             &token_hash,
-            req.allow_project_write,
+            write_policy,
             req.allow_global_read,
             &allowed_tools,
             max_output_bytes,
@@ -739,6 +1054,7 @@ impl VaultMemoryPort for LocalMemoryService {
             req.display_name.as_deref().map(str::trim),
             req.allow_project_write,
             req.allow_global_read,
+            req.write_policy,
             validated_tools.as_deref(),
             clamped_bytes,
         )
@@ -1557,22 +1873,69 @@ impl VaultMemoryPort for LocalMemoryService {
         let started = Instant::now();
         let is_ai = !auth.is_admin();
 
-        // ADR-007: Global memory vault is STRICTLY read-only for AI / scoped bindings!
-        if is_ai && req.target_scope == Some(MemoryScope::Global) {
-            return Err(CoreError::new(
-                ErrorCode::PermissionDenied,
-                "全局记忆库对 AI 客户端严格只读；请写入当前项目记忆库并由人工在桌面端提升至全局",
-            ));
-        }
-
         let (project, _, binding_id, _) =
             self.resolve_auth_scope(auth, req.project_id, MEMORY_TOOL_MEMORY_WRITE)?;
 
-        let allow_autonomous_write = match auth {
-            AuthContext::DesktopAdmin => true,
+        let (write_policy, allow_autonomous_write) = match auth {
+            AuthContext::DesktopAdmin => (MemoryWritePolicy::AiAuto, true),
             AuthContext::ScopedBinding(s) => {
                 let live = self.state_db.get_client_binding_row(s.binding_id)?;
-                live.summary.allow_project_write
+                (
+                    live.summary.write_policy,
+                    live.summary.write_policy.allows_any_write(),
+                )
+            }
+        };
+
+        // Server-side enforcement of manual vs AI-autonomous partition routing policy.
+        let target_scope = if is_ai {
+            match write_policy {
+                MemoryWritePolicy::ReadOnly => {
+                    if req.target_scope == Some(MemoryScope::Global) {
+                        return Err(CoreError::new(
+                            ErrorCode::PermissionDenied,
+                            "全局记忆库对当前只读绑定禁止写入；请在「设置 → AI 与记忆」调整写入策略或由人工提升至全局",
+                        ));
+                    }
+                    MemoryScope::Project
+                }
+                MemoryWritePolicy::ProjectOnly => {
+                    if req.target_scope == Some(MemoryScope::Global) {
+                        return Err(CoreError::new(
+                            ErrorCode::PermissionDenied,
+                            "当前绑定已手动限定仅写入项目记忆分区；全局记忆库对 AI 严格只读，如需写入全局请在设置中切换为「AI 自主决策」或「仅全局分区」",
+                        ));
+                    }
+                    MemoryScope::Project
+                }
+                MemoryWritePolicy::GlobalOnly => {
+                    if req.target_scope == Some(MemoryScope::Project) {
+                        return Err(CoreError::new(
+                            ErrorCode::PermissionDenied,
+                            "当前绑定已手动限定仅写入全局记忆分区；如需写入项目分区，请在「设置 → AI 与记忆」切换为「AI 自主决策」或「仅项目分区」",
+                        ));
+                    }
+                    MemoryScope::Global
+                }
+                MemoryWritePolicy::AiAuto => match (&req.target_scope, &req.mode) {
+                    (Some(scope), _) => *scope,
+                    (None, MemoryWriteMode::Update { memory_id, .. }) => self
+                        .state_db
+                        .get_memory_entry_by_id(*memory_id)
+                        .map(|e| e.scope)
+                        .unwrap_or(MemoryScope::Project),
+                    (None, MemoryWriteMode::Create) => MemoryScope::Project,
+                },
+            }
+        } else {
+            match (&req.target_scope, &req.mode) {
+                (Some(scope), _) => *scope,
+                (None, MemoryWriteMode::Update { memory_id, .. }) => self
+                    .state_db
+                    .get_memory_entry_by_id(*memory_id)
+                    .map(|e| e.scope)
+                    .unwrap_or(MemoryScope::Project),
+                (None, MemoryWriteMode::Create) => MemoryScope::Project,
             }
         };
 
@@ -1655,6 +2018,7 @@ impl VaultMemoryPort for LocalMemoryService {
         };
         let fingerprint = canonical_memory_write_fingerprint(
             &req.mode,
+            Some(target_scope),
             req.kind,
             clean_title,
             clean_body,
@@ -1681,12 +2045,6 @@ impl VaultMemoryPort for LocalMemoryService {
             );
         }
 
-        // Resolve target vault (Global only permitted for DesktopAdmin).
-        let target_scope = if is_ai {
-            MemoryScope::Project
-        } else {
-            req.target_scope.unwrap_or(MemoryScope::Project)
-        };
         let target_vault_id = match target_scope {
             MemoryScope::Project => project.project_memory_vault_id,
             MemoryScope::Global => project.global_memory_vault_id.ok_or_else(|| {
@@ -2810,21 +3168,16 @@ fn is_entry_visible_to(
     auth: &AuthContext,
     binding_id: Option<BindingId>,
     entry: &MemoryEntrySummary,
-    scope: MemoryScope,
+    _scope: MemoryScope,
 ) -> bool {
     match entry.trust_state {
         MemoryTrustState::ActiveRule | MemoryTrustState::Approved => true,
-        MemoryTrustState::AiUnreviewed => {
-            if scope != MemoryScope::Project {
-                return false;
+        MemoryTrustState::AiUnreviewed => match auth {
+            AuthContext::DesktopAdmin => true,
+            AuthContext::ScopedBinding(_) => {
+                binding_id.is_some() && entry.source_binding_id == binding_id
             }
-            match auth {
-                AuthContext::DesktopAdmin => true,
-                AuthContext::ScopedBinding(_) => {
-                    binding_id.is_some() && entry.source_binding_id == binding_id
-                }
-            }
-        }
+        },
         MemoryTrustState::Proposed
         | MemoryTrustState::ChangedPendingReview
         | MemoryTrustState::Superseded
@@ -3061,8 +3414,9 @@ mod tests {
             .create_project(&CreateProjectRequest {
                 name: "bad".to_string(),
                 code_root_path: code_root.to_string_lossy().into_owned(),
-                project_memory_vault_id: notes.vault_id,
+                project_memory_vault_id: Some(notes.vault_id),
                 global_memory_vault_id: None,
+                attach_unified_global: None,
             })
             .unwrap_err();
         assert_eq!(bad_proj.code, ErrorCode::PermissionDenied);
@@ -3071,8 +3425,9 @@ mod tests {
             .create_project(&CreateProjectRequest {
                 name: "weftleaf".to_string(),
                 code_root_path: code_root.to_string_lossy().into_owned(),
-                project_memory_vault_id: pmv.vault_id,
+                project_memory_vault_id: Some(pmv.vault_id),
                 global_memory_vault_id: Some(gmv.vault_id),
+                attach_unified_global: None,
             })
             .unwrap();
         let created_binding = memory
@@ -3081,6 +3436,7 @@ mod tests {
                 display_name: "codex-1".to_string(),
                 allow_project_write: true,
                 allow_global_read: true,
+                write_policy: None,
                 allowed_tools: Vec::new(),
                 max_output_bytes: None,
             })
@@ -3275,16 +3631,18 @@ mod tests {
             .create_project(&CreateProjectRequest {
                 name: "ProjA".to_string(),
                 code_root_path: repo_a.to_string_lossy().into_owned(),
-                project_memory_vault_id: pmv_a.vault_id,
+                project_memory_vault_id: Some(pmv_a.vault_id),
                 global_memory_vault_id: Some(gmv.vault_id),
+                attach_unified_global: None,
             })
             .unwrap();
         let proj_b = memory
             .create_project(&CreateProjectRequest {
                 name: "ProjB".to_string(),
                 code_root_path: repo_b.to_string_lossy().into_owned(),
-                project_memory_vault_id: pmv_b.vault_id,
+                project_memory_vault_id: Some(pmv_b.vault_id),
                 global_memory_vault_id: None,
+                attach_unified_global: None,
             })
             .unwrap();
 
@@ -3294,6 +3652,7 @@ mod tests {
                 display_name: "agent-a1".to_string(),
                 allow_project_write: true,
                 allow_global_read: true,
+                write_policy: None,
                 allowed_tools: Vec::new(),
                 max_output_bytes: None,
             })
@@ -3304,6 +3663,7 @@ mod tests {
                 display_name: "agent-a2".to_string(),
                 allow_project_write: false,
                 allow_global_read: false,
+                write_policy: None,
                 allowed_tools: Vec::new(),
                 max_output_bytes: None,
             })
@@ -3314,6 +3674,7 @@ mod tests {
                 display_name: "agent-b".to_string(),
                 allow_project_write: true,
                 allow_global_read: false,
+                write_policy: None,
                 allowed_tools: Vec::new(),
                 max_output_bytes: None,
             })
@@ -3705,5 +4066,263 @@ mod tests {
         assert_eq!(memory.list_client_bindings(None).unwrap().len(), 3);
         let kept = memory.get_memory_entry_by_id(w1.memory_id).unwrap();
         assert_eq!(kept.entry.title, "IME 组合态不可自动落盘（修订）");
+    }
+
+    #[test]
+    fn unified_memory_storage_partitions_and_write_policies_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile_dir = tmp.path().join("profile");
+        let notes_dir = tmp.path().join("notes");
+        let custom_mem_root = tmp.path().join("custom-memory");
+        let code_dir = tmp.path().join("repo-demo");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        std::fs::create_dir_all(&code_dir).unwrap();
+
+        let storage = Arc::new(
+            LocalVaultStorage::open(
+                &profile_dir.join("state.sqlite"),
+                profile_dir.join("config.toml"),
+            )
+            .unwrap(),
+        );
+        let index = Arc::new(
+            LocalVaultIndex::open(storage.state_db(), &profile_dir.join("index.sqlite")).unwrap(),
+        );
+        let memory = LocalMemoryService::new(Arc::clone(&storage), Some(Arc::clone(&index)));
+
+        // Register an active Notes vault; configuring unified memory root inside it MUST fail.
+        let _notes = storage.open_vault(&notes_dir).unwrap();
+        let overlap_err = memory
+            .configure_memory_storage(&ConfigureMemoryStorageRequest {
+                root_path: Some(notes_dir.join("nested-mem").to_string_lossy().into_owned()),
+                initialize: true,
+            })
+            .unwrap_err();
+        assert_eq!(overlap_err.code, ErrorCode::InvalidPath);
+
+        // Configure custom unified memory root -> initializes global/ & projects/.
+        let status = memory
+            .configure_memory_storage(&ConfigureMemoryStorageRequest {
+                root_path: Some(custom_mem_root.to_string_lossy().into_owned()),
+                initialize: true,
+            })
+            .unwrap();
+        assert!(!status.is_default);
+        let global_v = status.global_vault.expect("global partition initialized");
+        assert_eq!(global_v.memory_scope, Some(MemoryScope::Global));
+        assert_eq!(global_v.display_name, "全局记忆");
+        assert!(Path::new(&global_v.root_path).ends_with("global"));
+
+        // Creating a project WITHOUT pre-creating any memory vault auto-provisions project + global partitions!
+        let project = memory
+            .create_project(&CreateProjectRequest {
+                name: "Weftleaf Demo".to_string(),
+                code_root_path: code_dir.to_string_lossy().into_owned(),
+                project_memory_vault_id: None,
+                global_memory_vault_id: None,
+                attach_unified_global: None,
+            })
+            .unwrap();
+        assert_eq!(project.global_memory_vault_id, Some(global_v.vault_id));
+        let proj_vault = storage
+            .state_db()
+            .get_vault(project.project_memory_vault_id)
+            .unwrap();
+        assert_eq!(proj_vault.display_name, "Weftleaf Demo");
+        assert_eq!(proj_vault.memory_scope, Some(MemoryScope::Project));
+
+        // 1) Manual ProjectOnly: project write succeeds, global write rejected.
+        let b_proj = memory
+            .create_client_binding(&CreateClientBindingRequest {
+                project_id: project.project_id,
+                display_name: "manual-proj".to_string(),
+                allow_project_write: false,
+                allow_global_read: true,
+                write_policy: Some(MemoryWritePolicy::ProjectOnly),
+                allowed_tools: Vec::new(),
+                max_output_bytes: None,
+            })
+            .unwrap();
+        let auth_proj = memory
+            .authenticate_binding(b_proj.binding.binding_id, &b_proj.binding_token)
+            .unwrap();
+        assert_eq!(b_proj.binding.write_policy, MemoryWritePolicy::ProjectOnly);
+        let err_global = memory
+            .memory_write(
+                &auth_proj,
+                &MemoryWriteRequest {
+                    project_id: None,
+                    target_scope: Some(MemoryScope::Global),
+                    mode: MemoryWriteMode::Create,
+                    kind: MemoryKind::Preference,
+                    title: "Should Fail Global".to_string(),
+                    body_md: "ProjectOnly rejects global.".to_string(),
+                    tags: vec!["pref".to_string()],
+                    evidence: Vec::new(),
+                    idempotency_key: "proj-only-global-1".to_string(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_global.code, ErrorCode::PermissionDenied);
+
+        // 2) Manual GlobalOnly: global write succeeds (as ai_unreviewed), project write rejected.
+        let b_glob = memory
+            .create_client_binding(&CreateClientBindingRequest {
+                project_id: project.project_id,
+                display_name: "manual-glob".to_string(),
+                allow_project_write: false,
+                allow_global_read: false,
+                write_policy: Some(MemoryWritePolicy::GlobalOnly),
+                allowed_tools: Vec::new(),
+                max_output_bytes: None,
+            })
+            .unwrap();
+        assert!(b_glob.binding.allow_global_read);
+        let auth_glob = memory
+            .authenticate_binding(b_glob.binding.binding_id, &b_glob.binding_token)
+            .unwrap();
+        let err_proj = memory
+            .memory_write(
+                &auth_glob,
+                &MemoryWriteRequest {
+                    project_id: None,
+                    target_scope: Some(MemoryScope::Project),
+                    mode: MemoryWriteMode::Create,
+                    kind: MemoryKind::Pitfall,
+                    title: "Should Fail Project".to_string(),
+                    body_md: "GlobalOnly rejects project.".to_string(),
+                    tags: vec!["pitfall".to_string()],
+                    evidence: Vec::new(),
+                    idempotency_key: "glob-only-proj-1".to_string(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_proj.code, ErrorCode::PermissionDenied);
+
+        // 3) AI Auto: AI decides project vs global per write; both land as ai_unreviewed & isolated to own binding.
+        let b_auto = memory
+            .create_client_binding(&CreateClientBindingRequest {
+                project_id: project.project_id,
+                display_name: "ai-auto".to_string(),
+                allow_project_write: false,
+                allow_global_read: false,
+                write_policy: Some(MemoryWritePolicy::AiAuto),
+                allowed_tools: Vec::new(),
+                max_output_bytes: None,
+            })
+            .unwrap();
+        let auth_auto = memory
+            .authenticate_binding(b_auto.binding.binding_id, &b_auto.binding_token)
+            .unwrap();
+        let wg = memory
+            .memory_write(
+                &auth_auto,
+                &MemoryWriteRequest {
+                    project_id: None,
+                    target_scope: Some(MemoryScope::Global),
+                    mode: MemoryWriteMode::Create,
+                    kind: MemoryKind::Preference,
+                    title: "通用中文注释偏好".to_string(),
+                    body_md: "跨项目保持简洁清晰的中文说明。".to_string(),
+                    tags: vec!["style/comment".to_string()],
+                    evidence: Vec::new(),
+                    idempotency_key: "auto-global-1".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(wg.vault_id, global_v.vault_id);
+        assert_eq!(wg.trust_state, MemoryTrustState::AiUnreviewed);
+
+        let wp = memory
+            .memory_write(
+                &auth_auto,
+                &MemoryWriteRequest {
+                    project_id: None,
+                    target_scope: Some(MemoryScope::Project),
+                    mode: MemoryWriteMode::Create,
+                    kind: MemoryKind::Decision,
+                    title: "项目专属约定".to_string(),
+                    body_md: "仅当前仓库使用的约定。".to_string(),
+                    tags: vec!["arch/ipc".to_string()],
+                    evidence: Vec::new(),
+                    idempotency_key: "auto-project-1".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(wp.vault_id, project.project_memory_vault_id);
+        assert_eq!(wp.trust_state, MemoryTrustState::AiUnreviewed);
+
+        // Self-correction on AI-written global entry works even when target_scope is omitted!
+        let wg_upd = memory
+            .memory_write(
+                &auth_auto,
+                &MemoryWriteRequest {
+                    project_id: None,
+                    target_scope: None,
+                    mode: MemoryWriteMode::Update {
+                        memory_id: wg.memory_id,
+                        expected_revision: wg.revision.clone(),
+                    },
+                    kind: MemoryKind::Preference,
+                    title: "通用中文注释偏好（已修订）".to_string(),
+                    body_md: "补充更明确的边界说明。".to_string(),
+                    tags: vec!["style/comment".to_string()],
+                    evidence: Vec::new(),
+                    idempotency_key: "auto-global-2".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(wg_upd.vault_id, global_v.vault_id);
+        assert_eq!(wg_upd.trust_state, MemoryTrustState::AiUnreviewed);
+
+        // Same binding can recall its own unreviewed global entry; OTHER binding CANNOT see it!
+        let own_search = memory
+            .search_memory(
+                &auth_auto,
+                &SearchMemoryRequest {
+                    project_id: None,
+                    query: None,
+                    tags: vec!["style/comment".to_string()],
+                    scope: Some(MemoryScope::Global),
+                    kind: None,
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(own_search.hits.len(), 1);
+        assert_eq!(own_search.hits[0].memory_id, wg.memory_id);
+
+        let other_search = memory
+            .search_memory(
+                &auth_proj,
+                &SearchMemoryRequest {
+                    project_id: None,
+                    query: None,
+                    tags: vec!["style/comment".to_string()],
+                    scope: Some(MemoryScope::Global),
+                    kind: None,
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        assert!(other_search.hits.is_empty());
+
+        // Switching unified memory root discards old partitions logically without deleting disk files.
+        let reset_status = memory
+            .configure_memory_storage(&ConfigureMemoryStorageRequest {
+                root_path: None,
+                initialize: true,
+            })
+            .unwrap();
+        assert!(reset_status.is_default);
+        assert!(reset_status.project_vaults.is_empty());
+        assert_ne!(
+            reset_status.global_vault.as_ref().unwrap().vault_id,
+            global_v.vault_id
+        );
+        assert!(Path::new(&global_v.root_path).is_dir());
     }
 }

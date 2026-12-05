@@ -1,22 +1,23 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
     ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
-    CoreError, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
-    CreateVaultRequest, CreatedClientBinding, DaemonInstanceId, DaemonStatus,
+    ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
+    CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonInstanceId, DaemonStatus,
     DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
-    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryWriteRequest,
-    MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId,
-    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem,
-    QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
-    RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
-    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest,
-    SearchMemoryResponse, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision,
-    TagSummary, UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph,
-    VaultGraphRequest, VaultId, VaultKind, VaultSummary,
+    EnsureMemoryPartitionRequest, GetProjectContextRequest, GetProjectContextResponse, HealthInfo,
+    ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
+    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
+    MemoryStorageStatus, MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
+    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, ReadSourceRequest,
+    ReadSourceResponse, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
+    ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
+    RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
+    SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
+    UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -193,6 +194,10 @@ pub enum ServiceRequest {
         relative_path: String,
     },
     GetVaultGraph(VaultGraphRequest),
+    // Unified memory storage root & partition management (DesktopAdmin only)
+    GetMemoryStorageStatus,
+    ConfigureMemoryStorage(ConfigureMemoryStorageRequest),
+    EnsureMemoryPartition(EnsureMemoryPartitionRequest),
     // S3 dual-domain memory bank, project/binding lifecycle, deterministic rules & governance
     CreateProject(CreateProjectRequest),
     UpdateProject(UpdateProjectRequest),
@@ -285,7 +290,10 @@ impl ServiceRequest {
             | Self::SearchMemory(_)
             | Self::ReadSource(_)
             | Self::MemoryWrite(_) => CAPABILITY_MEMORY,
-            Self::CreateProject(_)
+            Self::GetMemoryStorageStatus
+            | Self::ConfigureMemoryStorage(_)
+            | Self::EnsureMemoryPartition(_)
+            | Self::CreateProject(_)
             | Self::UpdateProject(_)
             | Self::ListProjects
             | Self::CreateClientBinding(_)
@@ -341,6 +349,9 @@ pub enum ServiceResponse {
     FilesImported(ImportFilesResponse),
     FilePreviewOpened(Box<OpenedFilePreview>),
     VaultGraphLoaded(Box<VaultGraph>),
+    // Unified memory storage responses
+    MemoryStorageStatusLoaded(MemoryStorageStatus),
+    MemoryPartitionEnsured(VaultSummary),
     // S3 memory responses
     ProjectCreated(ProjectSummary),
     ProjectUpdated(ProjectSummary),
@@ -488,6 +499,15 @@ mod tests {
             }),
             ServiceRequest::SetTrayMode { enabled: true },
             ServiceRequest::ShutdownDaemon,
+            ServiceRequest::GetMemoryStorageStatus,
+            ServiceRequest::ConfigureMemoryStorage(ConfigureMemoryStorageRequest {
+                root_path: None,
+                initialize: true,
+            }),
+            ServiceRequest::EnsureMemoryPartition(EnsureMemoryPartitionRequest {
+                scope: MemoryScope::Global,
+                name: None,
+            }),
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
@@ -505,6 +525,21 @@ mod tests {
             CAPABILITY_TRAY_LIFECYCLE
         );
         assert!(!requests[17].is_allowed_for_scoped_binding());
+        assert_eq!(
+            requests[19].required_capability(),
+            CAPABILITY_MEMORY_GOVERNANCE
+        );
+        assert_eq!(
+            requests[20].required_capability(),
+            CAPABILITY_MEMORY_GOVERNANCE
+        );
+        assert_eq!(
+            requests[21].required_capability(),
+            CAPABILITY_MEMORY_GOVERNANCE
+        );
+        assert!(!requests[19].is_allowed_for_scoped_binding());
+        assert!(!requests[20].is_allowed_for_scoped_binding());
+        assert!(!requests[21].is_allowed_for_scoped_binding());
         assert!(!requests[18].is_allowed_for_scoped_binding());
         for req in &requests {
             let cap = req.required_capability();

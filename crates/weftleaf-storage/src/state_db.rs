@@ -43,6 +43,12 @@ pub struct JournalRecord {
     pub operation_id: OperationId,
     pub status: String,
     pub result_json: Option<String>,
+    pub vault_id: String,
+    pub source_id: Option<String>,
+    pub op_kind: String,
+    pub expected_revision: Option<String>,
+    pub candidate_revision: String,
+    pub backup_path: Option<String>,
 }
 
 impl StateDb {
@@ -623,17 +629,27 @@ impl StateDb {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT status, result_json FROM operation_journal WHERE operation_id = ?1",
+                "SELECT status, result_json, vault_id, source_id, op_kind,
+                        expected_revision, candidate_revision, backup_path
+                 FROM operation_journal WHERE operation_id = ?1",
                 params![operation_id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                |row| {
+                    Ok(JournalRecord {
+                        operation_id,
+                        status: row.get(0)?,
+                        result_json: row.get(1)?,
+                        vault_id: row.get(2)?,
+                        source_id: row.get(3)?,
+                        op_kind: row.get(4)?,
+                        expected_revision: row.get(5)?,
+                        candidate_revision: row.get(6)?,
+                        backup_path: row.get(7)?,
+                    })
+                },
             )
             .optional()
             .map_err(map_sql_err)?;
-        Ok(row.map(|(status, result_json)| JournalRecord {
-            operation_id,
-            status,
-            result_json,
-        }))
+        Ok(row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -651,26 +667,46 @@ impl StateDb {
     ) -> Result<(), CoreError> {
         let now = now_unix_ms();
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO operation_journal (
+        let changed = conn
+            .execute(
+                "INSERT INTO operation_journal (
                 operation_id, vault_id, source_id, op_kind, relative_path,
                 expected_revision, candidate_revision, recovery_path, backup_path,
                 status, result_json, error_code, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'in_progress', NULL, NULL, ?10, ?10)",
-            params![
-                operation_id.to_string(),
-                vault_id.to_string(),
-                source_id.map(|s| s.to_string()),
-                op_kind,
-                relative_path,
-                expected_revision.map(SourceRevision::as_str),
-                candidate_revision.as_str(),
-                recovery_path,
-                backup_path,
-                now
-            ],
-        )
-        .map_err(map_sql_err)?;
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'in_progress', NULL, NULL, ?10, ?10)
+             ON CONFLICT(operation_id) DO UPDATE SET
+                status = 'in_progress', result_json = NULL, error_code = NULL,
+                recovery_path = excluded.recovery_path, backup_path = excluded.backup_path,
+                updated_at_ms = excluded.updated_at_ms
+             WHERE operation_journal.status IN ('failed', 'reconciled_uncommitted')
+               AND operation_journal.op_kind = 'save_document'
+               AND operation_journal.op_kind = excluded.op_kind
+               AND operation_journal.vault_id = excluded.vault_id
+               AND operation_journal.source_id IS excluded.source_id
+               AND operation_journal.relative_path = excluded.relative_path
+               AND operation_journal.expected_revision IS excluded.expected_revision
+               AND operation_journal.candidate_revision = excluded.candidate_revision",
+                params![
+                    operation_id.to_string(),
+                    vault_id.to_string(),
+                    source_id.map(|s| s.to_string()),
+                    op_kind,
+                    relative_path,
+                    expected_revision.map(SourceRevision::as_str),
+                    candidate_revision.as_str(),
+                    recovery_path,
+                    backup_path,
+                    now
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if changed == 0 {
+            return Err(CoreError::new(
+                ErrorCode::Busy,
+                "operation cannot be restarted with this request or journal state",
+            )
+            .with_operation_id(operation_id));
+        }
         Ok(())
     }
 
@@ -744,8 +780,7 @@ impl StateDb {
         Ok(())
     }
 
-    /// Explicitly marks one recovery record (by `recovery_id`) or all unresolved recovery records
-    /// for `vault_id` as resolved when the user dismisses them in the UI.
+    /// Marks recoveries resolved after user dismissal, or one journal recovery after its operation completes.
     pub fn resolve_recoveries(
         &self,
         vault_id: VaultId,
@@ -1311,4 +1346,82 @@ pub fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_restarts_only_matching_confirmed_uncommitted_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.sqlite")).unwrap();
+        let vault = db.upsert_vault(tmp.path()).unwrap();
+        let operation_id = OperationId::new();
+        let source_id = SourceId::new();
+        let expected = SourceRevision::from_bytes(b"original");
+        let candidate = SourceRevision::from_bytes(b"candidate");
+        let start = |revision: &SourceRevision| {
+            db.record_operation_start(
+                operation_id,
+                vault.vault_id,
+                Some(source_id),
+                "save_document",
+                "note.md",
+                Some(&expected),
+                revision,
+                Some("pending.md"),
+                Some("backup.bak"),
+            )
+        };
+        start(&candidate).unwrap();
+        assert_eq!(start(&candidate).unwrap_err().code, ErrorCode::Busy);
+        assert_eq!(
+            db.lookup_operation(operation_id).unwrap().unwrap().status,
+            "in_progress"
+        );
+
+        db.finish_operation(
+            operation_id,
+            "failed",
+            None,
+            Some(ErrorCode::PermissionDenied),
+        )
+        .unwrap();
+        assert_eq!(
+            start(&SourceRevision::from_bytes(b"changed request"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            db.lookup_operation(operation_id).unwrap().unwrap().status,
+            "failed"
+        );
+        start(&candidate).unwrap();
+        assert_eq!(
+            db.lookup_operation(operation_id).unwrap().unwrap().status,
+            "in_progress"
+        );
+
+        db.finish_operation(operation_id, "reconciled_uncommitted", None, None)
+            .unwrap();
+        start(&candidate).unwrap();
+
+        for status in [
+            "committed",
+            "conflict",
+            "committed_with_conflict",
+            "reconciled_committed",
+            "reconciled_diverged",
+            "reconciled_missing",
+        ] {
+            db.finish_operation(operation_id, status, Some("retained result"), None)
+                .unwrap();
+            assert_eq!(start(&candidate).unwrap_err().code, ErrorCode::Busy);
+            let record = db.lookup_operation(operation_id).unwrap().unwrap();
+            assert_eq!(record.status, status);
+            assert_eq!(record.result_json.as_deref(), Some("retained result"));
+        }
+    }
 }

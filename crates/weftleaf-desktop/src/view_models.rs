@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use gpui_kit::{Image, ImageFormat};
 use weftleaf_core::{
-    BufferRevision, DirectoryEntry, DirectoryEntryKind, DocumentReadMode, ErrorCode,
-    FilePreviewContent, LineEnding, LocalImageFormat, OpenedDocument, OpenedFilePreview,
-    OperationId, RecoveryDraftSummary, ResolvedLinkTarget, SourceId, SourceRevision,
-    TextEncodingInfo, VaultId,
+    BufferRevision, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DocumentReadMode,
+    DocumentWriteOptions, ErrorCode, FilePreviewContent, LineEnding, LocalImageFormat,
+    OpenedDocument, OpenedFilePreview, OperationId, RecoveryDraftSummary, ResolvedLinkTarget,
+    SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, VaultId,
 };
 
 use crate::icons::WeftleafIcon;
@@ -68,7 +68,7 @@ pub struct EditorSession {
     pub save_state: SaveState,
     pub external_notice: Option<ExternalChangeNotice>,
     pub pending_recovery: Option<RecoveryDraftSummary>,
-    pub pending_operation_id: Option<OperationId>,
+    pending_save: Option<(BufferRevision, Arc<SaveDocumentRequest>)>,
     pub last_recovery_saved_rev: Option<BufferRevision>,
 }
 
@@ -88,9 +88,82 @@ impl EditorSession {
             save_state: SaveState::Saved,
             external_notice: None,
             pending_recovery: doc.pending_recovery,
-            pending_operation_id: None,
+            pending_save: None,
             last_recovery_saved_rev: None,
         }
+    }
+
+    pub fn needs_flush(&self) -> bool {
+        self.dirty || matches!(self.save_state, SaveState::Saving)
+    }
+
+    pub fn can_auto_save(&self) -> bool {
+        !self.is_readonly()
+            && self.external_notice.is_none()
+            && !matches!(
+                self.save_state,
+                SaveState::Conflict { .. }
+                    | SaveState::CommittedWithConflict { .. }
+                    | SaveState::Error { .. }
+            )
+    }
+
+    pub fn begin_save(
+        &mut self,
+        content: impl FnOnce() -> String,
+        sync_filename_with_title: bool,
+    ) -> (BufferRevision, Arc<SaveDocumentRequest>) {
+        self.save_state = SaveState::Saving;
+        self.pending_save
+            .get_or_insert_with(|| {
+                (
+                    self.buffer_revision,
+                    Arc::new(SaveDocumentRequest {
+                        vault_id: self.vault_id,
+                        source_id: self.source_id,
+                        expected_revision: self.base_revision.clone(),
+                        content: content(),
+                        encoding: self.encoding,
+                        operation_id: OperationId::new(),
+                        options: DocumentWriteOptions {
+                            line_ending_override: self.explicit_eol_override,
+                            sync_filename_with_title,
+                        },
+                    }),
+                )
+            })
+            .clone()
+    }
+
+    pub fn pending_save_id(&self) -> Option<OperationId> {
+        self.pending_save.as_ref().map(|(_, req)| req.operation_id)
+    }
+
+    pub fn clear_pending_save(&mut self) {
+        self.pending_save = None;
+    }
+
+    pub fn acknowledge_save(
+        &mut self,
+        new_revision: SourceRevision,
+        saved_buffer_rev: BufferRevision,
+        saved_eol: Option<LineEnding>,
+    ) {
+        self.clear_pending_save();
+        self.base_revision = new_revision;
+        if let Some(eol) = saved_eol {
+            self.encoding.line_ending = eol;
+            self.read_mode = DocumentReadMode::Editable;
+            if self.explicit_eol_override == saved_eol {
+                self.explicit_eol_override = None;
+            }
+        }
+        self.dirty = self.buffer_revision != saved_buffer_rev;
+        self.save_state = if self.dirty {
+            SaveState::Unsaved
+        } else {
+            SaveState::Saved
+        };
     }
 
     pub fn is_readonly(&self) -> bool {
@@ -139,6 +212,10 @@ pub enum PendingNavigation {
     CloseOtherTabs(TabId),
     CloseTabsToRight(TabId),
     CloseAllTabs,
+    CloseWindow,
+    FullQuit,
+    RestartAndInstall,
+    OpenGraph,
     OpenVault(String),
     HistoryBack,
     HistoryForward,
@@ -485,7 +562,7 @@ fn natural_cmp_str(a: &str, b: &str) -> Ordering {
 #[derive(Debug, Default)]
 pub struct FileTree {
     generation: u64,
-    children: HashMap<String, Vec<DirectoryEntry>>,
+    children: HashMap<String, DirectoryListing>,
     expanded: HashSet<String>,
     loading: HashSet<String>,
     /// Remaining directory budget for an in-flight bounded "expand all" cascade.
@@ -506,7 +583,13 @@ impl FileTree {
     }
 
     pub fn children(&self, dir: &str) -> Option<&[DirectoryEntry]> {
-        self.children.get(dir).map(Vec::as_slice)
+        self.children
+            .get(dir)
+            .map(|listing| listing.entries.as_slice())
+    }
+
+    pub fn next_offset(&self, dir: &str) -> Option<usize> {
+        self.children.get(dir)?.next_offset
     }
 
     pub fn is_loaded(&self, dir: &str) -> bool {
@@ -593,7 +676,7 @@ impl FileTree {
             if self.expand_all_budget == 0 {
                 break;
             }
-            let Some(entries) = self.children.get(&dir) else {
+            let Some(entries) = self.children(&dir) else {
                 continue;
             };
             let subdirs: Vec<String> = entries
@@ -649,17 +732,39 @@ impl FileTree {
 
     pub fn insert_listing(
         &mut self,
-        dir: String,
-        mut entries: Vec<DirectoryEntry>,
+        mut page: DirectoryListing,
+        offset: usize,
         order: FileSortOrder,
     ) {
-        order.sort(&mut entries);
-        self.children.insert(dir, entries);
+        if offset > 0 {
+            let Some(previous) = self.children.get_mut(&page.relative_dir) else {
+                return;
+            };
+            if previous.next_offset != Some(offset) {
+                return;
+            }
+            // Files can move across the page boundary between two listings.
+            let incoming: HashSet<&str> = page
+                .entries
+                .iter()
+                .map(|e| e.relative_path.as_str())
+                .collect();
+            previous
+                .entries
+                .retain(|e| !incoming.contains(e.relative_path.as_str()));
+            previous.entries.append(&mut page.entries);
+            previous.next_offset = page.next_offset;
+            previous.total_count = page.total_count;
+            order.sort(&mut previous.entries);
+        } else {
+            order.sort(&mut page.entries);
+            self.children.insert(page.relative_dir.clone(), page);
+        }
     }
 
     pub fn resort(&mut self, order: FileSortOrder) {
-        for entries in self.children.values_mut() {
-            order.sort(entries);
+        for listing in self.children.values_mut() {
+            order.sort(&mut listing.entries);
         }
     }
 }
@@ -934,22 +1039,120 @@ mod tests {
         assert_eq!(parent_dir("信息论/编码/信息熵.md"), "信息论/编码");
     }
 
+    fn page(
+        relative_dir: String,
+        entries: Vec<DirectoryEntry>,
+        next_offset: Option<usize>,
+    ) -> DirectoryListing {
+        DirectoryListing {
+            vault_id: VaultId::new(),
+            relative_dir,
+            total_count: entries.len(),
+            entries,
+            next_offset,
+        }
+    }
+
+    #[test]
+    fn later_pages_merge_in_display_order_and_refresh_replaces_them() {
+        let mut tree = FileTree::default();
+        let file = |name| entry(name, DirectoryEntryKind::MarkdownFile, None, None);
+        tree.insert_listing(
+            page(String::new(), vec![file("c.md"), file("a.md")], Some(2)),
+            0,
+            FileSortOrder::NameAsc,
+        );
+        assert_eq!(tree.next_offset(""), Some(2));
+        tree.insert_listing(
+            page(String::new(), vec![file("b.md"), file("c.md")], None),
+            2,
+            FileSortOrder::NameAsc,
+        );
+        assert_eq!(names(tree.children("").unwrap()), ["a.md", "b.md", "c.md"]);
+        assert_eq!(tree.next_offset(""), None);
+        tree.insert_listing(
+            page(String::new(), vec![file("z.md")], None),
+            0,
+            FileSortOrder::NameAsc,
+        );
+        assert_eq!(names(tree.children("").unwrap()), ["z.md"]);
+    }
+
+    fn opened_session() -> EditorSession {
+        EditorSession::from_opened(OpenedDocument {
+            vault_id: VaultId::new(),
+            source_id: SourceId::new(),
+            relative_path: "note.md".into(),
+            revision: SourceRevision::from_bytes(b"base"),
+            content: "base".into(),
+            encoding: Default::default(),
+            size_bytes: 4,
+            read_mode: DocumentReadMode::Editable,
+            degraded_notice: None,
+            pending_recovery: None,
+        })
+    }
+
+    #[test]
+    fn external_change_blocks_auto_save_but_still_requires_confirmation_to_leave() {
+        let mut session = opened_session();
+        session.dirty = true;
+        session.external_notice = Some(ExternalChangeNotice::ModifiedExternally {
+            observed_revision: SourceRevision::from_bytes(b"external"),
+        });
+        assert!(session.needs_flush());
+        assert!(!session.can_auto_save());
+        session.dirty = false;
+        assert!(!session.needs_flush());
+        session.save_state = SaveState::Saving;
+        assert!(session.needs_flush());
+    }
+
+    #[test]
+    fn retry_acknowledges_only_the_original_edit() {
+        let mut session = opened_session();
+        session.dirty = true;
+        let (first_rev, first) = session.begin_save(|| "first".into(), true);
+        session.buffer_revision = first_rev.next();
+        let (retry_rev, retry) =
+            session.begin_save(|| panic!("retry must use the original text"), false);
+        assert_eq!((retry_rev, retry), (first_rev, first.clone()));
+        let disk = SourceRevision::from_bytes(b"first");
+        session.acknowledge_save(disk.clone(), retry_rev, None);
+        assert!(session.needs_flush());
+        assert_eq!(session.save_state, SaveState::Unsaved);
+        let (next_rev, next) = session.begin_save(|| "second".into(), false);
+        assert_ne!(next.operation_id, first.operation_id);
+        assert_eq!(next.expected_revision, disk);
+        assert_eq!(next.content, "second");
+        session.acknowledge_save(SourceRevision::from_bytes(b"second"), next_rev, None);
+        assert!(!session.needs_flush());
+    }
+
     #[test]
     fn tree_reset_bumps_generation_and_clears_state() {
         let mut tree = FileTree::default();
         tree.insert_listing(
-            String::new(),
-            vec![entry("docs", DirectoryEntryKind::Directory, None, None)],
+            page(
+                String::new(),
+                vec![entry("docs", DirectoryEntryKind::Directory, None, None)],
+                None,
+            ),
+            0,
             FileSortOrder::NameAsc,
         );
         tree.insert_listing(
-            "docs".to_string(),
-            vec![entry(
-                "docs/a.md",
-                DirectoryEntryKind::MarkdownFile,
+            page(
+                "docs".to_string(),
+                vec![entry(
+                    "docs/a.md",
+                    DirectoryEntryKind::MarkdownFile,
+                    None,
+                    None,
+                )],
                 None,
-                None,
-            )],
+            ),
+            0,
             FileSortOrder::NameAsc,
         );
         tree.set_expanded("docs", true);
@@ -971,7 +1174,11 @@ mod tests {
     #[test]
     fn collapse_all_keeps_loaded_listings() {
         let mut tree = FileTree::default();
-        tree.insert_listing("docs".to_string(), Vec::new(), FileSortOrder::NameAsc);
+        tree.insert_listing(
+            page("docs".to_string(), Vec::new(), None),
+            0,
+            FileSortOrder::NameAsc,
+        );
         tree.set_expanded("docs", true);
         tree.collapse_all();
         assert!(!tree.is_expanded("docs"));
@@ -984,23 +1191,31 @@ mod tests {
         assert!(!tree.has_directories());
 
         tree.insert_listing(
-            String::new(),
-            vec![entry(
-                "note.md",
-                DirectoryEntryKind::MarkdownFile,
+            page(
+                String::new(),
+                vec![entry(
+                    "note.md",
+                    DirectoryEntryKind::MarkdownFile,
+                    None,
+                    None,
+                )],
                 None,
-                None,
-            )],
+            ),
+            0,
             FileSortOrder::NameAsc,
         );
         assert!(!tree.has_directories());
 
         tree.insert_listing(
-            String::new(),
-            vec![
-                entry("docs", DirectoryEntryKind::Directory, None, None),
-                entry("notes", DirectoryEntryKind::Directory, None, None),
-            ],
+            page(
+                String::new(),
+                vec![
+                    entry("docs", DirectoryEntryKind::Directory, None, None),
+                    entry("notes", DirectoryEntryKind::Directory, None, None),
+                ],
+                None,
+            ),
+            0,
             FileSortOrder::NameAsc,
         );
         assert!(tree.has_directories());
@@ -1017,8 +1232,12 @@ mod tests {
         // Loading `docs` reveals a nested `docs/sub` which continues the cascade.
         tree.finish_loading("docs");
         tree.insert_listing(
-            "docs".to_string(),
-            vec![entry("docs/sub", DirectoryEntryKind::Directory, None, None)],
+            page(
+                "docs".to_string(),
+                vec![entry("docs/sub", DirectoryEntryKind::Directory, None, None)],
+                None,
+            ),
+            0,
             FileSortOrder::NameAsc,
         );
         let nested = tree.continue_expand_all_for("docs", 4);
@@ -1031,13 +1250,17 @@ mod tests {
         assert!(!tree.has_expanded());
         tree.finish_loading("docs/sub");
         tree.insert_listing(
-            "docs/sub".to_string(),
-            vec![entry(
-                "docs/sub/deep",
-                DirectoryEntryKind::Directory,
+            page(
+                "docs/sub".to_string(),
+                vec![entry(
+                    "docs/sub/deep",
+                    DirectoryEntryKind::Directory,
+                    None,
+                    None,
+                )],
                 None,
-                None,
-            )],
+            ),
+            0,
             FileSortOrder::NameAsc,
         );
         assert!(tree.continue_expand_all_for("docs/sub", 4).is_empty());

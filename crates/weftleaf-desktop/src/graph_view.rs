@@ -675,7 +675,18 @@ impl WeftleafApp {
             }
             let reuse_empty = self.tabs.active().is_some_and(|t| t.target.is_empty());
             if !reuse_empty {
-                self.flush_active_document_if_dirty(window, cx);
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(crate::view_models::EditorSession::needs_flush)
+                {
+                    self.flush_or_confirm_navigation(
+                        crate::view_models::PendingNavigation::OpenGraph,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
                 self.dismiss_inline_block_edit();
                 self.stash_active_tab();
                 self.tabs.open_new_tab(

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 use weftleaf_core::{AppVersion, AutoUpdateMode, UpdateDownloadSource};
 
-use crate::view_models::{ActiveOverlay, SettingsSection};
+use crate::view_models::{ActiveOverlay, PendingNavigation, SettingsSection};
 use crate::views::WeftleafApp;
 
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/Ariember/Weftleaf/releases";
@@ -82,6 +82,12 @@ pub struct StagedUpdate {
     pub sha256_hex: String,
     pub downloaded_at_unix_secs: u64,
     pub used_route: String,
+}
+
+/// Keeps the verified installer read-locked until the updater takes over.
+pub(crate) struct VerifiedInstaller {
+    staged: StagedUpdate,
+    _file: File,
 }
 
 /// Shared progress & cancellation handle for an active background download.
@@ -223,7 +229,7 @@ pub fn current_app_version() -> &'static str {
 /// Checks `<profile_dir>/updates/staged/staged.json` on startup.
 ///
 /// If the staged release is already installed (`<= current_version`), its installer is missing,
-/// or it fails Windows PE header validation (including legacy `.zip` staged artifacts), cleans up
+/// or it fails PE header or SHA-256 validation (including legacy `.zip` staged artifacts), cleans up
 /// stale staging files and returns `None`.
 pub fn inspect_staged_update(profile_dir: &Path, current_version: &str) -> Option<StagedUpdate> {
     let meta_path = staged_meta_path(profile_dir);
@@ -237,8 +243,7 @@ pub fn inspect_staged_update(profile_dir: &Path, current_version: &str) -> Optio
         return None;
     }
 
-    // Quick PE header sanity check so a truncated/corrupt/legacy file is never treated as ready.
-    if !file_has_pe_magic(&staged.installer_path) {
+    if verify_staged_installer(&staged).is_err() {
         cleanup_staged_files(profile_dir);
         return None;
     }
@@ -264,6 +269,10 @@ fn file_has_pe_magic(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
+    reader_has_pe_magic(&mut f)
+}
+
+fn reader_has_pe_magic(f: &mut File) -> bool {
     let mut dos_header = [0u8; 64];
     if f.read_exact(&mut dos_header).is_err() || &dos_header[0..2] != b"MZ" {
         return false;
@@ -282,6 +291,46 @@ fn file_has_pe_magic(path: &Path) -> bool {
     }
     let mut pe_sig = [0u8; 4];
     f.read_exact(&mut pe_sig).is_ok() && pe_sig == *b"PE\0\0"
+}
+
+fn verify_staged_installer(staged: &StagedUpdate) -> Result<VerifiedInstaller, String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny writes and replacement between verification and installer handoff.
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let invalid = || "已下载的安装包不存在或已损坏，请重新下载".to_string();
+    let mut file = options
+        .open(&staged.installer_path)
+        .map_err(|_| invalid())?;
+    if !reader_has_pe_magic(&mut file)
+        || file.metadata().map_err(|_| invalid())?.len() > MAX_ARCHIVE_BYTES
+    {
+        return Err(invalid());
+    }
+    file.rewind().map_err(|_| invalid())?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| invalid())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if !hasher
+        .finalize_hex()
+        .eq_ignore_ascii_case(&staged.sha256_hex)
+    {
+        return Err("已下载的安装包校验失败（SHA-256 不匹配），请重新下载".to_string());
+    }
+    Ok(VerifiedInstaller {
+        staged: staged.clone(),
+        _file: file,
+    })
 }
 
 /// Blocking update check against GitHub Releases API (must run off the UI thread).
@@ -618,9 +667,9 @@ pub fn download_release_blocking(
 ///
 /// Never touches user vaults, `config.toml`, `state.sqlite`, or `index.sqlite`.
 #[cfg(windows)]
-pub fn launch_windows_update_installer(
+fn launch_windows_update_installer(
     profile_dir: &Path,
-    staged: &StagedUpdate,
+    verified: &VerifiedInstaller,
     relaunch: bool,
 ) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -629,9 +678,7 @@ pub fn launch_windows_update_installer(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    if !staged.installer_path.is_file() || !file_has_pe_magic(&staged.installer_path) {
-        return Err("已下载的安装包不存在或已损坏，请重新下载".to_string());
-    }
+    let staged = &verified.staged;
 
     let current_exe =
         std::env::current_exe().map_err(|err| format!("无法定位当前程序路径：{err}"))?;
@@ -669,8 +716,12 @@ pub fn launch_windows_update_installer(
     .args(["-ParentPid", &pid])
     .arg("-InstallDir")
     .arg(install_dir)
+    .arg("-ProfileDir")
+    .arg(profile_dir)
     .arg("-InstallerPath")
     .arg(&staged.installer_path)
+    .arg("-ExpectedSha256")
+    .arg(&staged.sha256_hex)
     .arg("-StagedMetaPath")
     .arg(&meta_path)
     .arg("-LogPath")
@@ -687,9 +738,9 @@ pub fn launch_windows_update_installer(
 }
 
 #[cfg(not(windows))]
-pub fn launch_windows_update_installer(
+fn launch_windows_update_installer(
     _profile_dir: &Path,
-    _staged: &StagedUpdate,
+    _verified: &VerifiedInstaller,
     _relaunch: bool,
 ) -> Result<(), String> {
     Err("自动安装更新仅支持 Windows 平台，请手动运行安装包".to_string())
@@ -712,7 +763,9 @@ fn build_windows_apply_script() -> &'static str {
     r#"param(
     [Parameter(Mandatory=$true)][int]$ParentPid,
     [Parameter(Mandatory=$true)][string]$InstallDir,
+    [Parameter(Mandatory=$true)][string]$ProfileDir,
     [Parameter(Mandatory=$true)][string]$InstallerPath,
+    [Parameter(Mandatory=$true)][string]$ExpectedSha256,
     [Parameter(Mandatory=$true)][string]$StagedMetaPath,
     [Parameter(Mandatory=$true)][string]$LogPath,
     [Parameter(Mandatory=$true)][string]$InnoLogPath,
@@ -721,6 +774,7 @@ fn build_windows_apply_script() -> &'static str {
 )
 
 $ErrorActionPreference = 'Stop'
+$installerFile = $null
 
 function Write-Log([string]$Msg) {
     $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
@@ -728,6 +782,15 @@ function Write-Log([string]$Msg) {
 }
 
 try {
+    $installerFile = [System.IO.File]::Open($InstallerPath, 'Open', 'Read', 'Read')
+    if ((Get-FileHash -InputStream $installerFile -Algorithm SHA256).Hash -ine $ExpectedSha256) {
+        $installerFile.Dispose()
+        $installerFile = $null
+        Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $StagedMetaPath -Force -ErrorAction SilentlyContinue
+        throw 'Installer SHA-256 mismatch; download the update again'
+    }
+
     $normalizedInstallDir = $InstallDir.TrimEnd('\')
     if ($normalizedInstallDir.EndsWith(':')) {
         $normalizedInstallDir += '\'
@@ -741,6 +804,9 @@ try {
             break
         }
         Start-Sleep -Milliseconds 200
+    }
+    if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+        throw 'Desktop app is still running; installation cancelled'
     }
 
     # Stop any weftleafd.exe running from this exact InstallDir so Inno Setup can replace it cleanly.
@@ -774,11 +840,13 @@ try {
     }
 
     Write-Log "Launching Inno Setup installer: $InstallerPath"
-    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $innoArgs -Wait -PassThru
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $innoArgs -WindowStyle Hidden -Wait -PassThru
     if ($proc.ExitCode -ne 0) {
         throw "Installer exited with code $($proc.ExitCode) (see $InnoLogPath)"
     }
 
+    $installerFile.Dispose()
+    $installerFile = $null
     Remove-Item -LiteralPath $InstallerPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $StagedMetaPath -Force -ErrorAction SilentlyContinue
     Write-Log "Installer completed cleanly"
@@ -786,13 +854,19 @@ try {
     if ($Relaunch -eq '1') {
         $newExe = Join-Path $normalizedInstallDir 'weftleaf.exe'
         if (Test-Path -LiteralPath $newExe) {
-            Start-Process -FilePath $newExe -WorkingDirectory $normalizedInstallDir
+            # Start-Process joins arguments; double trailing backslashes before the closing quote.
+            $profileArgument = '"' + ($ProfileDir -replace '(\\+)$', '$1$1') + '"'
+            Start-Process -FilePath $newExe -ArgumentList @('--profile-dir', $profileArgument) -WorkingDirectory $normalizedInstallDir
             Write-Log "Relaunched $newExe"
         }
     }
 } catch {
     Write-Log "Updater error: $_"
     exit 1
+} finally {
+    if ($null -ne $installerFile) {
+        $installerFile.Dispose()
+    }
 }
 "#
 }
@@ -1613,6 +1687,7 @@ impl WeftleafApp {
             return;
         }
 
+        self.verified_update_installer = None;
         let prev_staged = self.update_state.staged_update().cloned();
         self.update_request_seq = self.update_request_seq.saturating_add(1);
         let seq = self.update_request_seq;
@@ -1704,6 +1779,7 @@ impl WeftleafApp {
             return;
         }
 
+        self.verified_update_installer = None;
         self.update_request_seq = self.update_request_seq.saturating_add(1);
         let seq = self.update_request_seq;
         let progress = DownloadProgress::new(release.asset_size);
@@ -1782,44 +1858,102 @@ impl WeftleafApp {
         }
     }
 
-    /// Flushes any dirty active note, spawns the Windows updater with `relaunch = true`, and
-    /// closes the application so the new binaries can be swapped into place.
+    /// Routes restart through the same save/confirmation flow as other navigation.
     pub(crate) fn trigger_restart_and_install_update(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.update_state.staged_update().is_none() {
+            return;
+        }
+        self.flush_or_confirm_navigation(PendingNavigation::RestartAndInstall, window, cx);
+    }
+
+    /// Verifies off-thread before the close flow starts saving or confirming discarded edits.
+    pub(crate) fn prepare_exit_update(
+        &mut self,
+        nav: &PendingNavigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(
+            nav,
+            PendingNavigation::CloseWindow
+                | PendingNavigation::FullQuit
+                | PendingNavigation::RestartAndInstall
+        ) || self.update_installer_launched
+        {
+            return true;
+        }
+        if matches!(self.update_state, UpdateState::Installing { .. }) {
+            return false;
+        }
+        let relaunch = matches!(nav, PendingNavigation::RestartAndInstall);
+        let mode = AutoUpdateMode::from_config_str(&self.user_config.update_auto_mode);
+        if !relaunch && !mode.installs_on_exit() {
+            return true;
+        }
         let Some(staged) = self.update_state.staged_update().cloned() else {
-            return;
+            return true;
         };
-
-        // Flush dirty note first so no user edits are ever lost across restart.
-        let needs_flush = self.session.as_ref().is_some_and(|s| {
-            (s.dirty || matches!(s.save_state, crate::view_models::SaveState::Saving))
-                && self.can_auto_save_active_session(cx)
-        });
-        if needs_flush {
-            self.pending_update_relaunch = true;
-            if !self.pending_window_close {
-                self.pending_window_close = true;
-                self._auto_save_task = None;
-                self.save_active_document(false, window, cx);
-            }
-            cx.notify();
-            return;
+        if self
+            .verified_update_installer
+            .as_ref()
+            .is_some_and(|verified| verified.staged == staged)
+        {
+            return true;
         }
 
-        if let Err(message) = self.launch_staged_update_now(&staged, true, cx) {
-            self.update_state = UpdateState::Failed {
-                message,
-                failed_release: Some(staged.release),
-            };
-            cx.notify();
-            return;
-        }
+        self.update_request_seq = self.update_request_seq.saturating_add(1);
+        let seq = self.update_request_seq;
+        self.update_state = UpdateState::Installing {
+            version: staged.release.version.clone(),
+            relaunch,
+        };
+        cx.notify();
+        let nav = nav.clone();
+        let profile_dir = self.service_client.profile_dir();
+        cx.spawn_in(window, async move |this, cx| {
+            let release = staged.release.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = verify_staged_installer(&staged);
+                    if result.is_err() {
+                        cleanup_staged_files(&profile_dir);
+                    }
+                    result
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if seq != view.update_request_seq {
+                    return;
+                }
+                match result {
+                    Ok(verified) => {
+                        view.update_state = UpdateState::ReadyToInstall {
+                            staged: verified.staged.clone(),
+                        };
+                        view.verified_update_installer = Some(verified);
+                    }
+                    Err(message) => {
+                        view.update_state = UpdateState::Failed {
+                            message,
+                            failed_release: Some(release),
+                        };
+                        cx.notify();
+                        if relaunch {
+                            return;
+                        }
+                    }
+                }
+                view.flush_or_confirm_navigation(nav, window, cx);
+            });
+        })
+        .detach();
 
-        self.service_client.shutdown_daemon_and_close_worker();
-        window.remove_window();
+        false
     }
 
     /// Called right before the window closes cleanly (after any pending save flush finishes).
@@ -1838,7 +1972,12 @@ impl WeftleafApp {
             return true;
         }
         let Some(staged) = self.update_state.staged_update().cloned() else {
-            return true;
+            if relaunch {
+                self.info_notice =
+                    Some("更新包尚未就绪，请等待下载或重新检查更新后再重启".to_string());
+                cx.notify();
+            }
+            return !relaunch;
         };
 
         match self.launch_staged_update_now(&staged, relaunch, cx) {
@@ -1871,7 +2010,12 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let profile_dir = self.service_client.profile_dir();
-        launch_windows_update_installer(&profile_dir, staged, relaunch)?;
+        let verified = self
+            .verified_update_installer
+            .as_ref()
+            .filter(|verified| verified.staged == *staged)
+            .ok_or_else(|| "安装包尚未完成校验，请重试".to_string())?;
+        launch_windows_update_installer(&profile_dir, verified, relaunch)?;
         self.update_installer_launched = true;
         self.update_state = UpdateState::Installing {
             version: staged.release.version.clone(),
@@ -2031,17 +2175,13 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn staged_update_cleanup_drops_already_installed_and_legacy_zip_packages() {
-        let tmp = std::env::temp_dir().join(format!(
-            "weftleaf-staged-test-{}-{}",
-            std::process::id(),
-            now_unix_secs()
-        ));
-        let staged_dir = tmp.join("updates").join("staged");
+    fn stage_test_installer(profile_dir: &Path, bytes: &[u8]) -> StagedUpdate {
+        let staged_dir = profile_dir.join("updates").join("staged");
         fs::create_dir_all(&staged_dir).unwrap();
         let installer_path = staged_dir.join("Weftleaf-0.2.0-setup.exe");
-        fs::write(&installer_path, minimal_pe_bytes()).unwrap();
+        fs::write(&installer_path, bytes).unwrap();
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(bytes);
         let staged = StagedUpdate {
             release: ReleaseInfo {
                 tag_name: "v0.2.0".to_string(),
@@ -2052,19 +2192,26 @@ mod tests {
                 published_at: None,
                 asset_name: Some("Weftleaf-windows-x64-setup.exe".to_string()),
                 asset_url: Some("https://github.com/Ariember/Weftleaf/releases/download/v0.2.0/Weftleaf-windows-x64-setup.exe".to_string()),
-                asset_size: Some(68),
+                asset_size: Some(bytes.len() as u64),
                 asset_sha256: None,
             },
-            installer_path: installer_path.clone(),
-            sha256_hex: "abc".to_string(),
+            installer_path,
+            sha256_hex: hasher.finalize_hex(),
             downloaded_at_unix_secs: 1000,
             used_route: "GitHub 官方源".to_string(),
         };
         fs::write(
-            staged_meta_path(&tmp),
+            staged_meta_path(profile_dir),
             serde_json::to_string_pretty(&staged).unwrap(),
         )
         .unwrap();
+        staged
+    }
+
+    #[test]
+    fn staged_update_cleanup_drops_already_installed_and_legacy_zip_packages() {
+        let tmp = std::env::temp_dir().join(format!("weftleaf-staged-{}", uuid::Uuid::new_v4()));
+        let staged = stage_test_installer(&tmp, &minimal_pe_bytes());
 
         // Still newer than 0.1.0 -> restored.
         let found = inspect_staged_update(&tmp, "0.1.0");
@@ -2073,9 +2220,10 @@ mod tests {
         // Already running 0.2.0 -> automatically cleaned up.
         let cleaned = inspect_staged_update(&tmp, "0.2.0");
         assert!(cleaned.is_none());
-        assert!(!installer_path.exists());
+        assert!(!staged.installer_path.exists());
 
         // Legacy staged.json pointing to a .zip via `zip_path` -> rejected & cleaned up.
+        let staged_dir = tmp.join("updates").join("staged");
         fs::create_dir_all(&staged_dir).unwrap();
         let legacy_zip = staged_dir.join("Weftleaf-0.2.0.zip");
         fs::write(&legacy_zip, b"PK\x03\x04legacy-zip").unwrap();
@@ -2095,5 +2243,56 @@ mod tests {
         assert!(!legacy_zip.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn staged_update_rejects_changed_body_with_valid_pe_headers() {
+        let tmp = std::env::temp_dir().join(format!("weftleaf-digest-{}", uuid::Uuid::new_v4()));
+        let mut bytes = minimal_pe_bytes();
+        bytes.resize(64 * 1024 + 17, 42);
+        let staged = stage_test_installer(&tmp, &bytes);
+        assert!(inspect_staged_update(&tmp, "0.1.0").is_some());
+        assert!(verify_staged_installer(&staged).is_ok());
+
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&staged.installer_path, &bytes).unwrap();
+        assert!(file_has_pe_magic(&staged.installer_path));
+        assert!(verify_staged_installer(&staged).is_err());
+        assert!(inspect_staged_update(&tmp, "0.1.0").is_none());
+        assert!(!staged_meta_path(&tmp).exists());
+        assert!(!staged.installer_path.exists());
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn staged_update_requires_a_matching_saved_digest() {
+        let tmp =
+            std::env::temp_dir().join(format!("weftleaf-saved-digest-{}", uuid::Uuid::new_v4()));
+        let mut staged = stage_test_installer(&tmp, &minimal_pe_bytes());
+        staged.sha256_hex = staged.sha256_hex.to_ascii_uppercase();
+        assert!(verify_staged_installer(&staged).is_ok());
+        for digest in ["", "abc", &"0".repeat(64)] {
+            staged.sha256_hex = digest.to_string();
+            assert!(verify_staged_installer(&staged).is_err());
+        }
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_installer_prevents_replacement_until_handoff() {
+        let tmp = std::env::temp_dir().join(format!("weftleaf-locked-{}", uuid::Uuid::new_v4()));
+        let staged = stage_test_installer(&tmp, &minimal_pe_bytes());
+        let verified = verify_staged_installer(&staged).unwrap();
+        assert!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&staged.installer_path)
+                .is_err()
+        );
+        assert!(fs::rename(&staged.installer_path, tmp.join("replaced.exe")).is_err());
+        drop(verified);
+        fs::write(&staged.installer_path, b"replaced").unwrap();
+        fs::remove_dir_all(&tmp).unwrap();
     }
 }

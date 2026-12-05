@@ -59,6 +59,7 @@ pub struct LocalVaultIndex {
     state_db: Arc<StateDb>,
     index_db: Arc<IndexDb>,
     runtime: RwLock<HashMap<VaultId, VaultRuntimeState>>,
+    vault_index_gates: Mutex<HashMap<VaultId, Arc<RwLock<()>>>>,
     /// Monotonic per-path write generation guard so stale background scan reads NEVER overwrite
     /// newer single-path save updates (spec section 11.2 step 4).
     path_gen_seq: AtomicU64,
@@ -72,6 +73,7 @@ impl LocalVaultIndex {
             state_db,
             index_db,
             runtime: RwLock::new(HashMap::new()),
+            vault_index_gates: Mutex::new(HashMap::new()),
             path_gen_seq: AtomicU64::new(1),
             path_latest_gen: Mutex::new(HashMap::new()),
         })
@@ -81,9 +83,28 @@ impl LocalVaultIndex {
         self.index_db.startup_warnings()
     }
 
+    fn vault_index_gate(&self, vault_id: VaultId) -> Result<Arc<RwLock<()>>, CoreError> {
+        let mut gates = self
+            .vault_index_gates
+            .lock()
+            .map_err(|_| CoreError::new(ErrorCode::Internal, "vault index gate map poisoned"))?;
+        Ok(Arc::clone(gates.entry(vault_id).or_default()))
+    }
+
     pub fn index_source_id(&self, vault_id: VaultId, source_id: SourceId) -> Result<(), CoreError> {
-        let identity = self.state_db.get_source_identity(vault_id, source_id)?;
-        self.index_single_path(vault_id, &identity.relative_path)
+        let relative_path = self.source_relative_path(vault_id, source_id)?;
+        self.index_single_path(vault_id, &relative_path)
+    }
+
+    pub fn source_relative_path(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<String, CoreError> {
+        Ok(self
+            .state_db
+            .get_source_identity(vault_id, source_id)?
+            .relative_path)
     }
 
     pub fn mark_vault_stale(&self, vault_id: VaultId) {
@@ -97,6 +118,10 @@ impl LocalVaultIndex {
 
     /// Removes derived index entries and runtime state for a vault being unregistered.
     pub fn clear_vault_index(&self, vault_id: VaultId) -> Result<(), CoreError> {
+        let gate = self.vault_index_gate(vault_id)?;
+        let _exclusive = gate
+            .write()
+            .map_err(|_| CoreError::new(ErrorCode::Internal, "vault index gate poisoned"))?;
         let _ = self.index_db.clear_vault(vault_id)?;
         if let Ok(mut guard) = self.runtime.write() {
             guard.remove(&vault_id);
@@ -175,26 +200,28 @@ impl LocalVaultIndex {
         (state, total_jobs, last_err)
     }
 
-    fn claim_path_generation(&self, vault_id: VaultId, relative_path: &str) -> u64 {
+    fn claim_path_generation(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<u64, CoreError> {
+        let mut map = self.path_latest_gen.lock().map_err(|_| {
+            CoreError::new(ErrorCode::Internal, "index path generation lock poisoned")
+        })?;
         let generation = self.path_gen_seq.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut map) = self.path_latest_gen.lock() {
-            map.insert((vault_id, relative_path.to_lowercase()), generation);
-        }
-        generation
+        map.insert((vault_id, relative_path.to_lowercase()), generation);
+        Ok(generation)
     }
 
     fn is_path_generation_current(
-        &self,
+        generations: &HashMap<(VaultId, String), u64>,
         vault_id: VaultId,
         relative_path: &str,
         generation: u64,
     ) -> bool {
-        if let Ok(map) = self.path_latest_gen.lock() {
-            map.get(&(vault_id, relative_path.to_lowercase()))
-                .is_none_or(|&latest| latest <= generation)
-        } else {
-            true
-        }
+        generations
+            .get(&(vault_id, relative_path.to_lowercase()))
+            .is_none_or(|&latest| latest <= generation)
     }
 
     fn run_vault_scan(
@@ -211,7 +238,23 @@ impl LocalVaultIndex {
         self.begin_job(vault_id);
 
         let result = (|| -> Result<IndexRebuildReport, CoreError> {
-            if force_rebuild {
+            // Discovery and its final sweep form one exclusive mutation of this vault's index.
+            let gate = self.vault_index_gate(vault_id)?;
+            let _exclusive = gate
+                .write()
+                .map_err(|_| CoreError::new(ErrorCode::Internal, "vault index gate poisoned"))?;
+            let (discovered, traversal_error) =
+                walk_vault_markdown_files(&vault.root_path, cancel)?;
+            #[cfg(test)]
+            tests::after_scan_discovery();
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CoreError::new(
+                    ErrorCode::Cancelled,
+                    "indexing scan cancelled",
+                ));
+            }
+
+            if force_rebuild && traversal_error.is_none() {
                 self.index_db.clear_vault(vault_id)?;
             }
 
@@ -220,14 +263,6 @@ impl LocalVaultIndex {
             } else {
                 self.index_db.list_fingerprints(vault_id)?
             };
-
-            let discovered = walk_vault_markdown_files(&vault.root_path, cancel)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CoreError::new(
-                    ErrorCode::Cancelled,
-                    "indexing scan cancelled",
-                ));
-            }
 
             let mut live_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
             let mut raw_batch: Vec<ParsedPendingFile> = Vec::with_capacity(INDEX_BATCH_SIZE);
@@ -245,30 +280,15 @@ impl LocalVaultIndex {
 
                 live_paths.insert(file.relative_path.clone());
 
-                if !force_rebuild
-                    && let Some(fp) = existing.get(&file.relative_path)
-                    && fp.file_size == file.file_size
-                    && fp.modified_at_ms == file.modified_at_ms
-                {
-                    skipped_files += 1;
-                    continue;
-                }
-
-                let task_gen = self.claim_path_generation(vault_id, &file.relative_path);
+                let task_gen = self.claim_path_generation(vault_id, &file.relative_path)?;
                 match read_and_parse_file(
                     &vault.root_path,
                     &file.relative_path,
                     file.file_size,
                     file.modified_at_ms,
+                    existing.get(&file.relative_path).map(|fp| &fp.revision),
                 ) {
-                    Ok(parsed_file) => {
-                        if !force_rebuild
-                            && let Some(fp) = existing.get(&file.relative_path)
-                            && fp.revision == parsed_file.revision
-                        {
-                            skipped_files += 1;
-                            continue;
-                        }
+                    Ok(Some(parsed_file)) => {
                         raw_batch.push(ParsedPendingFile {
                             task_gen,
                             file: parsed_file,
@@ -280,6 +300,7 @@ impl LocalVaultIndex {
                             std::thread::yield_now();
                         }
                     }
+                    Ok(None) => skipped_files += 1,
                     Err(err) => {
                         warn!(
                             vault_id = %vault_id,
@@ -297,6 +318,10 @@ impl LocalVaultIndex {
                 indexed_files += flushed;
             }
 
+            // Reachable files still converge, but missing paths are uncertain after traversal errors.
+            if let Some(err) = traversal_error {
+                return Err(err);
+            }
             let removed = self.index_db.prune_missing_paths(vault_id, &live_paths)?;
             for rel in &removed {
                 let _ = self.state_db.mark_source_deleted_by_path(vault_id, rel);
@@ -372,11 +397,20 @@ impl LocalVaultIndex {
         vault_id: VaultId,
         raw_batch: &mut Vec<ParsedPendingFile>,
     ) -> Result<u64, CoreError> {
+        // Keep validation and commit atomic with respect to newer single-path generations.
+        let generations = self.path_latest_gen.lock().map_err(|_| {
+            CoreError::new(ErrorCode::Internal, "index path generation lock poisoned")
+        })?;
         let drained = std::mem::take(raw_batch);
         let current_items: Vec<ParsedPendingFile> = drained
             .into_iter()
             .filter(|p| {
-                self.is_path_generation_current(vault_id, &p.file.relative_path, p.task_gen)
+                Self::is_path_generation_current(
+                    &generations,
+                    vault_id,
+                    &p.file.relative_path,
+                    p.task_gen,
+                )
             })
             .collect();
         if current_items.is_empty() {
@@ -429,7 +463,11 @@ impl VaultIndexPort for LocalVaultIndex {
             return Ok(());
         }
 
-        let task_gen = self.claim_path_generation(vault_id, &clean_rel);
+        let gate = self.vault_index_gate(vault_id)?;
+        let _shared = gate
+            .read()
+            .map_err(|_| CoreError::new(ErrorCode::Internal, "vault index gate poisoned"))?;
+        let task_gen = self.claim_path_generation(vault_id, &clean_rel)?;
         let abs = match resolve_within_vault(&vault.root_path, &clean_rel, true) {
             Ok(p) if p.is_file() => p,
             Ok(_)
@@ -438,7 +476,10 @@ impl VaultIndexPort for LocalVaultIndex {
                 ..
             }) => {
                 // File was removed or renamed away -> purge derived records immediately (spec section 11.2).
-                if self.is_path_generation_current(vault_id, &clean_rel, task_gen) {
+                let generations = self.path_latest_gen.lock().map_err(|_| {
+                    CoreError::new(ErrorCode::Internal, "index path generation lock poisoned")
+                })?;
+                if Self::is_path_generation_current(&generations, vault_id, &clean_rel, task_gen) {
                     self.index_db.remove_source_by_path(vault_id, &clean_rel)?;
                     let _ = self
                         .state_db
@@ -456,16 +497,35 @@ impl VaultIndexPort for LocalVaultIndex {
             )
         })?;
         let modified_at_ms = meta_modified_ms(&meta);
-        if let Some(prepared) = read_and_prepare_file(
-            &self.state_db,
-            vault_id,
+        if let Some(parsed) = read_and_parse_file(
             &vault.root_path,
             &clean_rel,
             meta.len(),
             modified_at_ms,
-        )? && self.is_path_generation_current(vault_id, &clean_rel, task_gen)
-        {
+            None,
+        )? {
+            let generations = self.path_latest_gen.lock().map_err(|_| {
+                CoreError::new(ErrorCode::Internal, "index path generation lock poisoned")
+            })?;
+            if !Self::is_path_generation_current(&generations, vault_id, &clean_rel, task_gen) {
+                return Ok(());
+            }
+            let identity = self.state_db.get_or_create_source_identity(
+                vault_id,
+                &clean_rel,
+                Some(&parsed.revision),
+            )?;
+            let prepared = prepare_source_index(
+                vault_id,
+                identity.source_id,
+                parsed.relative_path,
+                parsed.revision,
+                parsed.file_size,
+                parsed.modified_at_ms,
+                parsed.parsed,
+            );
             self.index_db.upsert_source_batch(&[prepared])?;
+            drop(generations);
             if let Ok(mut guard) = self.runtime.write() {
                 let entry = guard.entry(vault_id).or_default();
                 if entry.active_jobs == 0 {
@@ -636,7 +696,7 @@ struct DiscoveredFile {
 fn walk_vault_markdown_files(
     vault_root: &Path,
     cancel: &AtomicBool,
-) -> Result<Vec<DiscoveredFile>, CoreError> {
+) -> Result<(Vec<DiscoveredFile>, Option<CoreError>), CoreError> {
     let vault_root_canon =
         strip_verbatim_prefix(std::fs::canonicalize(vault_root).map_err(|err| {
             CoreError::new(
@@ -648,22 +708,36 @@ fn walk_vault_markdown_files(
     let mut stack: Vec<(std::path::PathBuf, String)> =
         vec![(vault_root_canon.clone(), String::new())];
     let mut discovered = Vec::new();
+    let mut first_error = None;
 
     while let Some((dir_path, rel_prefix)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let scan_error = |err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!(
+                    "incomplete index traversal in `{}`: {err}",
+                    dir_path.display()
+                ),
+            )
+        };
         let read_dir = match std::fs::read_dir(&dir_path) {
-            Ok(rd) => rd,
+            Ok(read_dir) => read_dir,
             Err(err) => {
-                warn!(dir = %dir_path.display(), error = %err, "unable to read directory during index scan");
+                first_error.get_or_insert_with(|| scan_error(err));
                 continue;
             }
         };
 
         for entry_res in read_dir {
-            let Ok(entry) = entry_res else {
-                continue;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    first_error.get_or_insert_with(|| scan_error(err));
+                    continue;
+                }
             };
             let name = entry.file_name().to_string_lossy().into_owned();
             if should_ignore_entry_name(&name) {
@@ -671,22 +745,39 @@ fn walk_vault_markdown_files(
             }
 
             let entry_path = entry.path();
-            let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
-                continue;
+            // Directory enumeration already carries this metadata on Windows. Reopening
+            // every file here races a concurrent ReplaceFileW of that same entry.
+            let link_meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    first_error.get_or_insert_with(|| scan_error(err));
+                    continue;
+                }
             };
 
-            // Refuse any symlink / NTFS junction escaping vault boundary (spec section 17.2).
-            if is_reparse_or_symlink(&sym_meta) {
-                let Ok(canon) = std::fs::canonicalize(&entry_path) else {
-                    continue;
+            let meta = if is_reparse_or_symlink(&link_meta) {
+                let canon = match std::fs::canonicalize(&entry_path) {
+                    Ok(canon) => canon,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| scan_error(err));
+                        continue;
+                    }
                 };
                 if !path_is_within_root(&strip_verbatim_prefix(canon), &vault_root_canon) {
                     continue;
                 }
-            }
-
-            let Ok(meta) = std::fs::metadata(&entry_path) else {
-                continue;
+                match std::fs::metadata(&entry_path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| scan_error(err));
+                        continue;
+                    }
+                }
+            } else {
+                link_meta
             };
 
             let rel_path = if rel_prefix.is_empty() {
@@ -711,7 +802,7 @@ fn walk_vault_markdown_files(
     }
 
     discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(discovered)
+    Ok((discovered, first_error))
 }
 
 struct ParsedFileData {
@@ -732,7 +823,8 @@ fn read_and_parse_file(
     relative_path: &str,
     file_size: u64,
     modified_at_ms: Option<i64>,
-) -> Result<ParsedFileData, CoreError> {
+    indexed_revision: Option<&SourceRevision>,
+) -> Result<Option<ParsedFileData>, CoreError> {
     if file_size > READ_ONLY_HARD_MAX_BYTES {
         return Err(CoreError::new(
             ErrorCode::TooLarge,
@@ -748,6 +840,9 @@ fn read_and_parse_file(
         )
     })?;
     let revision = SourceRevision::from_bytes(&bytes);
+    if indexed_revision == Some(&revision) {
+        return Ok(None);
+    }
     let parsed = parse_markdown_bytes(&bytes).map_err(|err| {
         CoreError::new(
             ErrorCode::UnsupportedEncoding,
@@ -758,36 +853,13 @@ fn read_and_parse_file(
         )
     })?;
 
-    Ok(ParsedFileData {
+    Ok(Some(ParsedFileData {
         relative_path: relative_path.to_string(),
         revision,
         file_size: bytes.len() as u64,
         modified_at_ms,
         parsed,
-    })
-}
-
-fn read_and_prepare_file(
-    state_db: &StateDb,
-    vault_id: VaultId,
-    vault_root: &Path,
-    relative_path: &str,
-    file_size: u64,
-    modified_at_ms: Option<i64>,
-) -> Result<Option<PreparedSourceIndex>, CoreError> {
-    let parsed = read_and_parse_file(vault_root, relative_path, file_size, modified_at_ms)?;
-    let identity =
-        state_db.get_or_create_source_identity(vault_id, relative_path, Some(&parsed.revision))?;
-
-    Ok(Some(prepare_source_index(
-        vault_id,
-        identity.source_id,
-        parsed.relative_path,
-        parsed.revision,
-        parsed.file_size,
-        parsed.modified_at_ms,
-        parsed.parsed,
-    )))
+    }))
 }
 
 fn extract_verified_excerpt(bytes: &[u8], start_byte: usize, end_byte: usize) -> String {
@@ -828,10 +900,27 @@ fn meta_modified_ms(meta: &std::fs::Metadata) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::LocalVaultStorage;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use weftleaf_core::{
-        BufferRevision, LinkKind, LinkResolutionStatus, OperationId, RecoveryDraftRequest,
+        BufferRevision, CreateDocumentRequest, DocumentWriteOptions, LinkKind,
+        LinkResolutionStatus, OperationId, RecoveryDraftRequest, SaveDocumentOutcome,
         SaveDocumentRequest, VaultStoragePort,
     };
+
+    thread_local! {
+        static AFTER_SCAN_DISCOVERY: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_scan_discovery() {
+        AFTER_SCAN_DISCOVERY.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+    }
 
     fn setup_storage_and_index() -> (
         tempfile::TempDir,
@@ -850,6 +939,362 @@ mod tests {
         let storage = LocalVaultStorage::open(&state_path, cfg_path).unwrap();
         let index = LocalVaultIndex::open(storage.state_db(), &index_path).unwrap();
         (tmp, storage, index, vault_dir, index_path)
+    }
+
+    #[test]
+    fn scans_preserve_creates_and_saves_after_discovery() {
+        for rebuild in [false, true] {
+            let (_tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+            let index = Arc::new(index);
+            std::fs::write(vault_dir.join("existing.md"), "initial existing").unwrap();
+            let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
+            index
+                .scan_vault_incremental(vault_id, &AtomicBool::new(false))
+                .unwrap();
+            let existing = storage.open_document(vault_id, "existing.md").unwrap();
+            let (discovered_tx, discovered_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let scan_index = Arc::clone(&index);
+            let scan = std::thread::spawn(move || {
+                AFTER_SCAN_DISCOVERY.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        discovered_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }));
+                });
+                scan_index.run_vault_scan(vault_id, rebuild, &AtomicBool::new(false))
+            });
+            discovered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let gate = index.vault_index_gate(vault_id).unwrap();
+            assert!(gate.try_read().is_err());
+
+            // Interactive disk I/O stays available while the scan holds its index snapshot.
+            let created = storage
+                .create_document(CreateDocumentRequest {
+                    vault_id,
+                    relative_path: "created.md".into(),
+                    content: "initial created".into(),
+                    operation_id: OperationId::new(),
+                    auto_rename_on_conflict: false,
+                })
+                .unwrap();
+            let (started_tx, started_rx) = mpsc::channel();
+            let mut path_jobs = Vec::new();
+            let mut expected = Vec::new();
+            for (doc, content) in [
+                (existing, "ExistingDuringScanToken"),
+                (created, "CreatedDuringScanToken"),
+            ] {
+                let outcome = storage
+                    .save_document(SaveDocumentRequest {
+                        vault_id,
+                        source_id: doc.source_id,
+                        expected_revision: doc.revision,
+                        content: content.into(),
+                        encoding: doc.encoding,
+                        operation_id: OperationId::new(),
+                        options: DocumentWriteOptions::default(),
+                    })
+                    .unwrap();
+                assert!(matches!(outcome, SaveDocumentOutcome::Saved { .. }));
+                let reopened = storage.open_document(vault_id, &doc.relative_path).unwrap();
+                assert_eq!(reopened.content, content);
+                expected.push((content, reopened.revision));
+                let path_index = Arc::clone(&index);
+                let started_tx = started_tx.clone();
+                path_jobs.push(std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    path_index.index_single_path(vault_id, &doc.relative_path)
+                }));
+            }
+            for _ in 0..2 {
+                started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            resume_tx.send(()).unwrap();
+            scan.join().unwrap().unwrap();
+            for job in path_jobs {
+                job.join().unwrap().unwrap();
+            }
+            for (query, revision) in expected {
+                let result = index
+                    .search_notes(&SearchNotesRequest {
+                        vault_id,
+                        query: query.into(),
+                        tag_filter: None,
+                        limit: None,
+                        cursor: None,
+                    })
+                    .unwrap();
+                assert_eq!(result.hits.len(), 1);
+                assert_eq!(result.hits[0].revision, revision);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_path_jobs_share_the_vault_index_gate() {
+        let (_tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        let index = Arc::new(index);
+        let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
+        let gate = index.vault_index_gate(vault_id).unwrap();
+        let shared = gate.read().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut jobs = Vec::new();
+        for path in ["first.md", "second.md"] {
+            std::fs::write(vault_dir.join(path), "body").unwrap();
+            let path_index = Arc::clone(&index);
+            let done_tx = done_tx.clone();
+            jobs.push(std::thread::spawn(move || {
+                done_tx
+                    .send(path_index.index_single_path(vault_id, path))
+                    .unwrap();
+            }));
+        }
+        let first = done_rx.recv_timeout(Duration::from_secs(10));
+        let second = done_rx.recv_timeout(Duration::from_secs(10));
+        drop(shared);
+        for job in jobs {
+            job.join().unwrap();
+        }
+        first.unwrap().unwrap();
+        second.unwrap().unwrap();
+        assert_eq!(
+            index.index_status(Some(vault_id)).unwrap().indexed_sources,
+            2
+        );
+    }
+
+    #[test]
+    fn stale_parsed_batch_cannot_replace_newer_index_or_source_revision() {
+        let (_tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        std::fs::write(vault_dir.join("note.md"), "old").unwrap();
+        let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
+        let task_gen = index.claim_path_generation(vault_id, "note.md").unwrap();
+        let file = read_and_parse_file(&vault_dir, "note.md", 3, None, None)
+            .unwrap()
+            .unwrap();
+        let mut stale_batch = vec![ParsedPendingFile { task_gen, file }];
+        std::fs::write(vault_dir.join("note.md"), "new").unwrap();
+        index.index_single_path(vault_id, "note.md").unwrap();
+        assert_eq!(
+            index
+                .resolve_and_commit_batch(vault_id, &mut stale_batch)
+                .unwrap(),
+            0
+        );
+        let fingerprints = index.index_db.list_fingerprints(vault_id).unwrap();
+        let fingerprint = &fingerprints["note.md"];
+        let revision = SourceRevision::from_bytes(b"new");
+        assert_eq!(fingerprint.revision, revision);
+        assert_eq!(
+            storage
+                .state_db()
+                .get_source_identity(vault_id, fingerprint.source_id)
+                .unwrap()
+                .last_known_revision,
+            Some(revision)
+        );
+    }
+
+    #[test]
+    fn single_path_restore_reactivates_unchanged_source_identity() {
+        let (tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        let path = vault_dir.join("note.md");
+        std::fs::write(&path, "same content").unwrap();
+        let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
+        index.index_single_path(vault_id, "note.md").unwrap();
+        let source_id = index.index_db.list_fingerprints(vault_id).unwrap()["note.md"].source_id;
+        std::fs::remove_file(&path).unwrap();
+        index.index_single_path(vault_id, "note.md").unwrap();
+        std::fs::write(&path, "same content").unwrap();
+        index.index_single_path(vault_id, "note.md").unwrap();
+        assert_eq!(
+            index.index_db.list_fingerprints(vault_id).unwrap()["note.md"].source_id,
+            source_id
+        );
+        let conn = rusqlite::Connection::open(tmp.path().join("profile/state.sqlite")).unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM source_identity WHERE source_id = ?1",
+                [source_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "active");
+    }
+
+    #[test]
+    fn incremental_scan_checks_content_with_unchanged_size_and_mtime() {
+        let (_tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        let path = vault_dir.join("note.md");
+        std::fs::write(&path, "apple").unwrap();
+        let original_metadata = std::fs::metadata(&path).unwrap();
+        let vault = storage.open_vault(&vault_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+
+        std::fs::write(&path, "peach").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(original_metadata.modified().unwrap()),
+            )
+            .unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.len(), original_metadata.len());
+        assert_eq!(
+            metadata.modified().unwrap(),
+            original_metadata.modified().unwrap()
+        );
+
+        let report = index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+        assert_eq!(report.indexed_files, 1);
+        for (query, expected) in [("apple", 0), ("peach", 1)] {
+            let results = index
+                .search_notes(&SearchNotesRequest {
+                    vault_id: vault.vault_id,
+                    query: query.into(),
+                    tag_filter: None,
+                    limit: None,
+                    cursor: None,
+                })
+                .unwrap();
+            assert_eq!(results.hits.len(), expected);
+        }
+        let unchanged = index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+        assert_eq!(unchanged.skipped_files, 1);
+        assert_eq!(unchanged.indexed_files, 0);
+        assert_eq!(unchanged.generation, report.generation);
+
+        std::fs::remove_file(path).unwrap();
+        index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+        assert_eq!(
+            index
+                .index_status(Some(vault.vault_id))
+                .unwrap()
+                .indexed_sources,
+            0
+        );
+    }
+
+    #[test]
+    fn failed_directory_walk_preserves_index_and_source_identity() {
+        let (tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        std::fs::create_dir(vault_dir.join("notes")).unwrap();
+        std::fs::write(vault_dir.join("notes/note.md"), "apple").unwrap();
+        let vault = storage.open_vault(&vault_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+        let generation = index.index_status(Some(vault.vault_id)).unwrap().generation;
+
+        // Replace the root with a file to force read_dir to fail on every supported platform.
+        std::fs::rename(&vault_dir, tmp.path().join("inaccessible-vault")).unwrap();
+        std::fs::write(&vault_dir, "temporarily inaccessible").unwrap();
+        for rebuild in [false, true] {
+            let error = index
+                .run_vault_scan(vault.vault_id, rebuild, &cancel)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::SourceUnreadable);
+            let status = index.index_status(Some(vault.vault_id)).unwrap();
+            assert_eq!(status.indexed_sources, 1);
+            assert_eq!(status.generation, generation);
+            assert_eq!(status.state, IndexState::Stale);
+            assert!(
+                status
+                    .last_error
+                    .unwrap()
+                    .contains("incomplete index traversal")
+            );
+            let conn = rusqlite::Connection::open(tmp.path().join("profile/state.sqlite")).unwrap();
+            let source_status: String = conn.query_row(
+                "SELECT status FROM source_identity WHERE vault_id = ?1 AND relative_path = 'notes/note.md'",
+                [vault.vault_id.to_string()], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(source_status, "active");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn incomplete_scan_updates_reachable_files_without_pruning_or_clearing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let (tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        let blocked_dir = vault_dir.join("blocked");
+        std::fs::create_dir(&blocked_dir).unwrap();
+        std::fs::write(blocked_dir.join("hidden.md"), "hidden").unwrap();
+        std::fs::write(vault_dir.join("reachable.md"), "apple").unwrap();
+        std::fs::write(vault_dir.join("deleted.md"), "deleted").unwrap();
+        let vault = storage.open_vault(&vault_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+        std::fs::remove_file(vault_dir.join("deleted.md")).unwrap();
+        let directory_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&blocked_dir)
+            .unwrap();
+        assert!(std::fs::read_dir(&blocked_dir).is_err());
+
+        for (rebuild, body) in [(false, "peach"), (true, "melon")] {
+            std::fs::write(vault_dir.join("reachable.md"), body).unwrap();
+            let error = index
+                .run_vault_scan(vault.vault_id, rebuild, &cancel)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::SourceUnreadable);
+            let fingerprints = index.index_db.list_fingerprints(vault.vault_id).unwrap();
+            assert_eq!(fingerprints.len(), 3);
+            assert_eq!(
+                fingerprints["reachable.md"].revision,
+                SourceRevision::from_bytes(body.as_bytes())
+            );
+            let hits = index
+                .search_notes(&SearchNotesRequest {
+                    vault_id: vault.vault_id,
+                    query: body.into(),
+                    tag_filter: None,
+                    limit: None,
+                    cursor: None,
+                })
+                .unwrap();
+            assert_eq!(hits.hits.len(), 1);
+            let conn = rusqlite::Connection::open(tmp.path().join("profile/state.sqlite")).unwrap();
+            let deleted_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM source_identity WHERE status = 'deleted'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(deleted_count, 0);
+        }
+        drop(directory_lock);
+        index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+        assert_eq!(
+            index
+                .index_status(Some(vault.vault_id))
+                .unwrap()
+                .indexed_sources,
+            2
+        );
     }
 
     #[test]

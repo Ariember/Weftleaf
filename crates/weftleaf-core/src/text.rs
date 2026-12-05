@@ -20,9 +20,8 @@ pub struct DecodedText {
     pub degraded_notice: Option<String>,
 }
 
-/// Strictly validates UTF-8, detects BOM and line endings, and applies size/long-line degradation rules.
-pub fn decode_utf8_document(bytes: &[u8]) -> Result<DecodedText, CoreError> {
-    let size_bytes = bytes.len() as u64;
+/// Checks the encoded document size against the editor's hard loading limit.
+pub fn validate_document_size(size_bytes: u64) -> Result<(), CoreError> {
     if size_bytes > READ_ONLY_HARD_MAX_BYTES {
         return Err(CoreError::new(
             ErrorCode::TooLarge,
@@ -31,6 +30,13 @@ pub fn decode_utf8_document(bytes: &[u8]) -> Result<DecodedText, CoreError> {
             ),
         ));
     }
+    Ok(())
+}
+
+/// Strictly validates UTF-8, detects BOM and line endings, and applies size/long-line degradation rules.
+pub fn decode_utf8_document(bytes: &[u8]) -> Result<DecodedText, CoreError> {
+    let size_bytes = bytes.len() as u64;
+    validate_document_size(size_bytes)?;
 
     let (has_utf8_bom, body_bytes) = if let Some(rest) = bytes.strip_prefix(UTF8_BOM) {
         (true, rest)
@@ -178,6 +184,17 @@ fn inspect_line_endings(text: &str) -> (LineEnding, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_size_limit_includes_the_boundary() {
+        assert!(validate_document_size(READ_ONLY_HARD_MAX_BYTES).is_ok());
+        assert_eq!(
+            validate_document_size(READ_ONLY_HARD_MAX_BYTES + 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::TooLarge
+        );
+    }
 
     #[test]
     fn preserves_utf8_bom_and_crlf_byte_for_byte() {

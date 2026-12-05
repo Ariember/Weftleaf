@@ -5,6 +5,8 @@
 
 推送检查与 Windows x64 Inno Setup 安装包标签发布已配置，见 [CI 与发布验证](verification/ci-release.md)。
 
+2026-12-05 审计修复覆盖保存重试与退出、文件替换备份、记忆搜索、IPC、侧栏分页、索引调度和 Windows 更新安装。逐项行为和验证范围见[审计修复验证记录](verification/code-audit-repairs.md)。
+
 ## S0：技术基线与最小运行架构
 
 | 交付项 | 状态 | 说明与证据 |

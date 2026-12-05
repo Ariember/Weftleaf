@@ -44,7 +44,7 @@ use crate::indexer::LocalVaultIndex;
 use crate::path_security::{canonicalize_vault_root, resolve_within_vault, validate_relative_path};
 use crate::state_db::{StateDb, now_unix_ms};
 use crate::storage::{LocalVaultStorage, write_and_sync};
-use crate::win_replace::replace_existing_file_with_backup;
+use crate::win_replace::{ReplacementBackup, replace_existing_file_with_backup};
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_RATE_LIMIT_PER_WINDOW: usize = 30;
@@ -55,6 +55,8 @@ const MAX_SNIPPET_CHARS: usize = 220;
 pub enum MemoryWriteFaultPoint {
     AfterJournalBeforeDisk,
     AfterDiskBeforeStateCommit,
+    ExternalEditBeforeReplace(&'static [u8]),
+    UnreadableReplacementBackup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,16 @@ struct MemorySearchCursor {
     kind: Option<MemoryKind>,
     index_generation: u64,
     offset: usize,
+    // Live verification can remove earlier entries between page requests.
+    #[serde(default)]
+    after: Option<MemorySearchPosition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MemorySearchPosition {
+    score: f64,
+    updated_at_ms: i64,
+    memory_id: MemoryId,
 }
 
 pub struct LocalMemoryService {
@@ -76,6 +88,8 @@ pub struct LocalMemoryService {
     rate_limit_max: usize,
     #[cfg(test)]
     fault_point: Mutex<Option<MemoryWriteFaultPoint>>,
+    #[cfg(test)]
+    live_revision_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl LocalMemoryService {
@@ -89,6 +103,8 @@ impl LocalMemoryService {
             rate_limit_max: DEFAULT_RATE_LIMIT_PER_WINDOW,
             #[cfg(test)]
             fault_point: Mutex::new(None),
+            #[cfg(test)]
+            live_revision_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -289,6 +305,9 @@ impl LocalMemoryService {
     ) -> Result<(Option<SourceRevision>, Option<Vec<u8>>, bool), CoreError> {
         let vault = self.state_db.get_vault(entry.vault_id)?;
         let abs = resolve_within_vault(&vault.root_path, &entry.relative_path, false)?;
+        #[cfg(test)]
+        self.live_revision_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match std::fs::read(&abs) {
             Ok(bytes) => {
                 let live_rev = SourceRevision::from_bytes(&bytes);
@@ -431,6 +450,139 @@ impl LocalMemoryService {
             let _ = std::fs::remove_file(old);
         }
         Ok(summary)
+    }
+
+    fn replace_memory_file(
+        &self,
+        entry: &MemoryEntrySummary,
+        abs_path: &Path,
+        previous_bytes: &[u8],
+        candidate_bytes: &[u8],
+        op_kind: &str,
+    ) -> Result<(OperationId, PathBuf, ReplacementBackup), CoreError> {
+        let op_id = OperationId::new();
+        let parent = abs_path.parent().ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::InvalidPath,
+                "memory file has no parent directory",
+            )
+        })?;
+        let tmp_path = parent.join(format!(".weftleaf-tmp-{op_id}.tmp"));
+        let bak_path = parent.join(format!(".weftleaf-bak-{op_id}.bak"));
+        self.state_db.record_operation_start(
+            op_id,
+            entry.vault_id,
+            Some(entry.source_id),
+            op_kind,
+            &entry.relative_path,
+            Some(&SourceRevision::from_bytes(previous_bytes)),
+            &SourceRevision::from_bytes(candidate_bytes),
+            Some(&tmp_path.to_string_lossy()),
+            Some(&bak_path.to_string_lossy()),
+        )?;
+
+        let replace = || -> Result<ReplacementBackup, CoreError> {
+            write_and_sync(&tmp_path, candidate_bytes)?;
+            #[cfg(test)]
+            if let Some(MemoryWriteFaultPoint::ExternalEditBeforeReplace(bytes)) =
+                *self.fault_point.lock().unwrap()
+            {
+                std::fs::write(abs_path, bytes).unwrap();
+            }
+            replace_existing_file_with_backup(abs_path, &tmp_path, &bak_path, op_id)?;
+
+            #[cfg(all(test, windows))]
+            let _backup_lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                if *self.fault_point.lock().unwrap()
+                    == Some(MemoryWriteFaultPoint::UnreadableReplacementBackup)
+                {
+                    Some(
+                        OpenOptions::new()
+                            .read(true)
+                            .share_mode(0)
+                            .open(&bak_path)
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                }
+            };
+            let (backup, backup_bytes) = {
+                #[cfg(all(test, not(windows)))]
+                if *self.fault_point.lock().unwrap()
+                    == Some(MemoryWriteFaultPoint::UnreadableReplacementBackup)
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::SourceUnreadable,
+                        "injected replacement backup read failure",
+                    ));
+                }
+                ReplacementBackup::read(&bak_path).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::SourceUnreadable,
+                        format!("cannot verify replaced memory backup: {err}"),
+                    )
+                })?
+            };
+            if backup_bytes != previous_bytes {
+                return Err(CoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "memory changed during replacement; exact replaced bytes retained",
+                ));
+            }
+            #[cfg(test)]
+            if *self.fault_point.lock().unwrap()
+                == Some(MemoryWriteFaultPoint::AfterDiskBeforeStateCommit)
+            {
+                return Err(CoreError::new(
+                    ErrorCode::Internal,
+                    "injected post-replace failure",
+                ));
+            }
+            Ok(backup)
+        };
+        let backup =
+            replace().map_err(|err| self.retain_memory_backup(entry, op_id, &bak_path, err))?;
+        Ok((op_id, bak_path, backup))
+    }
+
+    fn retain_memory_backup(
+        &self,
+        entry: &MemoryEntrySummary,
+        op_id: OperationId,
+        bak_path: &Path,
+        mut err: CoreError,
+    ) -> CoreError {
+        if !matches!(bak_path.try_exists(), Ok(false)) {
+            let _ = self
+                .state_db
+                .mark_memory_and_rules_pending_review(entry.memory_id, entry.source_id);
+            let _ = self.state_db.upsert_recovery(
+                &weftleaf_core::RecoveryDraftSummary {
+                    recovery_id: format!("memory-replace-{op_id}"),
+                    source_id: entry.source_id,
+                    relative_path: entry.relative_path.clone(),
+                    base_revision: entry.current_revision.clone(),
+                    buffer_revision: weftleaf_core::BufferRevision::new(0),
+                    kind: weftleaf_core::RecoveryKind::UnfinishedOperation,
+                    recovery_path: bak_path.to_string_lossy().into_owned(),
+                    saved_at_unix_ms: now_unix_ms(),
+                },
+                entry.vault_id,
+            );
+        }
+        let _ = self
+            .state_db
+            .finish_operation(op_id, "in_progress", None, Some(err.code));
+        err.message.push_str(&format!(
+            "; replacement recovery paths: {}, {}",
+            bak_path.display(),
+            bak_path
+                .with_file_name(format!(".weftleaf-tmp-{op_id}.tmp"))
+                .display()
+        ));
+        err.with_operation_id(op_id).with_recoverable(true)
     }
 
     fn allocate_unique_slug_path(
@@ -1133,7 +1285,7 @@ impl VaultMemoryPort for LocalMemoryService {
             None => format!("admin:project:{}", project.project_id),
         };
 
-        let offset = if let Some(raw_cursor) = &req.cursor {
+        let (offset, after) = if let Some(raw_cursor) = &req.cursor {
             let parsed = decode_cursor(raw_cursor)?;
             if parsed.scope_key != scope_key {
                 return Err(CoreError::new(
@@ -1157,9 +1309,9 @@ impl VaultMemoryPort for LocalMemoryService {
                     "pagination cursor does not match the current query parameters",
                 ));
             }
-            parsed.offset
+            (parsed.offset, parsed.after)
         } else {
-            0usize
+            (0usize, None)
         };
 
         // Filter authorized visible memories FIRST (ADR-006: never query unauthorized notes/bindings).
@@ -1182,7 +1334,7 @@ impl VaultMemoryPort for LocalMemoryService {
         let mut ranked_cards: Vec<MemorySearchCard> = Vec::new();
 
         if let Some(ref query_str) = query_clean {
-            let mut best_by_memory: HashMap<MemoryId, (f64, String)> = HashMap::new();
+            let mut best_by_memory: HashMap<MemoryId, weftleaf_core::SearchHit> = HashMap::new();
 
             // 1. Run FTS5 lexical + CJK/symbol search across authorized memory vaults only.
             if let Some(idx) = &self.index {
@@ -1205,18 +1357,18 @@ impl VaultMemoryPort for LocalMemoryService {
                         cursor: None,
                     };
                     if let Ok(resp) = idx.search_notes(&sreq) {
-                        for hit in resp.hits {
+                        for mut hit in resp.hits {
                             if let Some(entry) = visible_by_source.get(&hit.source_id) {
                                 let boost = trust_score_boost(entry.trust_state, entry.scope);
-                                let total_score = hit.score + boost;
+                                hit.score += boost;
                                 best_by_memory
                                     .entry(entry.memory_id)
                                     .and_modify(|cur| {
-                                        if total_score > cur.0 {
-                                            *cur = (total_score, hit.snippet.clone());
+                                        if hit.score > cur.score {
+                                            *cur = hit.clone();
                                         }
                                     })
-                                    .or_insert((total_score, hit.snippet));
+                                    .or_insert(hit);
                             }
                         }
                     }
@@ -1230,20 +1382,19 @@ impl VaultMemoryPort for LocalMemoryService {
                 .filter(|t| !t.is_empty())
                 .collect();
             for entry in &visible_filtered {
-                if best_by_memory.contains_key(&entry.memory_id) {
+                let Some(badge) = entry.trust_state.trust_badge() else {
                     continue;
-                }
+                };
+                let Ok((Some(revision), Some(bytes), false)) =
+                    self.verify_live_entry_revision(entry)
+                else {
+                    continue;
+                };
+                let Ok(body_text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
                 let title_lower = entry.title.to_lowercase();
                 let tags_joined = entry.tags.join(" ").to_lowercase();
-                let body_text = self
-                    .state_db
-                    .get_vault(entry.vault_id)
-                    .ok()
-                    .and_then(|v| {
-                        resolve_within_vault(&v.root_path, &entry.relative_path, false).ok()
-                    })
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .unwrap_or_default();
                 let body_lower = body_text.to_lowercase();
 
                 let matched = q_terms.iter().all(|term| {
@@ -1251,27 +1402,24 @@ impl VaultMemoryPort for LocalMemoryService {
                         || tags_joined.contains(term)
                         || body_lower.contains(term)
                 });
-                if matched {
-                    let base = if title_lower.contains(&q_lower) {
-                        12.0
-                    } else {
-                        5.0
-                    };
-                    let snippet = extract_short_excerpt(&body_text, Some(query_str));
-                    best_by_memory.insert(
-                        entry.memory_id,
-                        (
-                            base + trust_score_boost(entry.trust_state, entry.scope),
-                            snippet,
-                        ),
-                    );
-                }
-            }
-
-            for entry in &visible_filtered {
-                if let Some((score, snippet)) = best_by_memory.get(&entry.memory_id)
-                    && let Some(badge) = entry.trust_state.trust_badge()
-                {
+                let scored_excerpt = best_by_memory
+                    .remove(&entry.memory_id)
+                    .filter(|hit| hit.revision == revision)
+                    .map(|hit| (hit.score, hit.snippet))
+                    .or_else(|| {
+                        matched.then(|| {
+                            let base = if title_lower.contains(&q_lower) {
+                                12.0
+                            } else {
+                                5.0
+                            };
+                            (
+                                base + trust_score_boost(entry.trust_state, entry.scope),
+                                extract_short_excerpt(body_text, Some(query_str)),
+                            )
+                        })
+                    });
+                if let Some((score, snippet)) = scored_excerpt {
                     ranked_cards.push(MemorySearchCard {
                         memory_id: entry.memory_id,
                         source_id: entry.source_id,
@@ -1281,37 +1429,20 @@ impl VaultMemoryPort for LocalMemoryService {
                         title: entry.title.clone(),
                         relative_path: entry.relative_path.clone(),
                         tags: entry.tags.clone(),
-                        snippet: snippet.clone(),
+                        snippet,
                         trust_badge: badge,
-                        revision: entry.current_revision.clone(),
-                        score: *score,
+                        revision,
+                        score,
                         updated_at_ms: entry.updated_at_ms,
                     });
                 }
             }
-            ranked_cards.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                    .then_with(|| a.memory_id.cmp(&b.memory_id))
-            });
         } else {
             // Pure tag/scope/kind browse (empty query allowed per ADR-006).
             for entry in &visible_filtered {
                 let Some(badge) = entry.trust_state.trust_badge() else {
                     continue;
                 };
-                let body_text = self
-                    .state_db
-                    .get_vault(entry.vault_id)
-                    .ok()
-                    .and_then(|v| {
-                        resolve_within_vault(&v.root_path, &entry.relative_path, false).ok()
-                    })
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .unwrap_or_default();
-                let snippet = extract_short_excerpt(&body_text, None);
                 let score = trust_score_boost(entry.trust_state, entry.scope);
                 ranked_cards.push(MemorySearchCard {
                     memory_id: entry.memory_id,
@@ -1322,27 +1453,59 @@ impl VaultMemoryPort for LocalMemoryService {
                     title: entry.title.clone(),
                     relative_path: entry.relative_path.clone(),
                     tags: entry.tags.clone(),
-                    snippet,
+                    snippet: String::new(),
                     trust_badge: badge,
                     revision: entry.current_revision.clone(),
                     score,
                     updated_at_ms: entry.updated_at_ms,
                 });
             }
-            ranked_cards.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                    .then_with(|| a.memory_id.cmp(&b.memory_id))
-            });
         }
+        ranked_cards.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.memory_id.cmp(&b.memory_id))
+        });
 
-        let total_hits = ranked_cards.len() as u64;
-        let page: Vec<MemorySearchCard> =
-            ranked_cards.into_iter().skip(offset).take(limit).collect();
-        let next_offset = offset.saturating_add(page.len());
-        let has_more = (next_offset as u64) < total_hits;
+        // Browse counts metadata candidates; verify only the page and replacements for stale entries.
+        let mut total_hits = ranked_cards.len() as u64;
+        let start = if let Some(position) = after {
+            ranked_cards.partition_point(|card| {
+                card.score > position.score
+                    || (card.score == position.score
+                        && (card.updated_at_ms > position.updated_at_ms
+                            || (card.updated_at_ms == position.updated_at_ms
+                                && card.memory_id <= position.memory_id)))
+            })
+        } else {
+            offset
+        };
+        let mut remaining = ranked_cards.into_iter().skip(start).peekable();
+        let mut page = Vec::with_capacity(limit);
+        while page.len() < limit {
+            let Some(mut card) = remaining.next() else {
+                break;
+            };
+            if query_clean.is_none() {
+                let entry = visible_by_source[&card.source_id];
+                let Ok((Some(revision), Some(bytes), false)) =
+                    self.verify_live_entry_revision(entry)
+                else {
+                    total_hits -= 1;
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    total_hits -= 1;
+                    continue;
+                };
+                card.revision = revision;
+                card.snippet = extract_short_excerpt(text, None);
+            }
+            page.push(card);
+        }
+        let has_more = remaining.peek().is_some();
         let next_cursor = if has_more {
             Some(encode_cursor(&MemorySearchCursor {
                 scope_key,
@@ -1351,7 +1514,12 @@ impl VaultMemoryPort for LocalMemoryService {
                 scope: req.scope,
                 kind: req.kind,
                 index_generation: index_generation.value(),
-                offset: next_offset,
+                offset: start.saturating_add(page.len()),
+                after: page.last().map(|card| MemorySearchPosition {
+                    score: card.score,
+                    updated_at_ms: card.updated_at_ms,
+                    memory_id: card.memory_id,
+                }),
             })?)
         } else {
             None
@@ -2046,53 +2214,30 @@ impl VaultMemoryPort for LocalMemoryService {
                     },
                 )?;
 
-                let op_id = OperationId::new();
-                let parent_dir = abs_path.parent().ok_or_else(|| {
-                    CoreError::new(
-                        ErrorCode::InvalidPath,
-                        "memory file has no parent directory",
-                    )
-                })?;
-                let tmp_path = parent_dir.join(format!(".weftleaf-tmp-{op_id}.tmp"));
-                let bak_path = parent_dir.join(format!(".weftleaf-bak-{op_id}.bak"));
-
-                self.state_db.record_operation_start(
-                    op_id,
-                    target_vault_id,
-                    Some(entry.source_id),
+                let (op_id, bak_path, backup) = self.replace_memory_file(
+                    &entry,
+                    &abs_path,
+                    &prev_bytes,
+                    candidate_bytes,
                     "memory_update",
-                    &entry.relative_path,
-                    Some(expected_revision),
-                    &candidate_revision,
-                    None,
-                    Some(&bak_path.to_string_lossy()),
                 )?;
+                let retain_backup = |err| self.retain_memory_backup(&entry, op_id, &bak_path, err);
 
-                write_and_sync(&tmp_path, candidate_bytes)?;
-                if let Err(err) =
-                    replace_existing_file_with_backup(&abs_path, &tmp_path, &bak_path, op_id)
-                {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    let _ = self
-                        .state_db
-                        .finish_operation(op_id, "failed", None, Some(err.code));
-                    return Err(err);
-                }
-                let _ = std::fs::remove_file(&bak_path);
-
-                let _ = self
-                    .state_db
-                    .update_source_revision(entry.source_id, &candidate_revision);
+                self.state_db
+                    .update_source_revision(entry.source_id, &candidate_revision)
+                    .map_err(retain_backup)?;
 
                 let (next_state, next_approved, next_locked) = if is_ai {
                     (MemoryTrustState::AiUnreviewed, None, false)
                 } else {
                     match entry.trust_state {
                         MemoryTrustState::ActiveRule => {
-                            let _ = self.state_db.mark_memory_and_rules_pending_review(
-                                entry.memory_id,
-                                entry.source_id,
-                            );
+                            self.state_db
+                                .mark_memory_and_rules_pending_review(
+                                    entry.memory_id,
+                                    entry.source_id,
+                                )
+                                .map_err(retain_backup)?;
                             (
                                 MemoryTrustState::ChangedPendingReview,
                                 entry.approved_revision.clone(),
@@ -2107,17 +2252,19 @@ impl VaultMemoryPort for LocalMemoryService {
                     }
                 };
 
-                self.state_db.update_memory_entry_content_and_state(
-                    entry.memory_id,
-                    req.kind,
-                    clean_title,
-                    &normalized_tags,
-                    next_state,
-                    &candidate_revision,
-                    next_approved.as_ref(),
-                    next_locked,
-                    entry.superseded_by,
-                )?;
+                self.state_db
+                    .update_memory_entry_content_and_state(
+                        entry.memory_id,
+                        req.kind,
+                        clean_title,
+                        &normalized_tags,
+                        next_state,
+                        &candidate_revision,
+                        next_approved.as_ref(),
+                        next_locked,
+                        entry.superseded_by,
+                    )
+                    .map_err(retain_backup)?;
 
                 for ev in &req.evidence {
                     let (v_exists, v_match) = self.verify_evidence_against_project(&code_root, ev);
@@ -2138,7 +2285,7 @@ impl VaultMemoryPort for LocalMemoryService {
                     memory_id: entry.memory_id,
                     source_id: Some(entry.source_id),
                     vault_id: entry.vault_id,
-                    relative_path: entry.relative_path,
+                    relative_path: entry.relative_path.clone(),
                     revision: candidate_revision,
                     persisted: true,
                     visibility: if next_state == MemoryTrustState::AiUnreviewed {
@@ -2152,22 +2299,25 @@ impl VaultMemoryPort for LocalMemoryService {
                     similar_existing: Vec::new(),
                 };
 
-                if let Ok(json) = serde_json::to_string(&resp) {
-                    let _ = self.state_db.record_idempotency_receipt(
+                let json = serde_json::to_string(&resp).map_err(|err| {
+                    retain_backup(CoreError::new(
+                        ErrorCode::Internal,
+                        format!("failed to serialize memory update receipt: {err}"),
+                    ))
+                })?;
+                self.state_db
+                    .finish_operation(op_id, "committed", Some(&json), None)
+                    .map_err(retain_backup)?;
+                self.state_db
+                    .record_idempotency_receipt(
                         &binding_scope_key,
                         clean_idem,
                         &fingerprint,
                         entry.memory_id,
                         &json,
-                    );
-                    let _ = self
-                        .state_db
-                        .finish_operation(op_id, "committed", Some(&json), None);
-                } else {
-                    let _ = self
-                        .state_db
-                        .finish_operation(op_id, "committed", None, None);
-                }
+                    )
+                    .map_err(retain_backup)?;
+                let _ = backup.remove();
 
                 let _ = self.state_db.record_memory_audit(
                     if is_ai { "agent" } else { "human" },
@@ -2702,26 +2852,18 @@ impl VaultMemoryPort for LocalMemoryService {
             "pre_rollback_backup",
         )?;
 
-        let op_id = OperationId::new();
-        let parent_dir = abs_path.parent().ok_or_else(|| {
-            CoreError::new(
-                ErrorCode::InvalidPath,
-                "memory file has no parent directory",
-            )
-        })?;
-        let tmp_path = parent_dir.join(format!(".weftleaf-tmp-{op_id}.tmp"));
-        let bak_path = parent_dir.join(format!(".weftleaf-bak-{op_id}.bak"));
-        write_and_sync(&tmp_path, &snap_bytes)?;
-        if let Err(err) = replace_existing_file_with_backup(&abs_path, &tmp_path, &bak_path, op_id)
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        let _ = std::fs::remove_file(&bak_path);
+        let (op_id, bak_path, backup) = self.replace_memory_file(
+            &entry,
+            &abs_path,
+            &current_bytes,
+            &snap_bytes,
+            "memory_rollback",
+        )?;
+        let retain_backup = |err| self.retain_memory_backup(&entry, op_id, &bak_path, err);
 
-        let _ = self
-            .state_db
-            .update_source_revision(entry.source_id, &restored_rev);
+        self.state_db
+            .update_source_revision(entry.source_id, &restored_rev)
+            .map_err(retain_backup)?;
 
         let text = String::from_utf8_lossy(&snap_bytes);
         let header = extract_memory_header(&text);
@@ -2731,9 +2873,9 @@ impl VaultMemoryPort for LocalMemoryService {
         // If it was an ActiveRule, downgrade to ChangedPendingReview so re-activation is explicit.
         let next_state = match entry.trust_state {
             MemoryTrustState::ActiveRule => {
-                let _ = self
-                    .state_db
-                    .mark_memory_and_rules_pending_review(entry.memory_id, entry.source_id);
+                self.state_db
+                    .mark_memory_and_rules_pending_review(entry.memory_id, entry.source_id)
+                    .map_err(retain_backup)?;
                 MemoryTrustState::ChangedPendingReview
             }
             MemoryTrustState::Approved => MemoryTrustState::Approved,
@@ -2745,17 +2887,24 @@ impl VaultMemoryPort for LocalMemoryService {
             entry.approved_revision.clone()
         };
 
-        let updated = self.state_db.update_memory_entry_content_and_state(
-            entry.memory_id,
-            kind,
-            &title,
-            &header.tags,
-            next_state,
-            &restored_rev,
-            next_approved.as_ref(),
-            true,
-            entry.superseded_by,
-        )?;
+        let updated = self
+            .state_db
+            .update_memory_entry_content_and_state(
+                entry.memory_id,
+                kind,
+                &title,
+                &header.tags,
+                next_state,
+                &restored_rev,
+                next_approved.as_ref(),
+                true,
+                entry.superseded_by,
+            )
+            .map_err(retain_backup)?;
+        self.state_db
+            .finish_operation(op_id, "committed", None, None)
+            .map_err(retain_backup)?;
+        let _ = backup.remove();
 
         let _ = self.state_db.record_memory_audit(
             "human",
@@ -3010,6 +3159,476 @@ mod tests {
         (tmp, storage, index, memory)
     }
 
+    fn create_test_project(
+        root: &Path,
+        storage: &LocalVaultStorage,
+        memory: &LocalMemoryService,
+    ) -> (ProjectSummary, PathBuf) {
+        let memory_root = root.join("memory");
+        let code_root = root.join("repo");
+        std::fs::create_dir_all(&memory_root).unwrap();
+        std::fs::create_dir_all(&code_root).unwrap();
+        let vault = storage
+            .open_vault_with_kind(&memory_root, VaultKind::Memory, Some(MemoryScope::Project))
+            .unwrap();
+        let project = memory
+            .create_project(&CreateProjectRequest {
+                name: "test".into(),
+                code_root_path: code_root.to_string_lossy().into_owned(),
+                project_memory_vault_id: vault.vault_id,
+                global_memory_vault_id: None,
+            })
+            .unwrap();
+        (project, memory_root)
+    }
+
+    fn test_memory_request(project_id: ProjectId, title: &str, body: &str) -> MemoryWriteRequest {
+        MemoryWriteRequest {
+            project_id: Some(project_id),
+            target_scope: Some(MemoryScope::Project),
+            mode: MemoryWriteMode::Create,
+            kind: MemoryKind::Pitfall,
+            title: title.into(),
+            body_md: body.into(),
+            tags: vec!["rust/io".into()],
+            evidence: Vec::new(),
+            idempotency_key: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    #[test]
+    fn memory_replacements_retain_exact_backups_on_conflict_and_read_failure() {
+        const EXTERNAL: &[u8] = b"external edit\r\n\xff\x00";
+        for rollback in [false, true] {
+            for fault in [
+                MemoryWriteFaultPoint::ExternalEditBeforeReplace(EXTERNAL),
+                MemoryWriteFaultPoint::UnreadableReplacementBackup,
+                MemoryWriteFaultPoint::AfterDiskBeforeStateCommit,
+            ] {
+                let (tmp, storage, _index, memory) = setup_env();
+                let (project, root) = create_test_project(tmp.path(), &storage, &memory);
+                let created = memory
+                    .memory_write(
+                        &AuthContext::DesktopAdmin,
+                        &test_memory_request(project.project_id, "Original", "old body"),
+                    )
+                    .unwrap();
+                let path = root.join(&created.relative_path);
+                let previous = std::fs::read(&path).unwrap();
+                let entry = memory
+                    .state_db
+                    .get_memory_entry_by_id(created.memory_id)
+                    .unwrap();
+                let snapshot = memory
+                    .save_snapshot_before_modify(
+                        &root,
+                        &entry,
+                        b"# Restored\n",
+                        &SourceRevision::from_bytes(b"# Restored\n"),
+                        "test",
+                    )
+                    .unwrap();
+                memory.set_fault_point(Some(fault));
+                let err = if rollback {
+                    memory
+                        .rollback_memory(&RollbackMemoryRequest {
+                            memory_id: created.memory_id,
+                            snapshot_id: snapshot.snapshot_id,
+                            expected_revision: created.revision.clone(),
+                        })
+                        .unwrap_err()
+                } else {
+                    let mut req = test_memory_request(project.project_id, "Updated", "new body");
+                    req.mode = MemoryWriteMode::Update {
+                        memory_id: created.memory_id,
+                        expected_revision: created.revision.clone(),
+                    };
+                    memory
+                        .memory_write(&AuthContext::DesktopAdmin, &req)
+                        .unwrap_err()
+                };
+                let expected_code = match fault {
+                    MemoryWriteFaultPoint::ExternalEditBeforeReplace(_) => {
+                        ErrorCode::RevisionConflict
+                    }
+                    MemoryWriteFaultPoint::UnreadableReplacementBackup => {
+                        ErrorCode::SourceUnreadable
+                    }
+                    _ => ErrorCode::Internal,
+                };
+                assert_eq!(err.code, expected_code);
+                assert!(err.recoverable);
+                let op_id = err.operation_id.unwrap();
+                let backup = path
+                    .parent()
+                    .unwrap()
+                    .join(format!(".weftleaf-bak-{op_id}.bak"));
+                let expected =
+                    if matches!(fault, MemoryWriteFaultPoint::ExternalEditBeforeReplace(_)) {
+                        EXTERNAL
+                    } else {
+                        &previous
+                    };
+                assert_eq!(std::fs::read(&backup).unwrap(), expected);
+                let state = memory
+                    .state_db
+                    .get_memory_entry_by_id(created.memory_id)
+                    .unwrap();
+                assert_eq!(state.current_revision, created.revision);
+                assert_eq!(state.trust_state, MemoryTrustState::ChangedPendingReview);
+                assert_eq!(
+                    memory
+                        .state_db
+                        .lookup_operation(op_id)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "in_progress"
+                );
+
+                let reopened = LocalVaultStorage::open(
+                    &tmp.path().join("state.sqlite"),
+                    tmp.path().join("config.toml"),
+                )
+                .unwrap();
+                let recoveries = reopened.list_recoveries(entry.vault_id).unwrap();
+                let recovery = recoveries
+                    .iter()
+                    .find(|r| Path::new(&r.recovery_path) == backup)
+                    .unwrap();
+                assert_eq!(std::fs::read(&recovery.recovery_path).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn memory_replacements_keep_backups_when_state_commit_fails() {
+        for rollback in [false, true] {
+            for table in ["memory_entries", "operation_journal"] {
+                let (tmp, storage, _index, memory) = setup_env();
+                let (project, root) = create_test_project(tmp.path(), &storage, &memory);
+                let created = memory
+                    .memory_write(
+                        &AuthContext::DesktopAdmin,
+                        &test_memory_request(project.project_id, "Original", "old body"),
+                    )
+                    .unwrap();
+                let entry = memory
+                    .state_db
+                    .get_memory_entry_by_id(created.memory_id)
+                    .unwrap();
+                let path = root.join(&created.relative_path);
+                let previous = std::fs::read(&path).unwrap();
+                let snapshot = memory
+                    .save_snapshot_before_modify(
+                        &root,
+                        &entry,
+                        b"# Restored\n",
+                        &SourceRevision::from_bytes(b"# Restored\n"),
+                        "test",
+                    )
+                    .unwrap();
+                memory
+                    .state_db
+                    .with_conn(|conn| {
+                        conn.execute_batch(&format!(
+                            "CREATE TEMP TRIGGER fail_memory_commit BEFORE UPDATE ON {table}
+                    BEGIN SELECT RAISE(ABORT, 'injected state commit failure'); END;"
+                        ))
+                        .unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut update = test_memory_request(project.project_id, "Updated", "new body");
+                update.mode = MemoryWriteMode::Update {
+                    memory_id: created.memory_id,
+                    expected_revision: created.revision.clone(),
+                };
+                let err = if rollback {
+                    memory
+                        .rollback_memory(&RollbackMemoryRequest {
+                            memory_id: created.memory_id,
+                            snapshot_id: snapshot.snapshot_id,
+                            expected_revision: created.revision.clone(),
+                        })
+                        .unwrap_err()
+                } else {
+                    memory
+                        .memory_write(&AuthContext::DesktopAdmin, &update)
+                        .unwrap_err()
+                };
+                assert!(err.recoverable);
+                let op_id = err.operation_id.unwrap();
+                let backup = path
+                    .parent()
+                    .unwrap()
+                    .join(format!(".weftleaf-bak-{op_id}.bak"));
+                assert_eq!(std::fs::read(&backup).unwrap(), previous);
+                assert!(
+                    storage
+                        .list_recoveries(entry.vault_id)
+                        .unwrap()
+                        .iter()
+                        .any(|recovery| Path::new(&recovery.recovery_path) == backup)
+                );
+                assert_eq!(
+                    memory
+                        .state_db
+                        .lookup_operation(op_id)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "in_progress"
+                );
+                if table == "memory_entries" {
+                    assert_eq!(
+                        memory
+                            .state_db
+                            .get_memory_entry_by_id(created.memory_id)
+                            .unwrap()
+                            .current_revision,
+                        created.revision
+                    );
+                }
+                assert!(
+                    memory
+                        .state_db
+                        .lookup_idempotency_receipt(
+                            &format!("admin:{}", project.project_id),
+                            &update.idempotency_key,
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_browse_verifies_only_page_candidates_and_pages_past_drift() {
+        let (tmp, storage, _index, memory) = setup_env();
+        let (project, root) = create_test_project(tmp.path(), &storage, &memory);
+        let mut entries = Vec::new();
+        for n in 0..6 {
+            entries.push(
+                memory
+                    .memory_write(
+                        &AuthContext::DesktopAdmin,
+                        &test_memory_request(
+                            project.project_id,
+                            &format!("Entry {n}"),
+                            "approved body",
+                        ),
+                    )
+                    .unwrap(),
+            );
+        }
+        memory
+            .state_db
+            .with_conn(|conn| {
+                conn.execute("UPDATE memory_entries SET updated_at_ms = 100", [])
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entries.sort_by_key(|e| e.memory_id);
+        for n in [0, 5] {
+            std::fs::write(
+                root.join(&entries[n].relative_path),
+                b"unreviewed external edit",
+            )
+            .unwrap();
+        }
+        let mut req = SearchMemoryRequest {
+            project_id: Some(project.project_id),
+            query: None,
+            tags: vec!["rust/io".into()],
+            scope: None,
+            kind: None,
+            limit: Some(2),
+            cursor: None,
+        };
+        memory
+            .live_revision_reads
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let first = memory
+            .search_memory(&AuthContext::DesktopAdmin, &req)
+            .unwrap();
+        assert_eq!(
+            first.hits.iter().map(|h| h.memory_id).collect::<Vec<_>>(),
+            vec![entries[1].memory_id, entries[2].memory_id]
+        );
+        assert_eq!(
+            memory
+                .live_revision_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            memory
+                .state_db
+                .get_memory_entry_by_id(entries[5].memory_id)
+                .unwrap()
+                .trust_state,
+            MemoryTrustState::Approved
+        );
+        assert_eq!(first.hits[0].revision, entries[1].revision);
+        assert_eq!(first.hits[0].trust_badge, MemoryTrustBadge::Approved);
+        req.cursor = first.next_cursor.clone();
+        let second = memory
+            .search_memory(&AuthContext::DesktopAdmin, &req)
+            .unwrap();
+        assert_eq!(
+            second.hits.iter().map(|h| h.memory_id).collect::<Vec<_>>(),
+            vec![entries[3].memory_id, entries[4].memory_id]
+        );
+        assert_eq!(
+            memory
+                .live_revision_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5
+        );
+        req.cursor = second.next_cursor;
+        let last = memory
+            .search_memory(&AuthContext::DesktopAdmin, &req)
+            .unwrap();
+        assert!(last.hits.is_empty());
+        assert!(last.next_cursor.is_none());
+        assert_eq!(
+            memory
+                .live_revision_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            6
+        );
+
+        let mut cursor = decode_cursor(first.next_cursor.as_ref().unwrap()).unwrap();
+        cursor.after = None;
+        cursor.offset = usize::MAX;
+        req.cursor = Some(encode_cursor(&cursor).unwrap());
+        let out_of_range = memory
+            .search_memory(&AuthContext::DesktopAdmin, &req)
+            .unwrap();
+        assert!(out_of_range.hits.is_empty());
+        assert!(out_of_range.next_cursor.is_none());
+        cursor.scope_key = "another binding".into();
+        req.cursor = Some(encode_cursor(&cursor).unwrap());
+        assert_eq!(
+            memory
+                .search_memory(&AuthContext::DesktopAdmin, &req)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn memory_search_excludes_external_drift_with_and_without_index_hits() {
+        for indexed in [false, true] {
+            let (tmp, storage, index, memory) = setup_env();
+            let (project, root) = create_test_project(tmp.path(), &storage, &memory);
+            let created = memory
+                .memory_write(
+                    &AuthContext::DesktopAdmin,
+                    &test_memory_request(project.project_id, "Approved", "needle approved body"),
+                )
+                .unwrap();
+            if indexed {
+                index
+                    .index_source_id(created.vault_id, created.source_id.unwrap())
+                    .unwrap();
+            }
+            std::fs::write(
+                root.join(&created.relative_path),
+                b"needle external unreviewed body",
+            )
+            .unwrap();
+            let response = memory
+                .search_memory(
+                    &AuthContext::DesktopAdmin,
+                    &SearchMemoryRequest {
+                        project_id: Some(project.project_id),
+                        query: Some("needle".into()),
+                        tags: Vec::new(),
+                        scope: None,
+                        kind: None,
+                        limit: Some(10),
+                        cursor: None,
+                    },
+                )
+                .unwrap();
+            assert!(response.hits.is_empty());
+            assert_eq!(
+                memory
+                    .state_db
+                    .get_memory_entry_by_id(created.memory_id)
+                    .unwrap()
+                    .trust_state,
+                MemoryTrustState::ChangedPendingReview
+            );
+        }
+    }
+
+    #[test]
+    fn memory_search_preserves_matching_fts_excerpt_and_rejects_old_index_revision() {
+        let (tmp, storage, index, memory) = setup_env();
+        let (project, _root) = create_test_project(tmp.path(), &storage, &memory);
+        let body = format!(
+            "{}\n\n## Match\nalpha is separate from beta.\n",
+            "Neutral introduction. ".repeat(40)
+        );
+        let created = memory
+            .memory_write(
+                &AuthContext::DesktopAdmin,
+                &test_memory_request(project.project_id, "Search example", &body),
+            )
+            .unwrap();
+        index
+            .index_source_id(created.vault_id, created.source_id.unwrap())
+            .unwrap();
+        let indexed = index
+            .search_notes(&SearchNotesRequest {
+                vault_id: created.vault_id,
+                query: "alpha beta".into(),
+                tag_filter: None,
+                limit: Some(10),
+                cursor: None,
+            })
+            .unwrap();
+        let expected = &indexed.hits[0].snippet;
+        assert!(expected.contains("alpha") && expected.contains("beta"));
+        let req = SearchMemoryRequest {
+            project_id: Some(project.project_id),
+            query: Some("alpha beta".into()),
+            tags: Vec::new(),
+            scope: None,
+            kind: None,
+            limit: Some(10),
+            cursor: None,
+        };
+        let response = memory
+            .search_memory(&AuthContext::DesktopAdmin, &req)
+            .unwrap();
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(&response.hits[0].snippet, expected);
+        assert_eq!(response.hits[0].revision, created.revision);
+        let mut update =
+            test_memory_request(project.project_id, "Search example", "replacement body");
+        update.mode = MemoryWriteMode::Update {
+            memory_id: created.memory_id,
+            expected_revision: created.revision,
+        };
+        memory
+            .memory_write(&AuthContext::DesktopAdmin, &update)
+            .unwrap();
+        assert!(
+            memory
+                .search_memory(&AuthContext::DesktopAdmin, &req)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+    }
+
     #[test]
     fn dual_domain_overlap_and_logical_deactivation_preserve_audit() {
         let (tmp, storage, _index, memory) = setup_env();
@@ -3210,6 +3829,13 @@ mod tests {
             .unwrap();
         assert_eq!(rolled.entry.current_revision, created.revision);
         assert_eq!(rolled.entry.title, "初始标题");
+        assert!(std::fs::read_dir(&pmv_root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".weftleaf-bak-")
+        }));
     }
 
     #[test]

@@ -353,7 +353,7 @@ impl WeftleafApp {
                 .spawn(async move { prepare_clipboard_payload(payload) })
                 .await;
 
-            let outcome: Result<Vec<PersistedPasteEntry>, CoreError> = match prepared_res {
+            let (entries, error) = match prepared_res {
                 Ok(items) => {
                     let mut saved_entries = Vec::with_capacity(items.len());
                     let mut first_err: Option<CoreError> = None;
@@ -372,95 +372,102 @@ impl WeftleafApp {
                                 alt_text: item.alt_text,
                             }),
                             Err(err) => {
-                                if first_err.is_none() {
+                                if err.code == ErrorCode::TransportDisconnected {
                                     first_err = Some(err);
+                                    break;
                                 }
+                                first_err.get_or_insert(err);
                             }
                         }
                     }
-                    if !saved_entries.is_empty() {
-                        Ok(saved_entries)
-                    } else {
-                        Err(first_err.unwrap_or_else(|| {
-                            CoreError::new(ErrorCode::Internal, "保存粘贴的图片失败")
-                        }))
-                    }
+                    (saved_entries, first_err)
                 }
-                Err(reason) => Err(CoreError::new(ErrorCode::UnsupportedEncoding, reason)),
+                Err(reason) => (
+                    Vec::new(),
+                    Some(CoreError::new(ErrorCode::UnsupportedEncoding, reason)),
+                ),
             };
 
             let _ = this.update_in(cx, |view, window, cx| {
                 view.active_image_pastes = view.active_image_pastes.saturating_sub(1);
-                match outcome {
-                    Ok(entries) => {
-                        let mut markdown_parts = Vec::with_capacity(entries.len());
-                        let mut saved_paths = Vec::with_capacity(entries.len());
+                if !entries.is_empty()
+                    || error
+                        .as_ref()
+                        .is_some_and(|e| e.code == ErrorCode::TransportDisconnected)
+                {
+                    let parent = crate::view_models::parent_dir(&from_relative_path);
+                    let assets = if parent.is_empty() {
+                        "assets".to_owned()
+                    } else {
+                        format!("{parent}/assets")
+                    };
+                    view.refresh_browsed_directory(vault_id, parent, window, cx);
+                    view.refresh_browsed_directory(vault_id, &assets, window, cx);
+                }
+                view.banner_error = error;
+                if entries.is_empty() {
+                    view.info_notice = None;
+                } else {
+                    let mut markdown_parts = Vec::with_capacity(entries.len());
+                    let mut saved_paths = Vec::with_capacity(entries.len());
 
-                        for entry in entries {
-                            let rel_md = entry.saved.markdown_relative_path.clone();
-                            let dims = inspect_image_dimensions(entry.saved.format, &entry.bytes);
-                            let key = ImageKey::local(vault_id, &from_relative_path, &rel_md);
-                            view.image_cache.insert_loaded(
-                                key,
-                                entry.saved.format,
-                                entry.bytes,
-                                Some(entry.saved.vault_relative_path.clone()),
-                                dims,
-                            );
-                            markdown_parts.push(format_markdown_image(&entry.alt_text, &rel_md));
-                            saved_paths.push(rel_md);
-                        }
+                    for entry in entries {
+                        let rel_md = entry.saved.markdown_relative_path.clone();
+                        let dims = inspect_image_dimensions(entry.saved.format, &entry.bytes);
+                        let key = ImageKey::local(vault_id, &from_relative_path, &rel_md);
+                        view.image_cache.insert_loaded(
+                            key,
+                            entry.saved.format,
+                            entry.bytes,
+                            Some(entry.saved.vault_relative_path.clone()),
+                            dims,
+                        );
+                        markdown_parts.push(format_markdown_image(&entry.alt_text, &rel_md));
+                        saved_paths.push(rel_md);
+                    }
 
-                        // Refresh sidebar tree so newly created `assets/` folder & files appear.
-                        view.refresh_file_tree(window, cx);
+                    let same_vault = view.vault.as_ref().map(|v| v.vault_id) == Some(vault_id);
+                    let same_editable_doc = view
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.source_id == source_id && !s.is_readonly());
 
-                        let same_vault = view.vault.as_ref().map(|v| v.vault_id) == Some(vault_id);
-                        let same_editable_doc = view
-                            .session
-                            .as_ref()
-                            .is_some_and(|s| s.source_id == source_id && !s.is_readonly());
-
-                        let markdown_snippet = markdown_parts.join("\n\n");
-                        let inserted = if same_vault && same_editable_doc {
-                            match &target {
-                                PasteInsertTarget::MainEditor => {
-                                    view.editor.replace_selection(&markdown_snippet, window, cx);
-                                    true
-                                }
-                                PasteInsertTarget::InlineBlock(input) => {
-                                    let still_active = view.inline_edit.as_ref().is_some_and(|e| {
-                                        e.source_id == source_id && e.input == *input
+                    let markdown_snippet = markdown_parts.join("\n\n");
+                    let inserted = if same_vault && same_editable_doc {
+                        match &target {
+                            PasteInsertTarget::MainEditor => {
+                                view.editor.replace_selection(&markdown_snippet, window, cx);
+                                true
+                            }
+                            PasteInsertTarget::InlineBlock(input) => {
+                                let still_active = view
+                                    .inline_edit
+                                    .as_ref()
+                                    .is_some_and(|e| e.source_id == source_id && e.input == *input);
+                                if still_active {
+                                    input.update(cx, |state, cx| {
+                                        state.replace(markdown_snippet, window, cx);
                                     });
-                                    if still_active {
-                                        input.update(cx, |state, cx| {
-                                            state.replace(markdown_snippet, window, cx);
-                                        });
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                    true
+                                } else {
+                                    false
                                 }
                             }
-                        } else {
-                            false
-                        };
+                        }
+                    } else {
+                        false
+                    };
 
-                        let summary = if saved_paths.len() == 1 {
-                            saved_paths[0].clone()
-                        } else {
-                            format!("{} 张图片（{} 等）", saved_paths.len(), saved_paths[0])
-                        };
-                        view.banner_error = None;
-                        view.info_notice = Some(if inserted {
-                            format!("已粘贴图片至 {summary}")
-                        } else {
-                            format!("图片已保存至 {summary}（目标编辑区已切换，未自动插入链接）")
-                        });
-                    }
-                    Err(err) => {
-                        view.info_notice = None;
-                        view.banner_error = Some(err);
-                    }
+                    let summary = if saved_paths.len() == 1 {
+                        saved_paths[0].clone()
+                    } else {
+                        format!("{} 张图片（{} 等）", saved_paths.len(), saved_paths[0])
+                    };
+                    view.info_notice = Some(if inserted {
+                        format!("已粘贴图片至 {summary}")
+                    } else {
+                        format!("图片已保存至 {summary}（目标编辑区已切换，未自动插入链接）")
+                    });
                 }
                 cx.notify();
             });

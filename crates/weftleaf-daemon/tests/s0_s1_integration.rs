@@ -136,6 +136,7 @@ async fn protocol_version_mismatch_returns_explicit_error() {
             client_version: "9.9.9".to_string(),
             binding_id: None,
             binding_token: None,
+            client_pid: None,
         }),
     };
     write_frame(&mut pipe, &bad_env).await.unwrap();
@@ -448,4 +449,115 @@ async fn save_user_config_roundtrips_settings_and_updates_daemon_idle_timeout_li
         live_status.idle_shutdown_secs, 300,
         "saving UserConfig should update daemon idle_shutdown_secs live"
     );
+}
+
+#[tokio::test]
+async fn tray_resident_mode_suspends_idle_shutdown_and_disabling_rearms_idle_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ProfilePaths::resolve(Some(&tmp.path().join("profile"))).unwrap();
+
+    let mut daemon = DaemonProcessGuard::spawn(&profile, 1);
+    let mut child = daemon.take_child();
+
+    let daemon_id = {
+        let mut desktop = wait_connect(&profile, ClientKind::Desktop).await;
+        assert!(!desktop.client.get_status().await.unwrap().tray_active);
+        let active = desktop.client.set_tray_mode(true).await.unwrap();
+        assert!(active, "set_tray_mode(true) should activate tray mode");
+        let st = desktop.client.get_status().await.unwrap();
+        assert!(st.tray_active);
+        st.daemon_instance_id
+    }; // Desktop disconnects (simulating closing the main UI window)
+
+    // Wait longer than the 1s idle timeout: daemon MUST stay alive while tray resident!
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "weftleafd must stay alive past idle_timeout_secs while tray resident mode is active"
+    );
+
+    // Another client (e.g. CLI/MCP) connects to the EXACT same warm daemon instance, then disables tray mode.
+    {
+        let mut cli = wait_connect(&profile, ClientKind::Cli).await;
+        let st = cli.client.get_status().await.unwrap();
+        assert_eq!(st.daemon_instance_id, daemon_id);
+        assert!(st.tray_active);
+        let active = cli.client.set_tray_mode(false).await.unwrap();
+        assert!(!active, "set_tray_mode(false) should disable tray mode");
+    }
+
+    // With tray disabled and 0 clients, 1s idle timeout must now exit weftleafd cleanly.
+    let mut exited = false;
+    for _ in 0..30 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "daemon should exit cleanly after idle");
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("weftleafd did not exit after disabling tray mode and elapsing 1s idle timeout");
+    }
+}
+
+#[tokio::test]
+async fn explicit_shutdown_daemon_exits_cleanly_even_while_tray_resident() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ProfilePaths::resolve(Some(&tmp.path().join("profile"))).unwrap();
+
+    let mut daemon = DaemonProcessGuard::spawn(&profile, 300);
+    let mut child = daemon.take_child();
+
+    {
+        let mut desktop = wait_connect(&profile, ClientKind::Desktop).await;
+        assert!(desktop.client.set_tray_mode(true).await.unwrap());
+        desktop.client.shutdown_daemon().await.unwrap();
+    }
+
+    let mut exited = false;
+    for _ in 0..30 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "explicit ShutdownDaemon should exit weftleafd cleanly"
+            );
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("weftleafd did not exit promptly after ShutdownDaemon");
+    }
+}
+
+#[tokio::test]
+async fn no_tray_cli_flag_prevents_tray_activation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = ProfilePaths::resolve(Some(&tmp.path().join("profile"))).unwrap();
+
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_weftleafd"));
+    let child = Command::new(exe)
+        .arg("--profile-dir")
+        .arg(&profile.profile_dir)
+        .arg("--idle-timeout-secs")
+        .arg("30")
+        .arg("--no-tray")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn weftleafd with --no-tray");
+    let _guard = DaemonProcessGuard(Some(child));
+
+    let mut desktop = wait_connect(&profile, ClientKind::Desktop).await;
+    let active = desktop.client.set_tray_mode(true).await.unwrap();
+    assert!(!active, "--no-tray must reject tray activation");
+    assert!(!desktop.client.get_status().await.unwrap().tray_active);
+    desktop.client.shutdown_daemon().await.unwrap();
 }

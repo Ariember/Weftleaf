@@ -945,6 +945,29 @@ impl IpcClient {
             )),
         }
     }
+
+    pub async fn set_tray_mode(&mut self, enabled: bool) -> Result<bool, CoreError> {
+        match self
+            .send_request(ServiceRequest::SetTrayMode { enabled })
+            .await?
+        {
+            ServiceResponse::TrayModeUpdated { tray_active } => Ok(tray_active),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected TrayModeUpdated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn shutdown_daemon(&mut self) -> Result<(), CoreError> {
+        match self.send_request(ServiceRequest::ShutdownDaemon).await? {
+            ServiceResponse::ShutdownScheduled => Ok(()),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected ShutdownScheduled response, got {other:?}"),
+            )),
+        }
+    }
 }
 
 /// Attempts to connect to an already-running daemon without spawning one.
@@ -1177,6 +1200,7 @@ async fn perform_handshake(
             client_version: client_version.to_string(),
             binding_id,
             binding_token: binding_token.map(ToString::to_string),
+            client_pid: Some(std::process::id()),
         }),
     );
 

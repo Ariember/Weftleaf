@@ -22,6 +22,8 @@ pub struct DaemonStatus {
     pub active_clients: u32,
     pub pending_operations: u32,
     pub idle_shutdown_secs: u64,
+    #[serde(default)]
+    pub tray_active: bool,
     pub index_state: IndexState,
     #[serde(default)]
     pub index_generation: u64,

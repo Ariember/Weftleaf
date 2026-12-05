@@ -1818,7 +1818,7 @@ impl WeftleafApp {
             return;
         }
 
-        self.service_client.shutdown();
+        self.service_client.shutdown_daemon_and_close_worker();
         window.remove_window();
     }
 
@@ -1843,7 +1843,7 @@ impl WeftleafApp {
 
         match self.launch_staged_update_now(&staged, relaunch, cx) {
             Ok(()) => {
-                self.service_client.shutdown();
+                self.service_client.shutdown_daemon_and_close_worker();
                 true
             }
             Err(message) => {

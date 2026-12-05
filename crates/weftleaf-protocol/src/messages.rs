@@ -40,6 +40,7 @@ pub const CAPABILITY_IMPORT: &str = "import";
 pub const CAPABILITY_MEMORY: &str = "memory";
 pub const CAPABILITY_MEMORY_GOVERNANCE: &str = "memory_governance";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
+pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -62,6 +63,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY,
     CAPABILITY_MEMORY_GOVERNANCE,
     CAPABILITY_CONNECTION_AUTH,
+    CAPABILITY_TRAY_LIFECYCLE,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +82,8 @@ pub struct HandshakeRequest {
     pub binding_id: Option<BindingId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +229,11 @@ pub enum ServiceRequest {
         #[serde(default)]
         limit: usize,
     },
+    // Tray resident & explicit daemon lifecycle (DesktopAdmin only)
+    SetTrayMode {
+        enabled: bool,
+    },
+    ShutdownDaemon,
 }
 
 impl ServiceRequest {
@@ -292,6 +301,7 @@ impl ServiceRequest {
             | Self::PromoteMemoryToGlobal(_)
             | Self::RollbackMemory(_)
             | Self::ListMemoryAuditLog { .. } => CAPABILITY_MEMORY_GOVERNANCE,
+            Self::SetTrayMode { .. } | Self::ShutdownDaemon => CAPABILITY_TRAY_LIFECYCLE,
         }
     }
 }
@@ -351,6 +361,8 @@ pub enum ServiceResponse {
     MemoryPromotedToGlobal(PromoteMemoryToGlobalResponse),
     MemoryRolledBack(RollbackMemoryResponse),
     MemoryAuditLogListed(Vec<MemoryAuditEntry>),
+    TrayModeUpdated { tray_active: bool },
+    ShutdownScheduled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -474,6 +486,8 @@ mod tests {
                 target_relative_dir: String::new(),
                 source_paths: vec![r"C:\tmp\hello.md".to_string()],
             }),
+            ServiceRequest::SetTrayMode { enabled: true },
+            ServiceRequest::ShutdownDaemon,
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
@@ -482,6 +496,16 @@ mod tests {
         assert_eq!(requests[14].required_capability(), CAPABILITY_VAULT_MANAGE);
         assert_eq!(requests[15].required_capability(), CAPABILITY_ATTACHMENTS);
         assert_eq!(requests[16].required_capability(), CAPABILITY_IMPORT);
+        assert_eq!(
+            requests[17].required_capability(),
+            CAPABILITY_TRAY_LIFECYCLE
+        );
+        assert_eq!(
+            requests[18].required_capability(),
+            CAPABILITY_TRAY_LIFECYCLE
+        );
+        assert!(!requests[17].is_allowed_for_scoped_binding());
+        assert!(!requests[18].is_allowed_for_scoped_binding());
         for req in &requests {
             let cap = req.required_capability();
             assert!(

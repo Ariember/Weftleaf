@@ -225,6 +225,8 @@ async fn s3_connection_auth_scoped_hard_rejection_and_live_revocation() {
             project_id: None,
             limit: 10,
         },
+        ServiceRequest::SetTrayMode { enabled: false },
+        ServiceRequest::ShutdownDaemon,
     ];
     for req in forbidden_requests {
         let err = spoofed_scoped.client.send_request(req).await.unwrap_err();

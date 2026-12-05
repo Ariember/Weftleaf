@@ -86,6 +86,7 @@ pub struct StartupOptions {
     pub inspector_open: bool,
     pub mermaid_mode: Option<MermaidDisplayMode>,
     pub open_settings: bool,
+    pub no_tray: bool,
 }
 
 pub struct WeftleafApp {
@@ -98,6 +99,7 @@ pub struct WeftleafApp {
     pub(crate) theme_override: Option<ThemePreference>,
     startup_mode_override: bool,
     startup_inspector_override: bool,
+    no_tray: bool,
     pub(crate) palette: WeftleafPalette,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_tab: SidebarTab,
@@ -157,6 +159,7 @@ pub struct WeftleafApp {
     pub(crate) pending_navigation: Option<PendingNavigation>,
     save_in_flight_continue_nav: bool,
     pub(crate) pending_window_close: bool,
+    pub(crate) pending_full_quit: bool,
 
     // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
@@ -235,6 +238,8 @@ pub struct WeftleafApp {
     _external_poll_task: Option<Task<()>>,
     pub(crate) _picker_task: Option<Task<()>>,
     _config_save_task: Option<Task<()>>,
+    _tray_sync_task: Option<Task<()>>,
+    _full_quit_task: Option<Task<()>>,
     _quick_open_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _metadata_task: Option<Task<()>>,
@@ -491,6 +496,7 @@ impl WeftleafApp {
             theme_override: startup.theme_override,
             startup_mode_override: startup.mode.is_some() || startup.open_graph,
             startup_inspector_override: startup.inspector_open,
+            no_tray: startup.no_tray,
             palette,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
@@ -540,6 +546,7 @@ impl WeftleafApp {
             pending_navigation: None,
             save_in_flight_continue_nav: false,
             pending_window_close: false,
+            pending_full_quit: false,
             active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
             settings_section: SettingsSection::default(),
             settings,
@@ -606,6 +613,8 @@ impl WeftleafApp {
             _external_poll_task: None,
             _picker_task: None,
             _config_save_task: None,
+            _tray_sync_task: None,
+            _full_quit_task: None,
             _quick_open_task: None,
             _search_task: None,
             _metadata_task: None,
@@ -705,6 +714,7 @@ impl WeftleafApp {
                     }
                 }
 
+                view.sync_daemon_tray_mode(cx);
                 if let Some(path) = vault_to_open {
                     view.open_vault_path(path, window, cx);
                 }
@@ -746,6 +756,62 @@ impl WeftleafApp {
             }
         });
         self._external_poll_task = Some(task);
+    }
+
+    pub(crate) fn sync_daemon_tray_mode(&mut self, cx: &mut Context<Self>) {
+        if self.no_tray {
+            return;
+        }
+        let enabled = self.user_config.close_to_tray;
+        let client = self.service_client.clone();
+        let task = cx.spawn(
+            async move |this, cx| match client.set_tray_mode(enabled).await {
+                Ok(_) => {
+                    let _ = this.update(cx, |view, cx| {
+                        view.refresh_daemon_status(cx);
+                    });
+                }
+                Err(err) => {
+                    if err.code != weftleaf_core::ErrorCode::ProtocolMismatch {
+                        tracing::warn!(error = %err, enabled, "failed to sync daemon tray mode");
+                    }
+                }
+            },
+        );
+        self._tray_sync_task = Some(task);
+    }
+
+    pub(crate) fn request_full_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_full_quit = true;
+        let needs_flush = self.session.as_ref().is_some_and(|session| {
+            (session.dirty || matches!(session.save_state, SaveState::Saving))
+                && self.can_auto_save_active_session(cx)
+        });
+        if needs_flush {
+            if !self.pending_window_close {
+                self.pending_window_close = true;
+                self._auto_save_task = None;
+                self.save_active_document(false, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.finish_full_quit_now(window, cx);
+    }
+
+    fn finish_full_quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_full_quit = false;
+        self.pending_window_close = false;
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let _ = client.shutdown_daemon().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.service_client.shutdown();
+                let _ = view.maybe_launch_exit_update_installer(cx);
+                window.remove_window();
+            });
+        });
+        self._full_quit_task = Some(task);
     }
 
     pub(crate) fn persist_user_config(&mut self, cx: &mut Context<Self>) {
@@ -969,6 +1035,7 @@ impl WeftleafApp {
             .sync_from_config(&self.user_config, window, cx);
         self.sync_graph_controls_from_config(window, cx);
         self.apply_runtime_preferences(window, cx);
+        self.sync_daemon_tray_mode(cx);
         self.refresh_daemon_status(cx);
         self.info_notice = Some("已恢复默认软件设置".to_string());
         cx.notify();
@@ -2816,7 +2883,9 @@ impl WeftleafApp {
         if !session.dirty {
             if self.pending_window_close {
                 self.pending_window_close = false;
-                if self.maybe_launch_exit_update_installer(cx) {
+                if self.pending_full_quit {
+                    self.finish_full_quit_now(window, cx);
+                } else if self.maybe_launch_exit_update_installer(cx) {
                     window.remove_window();
                 }
             } else if then_continue_nav && let Some(nav) = self.pending_navigation.take() {
@@ -2945,7 +3014,9 @@ impl WeftleafApp {
                             }
                         } else if want_close {
                             view.pending_window_close = false;
-                            if view.maybe_launch_exit_update_installer(cx) {
+                            if view.pending_full_quit {
+                                view.finish_full_quit_now(window, cx);
+                            } else if view.maybe_launch_exit_update_installer(cx) {
                                 window.remove_window();
                             }
                             return;
@@ -2972,6 +3043,7 @@ impl WeftleafApp {
                         };
                         view.save_in_flight_continue_nav = false;
                         view.pending_window_close = false;
+                        view.pending_full_quit = false;
                     }
                     Ok(SaveDocumentOutcome::CommittedWithConflict {
                         new_revision,
@@ -2986,6 +3058,7 @@ impl WeftleafApp {
                         };
                         view.save_in_flight_continue_nav = false;
                         view.pending_window_close = false;
+                        view.pending_full_quit = false;
                         view.editor
                             .update_cached_revision(target_source, new_revision);
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
@@ -2999,6 +3072,7 @@ impl WeftleafApp {
                         };
                         view.save_in_flight_continue_nav = false;
                         view.pending_window_close = false;
+                        view.pending_full_quit = false;
                         view.banner_error = Some(err);
                     }
                 }

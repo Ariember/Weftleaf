@@ -66,6 +66,7 @@ enum ClientCommand {
         request: Box<ServiceRequest>,
         reply: oneshot::Sender<Result<ServiceResponse, CoreError>>,
     },
+    ShutdownDaemonAndExit,
     Shutdown,
 }
 
@@ -113,6 +114,19 @@ impl ServiceClientHandle {
                                     send_request_with_reconnect(&profile, &mut conn, *request)
                                         .await;
                                 let _ = reply.send(res);
+                            }
+                            ClientCommand::ShutdownDaemonAndExit => {
+                                info!(
+                                    "desktop IPC worker requesting daemon shutdown before exiting"
+                                );
+                                if let Some(active) = conn.as_mut() {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        active.client.shutdown_daemon(),
+                                    )
+                                    .await;
+                                }
+                                break;
                             }
                             ClientCommand::Shutdown => {
                                 info!("desktop IPC worker shutting down");
@@ -722,6 +736,23 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn set_tray_mode(&self, enabled: bool) -> Result<bool, CoreError> {
+        match self
+            .await_call(ServiceRequest::SetTrayMode { enabled })
+            .await?
+        {
+            ServiceResponse::TrayModeUpdated { tray_active } => Ok(tray_active),
+            other => Err(protocol_mismatch("TrayModeUpdated", other)),
+        }
+    }
+
+    pub async fn shutdown_daemon(&self) -> Result<(), CoreError> {
+        match self.await_call(ServiceRequest::ShutdownDaemon).await? {
+            ServiceResponse::ShutdownScheduled => Ok(()),
+            other => Err(protocol_mismatch("ShutdownScheduled", other)),
+        }
+    }
+
     async fn await_call(&self, req: ServiceRequest) -> Result<ServiceResponse, CoreError> {
         match self.send_call(req).await {
             Ok(res) => res,
@@ -730,6 +761,10 @@ impl ServiceClientHandle {
                 "background IPC channel closed before replying",
             )),
         }
+    }
+
+    pub fn shutdown_daemon_and_close_worker(&self) {
+        let _ = self.tx.try_send(ClientCommand::ShutdownDaemonAndExit);
     }
 
     pub fn shutdown(&self) {

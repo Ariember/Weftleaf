@@ -103,6 +103,7 @@ mod tests {
                 client_version: "0.1.0".into(),
                 binding_id: None,
                 binding_token: None,
+                client_pid: Some(4242),
             }),
         );
         let mut buf = Vec::new();

@@ -193,6 +193,8 @@ pub struct UserConfig {
     pub auto_save_delay_ms: u64,
     pub sync_filename_with_title: bool,
     pub recovery_drafts_enabled: bool,
+    /// Keep lightweight `weftleafd` resident in the Windows system tray when the desktop window closes.
+    pub close_to_tray: bool,
     pub idle_shutdown_secs: u64,
     pub update_auto_mode: String,
     pub update_download_source: String,
@@ -237,6 +239,7 @@ impl Default for UserConfig {
             auto_save_delay_ms: 200,
             sync_filename_with_title: true,
             recovery_drafts_enabled: true,
+            close_to_tray: true,
             idle_shutdown_secs: 60,
             update_auto_mode: AutoUpdateMode::default().as_config_str().to_string(),
             update_download_source: UpdateDownloadSource::default().as_config_str().to_string(),
@@ -459,6 +462,7 @@ mod tests {
             text_font_family: Some("Microsoft YaHei UI".to_string()),
             mono_font_family: Some("Cascadia Mono".to_string()),
             quick_font_size_adjustment: true,
+            close_to_tray: false,
             auto_save_file: false,
             auto_save_delay_ms: 3000,
             editor_font_size: 20.0,
@@ -479,6 +483,7 @@ mod tests {
         assert_eq!(cfg.text_font_family, None);
         assert_eq!(cfg.mono_font_family, None);
         assert!(!cfg.quick_font_size_adjustment);
+        assert!(cfg.close_to_tray);
         assert!(cfg.auto_save_file);
         assert_eq!(cfg.auto_save_delay_ms, 200);
         assert_eq!(cfg.editor_font_size, 16.0);

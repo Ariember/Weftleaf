@@ -2476,6 +2476,24 @@ impl WeftleafApp {
             )
             .into_any_element();
 
+        let close_to_tray_switch = Switch::new("set-close-to-tray")
+            .checked(self.user_config.close_to_tray)
+            .color(p.accent)
+            .accessibility_label("关闭界面后驻留系统托盘")
+            .on_change(cx.listener(|view, checked: &bool, window, cx| {
+                view.user_config.close_to_tray = *checked;
+                view.apply_runtime_preferences(window, cx);
+                view.sync_daemon_tray_mode(cx);
+            }));
+
+        let full_quit_btn = Button::new("set-full-quit")
+            .small()
+            .ghost()
+            .label("退出全部进程")
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.request_full_quit(window, cx);
+            }));
+
         let idle_secs = self.user_config.idle_shutdown_secs;
         let idle_slider = slider_with_reset(
             "idle-shutdown",
@@ -2526,12 +2544,18 @@ impl WeftleafApp {
                 .daemon_status
                 .as_ref()
                 .map(|st| {
+                    let tray_suffix = if st.tray_active {
+                        " · 托盘常驻"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "PID {} · 运行 {} · {} 个活跃客户端 · 空闲退出 {}",
+                        "PID {} · 运行 {} · {} 个活跃客户端 · 空闲退出 {}{}",
                         st.pid,
                         format_uptime(st.uptime_secs),
                         st.active_clients,
-                        format_idle_secs(st.idle_shutdown_secs)
+                        format_idle_secs(st.idle_shutdown_secs),
+                        tray_suffix
                     )
                 })
                 .unwrap_or_else(|| "暂无进程状态".to_string());
@@ -2699,9 +2723,21 @@ impl WeftleafApp {
                         p,
                     ),
                     setting_row(
+                        "关闭界面后驻留系统托盘",
+                        "关闭主窗口时退出界面释放显存，仅保留轻量后台 weftleafd 在托盘运行 AI 记忆服务；右键托盘图标可重新打开主界面或彻底退出全部进程。",
+                        close_to_tray_switch,
+                        p,
+                    ),
+                    setting_row(
                         "无客户端空闲自动退出",
-                        "所有窗口与命令行断开后等待该时长自动退出 weftleafd（0 为不自动退出，默认 1 分钟）。",
+                        "未启用托盘常驻时，所有窗口与命令行断开后等待该时长自动退出 weftleafd（0 为不自动退出，默认 1 分钟）；启用托盘常驻后将保持运行直至从托盘退出。",
                         idle_slider,
+                        p,
+                    ),
+                    setting_row(
+                        "彻底退出应用与后台服务",
+                        "立即保存当前笔记并停止 weftleafd 后台服务与托盘图标。",
+                        full_quit_btn,
                         p,
                     ),
                 ],

@@ -1,13 +1,15 @@
 mod indexer_worker;
+mod tray;
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 use weftleaf_core::{
@@ -21,6 +23,7 @@ use weftleaf_protocol::{
 use weftleaf_storage::{LocalMemoryService, LocalVaultIndex, LocalVaultStorage};
 
 use crate::indexer_worker::IndexerCoordinator;
+use crate::tray::{TrayAction, TrayStatusSnapshot};
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,6 +43,14 @@ struct Args {
     /// When omitted, initialized from `config.toml` (`idle_shutdown_secs`, default 60) and updated live on config save.
     #[arg(long)]
     idle_timeout_secs: Option<u64>,
+
+    /// Immediately activate Windows system tray resident mode on startup.
+    #[arg(long, conflicts_with = "no_tray")]
+    tray: bool,
+
+    /// Disallow Windows system tray activation even when requested by desktop clients.
+    #[arg(long, conflicts_with = "tray")]
+    no_tray: bool,
 }
 
 struct DaemonState {
@@ -52,12 +63,22 @@ struct DaemonState {
     index_init_error: Option<String>,
     idle_timeout_secs: AtomicU64,
     idle_timeout_override: bool,
+    tray_disabled_by_cli: bool,
+    tray_active: AtomicBool,
+    shutting_down: AtomicBool,
     active_clients: AtomicU32,
     pending_operations: AtomicU32,
+    next_conn_id: AtomicU64,
+    desktop_clients: std::sync::Mutex<HashMap<u64, u32>>,
+    #[cfg(windows)]
+    tray_handle: std::sync::Mutex<Option<tray::TrayHandle>>,
+    tray_action_tx: mpsc::UnboundedSender<TrayAction>,
+    shutdown_tx: watch::Sender<bool>,
     activity_notify: Notify,
 }
 
 impl DaemonState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         profile: ProfilePaths,
         storage: Arc<dyn VaultStoragePort>,
@@ -66,6 +87,9 @@ impl DaemonState {
         index_init_error: Option<String>,
         idle_timeout_secs: u64,
         idle_timeout_override: bool,
+        tray_disabled_by_cli: bool,
+        tray_action_tx: mpsc::UnboundedSender<TrayAction>,
+        shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         Self {
             instance_id: DaemonInstanceId::new(),
@@ -77,10 +101,110 @@ impl DaemonState {
             index_init_error,
             idle_timeout_secs: AtomicU64::new(idle_timeout_secs),
             idle_timeout_override,
+            tray_disabled_by_cli,
+            tray_active: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             active_clients: AtomicU32::new(0),
             pending_operations: AtomicU32::new(0),
+            next_conn_id: AtomicU64::new(0),
+            desktop_clients: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            tray_handle: std::sync::Mutex::new(None),
+            tray_action_tx,
+            shutdown_tx,
             activity_notify: Notify::new(),
         }
+    }
+
+    fn is_tray_active(&self) -> bool {
+        self.tray_active.load(Ordering::SeqCst)
+    }
+
+    fn active_desktop_pids(&self) -> Vec<u32> {
+        let guard = self
+            .desktop_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pids: Vec<u32> = guard.values().copied().collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    #[cfg(windows)]
+    fn set_tray_mode(self: &Arc<Self>, enabled: bool) -> bool {
+        if self.tray_disabled_by_cli || self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        if enabled {
+            let mut slot = self
+                .tray_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                self.tray_active.store(true, Ordering::SeqCst);
+                self.activity_notify.notify_waiters();
+                return true;
+            }
+
+            let weak_state = Arc::downgrade(self);
+            let status_provider: Arc<dyn Fn() -> TrayStatusSnapshot + Send + Sync> =
+                Arc::new(move || {
+                    if let Some(st) = weak_state.upgrade() {
+                        TrayStatusSnapshot {
+                            desktop_window_open: !st.active_desktop_pids().is_empty(),
+                            active_clients: st.active_clients.load(Ordering::SeqCst),
+                        }
+                    } else {
+                        TrayStatusSnapshot {
+                            desktop_window_open: false,
+                            active_clients: 0,
+                        }
+                    }
+                });
+
+            match tray::TrayHandle::start(
+                &self.profile.instance_key,
+                self.tray_action_tx.clone(),
+                status_provider,
+            ) {
+                Ok(handle) => {
+                    *slot = Some(handle);
+                    self.tray_active.store(true, Ordering::SeqCst);
+                    self.activity_notify.notify_waiters();
+                    info!(
+                        profile = %self.profile.profile_dir.display(),
+                        "weftleafd entered Windows system tray resident mode"
+                    );
+                    true
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to start Windows system tray icon");
+                    self.tray_active.store(false, Ordering::SeqCst);
+                    false
+                }
+            }
+        } else {
+            self.stop_tray();
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn stop_tray(&self) {
+        let existing = {
+            let mut slot = self
+                .tray_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.tray_active.store(false, Ordering::SeqCst);
+            slot.take()
+        };
+        if let Some(mut handle) = existing {
+            handle.stop();
+            info!("weftleafd exited Windows system tray resident mode");
+        }
+        self.activity_notify.notify_waiters();
     }
 
     fn current_idle_timeout_secs(&self) -> u64 {
@@ -141,6 +265,7 @@ impl DaemonState {
             active_clients: self.active_clients.load(Ordering::SeqCst),
             pending_operations: self.pending_operations.load(Ordering::SeqCst),
             idle_shutdown_secs: self.current_idle_timeout_secs(),
+            tray_active: self.is_tray_active(),
             index_state,
             index_generation,
             indexed_sources,
@@ -190,19 +315,44 @@ impl DaemonState {
 
 struct ClientGuard {
     state: Arc<DaemonState>,
+    desktop_conn_id: Option<u64>,
 }
 
 impl ClientGuard {
-    fn enter(state: Arc<DaemonState>) -> Self {
+    fn enter(state: Arc<DaemonState>, desktop_pid: Option<u32>) -> Self {
         let count = state.active_clients.fetch_add(1, Ordering::SeqCst) + 1;
+        let desktop_conn_id = desktop_pid.map(|pid| {
+            let conn_id = state.next_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut guard = state
+                .desktop_clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(conn_id, pid);
+            conn_id
+        });
         state.activity_notify.notify_waiters();
-        info!(active_clients = count, "IPC client connected");
-        Self { state }
+        info!(
+            active_clients = count,
+            desktop_pid = ?desktop_pid,
+            "IPC client connected"
+        );
+        Self {
+            state,
+            desktop_conn_id,
+        }
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
+        if let Some(conn_id) = self.desktop_conn_id {
+            let mut guard = self
+                .state
+                .desktop_clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&conn_id);
+        }
         let prev = self.state.active_clients.fetch_sub(1, Ordering::SeqCst);
         self.state.activity_notify.notify_waiters();
         info!(
@@ -357,8 +507,11 @@ fn main() -> std::process::ExitCode {
         let idle_timeout_override = args.idle_timeout_secs.is_some();
 
         let profile_for_server = profile.clone();
+        let start_with_tray = args.tray;
+        let tray_disabled_by_cli = args.no_tray;
         let exit_result = runtime.block_on(async move {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (tray_action_tx, tray_action_rx) = mpsc::unbounded_channel();
             let indexer =
                 local_index.map(|idx| IndexerCoordinator::start(idx, shutdown_rx.clone()));
             let state = Arc::new(DaemonState::new(
@@ -369,8 +522,19 @@ fn main() -> std::process::ExitCode {
                 index_init_error,
                 initial_idle_timeout,
                 idle_timeout_override,
+                tray_disabled_by_cli,
+                tray_action_tx,
+                shutdown_tx.clone(),
             ));
-            let res = run_windows_server(Arc::clone(&state), shutdown_tx, shutdown_rx).await;
+            if start_with_tray {
+                let state_for_tray = Arc::clone(&state);
+                let _ =
+                    tokio::task::spawn_blocking(move || state_for_tray.set_tray_mode(true)).await;
+            }
+            let res =
+                run_windows_server(Arc::clone(&state), shutdown_tx, shutdown_rx, tray_action_rx)
+                    .await;
+            state.stop_tray();
             if let Some(coord) = &state.indexer {
                 coord.cancel_all();
             }
@@ -425,12 +589,14 @@ async fn run_windows_server(
     state: Arc<DaemonState>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut tray_action_rx: mpsc::UnboundedReceiver<TrayAction>,
 ) -> Result<(), CoreError> {
     info!(
         instance_id = %state.instance_id,
         pid = std::process::id(),
         pipe = %state.profile.pipe_name,
         idle_timeout_secs = state.current_idle_timeout_secs(),
+        tray_active = state.is_tray_active(),
         state_db_schema = state.storage.state_db_schema_version(),
         "weftleafd starting named pipe IPC server"
     );
@@ -441,7 +607,7 @@ async fn run_windows_server(
         tokio::spawn(async move {
             loop {
                 let timeout_secs = idle_state.current_idle_timeout_secs();
-                if timeout_secs == 0 {
+                if timeout_secs == 0 || idle_state.is_tray_active() {
                     idle_state.activity_notify.notified().await;
                     continue;
                 }
@@ -456,6 +622,7 @@ async fn run_windows_server(
                             let latest_timeout = idle_state.current_idle_timeout_secs();
                             if latest_timeout > 0
                                 && latest_timeout == timeout_secs
+                                && !idle_state.is_tray_active()
                                 && idle_state.active_clients.load(Ordering::SeqCst) == 0
                                 && idle_state.pending_operations.load(Ordering::SeqCst) == 0
                             {
@@ -470,6 +637,90 @@ async fn run_windows_server(
                     }
                 } else {
                     idle_state.activity_notify.notified().await;
+                }
+            }
+        });
+    }
+
+    {
+        let tray_state = Arc::clone(&state);
+        let mut tray_shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = tray_shutdown_rx.changed() => {
+                        if changed.is_err() || *tray_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    action = tray_action_rx.recv() => {
+                        let Some(action) = action else {
+                            break;
+                        };
+                        match action {
+                            TrayAction::OpenMainWindow => {
+                                if tray_state.shutting_down.load(Ordering::SeqCst) {
+                                    continue;
+                                }
+                                let pids = tray_state.active_desktop_pids();
+                                let profile_dir = tray_state.profile.profile_dir.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if tray::focus_desktop_windows(&pids) {
+                                        info!(?pids, "focused existing Weftleaf main window from tray");
+                                    } else {
+                                        match tray::launch_desktop_ui(&profile_dir) {
+                                            Ok(pid) => info!(
+                                                pid,
+                                                profile = %profile_dir.display(),
+                                                "launched Weftleaf main window from tray"
+                                            ),
+                                            Err(err) => warn!(
+                                                error = %err,
+                                                "failed to launch Weftleaf main window from tray"
+                                            ),
+                                        }
+                                    }
+                                });
+                            }
+                            TrayAction::QuitAll => {
+                                if tray_state.shutting_down.swap(true, Ordering::SeqCst) {
+                                    continue;
+                                }
+                                info!("tray requested full Weftleaf exit; closing open desktop windows before stopping daemon");
+                                let quit_state = Arc::clone(&tray_state);
+                                tokio::spawn(async move {
+                                    let pids = quit_state.active_desktop_pids();
+                                    if !pids.is_empty() {
+                                        let notified_windows = tokio::task::spawn_blocking(move || {
+                                            tray::request_close_desktop_windows(&pids)
+                                        })
+                                        .await
+                                        .unwrap_or(0);
+                                        if notified_windows > 0 {
+                                            let deadline = Instant::now() + Duration::from_secs(5);
+                                            loop {
+                                                if quit_state.active_desktop_pids().is_empty()
+                                                    && quit_state.pending_operations.load(Ordering::SeqCst) == 0
+                                                {
+                                                    break;
+                                                }
+                                                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                                    warn!("timed out waiting for desktop window to close during tray exit");
+                                                    break;
+                                                };
+                                                let notified = quit_state.activity_notify.notified();
+                                                tokio::select! {
+                                                    _ = notified => {}
+                                                    _ = tokio::time::sleep(rem.min(Duration::from_millis(200))) => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = quit_state.shutdown_tx.send(true);
+                                });
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -556,7 +807,7 @@ async fn handle_connection(
         return;
     }
 
-    let auth_ctx = match first_frame.payload {
+    let (auth_ctx, desktop_pid) = match first_frame.payload {
         MessagePayload::HandshakeRequest(hs) => {
             // Establish server-verified connection AuthContext (spec section 17.1 & ADR-007).
             // Self-reported ClientKind NEVER grants privilege when binding credentials are present,
@@ -655,7 +906,12 @@ async fn handle_connection(
                 warn!(error = %err, "failed to write handshake response");
                 return;
             }
-            resolved_auth
+            let desktop_pid = if hs.client_kind == ClientKind::Desktop && resolved_auth.is_admin() {
+                hs.client_pid
+            } else {
+                None
+            };
+            (resolved_auth, desktop_pid)
         }
         _ => {
             let err = CoreError::new(
@@ -672,7 +928,7 @@ async fn handle_connection(
         }
     };
 
-    let _client_guard = ClientGuard::enter(Arc::clone(&state));
+    let _client_guard = ClientGuard::enter(Arc::clone(&state), desktop_pid);
 
     loop {
         tokio::select! {
@@ -805,6 +1061,38 @@ async fn handle_envelope(state: Arc<DaemonState>, auth: AuthContext, frame: Enve
                     MessagePayload::Error(err.with_request_id(request_id)),
                 ),
             };
+        }
+        ServiceRequest::SetTrayMode { enabled } => {
+            #[cfg(windows)]
+            let tray_active = {
+                let state_for_tray = Arc::clone(&state);
+                tokio::task::spawn_blocking(move || state_for_tray.set_tray_mode(enabled))
+                    .await
+                    .unwrap_or(false)
+            };
+            #[cfg(not(windows))]
+            let tray_active = {
+                let _ = enabled;
+                false
+            };
+            return Envelope::new(
+                request_id,
+                MessagePayload::Response(ServiceResponse::TrayModeUpdated { tray_active }),
+            );
+        }
+        ServiceRequest::ShutdownDaemon => {
+            if !state.shutting_down.swap(true, Ordering::SeqCst) {
+                info!(request_id = %request_id, "received explicit IPC ShutdownDaemon request");
+                let shutdown_tx = state.shutdown_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ = shutdown_tx.send(true);
+                });
+            }
+            return Envelope::new(
+                request_id,
+                MessagePayload::Response(ServiceResponse::ShutdownScheduled),
+            );
         }
         _ => {}
     }
@@ -981,6 +1269,10 @@ fn dispatch_storage_request(
             let clean = config.sanitized();
             storage.save_user_config(&clean)?;
             state.apply_config_idle_timeout(clean.idle_shutdown_secs);
+            #[cfg(windows)]
+            if !clean.close_to_tray && state.is_tray_active() {
+                state.stop_tray();
+            }
             Ok(ServiceResponse::UserConfigSaved)
         }
         ServiceRequest::GetIndexStatus { vault_id } => {
@@ -1183,7 +1475,9 @@ fn dispatch_storage_request(
         ServiceRequest::Health
         | ServiceRequest::GetStatus
         | ServiceRequest::RebuildIndex { .. }
-        | ServiceRequest::TriggerIndexScan { .. } => {
+        | ServiceRequest::TriggerIndexScan { .. }
+        | ServiceRequest::SetTrayMode { .. }
+        | ServiceRequest::ShutdownDaemon => {
             unreachable!("handled directly before blocking dispatch")
         }
     }

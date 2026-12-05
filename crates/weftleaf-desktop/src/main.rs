@@ -129,6 +129,10 @@ struct Args {
     /// Open the settings management panel immediately on startup.
     #[arg(long)]
     settings: bool,
+
+    /// Do not activate Windows system tray resident mode on the background daemon.
+    #[arg(long)]
+    no_tray: bool,
 }
 
 fn main() {
@@ -177,6 +181,7 @@ fn main() {
         inspector_open: args.inspector,
         mermaid_mode: args.mermaid_mode.map(Into::into),
         open_settings: args.settings,
+        no_tray: args.no_tray,
     };
 
     gpui_kit::application()

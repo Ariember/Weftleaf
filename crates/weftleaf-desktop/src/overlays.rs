@@ -44,6 +44,7 @@ pub enum PaletteCommandId {
     TriggerIndexScan,
     RebuildIndex,
     RefreshDaemon,
+    QuitAll,
 }
 
 pub struct PaletteCommandEntry {
@@ -210,6 +211,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         shortcut: "",
         keywords: "daemon status reconnect 后台 状态 重连",
     },
+    PaletteCommandEntry {
+        id: PaletteCommandId::QuitAll,
+        label: "完全退出 Weftleaf（停止后台服务）",
+        shortcut: "",
+        keywords: "quit exit stop daemon tray 退出 关闭 停止 后台 托盘",
+    },
 ];
 
 pub fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCommandEntry> {
@@ -277,6 +284,7 @@ impl WeftleafApp {
             PaletteCommandId::TriggerIndexScan => self.trigger_active_vault_scan(window, cx),
             PaletteCommandId::RebuildIndex => self.rebuild_active_vault_index(window, cx),
             PaletteCommandId::RefreshDaemon => self.refresh_daemon_status(cx),
+            PaletteCommandId::QuitAll => self.request_full_quit(window, cx),
         }
     }
 
@@ -1225,5 +1233,9 @@ mod tests {
                 .iter()
                 .any(|c| c.id == PaletteCommandId::GlobalSearch)
         );
+        let by_quit = filter_palette_commands("完全退出");
+        assert!(by_quit.iter().any(|c| c.id == PaletteCommandId::QuitAll));
+        let by_quit_en = filter_palette_commands("quit");
+        assert!(by_quit_en.iter().any(|c| c.id == PaletteCommandId::QuitAll));
     }
 }

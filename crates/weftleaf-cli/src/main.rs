@@ -37,6 +37,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Gracefully stop the running background weftleafd service (and remove its tray icon).
+    Stop {
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Emit controlled diagnostic information about platform, profile, and daemon connectivity.
     Diagnostics {
         /// Emit structured JSON output.
@@ -170,6 +176,7 @@ fn main() -> ExitCode {
     rt.block_on(async move {
         match cli.command {
             Commands::Status { json } => run_status(&profile, json).await,
+            Commands::Stop { json } => run_stop(&profile, json).await,
             Commands::Diagnostics { json, no_start } => {
                 run_diagnostics(&profile, json, no_start).await
             }
@@ -260,6 +267,7 @@ async fn run_status(profile: &ProfilePaths, json: bool) -> ExitCode {
             println!("  active_clients:     {}", status.active_clients);
             println!("  pending_operations: {}", status.pending_operations);
             println!("  idle_shutdown_secs: {}", status.idle_shutdown_secs);
+            println!("  tray_active:        {}", status.tray_active);
             println!("  index_state:        {}", status.index_state);
             println!("  index_generation:   {}", status.index_generation);
             println!("  indexed_sources:    {}", status.indexed_sources);
@@ -269,6 +277,41 @@ async fn run_status(profile: &ProfilePaths, json: bool) -> ExitCode {
         }
         Err(err) => {
             eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_stop(profile: &ProfilePaths, json: bool) -> ExitCode {
+    match try_connect_existing(profile, ClientKind::Cli, env!("CARGO_PKG_VERSION")).await {
+        Ok(Some(mut connected)) => match connected.client.shutdown_daemon().await {
+            Ok(()) => {
+                if json {
+                    return print_json_result(serde_json::to_string_pretty(&serde_json::json!({
+                        "stopped": true,
+                        "already_stopped": false,
+                    })));
+                }
+                println!("weftleafd shutdown scheduled");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: failed to stop weftleafd: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(None) => {
+            if json {
+                return print_json_result(serde_json::to_string_pretty(&serde_json::json!({
+                    "stopped": true,
+                    "already_stopped": true,
+                })));
+            }
+            println!("weftleafd is not running");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: failed to connect to weftleafd: {err}");
             ExitCode::FAILURE
         }
     }

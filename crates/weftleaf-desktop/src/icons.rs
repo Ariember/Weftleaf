@@ -272,6 +272,7 @@ define_weftleaf_icons! {
     // 4. Domain & Knowledge Concepts
     Network => "network.svg",
     GitFork => "git-fork.svg",
+    LayoutDashboard => "layout-dashboard.svg",
     BookOpen => "book-open.svg",
     Vault => "vault.svg",
     Tag => "tag.svg",

@@ -12,5 +12,6 @@ markdown-parser = ["dep:pulldown-cmark"]
 blake3.workspace = true
 pulldown-cmark = { workspace = true, optional = true }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

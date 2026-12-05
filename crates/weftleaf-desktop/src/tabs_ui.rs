@@ -13,9 +13,12 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
     Window, div, px, transparent_black,
 };
-use weftleaf_core::{CreateDocumentRequest, FilePreviewCategory, OperationId, is_markdown_path};
+use weftleaf_core::{
+    CreateDocumentRequest, FilePreviewCategory, OperationId, is_markdown_path, strip_canvas_ext,
+};
 use weftleaf_markdown::MermaidDisplayMode;
 
+use crate::canvas_state::CanvasSession;
 use crate::file_preview_view::category_icon;
 use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, sized_icon};
 use crate::tabs::{TabId, TabTarget};
@@ -103,6 +106,7 @@ impl WeftleafApp {
             if self.graph_open {
                 tab.target = TabTarget::Graph;
                 tab.session = None;
+                tab.canvas_session = None;
                 tab.file_preview = None;
                 tab.note_metadata = None;
             } else if let Some(session) = &self.session {
@@ -110,17 +114,28 @@ impl WeftleafApp {
                     relative_path: session.relative_path.clone(),
                 };
                 tab.session = Some(session.clone());
+                tab.canvas_session = None;
                 tab.file_preview = None;
                 tab.note_metadata = self.note_metadata.clone();
+            } else if let Some(canvas) = &self.canvas_session {
+                tab.target = TabTarget::Canvas {
+                    relative_path: canvas.relative_path.clone(),
+                };
+                tab.session = None;
+                tab.canvas_session = Some(canvas.clone());
+                tab.file_preview = None;
+                tab.note_metadata = None;
             } else if let Some(fp) = &self.file_preview {
                 tab.target = TabTarget::FilePreview {
                     relative_path: fp.preview.relative_path.clone(),
                 };
                 tab.session = None;
+                tab.canvas_session = None;
                 tab.file_preview = Some(fp.clone());
                 tab.note_metadata = None;
             } else if tab.target.is_empty() {
                 tab.session = None;
+                tab.canvas_session = None;
                 tab.file_preview = None;
                 tab.note_metadata = None;
             }
@@ -140,7 +155,26 @@ impl WeftleafApp {
             tab.mermaid_preview_mode = self.mermaid_preview_mode;
             tab.history = self.history.clone();
             tab.session = Some(session.clone());
+            tab.canvas_session = None;
             tab.file_preview = None;
+        }
+        self.scroll_active_tab_into_view();
+    }
+
+    /// Ensures the active tab mirrors a freshly opened/saved infinite canvas session.
+    pub(crate) fn sync_active_tab_canvas(&mut self, canvas: &CanvasSession) {
+        let tab_id = self
+            .tabs
+            .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
+            tab.target = TabTarget::Canvas {
+                relative_path: canvas.relative_path.clone(),
+            };
+            tab.history = self.history.clone();
+            tab.session = None;
+            tab.canvas_session = Some(canvas.clone());
+            tab.file_preview = None;
+            tab.note_metadata = None;
         }
         self.scroll_active_tab_into_view();
     }
@@ -156,6 +190,7 @@ impl WeftleafApp {
             };
             tab.history = self.history.clone();
             tab.session = None;
+            tab.canvas_session = None;
             tab.file_preview = self.file_preview.clone();
             tab.note_metadata = None;
         }
@@ -191,10 +226,14 @@ impl WeftleafApp {
 
     fn active_session_needs_flush(&self) -> bool {
         !self.graph_open
-            && self
+            && (self
                 .session
                 .as_ref()
                 .is_some_and(|s| s.dirty || matches!(s.save_state, SaveState::Saving))
+                || self
+                    .canvas_session
+                    .as_ref()
+                    .is_some_and(|c| c.dirty || matches!(c.save_state, SaveState::Saving)))
     }
 
     // ── Public tab actions (safe with real-time save & conflict guards) ────────
@@ -230,6 +269,8 @@ impl WeftleafApp {
             return;
         }
         self.dismiss_inline_block_edit();
+        self.commit_canvas_inline_edit(window, cx);
+        self.close_canvas_popovers(cx);
         self.stash_active_tab();
         self.tabs.set_active(tab_id);
         self.load_active_tab_into_workspace(window, cx);
@@ -255,6 +296,8 @@ impl WeftleafApp {
             self.graph_open = false;
             self.graph.interaction.reset();
             self.session = None;
+            self.canvas_session = None;
+            self.canvas_ui.dismiss_all();
             self.file_preview = None;
             self.note_metadata = None;
             self.preview_loading = false;
@@ -274,6 +317,8 @@ impl WeftleafApp {
                 self.graph_open = false;
                 self.graph.interaction.reset();
                 self.session = None;
+                self.canvas_session = None;
+                self.canvas_ui.dismiss_all();
                 self.file_preview = None;
                 self.note_metadata = None;
                 self.preview_loading = false;
@@ -282,6 +327,8 @@ impl WeftleafApp {
             TabTarget::Graph => {
                 self.graph_open = true;
                 self.session = None;
+                self.canvas_session = None;
+                self.canvas_ui.dismiss_all();
                 self.file_preview = None;
                 self.note_metadata = None;
                 self.preview_loading = false;
@@ -299,6 +346,8 @@ impl WeftleafApp {
             TabTarget::Note { relative_path } => {
                 self.graph_open = false;
                 self.graph.interaction.reset();
+                self.canvas_session = None;
+                self.canvas_ui.dismiss_all();
                 self.file_preview = None;
                 self.preview_loading = false;
                 let reusable = tab
@@ -321,10 +370,30 @@ impl WeftleafApp {
                     self.open_document_now(relative_path, None, false, window, cx);
                 }
             }
+            TabTarget::Canvas { relative_path } => {
+                self.graph_open = false;
+                self.graph.interaction.reset();
+                self.session = None;
+                self.file_preview = None;
+                self.note_metadata = None;
+                self.canvas_ui.dismiss_all();
+                if let Some(canvas) = tab.canvas_session {
+                    self.canvas_session = Some(canvas);
+                    self.preview_loading = false;
+                    self.check_active_canvas_external_state(window, cx);
+                    self.load_canvas_file_snippets(window, cx);
+                    self.restore_focus(window, cx);
+                } else {
+                    self.canvas_session = None;
+                    self.open_canvas_now(relative_path, false, window, cx);
+                }
+            }
             TabTarget::FilePreview { relative_path } => {
                 self.graph_open = false;
                 self.graph.interaction.reset();
                 self.session = None;
+                self.canvas_session = None;
+                self.canvas_ui.dismiss_all();
                 self.note_metadata = None;
                 if let Some(fp) = tab.file_preview {
                     self.file_preview = Some(fp);
@@ -385,6 +454,8 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_inline_block_edit();
+        self.commit_canvas_inline_edit(window, cx);
+        self.close_canvas_popovers(cx);
         self.stash_active_tab();
         let target = TabTarget::from_relative_path(relative_path.clone());
         let cached = if is_markdown_path(&relative_path) {
@@ -427,6 +498,8 @@ impl WeftleafApp {
 
     pub(crate) fn new_empty_tab_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_inline_block_edit();
+        self.commit_canvas_inline_edit(window, cx);
+        self.close_canvas_popovers(cx);
         self.stash_active_tab();
         self.tabs.open_new_tab(
             TabTarget::Empty,
@@ -664,6 +737,7 @@ impl WeftleafApp {
         if self.tabs.active_id() != Some(tab_id) {
             if let Some(tab) = self.tabs.get_mut(tab_id) {
                 tab.session = None;
+                tab.canvas_session = None;
                 tab.file_preview = None;
                 tab.note_metadata = None;
             }
@@ -676,6 +750,9 @@ impl WeftleafApp {
                     self.editor.evict_document(session.source_id);
                 }
                 self.open_document_now(relative_path, None, false, window, cx);
+            }
+            TabTarget::Canvas { relative_path } => {
+                self.open_canvas_now(relative_path, false, window, cx);
             }
             TabTarget::FilePreview { relative_path } => {
                 self.open_file_preview_now(relative_path, false, window, cx);
@@ -1347,6 +1424,7 @@ impl WeftleafApp {
                 let is_active = active_id == Some(tab_id);
                 let is_dirty = if is_active {
                     self.session.as_ref().is_some_and(|s| s.dirty)
+                        || self.canvas_session.as_ref().is_some_and(|c| c.dirty)
                 } else {
                     tab.is_dirty()
                 };
@@ -1360,6 +1438,13 @@ impl WeftleafApp {
                             .next()
                             .unwrap_or(&s.relative_path);
                         display_note_name(name).to_string()
+                    } else if let Some(c) = &self.canvas_session {
+                        let name = c
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&c.relative_path);
+                        strip_canvas_ext(name).to_string()
                     } else if let Some(fp) = &self.file_preview {
                         fp.preview
                             .relative_path
@@ -1383,6 +1468,10 @@ impl WeftleafApp {
                     TabTarget::Note { .. } => (
                         WeftleafIcon::FileText,
                         if is_active { p.icon_hover } else { p.icon },
+                    ),
+                    TabTarget::Canvas { .. } => (
+                        WeftleafIcon::LayoutDashboard,
+                        if is_active { p.accent } else { p.icon },
                     ),
                     TabTarget::FilePreview { relative_path } => {
                         let (icon, color) =

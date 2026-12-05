@@ -1,7 +1,7 @@
 # Weftleaf 实施状态追踪
 
 > 状态口径严格遵循 [WEFTLEAF_SPEC.md](WEFTLEAF_SPEC.md) 第 24.3 节：`未开始` / `进行中` / `已实现待验证` / `已验证` / `阻塞` / `暂缓`。  
-> 最后更新：2026-12-05
+> 最后更新：2026-12-06
 
 推送检查与 Windows x64 Inno Setup 安装包标签发布已配置，见 [CI 与发布验证](verification/ci-release.md)。
 
@@ -69,6 +69,7 @@
 | 侧栏文件树排序下拉菜单与全部折叠/展开切换（排序按钮由单次轮换改为点击弹出 `DropdownMenu` 分组菜单，右侧勾选当前生效项，提供「文件名 (A-Z)/(Z-A)」、「编辑时间 (从新到旧)/(从旧到新)」、「创建时间 (从新到旧)/(从旧到新)」共 3 组 6 档排序，并向后兼容地为 `DirectoryEntry` 与 `list_directory` 补充 `created_unix_ms`；左侧文件树与右侧大纲栏「全部折叠」按钮在全部折叠后自动切换为「全部展开」与 `ChevronsUpDown` 图标，文件树支持缓存复用与有界懒加载递归展开（上限 256 目录 / 32 层）且中途折叠或手动展开/收起立即取消剩余展开队列） | 已实现待验证 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 零警告、`cargo build --workspace --locked` 与 `cargo test --workspace --locked` **181/181 通过**（1 项联网单测及 1 项 doc-test 忽略；含 6 档排序与分组、目录创建时间元数据读取、懒加载递归展开/上限收敛/中途折叠取消单测）；Windows 真机下拉菜单视觉定位、点击展开/折叠动画手感与多档 DPI 缩放待人工真机复核（见 [sidebar-sort-collapse-verification.md](verification/sidebar-sort-collapse-verification.md)） |
 | 弹出面板与浮层滚轮穿透修复（为全局弹窗遮罩 `weftleaf-overlay-backdrop`、管理面板 `settings-modal-card`、管理仓库 `vault-manager-modal-card`、快速打开/全库搜索/命令面板/链接弹窗卡片，以及笔记库切换浮层遮罩与卡片统一接入 `.occlude()` 与 `.on_scroll(|_, _, cx| cx.stop_propagation())`，并补齐笔记库切换浮层打开时的 `Ctrl+滚轮` 字号缩放门控，阻止弹窗上下滚动时连带滚动底层编辑区/预览区/侧栏） | 已实现待验证 | `cargo fmt --all -- --check`、`cargo clippy -p weftleaf-desktop --all-targets --locked -- -D warnings` 零警告、`cargo test -p weftleaf-desktop --locked` **74/74 通过**（1 项联网单测忽略）；Windows 真机实际滚动交互（含触控板/鼠标滚轮、遮罩点击关闭与下拉组件滚动）待人工真机复核（见 [settings-panel-verification.md](verification/settings-panel-verification.md#管理面板与弹窗滚轮穿透修复2026-12-05)） |
 | 左侧文件列表拖拽导入与视觉反馈（支持从系统资源管理器将单个/多个外部文件及文件夹直接拖拽至左侧文件列表区或任意具体文件夹/已展开子目录导入；经 `weftleafd` 新增 `ImportFiles` IPC 与 `import` 能力统一安全落盘，提供有界上限、Unicode 文件名保留、同名自动重命名防覆盖、跳过符号链接/NTFS 联接点与 `.weftleaf`/`.git`、阻止目录导入自身或子目录及导入后即时索引；拖拽悬停时展示非阻塞虚线强调边框、柔和底纹、悬浮目标提示卡，悬停具体文件夹时同步高亮目标文件夹行、「导入」徽章与展开子树缩进引导线，导入后自动展开刷新文件树并反馈明细） | 已实现待验证 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 零警告、`cargo build --workspace --locked` 与 `cargo test --workspace --locked` **187/187 通过**（1 项联网单测及 1 项 doc-test 忽略；新增存储 Unicode/冲突/递归/Windows NTFS 联接点防护单测、跨进程 daemon `ImportFiles`+即时索引集成测试及桌面端汇总/标签单测），`weftleaf-cli` 依赖边界保持洁净；Windows 真机从资源管理器发起的 OLE 拖拽视觉反馈、取消拖拽清理及 100%–200% 多档 DPI 缩放待人工真机复核（见 [sidebar-drag-import-verification.md](verification/sidebar-drag-import-verification.md)） |
+| 笔记域无限白板（JSON Canvas v1.0，`.canvas`；`weftleaf-core::canvas` 完整兼容 Obsidian Canvas 规范与未知字段无损往返；最左侧边栏 Ribbon 新增「新建白板」图标 `layout-dashboard.svg`，点击在当前笔记库根目录自动创建空白 `未命名.canvas` 并打开；原生 GPUI 点阵无限画布支持平移/光标锚定缩放/自适应视图、文本/笔记文件（含摘要预览与一键打开）/网页链接/分组（拖动联动内部节点）4 类节点、三次贝塞尔连线与 4 向端口拖拽吸附/箭头切换/连线标签、8 向缩放手柄、Shift 框选、Obsidian 6 色悬浮操作条与底部创建坞、原生 IME 组合态安全内联编辑、100 步撤销重做及经 `weftleafd` IPC 防抖自动保存；全链路接入多标签页、侧栏文件树、空标签页与命令面板） | 已实现待验证 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 零警告、`cargo test -p weftleaf-core --locked`（37/37）与 `cargo test -p weftleaf-desktop --locked`（89/89，1 项联网单测忽略）通过，`weftleaf-cli` 保持零 GPUI/SQLite 依赖；Windows 真机窗口渲染、键鼠拖拽连线手感、中文 IME 内联输入及 100%–200% 多档 DPI 缩放待人工真机复核（见 [canvas-verification.md](verification/canvas-verification.md)） |
 
 ## S3：双域记忆库核心、连接级鉴权与桌面端治理（Phase 1）
 

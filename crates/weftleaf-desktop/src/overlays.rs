@@ -21,6 +21,7 @@ pub enum PaletteCommandId {
     QuickOpen,
     GlobalSearch,
     NewNote,
+    NewCanvas,
     NewTab,
     CloseTab,
     CloseOtherTabs,
@@ -72,6 +73,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         label: "新建 Markdown 笔记",
         shortcut: "Ctrl+N",
         keywords: "new note create 新建 笔记",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::NewCanvas,
+        label: "新建空白白板 (.canvas)",
+        shortcut: "",
+        keywords: "new canvas board whiteboard infinite 新建 白板 画布 无限",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::NewTab,
@@ -246,6 +253,7 @@ impl WeftleafApp {
             PaletteCommandId::QuickOpen => self.open_quick_open(window, cx),
             PaletteCommandId::GlobalSearch => self.open_global_search(None, window, cx),
             PaletteCommandId::NewNote => self.create_untitled_note(window, cx),
+            PaletteCommandId::NewCanvas => self.create_untitled_canvas(window, cx),
             PaletteCommandId::NewTab => self.request_new_empty_tab(window, cx),
             PaletteCommandId::CloseTab => self.request_close_active_tab(window, cx),
             PaletteCommandId::CloseOtherTabs => {

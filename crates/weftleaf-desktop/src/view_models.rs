@@ -125,6 +125,10 @@ pub enum PendingNavigation {
         target_line: Option<u32>,
         record_history: bool,
     },
+    OpenCanvas {
+        relative_path: String,
+        record_history: bool,
+    },
     OpenFilePreview {
         relative_path: String,
         record_history: bool,

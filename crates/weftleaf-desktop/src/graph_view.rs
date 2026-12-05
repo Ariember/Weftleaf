@@ -691,8 +691,11 @@ impl WeftleafApp {
         }
 
         self.dismiss_inline_block_edit();
+        self.commit_canvas_inline_edit(window, cx);
+        self.close_canvas_popovers(cx);
         self.graph_open = true;
         self.session = None;
+        self.canvas_session = None;
         self.file_preview = None;
         self.note_metadata = None;
         self.preview_loading = false;
@@ -704,6 +707,7 @@ impl WeftleafApp {
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             tab.target = crate::tabs::TabTarget::Graph;
             tab.session = None;
+            tab.canvas_session = None;
             tab.file_preview = None;
             tab.note_metadata = None;
             tab.history = self.history.clone();

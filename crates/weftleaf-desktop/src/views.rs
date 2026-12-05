@@ -13,8 +13,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
     ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent, Point, Render,
-    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent,
+    Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, img, px,
     rgb,
 };
@@ -26,12 +26,14 @@ use weftleaf_core::{
     MemoryKind, NoteMetadata, OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN,
     QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
     SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision,
-    TagSummary, UserConfig, VaultId, VaultKind, VaultSummary, generate_memory_slug,
-    is_markdown_path, render_memory_markdown,
+    TagSummary, UserConfig, VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path,
+    is_markdown_path, render_memory_markdown, strip_canvas_ext,
 };
 use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
 use crate::ai_bindings_ui::AiBindingsState;
+use crate::canvas_state::CanvasSession;
+use crate::canvas_view::CanvasUiState;
 use crate::commands::{
     CloseOverlay, CloseTab, CommandPalette, GlobalSearch, NavigateBack, NavigateForward,
     NewDocument, NewTab, NextTab, OpenSettings, OpenVaultDialog, PrevTab, QuickOpen, SaveDocument,
@@ -147,6 +149,8 @@ pub struct WeftleafApp {
     pub(crate) editor: EditorAdapter<Self>,
     pub(crate) inline_edit: Option<InlineBlockEdit>,
     pub(crate) session: Option<EditorSession>,
+    pub(crate) canvas_session: Option<CanvasSession>,
+    pub(crate) canvas_ui: CanvasUiState,
     pub(crate) file_preview: Option<FilePreviewSession>,
     pub(crate) preview_loading: bool,
     pub(crate) preview_scroll: MarkdownScrollController,
@@ -157,7 +161,7 @@ pub struct WeftleafApp {
     pub(crate) mermaid_mode_generation: u64,
     pub(crate) note_metadata: Option<NoteMetadata>,
     pub(crate) pending_navigation: Option<PendingNavigation>,
-    save_in_flight_continue_nav: bool,
+    pub(crate) save_in_flight_continue_nav: bool,
     pub(crate) pending_window_close: bool,
     pub(crate) pending_full_quit: bool,
 
@@ -234,7 +238,7 @@ pub struct WeftleafApp {
     _save_task: Option<Task<()>>,
     pub(crate) _auto_save_task: Option<Task<()>>,
     pub(crate) _recovery_task: Option<Task<()>>,
-    _external_check_task: Option<Task<()>>,
+    pub(crate) _external_check_task: Option<Task<()>>,
     _external_poll_task: Option<Task<()>>,
     pub(crate) _picker_task: Option<Task<()>>,
     _config_save_task: Option<Task<()>>,
@@ -450,9 +454,11 @@ impl WeftleafApp {
                     view.restore_focus(window, cx);
                 }
                 view.check_active_document_external_state(window, cx);
+                view.check_active_canvas_external_state(window, cx);
                 view.refresh_index_status(window, cx);
             } else {
                 view.flush_active_document_if_dirty(window, cx);
+                view.flush_active_canvas_if_dirty(window, cx);
             }
         });
 
@@ -475,6 +481,7 @@ impl WeftleafApp {
         });
 
         let graph = GraphViewState::new(&defaults.graph, window, cx);
+        let canvas_ui = CanvasUiState::new(window, cx);
         let settings = SettingsViewState::new(&defaults, window, cx);
         let vault_manager = VaultManagerState::new(window, cx);
         let memory_gov = MemoryGovernanceState::new(window, cx);
@@ -534,6 +541,8 @@ impl WeftleafApp {
             editor,
             inline_edit: None,
             session: None,
+            canvas_session: None,
+            canvas_ui,
             file_preview: None,
             preview_loading: false,
             preview_scroll: MarkdownScrollController::new(),
@@ -738,6 +747,9 @@ impl WeftleafApp {
                             if view.session.is_some() {
                                 view.check_active_document_external_state(window, cx);
                             }
+                            if view.canvas_session.is_some() {
+                                view.check_active_canvas_external_state(window, cx);
+                            }
                             let needs_index_poll = view.index_status.as_ref().is_none_or(|st| {
                                 matches!(st.state, IndexState::Indexing | IndexState::Stale)
                                     || (view.graph_open
@@ -783,15 +795,23 @@ impl WeftleafApp {
 
     pub(crate) fn request_full_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_full_quit = true;
-        let needs_flush = self.session.as_ref().is_some_and(|session| {
+        let needs_note_flush = self.session.as_ref().is_some_and(|session| {
             (session.dirty || matches!(session.save_state, SaveState::Saving))
                 && self.can_auto_save_active_session(cx)
         });
-        if needs_flush {
+        let needs_canvas_flush = self.canvas_session.as_ref().is_some_and(|canvas| {
+            (canvas.dirty || matches!(canvas.save_state, SaveState::Saving))
+                && self.can_auto_save_active_canvas(cx)
+        });
+        if needs_note_flush || needs_canvas_flush {
             if !self.pending_window_close {
                 self.pending_window_close = true;
                 self._auto_save_task = None;
-                self.save_active_document(false, window, cx);
+                if needs_note_flush {
+                    self.save_active_document(false, window, cx);
+                } else {
+                    self.save_active_canvas(false, window, cx);
+                }
             }
             cx.notify();
             return;
@@ -799,7 +819,7 @@ impl WeftleafApp {
         self.finish_full_quit_now(window, cx);
     }
 
-    fn finish_full_quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_full_quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_full_quit = false;
         self.pending_window_close = false;
         let client = self.service_client.clone();
@@ -1280,6 +1300,8 @@ impl WeftleafApp {
                             input.set_value("", window, cx);
                         });
                         view.dismiss_inline_block_edit();
+                        view.canvas_session = None;
+                        view.canvas_ui.dismiss_all();
                         view.reset_outline_for_document_switch(window, cx);
                         view.tabs.clear();
                         if view.graph_open {
@@ -1291,6 +1313,8 @@ impl WeftleafApp {
                             );
                         }
                         view.session = None;
+                        view.canvas_session = None;
+                        view.canvas_ui.dismiss_all();
                         view.file_preview = None;
                         view.preview_loading = false;
                         view.note_metadata = None;
@@ -1622,6 +1646,11 @@ impl WeftleafApp {
             .as_ref()
             .map(|s| s.relative_path.as_str())
             .or_else(|| {
+                self.canvas_session
+                    .as_ref()
+                    .map(|c| c.relative_path.as_str())
+            })
+            .or_else(|| {
                 self.file_preview
                     .as_ref()
                     .map(|f| f.preview.relative_path.as_str())
@@ -1665,6 +1694,33 @@ impl WeftleafApp {
             );
             return;
         }
+        if is_canvas_path(&relative_path) {
+            if self
+                .canvas_session
+                .as_ref()
+                .is_some_and(|c| c.relative_path.eq_ignore_ascii_case(&relative_path))
+            {
+                if self.graph_open {
+                    if record_history {
+                        self.history.push_visit(NavTarget::Graph);
+                    }
+                    self.graph_open = false;
+                    self.graph.interaction.reset();
+                    cx.notify();
+                }
+                return;
+            }
+            self.graph_open = false;
+            self.flush_or_confirm_navigation(
+                PendingNavigation::OpenCanvas {
+                    relative_path,
+                    record_history,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
         if self.file_preview.as_ref().is_some_and(|fp| {
             fp.preview
                 .relative_path
@@ -1701,6 +1757,8 @@ impl WeftleafApp {
     ) {
         if is_markdown_path(&relative_path) {
             self.open_document_now(relative_path, target_line, record_history, window, cx);
+        } else if is_canvas_path(&relative_path) {
+            self.open_canvas_now(relative_path, record_history, window, cx);
         } else {
             self.open_file_preview_now(relative_path, record_history, window, cx);
         }
@@ -1759,6 +1817,23 @@ impl WeftleafApp {
                 );
                 return;
             }
+        }
+        if self
+            .canvas_session
+            .as_ref()
+            .is_some_and(|c| c.dirty || matches!(c.save_state, SaveState::Saving))
+        {
+            self.graph_open = false;
+            self.flush_or_confirm_navigation(
+                PendingNavigation::OpenDocument {
+                    relative_path,
+                    target_line,
+                    record_history,
+                },
+                window,
+                cx,
+            );
+            return;
         }
         self.open_document_now(relative_path, target_line, record_history, window, cx);
     }
@@ -1823,6 +1898,8 @@ impl WeftleafApp {
                         let buf_rev = view
                             .editor
                             .open_document(source_id, revision, &text, window, cx);
+                        view.canvas_session = None;
+                        view.canvas_ui.dismiss_all();
                         view.file_preview = None;
                         view.reset_outline_for_document_switch(window, cx);
                         let mut session = EditorSession::from_opened(doc);
@@ -1901,6 +1978,8 @@ impl WeftleafApp {
                     Ok(preview) => {
                         let preview_rel = preview.relative_path.clone();
                         view.session = None;
+                        view.canvas_session = None;
+                        view.canvas_ui.dismiss_all();
                         view.file_preview = Some(FilePreviewSession::from_opened(preview));
                         view.sync_active_tab_file_preview(&preview_rel);
                         view.restore_focus(window, cx);
@@ -2553,6 +2632,8 @@ impl WeftleafApp {
                             view.history.push_visit(NavTarget::Note(prev));
                         }
                         view.dismiss_inline_block_edit();
+                        view.canvas_session = None;
+                        view.canvas_ui.dismiss_all();
                         view.reset_outline_for_document_switch(window, cx);
                         view.file_preview = None;
                         view.preview_loading = false;
@@ -2613,17 +2694,29 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let needs_flush = self
+        let note_needs_flush = self
             .session
             .as_ref()
             .is_some_and(|s| s.dirty || matches!(s.save_state, SaveState::Saving));
-        if !needs_flush {
+        let canvas_needs_flush = self
+            .canvas_session
+            .as_ref()
+            .is_some_and(|c| c.dirty || matches!(c.save_state, SaveState::Saving));
+        if !note_needs_flush && !canvas_needs_flush {
             self.execute_pending_navigation(nav, window, cx);
             return;
         }
-        if self.can_auto_save_active_session(cx) {
+        if note_needs_flush {
+            if self.can_auto_save_active_session(cx) {
+                self.pending_navigation = Some(nav);
+                self.save_active_document(true, window, cx);
+            } else {
+                self.pending_navigation = Some(nav);
+                cx.notify();
+            }
+        } else if self.can_auto_save_active_canvas(cx) {
             self.pending_navigation = Some(nav);
-            self.save_active_document(true, window, cx);
+            self.save_active_canvas(true, window, cx);
         } else {
             self.pending_navigation = Some(nav);
             cx.notify();
@@ -2631,17 +2724,25 @@ impl WeftleafApp {
     }
 
     fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let needs_flush = self.session.as_ref().is_some_and(|session| {
+        let note_needs_flush = self.session.as_ref().is_some_and(|session| {
             (session.dirty || matches!(session.save_state, SaveState::Saving))
                 && self.can_auto_save_active_session(cx)
         });
-        if !needs_flush {
+        let canvas_needs_flush = self.canvas_session.as_ref().is_some_and(|canvas| {
+            (canvas.dirty || matches!(canvas.save_state, SaveState::Saving))
+                && self.can_auto_save_active_canvas(cx)
+        });
+        if !note_needs_flush && !canvas_needs_flush {
             return self.maybe_launch_exit_update_installer(cx);
         }
         if !self.pending_window_close {
             self.pending_window_close = true;
             self._auto_save_task = None;
-            self.save_active_document(false, window, cx);
+            if note_needs_flush {
+                self.save_active_document(false, window, cx);
+            } else {
+                self.save_active_canvas(false, window, cx);
+            }
         }
         false
     }
@@ -2855,6 +2956,10 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session.is_none() && self.canvas_session.is_some() {
+            self.save_active_canvas(then_continue_nav, window, cx);
+            return;
+        }
         if self.is_any_editor_composing(cx) {
             self.info_notice = Some("输入法正在组合中，请先提交候选词再保存".to_string());
             cx.notify();
@@ -3129,6 +3234,8 @@ impl WeftleafApp {
                         let revision = doc.revision.clone();
                         let created_path = doc.relative_path.clone();
                         view.dismiss_inline_block_edit();
+                        view.canvas_session = None;
+                        view.canvas_ui.dismiss_all();
                         view.reset_outline_for_document_switch(window, cx);
                         view.info_notice =
                             Some(format!("已另存为独立副本：`{}`", doc.relative_path));
@@ -3277,7 +3384,7 @@ impl WeftleafApp {
         self._external_check_task = Some(task);
     }
 
-    fn execute_pending_navigation(
+    pub(crate) fn execute_pending_navigation(
         &mut self,
         nav: PendingNavigation,
         window: &mut Window,
@@ -3289,6 +3396,10 @@ impl WeftleafApp {
                 target_line,
                 record_history,
             } => self.open_document_now(relative_path, target_line, record_history, window, cx),
+            PendingNavigation::OpenCanvas {
+                relative_path,
+                record_history,
+            } => self.open_canvas_now(relative_path, record_history, window, cx),
             PendingNavigation::OpenFilePreview {
                 relative_path,
                 record_history,
@@ -3576,6 +3687,15 @@ impl WeftleafApp {
                         view.toggle_graph_view(window, cx);
                     })),
             )
+            .when(self.workspace_domain == WorkspaceDomain::Notes, |el| {
+                el.child(
+                    ribbon_icon_button("rb-new-canvas", WeftleafIcon::LayoutDashboard, "新建白板")
+                        .disabled(!has_vault)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.create_untitled_canvas(window, cx);
+                        })),
+                )
+            })
             .child(
                 ribbon_icon_button(
                     "cmd-palette-btn",
@@ -4203,16 +4323,24 @@ impl WeftleafApp {
                 DirectoryEntryKind::MarkdownFile | DirectoryEntryKind::OtherFile => {
                     let is_selected = active_path == Some(rel.as_str());
                     let is_markdown = entry.kind == DirectoryEntryKind::MarkdownFile;
+                    let is_canvas = !is_markdown && is_canvas_path(&rel);
                     let label = if is_markdown {
                         entry
                             .display_title
                             .clone()
                             .unwrap_or_else(|| display_note_name(&entry.name).to_string())
+                    } else if is_canvas {
+                        strip_canvas_ext(&entry.name).to_string()
                     } else {
                         entry.name.clone()
                     };
                     let leading = if is_markdown {
                         div().flex_none().w(px(20.0))
+                    } else if is_canvas {
+                        div().flex().flex_none().w(px(20.0)).justify_center().child(
+                            sized_icon(WeftleafIcon::LayoutDashboard, icon_size::LIST)
+                                .text_color(if is_selected { p.accent } else { p.icon }),
+                        )
                     } else {
                         let cat = FilePreviewCategory::from_path(&rel);
                         let (cat_icon, cat_color) = category_icon(cat, p);
@@ -4229,7 +4357,7 @@ impl WeftleafApp {
                     let file_row = row_fill(
                         row_id.clone(),
                         tree_row(row_id, p, is_selected)
-                            .when(!is_markdown && !is_selected, |el| {
+                            .when(!is_markdown && !is_canvas && !is_selected, |el| {
                                 el.text_color(p.text_secondary)
                             })
                             .on_mouse_down(
@@ -4425,11 +4553,18 @@ impl WeftleafApp {
         let is_saving_now = self
             .session
             .as_ref()
-            .is_some_and(|s| matches!(s.save_state, SaveState::Saving));
+            .is_some_and(|s| matches!(s.save_state, SaveState::Saving))
+            || self
+                .canvas_session
+                .as_ref()
+                .is_some_and(|c| matches!(c.save_state, SaveState::Saving));
         if !is_saving_now && let Some(pending) = self.pending_navigation.clone() {
             let target_desc = match &pending {
                 PendingNavigation::OpenDocument { relative_path, .. } => {
                     format!("切换到笔记 `{relative_path}`")
+                }
+                PendingNavigation::OpenCanvas { relative_path, .. } => {
+                    format!("切换到白板 `{relative_path}`")
                 }
                 PendingNavigation::OpenFilePreview { relative_path, .. } => {
                     format!("预览文件 `{relative_path}`")
@@ -5068,6 +5203,31 @@ impl WeftleafApp {
                     .when_some(
                         self.session
                             .is_none()
+                            .then(|| {
+                                self.canvas_session.as_ref().map(|c| {
+                                    let zoom = (c.camera.zoom * 100.0).round() as i32;
+                                    let state = if matches!(c.save_state, SaveState::Saving) {
+                                        "保存中…"
+                                    } else if c.dirty {
+                                        "未保存"
+                                    } else {
+                                        "已保存"
+                                    };
+                                    SharedString::from(format!(
+                                        "白板 · {} 节点 · {} 连线 · {}% · {}",
+                                        c.doc.nodes.len(),
+                                        c.doc.edges.len(),
+                                        zoom,
+                                        state
+                                    ))
+                                })
+                            })
+                            .flatten(),
+                        |el, summary| el.child(summary),
+                    )
+                    .when_some(
+                        self.session
+                            .is_none()
                             .then(|| self.file_preview.as_ref().map(file_preview_status_summary))
                             .flatten(),
                         |el, summary| el.child(summary),
@@ -5212,12 +5372,22 @@ impl Render for WeftleafApp {
         } else {
             None
         };
-        let file_preview_pane =
-            if !self.graph_open && self.session.is_none() && self.file_preview.is_some() {
-                Some(self.render_file_preview_panel(cx))
-            } else {
-                None
-            };
+        let canvas_open =
+            !self.graph_open && self.session.is_none() && self.canvas_session.is_some();
+        let canvas_pane = if canvas_open {
+            Some(self.render_canvas_workspace(window, cx))
+        } else {
+            None
+        };
+        let file_preview_pane = if !self.graph_open
+            && self.session.is_none()
+            && self.canvas_session.is_none()
+            && self.file_preview.is_some()
+        {
+            Some(self.render_file_preview_panel(cx))
+        } else {
+            None
+        };
         let vault_switcher = self.render_vault_switcher_popover(cx);
         let overlay = self.render_active_overlay(cx);
 
@@ -5230,6 +5400,9 @@ impl Render for WeftleafApp {
             .size_full()
             .bg(p.window_bg)
             .text_color(p.text_primary)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.handle_canvas_key_down(event, window, cx);
+            }))
             .on_action(cx.listener(|view, _: &SaveDocument, window, cx| {
                 view.save_active_document(false, window, cx);
             }))
@@ -5304,6 +5477,21 @@ impl Render for WeftleafApp {
                     cx.notify();
                 } else if view.inline_edit.is_some() {
                     view.close_inline_block_edit(window, cx);
+                } else if view.canvas_ui.inline_edit.is_some() {
+                    view.commit_canvas_inline_edit(window, cx);
+                } else if view.canvas_ui.note_picker_open || view.canvas_ui.link_modal_open {
+                    view.close_canvas_popovers(cx);
+                    view.restore_focus(window, cx);
+                } else if let Some(canvas) = view.canvas_session.as_mut()
+                    && canvas.is_dragging()
+                {
+                    canvas.cancel_drag();
+                    cx.notify();
+                } else if let Some(canvas) = view.canvas_session.as_mut()
+                    && (!canvas.selected_nodes.is_empty() || canvas.selected_edge.is_some())
+                {
+                    canvas.clear_selection();
+                    cx.notify();
                 } else if view.outline_search_open {
                     view.toggle_outline_search(window, cx);
                 }
@@ -5331,6 +5519,21 @@ impl Render for WeftleafApp {
                     cx.notify();
                 } else if view.inline_edit.is_some() {
                     view.close_inline_block_edit(window, cx);
+                } else if view.canvas_ui.inline_edit.is_some() {
+                    view.commit_canvas_inline_edit(window, cx);
+                } else if view.canvas_ui.note_picker_open || view.canvas_ui.link_modal_open {
+                    view.close_canvas_popovers(cx);
+                    view.restore_focus(window, cx);
+                } else if let Some(canvas) = view.canvas_session.as_mut()
+                    && canvas.is_dragging()
+                {
+                    canvas.cancel_drag();
+                    cx.notify();
+                } else if let Some(canvas) = view.canvas_session.as_mut()
+                    && (!canvas.selected_nodes.is_empty() || canvas.selected_edge.is_some())
+                {
+                    canvas.clear_selection();
+                    cx.notify();
                 } else if view.outline_search_open {
                     view.toggle_outline_search(window, cx);
                 }
@@ -5353,12 +5556,13 @@ impl Render for WeftleafApp {
                             .min_w_0()
                             .h_full()
                             .bg(p.panel_bg)
-                            .when(!self.graph_open, |el| {
+                            .when(!self.graph_open && !canvas_open, |el| {
                                 el.px(px(18.0)).py(px(12.0)).gap(px(10.0))
                             })
                             .child(self.render_banners(cx))
                             .when_some(graph_pane, |el, graph| el.child(graph))
-                            .when(!self.graph_open, |el| {
+                            .when_some(canvas_pane, |el, canvas_el| el.child(canvas_el))
+                            .when(!self.graph_open && !canvas_open, |el| {
                                 el.when_some(self.session.as_ref(), |el, session| {
                                     el.child(self.render_note_tab_header(
                                         session,
@@ -5623,6 +5827,23 @@ impl Render for WeftleafApp {
                                                                 .on_click(cx.listener(
                                                                     |view, _, window, cx| {
                                                                         view.open_quick_open(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                labeled_icon_button(
+                                                                    "empty-new-canvas",
+                                                                    WeftleafIcon::LayoutDashboard,
+                                                                    "新建白板",
+                                                                    icon_size::BUTTON_LABEL,
+                                                                    false,
+                                                                )
+                                                                .outline()
+                                                                .on_click(cx.listener(
+                                                                    |view, _, window, cx| {
+                                                                        view.create_untitled_canvas(
                                                                             window, cx,
                                                                         );
                                                                     },

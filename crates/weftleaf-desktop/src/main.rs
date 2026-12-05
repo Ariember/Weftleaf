@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_bindings_ui;
+mod canvas_state;
+mod canvas_view;
 mod commands;
 mod editor_adapter;
 mod file_preview_view;

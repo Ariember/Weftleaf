@@ -4,9 +4,12 @@
 //! per-tab view mode & navigation history, and rename propagation pure and
 //! thoroughly unit-testable without requiring a GPUI window.
 
-use weftleaf_core::{NoteMetadata, SourceId, SourceRevision, is_markdown_path};
+use weftleaf_core::{
+    NoteMetadata, SourceId, SourceRevision, is_canvas_path, is_markdown_path, strip_canvas_ext,
+};
 use weftleaf_markdown::MermaidDisplayMode;
 
+use crate::canvas_state::CanvasSession;
 use crate::view_models::{EditorSession, FilePreviewSession, NavigationHistory, ViewMode};
 
 /// Soft upper bound on simultaneously open tabs to keep memory and rendering predictable.
@@ -23,6 +26,8 @@ pub enum TabTarget {
     Empty,
     /// A vault-relative Markdown note.
     Note { relative_path: String },
+    /// A vault-relative JSON Canvas (`.canvas`) infinite whiteboard.
+    Canvas { relative_path: String },
     /// A vault-relative non-Markdown file opened in read-only preview.
     FilePreview { relative_path: String },
     /// The interactive vault relation graph.
@@ -33,6 +38,8 @@ impl TabTarget {
     pub fn from_relative_path(relative_path: String) -> Self {
         if is_markdown_path(&relative_path) {
             Self::Note { relative_path }
+        } else if is_canvas_path(&relative_path) {
+            Self::Canvas { relative_path }
         } else {
             Self::FilePreview { relative_path }
         }
@@ -40,9 +47,9 @@ impl TabTarget {
 
     pub fn relative_path(&self) -> Option<&str> {
         match self {
-            Self::Note { relative_path } | Self::FilePreview { relative_path } => {
-                Some(relative_path.as_str())
-            }
+            Self::Note { relative_path }
+            | Self::Canvas { relative_path }
+            | Self::FilePreview { relative_path } => Some(relative_path.as_str()),
             Self::Empty | Self::Graph => None,
         }
     }
@@ -73,6 +80,10 @@ impl TabTarget {
                 let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
                 strip_markdown_ext(file_name).to_string()
             }
+            Self::Canvas { relative_path } => {
+                let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+                strip_canvas_ext(file_name).to_string()
+            }
             Self::FilePreview { relative_path } => relative_path
                 .rsplit('/')
                 .next()
@@ -102,6 +113,8 @@ pub struct WorkspaceTab {
     pub history: NavigationHistory,
     /// Stashed editor session when this tab is inactive (or synced while active).
     pub session: Option<EditorSession>,
+    /// Stashed infinite canvas session when this tab is inactive.
+    pub canvas_session: Option<CanvasSession>,
     /// Stashed file preview session when this tab is inactive.
     pub file_preview: Option<FilePreviewSession>,
     /// Stashed outline/backlinks metadata for this tab.
@@ -123,6 +136,7 @@ impl WorkspaceTab {
             mermaid_preview_mode,
             history: NavigationHistory::default(),
             session: None,
+            canvas_session: None,
             file_preview: None,
             note_metadata: None,
         }
@@ -134,6 +148,7 @@ impl WorkspaceTab {
 
     pub fn is_dirty(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.dirty)
+            || self.canvas_session.as_ref().is_some_and(|c| c.dirty)
     }
 }
 
@@ -491,7 +506,8 @@ impl TabManager {
     /// Propagates a title-synced filename rename across every open tab and its history.
     pub fn rename_note(&mut self, old_path: &str, new_path: &str) {
         for tab in &mut self.tabs {
-            if let TabTarget::Note { relative_path } = &mut tab.target
+            if let TabTarget::Note { relative_path } | TabTarget::Canvas { relative_path } =
+                &mut tab.target
                 && relative_path.eq_ignore_ascii_case(old_path)
             {
                 *relative_path = new_path.to_string();
@@ -500,6 +516,11 @@ impl TabManager {
                 && session.relative_path.eq_ignore_ascii_case(old_path)
             {
                 session.relative_path = new_path.to_string();
+            }
+            if let Some(canvas) = tab.canvas_session.as_mut()
+                && canvas.relative_path.eq_ignore_ascii_case(old_path)
+            {
+                canvas.relative_path = new_path.to_string();
             }
             tab.history.rename_note(old_path, new_path);
         }
@@ -522,6 +543,16 @@ impl TabManager {
                 session.pending_recovery = None;
                 if let Some(new_rel) = renamed_to {
                     session.relative_path = new_rel.to_string();
+                }
+            }
+            if let Some(canvas) = tab.canvas_session.as_mut()
+                && canvas.source_id == source_id
+            {
+                canvas.base_revision = new_revision.clone();
+                canvas.dirty = false;
+                canvas.external_notice = None;
+                if let Some(new_rel) = renamed_to {
+                    canvas.relative_path = new_rel.to_string();
                 }
             }
             if let Some(new_rel) = renamed_to
@@ -823,5 +854,17 @@ mod tests {
         }
         assert_eq!(mgr.len(), MAX_OPEN_TABS);
         assert!(mgr.active().is_some());
+    }
+
+    #[test]
+    fn canvas_target_strips_extension_and_propagates_rename() {
+        let mut mgr = TabManager::new();
+        let target = TabTarget::from_relative_path("未命名.canvas".into());
+        assert_eq!(target.display_title(), "未命名");
+        assert_eq!(target.relative_path(), Some("未命名.canvas"));
+        let tid = mgr.open_new_tab(target, ViewMode::Source, MermaidDisplayMode::Diagram, true);
+        mgr.rename_note("未命名.canvas", "架构白板.canvas");
+        assert_eq!(mgr.get(tid).unwrap().title(), "架构白板");
+        assert!(mgr.get(tid).unwrap().target.matches_path("架构白板.canvas"));
     }
 }

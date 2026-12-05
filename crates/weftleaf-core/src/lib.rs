@@ -1,3 +1,4 @@
+pub mod canvas;
 pub mod config;
 pub mod document;
 pub mod error;
@@ -14,6 +15,11 @@ pub mod tokenizer;
 pub mod update;
 pub mod vault;
 
+pub use canvas::{
+    CANVAS_DEFAULT_FILENAME, CanvasColorPreset, CanvasDocument, CanvasEdge, CanvasNode,
+    CanvasNodeKind, EdgeEnd, EdgeSide, GroupBackgroundStyle, MAX_CANVAS_EDGES, MAX_CANVAS_NODES,
+    generate_canvas_id, is_canvas_path, strip_canvas_ext,
+};
 pub use config::{
     AUTO_SAVE_DELAY_MS_MAX, AUTO_SAVE_DELAY_MS_MIN, ConfigLoadOutcome, DEFAULT_GRAPH_GROUP_COLOR,
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN,

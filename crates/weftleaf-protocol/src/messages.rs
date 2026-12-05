@@ -40,6 +40,7 @@ pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
 pub const CAPABILITY_IMPORT: &str = "import";
 pub const CAPABILITY_MEMORY: &str = "memory";
 pub const CAPABILITY_MEMORY_GOVERNANCE: &str = "memory_governance";
+pub const CAPABILITY_UNIFIED_MEMORY_STORAGE: &str = "unified_memory_storage";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 
@@ -63,6 +64,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_IMPORT,
     CAPABILITY_MEMORY,
     CAPABILITY_MEMORY_GOVERNANCE,
+    CAPABILITY_UNIFIED_MEMORY_STORAGE,
     CAPABILITY_CONNECTION_AUTH,
     CAPABILITY_TRAY_LIFECYCLE,
 ];
@@ -292,8 +294,8 @@ impl ServiceRequest {
             | Self::MemoryWrite(_) => CAPABILITY_MEMORY,
             Self::GetMemoryStorageStatus
             | Self::ConfigureMemoryStorage(_)
-            | Self::EnsureMemoryPartition(_)
-            | Self::CreateProject(_)
+            | Self::EnsureMemoryPartition(_) => CAPABILITY_UNIFIED_MEMORY_STORAGE,
+            Self::CreateProject(_)
             | Self::UpdateProject(_)
             | Self::ListProjects
             | Self::CreateClientBinding(_)
@@ -527,15 +529,15 @@ mod tests {
         assert!(!requests[17].is_allowed_for_scoped_binding());
         assert_eq!(
             requests[19].required_capability(),
-            CAPABILITY_MEMORY_GOVERNANCE
+            CAPABILITY_UNIFIED_MEMORY_STORAGE
         );
         assert_eq!(
             requests[20].required_capability(),
-            CAPABILITY_MEMORY_GOVERNANCE
+            CAPABILITY_UNIFIED_MEMORY_STORAGE
         );
         assert_eq!(
             requests[21].required_capability(),
-            CAPABILITY_MEMORY_GOVERNANCE
+            CAPABILITY_UNIFIED_MEMORY_STORAGE
         );
         assert!(!requests[19].is_allowed_for_scoped_binding());
         assert!(!requests[20].is_allowed_for_scoped_binding());

@@ -740,7 +740,7 @@ impl SettingsSection {
             Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",
             Self::FilesAndLinks => "笔记库目录、实时自动保存、恢复草稿与派生索引",
             Self::AiAndMemory => {
-                "代码项目关联、可撤销 MCP 客户端绑定、配置与薄 AGENTS.md 复制及审计流水"
+                "统一记忆库存放位置、全局与项目分区、AI 写入策略（手动/自主决策）及 MCP 绑定"
             }
             Self::Shortcuts => "按使用场景分组的全局与编辑器常用快捷键",
         }

@@ -22,9 +22,10 @@ use weftleaf_core::{
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
-    CAPABILITY_IMPORT, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT,
-    CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
-    ServiceRequest, ServiceResponse, ensure_daemon,
+    CAPABILITY_IMPORT, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH,
+    CAPABILITY_UNIFIED_MEMORY_STORAGE, CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind,
+    ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
+    ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
@@ -39,6 +40,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_ATTACHMENTS,
     CAPABILITY_IMPORT,
     CAPABILITY_GRAPH,
+    CAPABILITY_UNIFIED_MEMORY_STORAGE,
 ];
 
 /// Returns which desktop-required capabilities are absent from the daemon's handshake list.
@@ -967,7 +969,8 @@ mod tests {
                 CAPABILITY_FILE_PREVIEW,
                 CAPABILITY_ATTACHMENTS,
                 CAPABILITY_IMPORT,
-                CAPABILITY_GRAPH
+                CAPABILITY_GRAPH,
+                CAPABILITY_UNIFIED_MEMORY_STORAGE
             ]
         );
 

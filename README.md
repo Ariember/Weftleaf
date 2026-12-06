@@ -172,7 +172,7 @@ flowchart TB
 ```powershell
 cargo build --workspace --locked
 
-$WeftleafDevProfile = Join-Path $env:TEMP "weftleaf-dev-profile"
+$WeftleafDevProfile = Join-Path $env:LOCALAPPDATA "weftleaf-dev\profile"
 $WeftleafDemoVault  = Join-Path (Get-Location) "fixtures\demo-vault"
 
 # 1. 查询后台状态与诊断信息（若后台未启动将自动拉起）
@@ -209,7 +209,7 @@ cargo build -p weftleaf-daemon --locked
 # Stop-Process -Name weftleafd -ErrorAction SilentlyContinue; cargo build -p weftleaf-daemon --locked
 
 # 监听桌面端源码，保存 .rs 后自动增量重编译并重启窗口（默认打开 S2 演示文档分栏模式）
-cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked -- --profile-dir $env:TEMP\weftleaf-ui-dev --vault fixtures\demo-vault --file S2-本地知识库演示.md --mode split --inspector"
+cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked -- --profile-dir $env:LOCALAPPDATA\weftleaf-dev\ui-dev --vault fixtures\demo-vault --file S2-本地知识库演示.md --mode split --inspector"
 ```
 
 </details>

@@ -458,7 +458,8 @@ fn default_true() -> bool {
 /// Request to set or reset the unified memory bank storage root directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigureMemoryStorageRequest {
-    /// `Some(dir)` to use a custom directory; `None` to reset to the default `<profile_dir>/memory`.
+    /// `Some(dir)` to use a custom directory; `None` to reset to the default unified memory root
+    /// (`<Documents>/Weftleaf/Memory` for default profiles, or `<profile_dir>/memory` when isolated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_path: Option<String>,
     /// Initialize `<root>/global` and `<root>/projects` immediately (default true).

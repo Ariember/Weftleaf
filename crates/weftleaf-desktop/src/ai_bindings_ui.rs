@@ -995,8 +995,7 @@ impl WeftleafApp {
         let storage = self.ai_bindings.storage_status.as_ref();
         let root_path_display = storage.map(|s| s.root_path.clone()).unwrap_or_else(|| {
             self.service_client
-                .profile_dir()
-                .join("memory")
+                .default_memory_root_dir()
                 .to_string_lossy()
                 .into_owned()
         });

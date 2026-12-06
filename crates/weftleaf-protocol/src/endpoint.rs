@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
+use directories::{ProjectDirs, UserDirs};
 use weftleaf_core::{BindingId, CoreError, ErrorCode};
 
 /// Resolved local application profile paths and deterministic OS IPC identifiers.
@@ -14,6 +14,11 @@ pub struct ProfilePaths {
     pub index_db_path: PathBuf,
     pub pid_file_path: PathBuf,
     pub config_path: PathBuf,
+    /// Default unified AI memory bank root directory (`global/` + `projects/`).
+    /// For the default profile this resolves to a persistent user-visible directory
+    /// (e.g. `<Documents>/Weftleaf/Memory`, never under Temp); for explicit isolated
+    /// `--profile-dir` overrides it stays under `<profile_dir>/memory` to protect user data.
+    pub default_memory_root_dir: PathBuf,
     pub instance_key: String,
     pub pipe_name: String,
     pub daemon_mutex_name: String,
@@ -22,9 +27,9 @@ pub struct ProfilePaths {
 
 impl ProfilePaths {
     pub fn resolve(override_dir: Option<&Path>) -> Result<Self, CoreError> {
-        let raw_dir = match override_dir {
+        let (raw_dir, is_default_profile) = match override_dir {
             Some(dir) => {
-                if dir.is_absolute() {
+                let resolved = if dir.is_absolute() {
                     dir.to_path_buf()
                 } else {
                     std::env::current_dir()
@@ -35,9 +40,19 @@ impl ProfilePaths {
                             )
                         })?
                         .join(dir)
-                }
+                };
+                let matches_default = default_profile_dir().ok().is_some_and(|def| {
+                    normalize_path_for_identity(&resolved) == normalize_path_for_identity(&def)
+                });
+                (resolved, matches_default)
             }
-            None => default_profile_dir()?,
+            None => (default_profile_dir()?, true),
+        };
+
+        let default_memory_root_dir = if is_default_profile {
+            default_user_memory_root_dir(&raw_dir)
+        } else {
+            raw_dir.join("memory")
         };
 
         let normalized = normalize_path_for_identity(&raw_dir);
@@ -61,6 +76,7 @@ impl ProfilePaths {
             index_db_path: raw_dir.join("index.sqlite"),
             pid_file_path: raw_dir.join("daemon.pid"),
             config_path: raw_dir.join("config.toml"),
+            default_memory_root_dir,
             profile_dir: raw_dir,
             instance_key,
             pipe_name,
@@ -149,6 +165,18 @@ fn default_profile_dir() -> Result<PathBuf, CoreError> {
     Ok(dirs.data_local_dir().join("profile"))
 }
 
+fn default_user_memory_root_dir(profile_dir: &Path) -> PathBuf {
+    if let Some(user_dirs) = UserDirs::new()
+        && let Some(doc_dir) = user_dirs.document_dir()
+    {
+        return doc_dir.join("Weftleaf").join("Memory");
+    }
+    if let Some(project_dirs) = ProjectDirs::from("com", "weftleaf", "Weftleaf") {
+        return project_dirs.data_local_dir().join("memory");
+    }
+    profile_dir.join("memory")
+}
+
 fn normalize_path_for_identity(path: &Path) -> String {
     let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| clean_lexical_path(path));
     let mut s = candidate.to_string_lossy().replace('/', "\\");
@@ -207,5 +235,46 @@ mod tests {
         let b = ProfilePaths::resolve(Some(Path::new(r"c:\temp\weftleaftest"))).unwrap();
         assert_eq!(a.instance_key, b.instance_key);
         assert_eq!(a.pipe_name, b.pipe_name);
+    }
+
+    #[test]
+    fn default_profile_memory_root_uses_persistent_user_directory() {
+        let profile = ProfilePaths::resolve(None).unwrap();
+        let mem_norm = normalize_path_for_identity(&profile.default_memory_root_dir);
+        let temp_norm = normalize_path_for_identity(&std::env::temp_dir());
+        assert!(
+            !mem_norm.starts_with(&temp_norm),
+            "default memory root must not live under OS temp dir: {}",
+            profile.default_memory_root_dir.display()
+        );
+        assert_ne!(
+            profile.default_memory_root_dir,
+            profile.profile_dir.join("memory"),
+            "default profile memory root should be separated from internal profile dir"
+        );
+        if let Some(doc_dir) = UserDirs::new().and_then(|u| u.document_dir().map(Path::to_path_buf))
+        {
+            assert_eq!(
+                profile.default_memory_root_dir,
+                doc_dir.join("Weftleaf").join("Memory")
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_profile_keeps_memory_root_inside_profile_dir() {
+        let isolated = PathBuf::from(r"C:\Temp\weftleaf-isolated-test");
+        let profile = ProfilePaths::resolve(Some(&isolated)).unwrap();
+        assert_eq!(profile.default_memory_root_dir, isolated.join("memory"));
+    }
+
+    #[test]
+    fn explicit_default_profile_dir_matches_default_memory_root() {
+        let default_profile = ProfilePaths::resolve(None).unwrap();
+        let explicit = ProfilePaths::resolve(Some(&default_profile.profile_dir)).unwrap();
+        assert_eq!(
+            explicit.default_memory_root_dir,
+            default_profile.default_memory_root_dir
+        );
     }
 }

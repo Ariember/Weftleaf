@@ -475,14 +475,17 @@ fn main() -> std::process::ExitCode {
             }
         };
 
-        let local_storage =
-            match LocalVaultStorage::open(&profile.state_db_path, profile.config_path.clone()) {
-                Ok(s) => Arc::new(s),
-                Err(err) => {
-                    error!(error = %err, "failed to initialize persistent state storage");
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
+        let local_storage = match LocalVaultStorage::open_with_default_memory_root(
+            &profile.state_db_path,
+            profile.config_path.clone(),
+            profile.default_memory_root_dir.clone(),
+        ) {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                error!(error = %err, "failed to initialize persistent state storage");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
 
         let (local_index, index_init_error) = match LocalVaultIndex::open(
             local_storage.state_db(),

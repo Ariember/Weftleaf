@@ -203,7 +203,8 @@ pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_vault_path: Option<String>,
     /// Optional custom root directory for the unified AI memory bank (`global/` + `projects/`).
-    /// When `None`, defaults to `<profile_dir>/memory`.
+    /// When `None`, defaults to `<Documents>/Weftleaf/Memory` (or `<profile_dir>/memory` for
+    /// explicit isolated `--profile-dir` profiles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_root_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -4952,4 +4952,63 @@ mod tests {
         );
         assert!(Path::new(&global_v.root_path).is_dir());
     }
+
+    #[test]
+    fn custom_default_memory_root_is_honored_on_init_and_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile_dir = tmp.path().join("profile");
+        let dedicated_default_root = tmp.path().join("Documents").join("Weftleaf").join("Memory");
+        let override_root = tmp.path().join("custom-memory");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+
+        let storage = Arc::new(
+            LocalVaultStorage::open_with_default_memory_root(
+                &profile_dir.join("state.sqlite"),
+                profile_dir.join("config.toml"),
+                dedicated_default_root.clone(),
+            )
+            .unwrap(),
+        );
+        let memory = LocalMemoryService::new(Arc::clone(&storage), None);
+
+        let initial = memory.get_memory_storage_status().unwrap();
+        assert!(initial.is_default);
+        assert_eq!(PathBuf::from(&initial.root_path), dedicated_default_root);
+
+        let global_v = memory
+            .ensure_memory_partition(&EnsureMemoryPartitionRequest {
+                scope: MemoryScope::Global,
+                name: None,
+            })
+            .unwrap();
+        let expected_global = std::fs::canonicalize(dedicated_default_root.join("global")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&global_v.root_path).unwrap(),
+            expected_global
+        );
+
+        let custom = memory
+            .configure_memory_storage(&ConfigureMemoryStorageRequest {
+                root_path: Some(override_root.to_string_lossy().into_owned()),
+                initialize: true,
+            })
+            .unwrap();
+        assert!(!custom.is_default);
+
+        let reset = memory
+            .configure_memory_storage(&ConfigureMemoryStorageRequest {
+                root_path: None,
+                initialize: true,
+            })
+            .unwrap();
+        assert!(reset.is_default);
+        assert_eq!(
+            std::fs::canonicalize(&reset.root_path).unwrap(),
+            std::fs::canonicalize(&dedicated_default_root).unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&reset.global_vault.as_ref().unwrap().root_path).unwrap(),
+            expected_global
+        );
+    }
 }

@@ -78,6 +78,7 @@ enum ClientCommand {
 pub struct ServiceClientHandle {
     tx: mpsc::Sender<ClientCommand>,
     profile_display: Arc<String>,
+    default_memory_root_dir: Arc<std::path::PathBuf>,
     pipe_name: Arc<String>,
 }
 
@@ -85,6 +86,7 @@ impl ServiceClientHandle {
     pub fn spawn(profile: ProfilePaths) -> Result<Self, CoreError> {
         let (tx, mut rx) = mpsc::channel::<ClientCommand>(64);
         let profile_display = Arc::new(profile.profile_dir.to_string_lossy().into_owned());
+        let default_memory_root_dir = Arc::new(profile.default_memory_root_dir.clone());
         let pipe_name = Arc::new(profile.pipe_name.clone());
 
         std::thread::Builder::new()
@@ -151,6 +153,7 @@ impl ServiceClientHandle {
         Ok(Self {
             tx,
             profile_display,
+            default_memory_root_dir,
             pipe_name,
         })
     }
@@ -161,6 +164,10 @@ impl ServiceClientHandle {
 
     pub fn profile_dir(&self) -> std::path::PathBuf {
         std::path::PathBuf::from(self.profile_display.as_str())
+    }
+
+    pub fn default_memory_root_dir(&self) -> std::path::PathBuf {
+        self.default_memory_root_dir.as_ref().clone()
     }
 
     pub fn pipe_name(&self) -> &str {
@@ -1056,6 +1063,7 @@ mod tests {
         let handle = ServiceClientHandle {
             tx,
             profile_display: Arc::new(String::new()),
+            default_memory_root_dir: Arc::new(std::path::PathBuf::new()),
             pipe_name: Arc::new(String::new()),
         };
         let vault_id = VaultId::new();
@@ -1114,6 +1122,7 @@ mod tests {
         let handle = ServiceClientHandle {
             tx,
             profile_display: Arc::new(String::new()),
+            default_memory_root_dir: Arc::new(std::path::PathBuf::new()),
             pipe_name: Arc::new(String::new()),
         };
         let (result, ()) = tokio::join!(handle.await_call(ServiceRequest::ShutdownDaemon), async {

@@ -1194,7 +1194,7 @@ Windows CI 负责目标平台构建及可自动化集成；Linux 可验证可移
 
 ```powershell
 cargo build --workspace --locked
-$WeftleafDevProfile = Join-Path $env:TEMP "weftleaf-dev-profile"
+$WeftleafDevProfile = Join-Path $env:LOCALAPPDATA "weftleaf-dev\profile"
 $WeftleafDemoVault = Join-Path (Get-Location) "fixtures\demo-vault"
 .\target\debug\weftleaf-cli.exe --profile-dir "$WeftleafDevProfile" status --json
 .\target\debug\weftleaf.exe --profile-dir "$WeftleafDevProfile" --vault "$WeftleafDemoVault"

@@ -50,6 +50,7 @@ type BeforeReplaceHook = Arc<dyn Fn(&Path) + Send + Sync>;
 pub struct LocalVaultStorage {
     state_db: Arc<StateDb>,
     config_path: PathBuf,
+    default_memory_root_dir: PathBuf,
     source_locks: Mutex<HashMap<SourceId, Arc<Mutex<()>>>>,
     #[cfg(test)]
     before_replace_hook: Mutex<Option<BeforeReplaceHook>>,
@@ -59,10 +60,23 @@ pub struct LocalVaultStorage {
 
 impl LocalVaultStorage {
     pub fn open(state_db_path: &Path, config_path: PathBuf) -> Result<Self, CoreError> {
+        let fallback_memory_root = config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("memory");
+        Self::open_with_default_memory_root(state_db_path, config_path, fallback_memory_root)
+    }
+
+    pub fn open_with_default_memory_root(
+        state_db_path: &Path,
+        config_path: PathBuf,
+        default_memory_root_dir: PathBuf,
+    ) -> Result<Self, CoreError> {
         let state_db = Arc::new(StateDb::open(state_db_path)?);
         Ok(Self {
             state_db,
             config_path,
+            default_memory_root_dir,
             source_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_replace_hook: Mutex::new(None),
@@ -75,12 +89,10 @@ impl LocalVaultStorage {
         Arc::clone(&self.state_db)
     }
 
-    /// Default unified memory bank root directory (`<profile_dir>/memory`).
+    /// Default unified memory bank root directory (`<Documents>/Weftleaf/Memory` for the default
+    /// profile, or `<profile_dir>/memory` for explicit isolated `--profile-dir` profiles).
     pub fn default_memory_root_dir(&self) -> PathBuf {
-        self.config_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("memory")
+        self.default_memory_root_dir.clone()
     }
 
     pub fn open_vault_with_kind_and_name(

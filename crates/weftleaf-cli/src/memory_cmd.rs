@@ -237,10 +237,10 @@ pub enum MemoryCommands {
     },
     /// Inspect or configure the unified memory bank storage root (`global/` + `projects/`).
     Storage {
-        /// Optional new unified memory root path (`--reset` reverts to `<profile>/memory`).
+        /// Optional new unified memory root path (`--reset` reverts to the default memory root).
         #[arg(long)]
         set_root: Option<String>,
-        /// Reset unified memory root back to the default `<profile>/memory`.
+        /// Reset unified memory root back to the default location (`<Documents>/Weftleaf/Memory`, or `<profile>/memory` when isolated).
         #[arg(long)]
         reset: bool,
         #[arg(long)]

@@ -400,6 +400,7 @@ impl WeftleafApp {
                         .min_h_0()
                         .w_full()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .p(px(16.0))
                         .child(MermaidDiagramView::new(
                             "fp-mermaid-view",

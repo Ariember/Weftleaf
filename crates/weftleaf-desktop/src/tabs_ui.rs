@@ -3,13 +3,13 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    Anchor, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
     Window, WindowControlArea, div, hsla, px, transparent_black,
 };
@@ -770,6 +770,25 @@ impl WeftleafApp {
         }
     }
 
+    pub(crate) fn open_active_note_search(
+        &mut self,
+        replace_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if replace_mode && session.is_readonly() {
+            return;
+        }
+        if self.view_mode == ViewMode::Preview {
+            self.set_view_mode(ViewMode::Source, window, cx);
+        }
+        self.editor.open_search(replace_mode, window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_tab_search(
         &mut self,
         tab_id: TabId,
@@ -789,17 +808,24 @@ impl WeftleafApp {
                 return;
             }
         }
-        let Some(session) = &self.session else {
-            return;
-        };
-        if replace_mode && session.is_readonly() {
+        self.open_active_note_search(replace_mode, window, cx);
+    }
+
+    pub(crate) fn open_active_note_inspector(
+        &mut self,
+        inspector_tab: InspectorTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_none() {
             return;
         }
-        if self.view_mode == ViewMode::Preview {
-            self.set_view_mode(ViewMode::Source, window, cx);
+        if !self.inspector_open {
+            self.inspector_open = true;
+            self.user_config.inspector_open = true;
+            self.persist_user_config(cx);
         }
-        self.editor.open_search(replace_mode, window, cx);
-        cx.notify();
+        self.set_inspector_tab(inspector_tab, window, cx);
     }
 
     pub(crate) fn open_tab_inspector(
@@ -1885,7 +1911,7 @@ impl WeftleafApp {
                 .disabled(true),
         );
         if state.can_open_note_views() {
-            popup = build_open_note_views_submenu(popup, app.clone(), tab_id, window, cx);
+            popup = build_open_note_views_submenu(popup, app.clone(), Some(tab_id), window, cx);
         } else {
             popup = popup.item(disabled_submenu_item(
                 WeftleafIcon::Link,
@@ -1960,6 +1986,236 @@ impl WeftleafApp {
                                 view.open_delete_confirm_dialog(rel, window, cx);
                             });
                         }
+                    }),
+            );
+        }
+
+        popup
+    }
+
+    /// Dropdown menu for the "More options" (`⋮`) button beside the note view-mode switcher.
+    pub(crate) fn build_note_more_menu(
+        app: WeakEntity<Self>,
+        mut popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let Some(entity) = app.upgrade() else {
+            return popup;
+        };
+        let state = {
+            let view = entity.read(cx);
+            let Some(session) = view.session.as_ref() else {
+                return popup;
+            };
+            let relative_path = session.relative_path.clone();
+            let allow_system_open =
+                FilePreviewCategory::from_path(&relative_path) != FilePreviewCategory::Executable;
+            let is_favorited = view.is_path_favorited(&relative_path);
+            NoteMoreMenuState {
+                is_readonly: session.is_readonly(),
+                is_favorited,
+                relative_path,
+                vault_root: view.vault.as_ref().map(|v| v.root_path.clone()),
+                allow_system_open,
+                is_memory_vault: view
+                    .vault
+                    .as_ref()
+                    .is_some_and(|v| v.kind == VaultKind::Memory),
+            }
+        };
+
+        popup = popup.min_w(px(230.0)).check_side(Side::Right);
+        let viewport_h = window.viewport_size().height;
+        let available_h = viewport_h - px(100.0);
+        if viewport_h > px(0.0) && available_h < px(640.0) {
+            popup = popup.scrollable(true).max_h(available_h.max(px(240.0)));
+        }
+
+        // ── Section 1: Split Panes & Window (unimplemented, disabled) ──
+        popup = popup
+            .item(
+                PopupMenuItem::new("左右分屏")
+                    .icon(sized_icon(WeftleafIcon::SplitHorizontal, 14.0))
+                    .disabled(true),
+            )
+            .item(
+                PopupMenuItem::new("上下分屏")
+                    .icon(sized_icon(WeftleafIcon::SplitVertical, 14.0))
+                    .disabled(true),
+            )
+            .item(
+                PopupMenuItem::new("在新窗口中打开")
+                    .icon(sized_icon(WeftleafIcon::OpenInNewWindow, 14.0))
+                    .disabled(true),
+            );
+
+        // ── Section 2: Note Operations ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("重命名")
+                    .icon(sized_icon(WeftleafIcon::PenLine, 14.0))
+                    .disabled(!state.can_rename())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_rename_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
+        popup = popup.item(
+            PopupMenuItem::new("将文件移动到...")
+                .icon(sized_icon(WeftleafIcon::FolderMove, 14.0))
+                .disabled(true),
+        );
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new(state.favorite_label())
+                    .icon(sized_icon(state.favorite_icon(), 14.0))
+                    .disabled(!state.can_toggle_favorite())
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.toggle_favorite_note(rel.clone(), cx);
+                        });
+                    }),
+            );
+        }
+        popup = popup
+            .item(
+                PopupMenuItem::new("将该笔记合并到...")
+                    .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
+                    .disabled(true),
+            )
+            .item(
+                PopupMenuItem::new("增加笔记属性")
+                    .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
+                    .disabled(true),
+            )
+            .item(
+                PopupMenuItem::new("导出为 PDF")
+                    .icon(sized_icon(WeftleafIcon::FileDown, 14.0))
+                    .disabled(true),
+            );
+
+        // ── Section 3: Find & Replace ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("查找...")
+                    .icon(sized_icon(WeftleafIcon::FileSearch, 14.0))
+                    .disabled(!state.can_find())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_active_note_search(false, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("替换...")
+                    .icon(sized_icon(WeftleafIcon::FileSearch, 14.0))
+                    .disabled(!state.can_replace())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_active_note_search(true, window, cx);
+                        });
+                    }),
+            );
+        }
+
+        // ── Section 4: Copy Path ──
+        popup = popup.separator();
+        if state.can_copy_path() {
+            popup = build_copy_path_submenu(
+                popup,
+                app.clone(),
+                state.relative_path.clone(),
+                state.vault_root.clone(),
+                true,
+                window,
+                cx,
+            );
+        } else {
+            popup = popup.item(disabled_submenu_item(WeftleafIcon::Clipboard, "复制路径"));
+        }
+
+        // ── Section 5: History & Open Current Note Views ──
+        popup = popup.separator().item(
+            PopupMenuItem::new("打开版本历史")
+                .icon(sized_icon(WeftleafIcon::History, 14.0))
+                .disabled(true),
+        );
+        popup = build_open_note_views_submenu(popup, app.clone(), None, window, cx);
+
+        // ── Section 6: External Apps & Sidebar Reveal ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("使用默认应用打开")
+                    .icon(sized_icon(WeftleafIcon::ArrowUpRight, 14.0))
+                    .disabled(!state.can_open_with_default_app())
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_vault_path_with_system(&rel, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在系统资源管理器中显示")
+                    .icon(sized_icon(WeftleafIcon::ArrowUpRight, 14.0))
+                    .disabled(!state.can_reveal_in_os())
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.reveal_vault_path_in_os(&rel, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let can_reveal = state.can_reveal_in_sidebar();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在文件列表中显示当前文件")
+                    .icon(sized_icon(WeftleafIcon::Folder, 14.0))
+                    .disabled(!can_reveal)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.reveal_path_in_sidebar(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
+
+        // ── Section 7: Destructive Delete ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            let can_delete = state.can_delete();
+            let rel = state.relative_path;
+            popup = popup.item(
+                PopupMenuItem::new("删除文件")
+                    .icon(sized_icon(WeftleafIcon::Trash2, 14.0))
+                    .danger()
+                    .disabled(!can_delete)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_delete_confirm_dialog(rel.clone(), window, cx);
+                        });
                     }),
             );
         }
@@ -2460,6 +2716,7 @@ impl WeftleafApp {
         let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
         let mode = self.view_mode;
         let selected_mode = ViewMode::ALL.iter().position(|m| *m == mode);
+        let app_for_more = cx.entity().downgrade();
 
         div()
             .flex()
@@ -2624,6 +2881,19 @@ impl WeftleafApp {
                                 )
                             },
                         ),
+                    )
+                    .child(
+                        compact_icon_button(
+                            "note-header-more",
+                            WeftleafIcon::EllipsisVertical,
+                            "更多选项",
+                        )
+                        .dropdown_menu_with_anchor(
+                            Anchor::TopRight,
+                            move |popup, window, cx| {
+                                Self::build_note_more_menu(app_for_more.clone(), popup, window, cx)
+                            },
+                        ),
                     ),
             )
     }
@@ -2714,6 +2984,71 @@ pub(crate) fn editable_file_stem(relative_path: &str) -> String {
     }
 }
 
+/// Pure capability state for the active note header "More options" dropdown menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteMoreMenuState {
+    pub is_readonly: bool,
+    pub is_favorited: bool,
+    pub relative_path: String,
+    pub vault_root: Option<String>,
+    pub allow_system_open: bool,
+    pub is_memory_vault: bool,
+}
+
+impl NoteMoreMenuState {
+    pub(crate) fn favorite_label(&self) -> &'static str {
+        if self.is_favorited {
+            "取消收藏"
+        } else {
+            "收藏"
+        }
+    }
+
+    pub(crate) fn favorite_icon(&self) -> WeftleafIcon {
+        if self.is_favorited {
+            WeftleafIcon::BookmarkOff
+        } else {
+            WeftleafIcon::Bookmark
+        }
+    }
+
+    pub(crate) fn can_toggle_favorite(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some()
+    }
+
+    pub(crate) fn can_find(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn can_replace(&self) -> bool {
+        !self.is_readonly
+    }
+
+    pub(crate) fn can_copy_path(&self) -> bool {
+        !self.relative_path.is_empty()
+    }
+
+    pub(crate) fn can_open_with_default_app(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some() && self.allow_system_open
+    }
+
+    pub(crate) fn can_reveal_in_os(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some()
+    }
+
+    pub(crate) fn can_reveal_in_sidebar(&self) -> bool {
+        !self.relative_path.is_empty()
+    }
+
+    pub(crate) fn can_rename(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some() && !self.is_memory_vault
+    }
+
+    pub(crate) fn can_delete(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some() && !self.is_memory_vault
+    }
+}
+
 /// Renders a disabled menu row visually matching a submenu trigger (leading icon + label + right
 /// chevron) without attaching a live submenu that could pop open an empty box on hover.
 fn disabled_submenu_item(icon: WeftleafIcon, label: &'static str) -> PopupMenuItem {
@@ -2745,7 +3080,7 @@ fn disabled_submenu_item(icon: WeftleafIcon, label: &'static str) -> PopupMenuIt
 fn build_open_note_views_submenu(
     popup: PopupMenu,
     app: WeakEntity<WeftleafApp>,
-    tab_id: TabId,
+    tab_id: Option<TabId>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -2767,7 +3102,11 @@ fn build_open_note_views_submenu(
                         .icon(sized_icon(inspector_tab.icon(), 14.0))
                         .on_click(move |_, window, cx| {
                             let _ = app.update(cx, |view, cx| {
-                                view.open_tab_inspector(tab_id, inspector_tab, window, cx);
+                                if let Some(id) = tab_id {
+                                    view.open_tab_inspector(id, inspector_tab, window, cx);
+                                } else {
+                                    view.open_active_note_inspector(inspector_tab, window, cx);
+                                }
                             });
                         }),
                 );
@@ -2944,5 +3283,57 @@ mod tests {
         assert!(!exe_preview.can_open_with_default_app());
         assert!(exe_preview.can_reveal_in_os());
         assert!(exe_preview.can_reveal_in_sidebar());
+    }
+
+    #[test]
+    fn note_more_menu_state_gates_actions_and_favorite_toggle() {
+        let note = NoteMoreMenuState {
+            is_readonly: false,
+            is_favorited: false,
+            relative_path: "信息论与编码/二元对称信道.md".to_string(),
+            vault_root: Some(r"C:\Vault".to_string()),
+            allow_system_open: true,
+            is_memory_vault: false,
+        };
+        assert_eq!(note.favorite_label(), "收藏");
+        assert_eq!(note.favorite_icon(), WeftleafIcon::Bookmark);
+        assert!(note.can_toggle_favorite());
+        assert!(note.can_find());
+        assert!(note.can_replace());
+        assert!(note.can_copy_path());
+        assert!(note.can_open_with_default_app());
+        assert!(note.can_reveal_in_os());
+        assert!(note.can_reveal_in_sidebar());
+        assert!(note.can_rename());
+        assert!(note.can_delete());
+
+        let mem_note = NoteMoreMenuState {
+            is_memory_vault: true,
+            ..note.clone()
+        };
+        assert!(!mem_note.can_rename());
+        assert!(!mem_note.can_delete());
+
+        let readonly_fav = NoteMoreMenuState {
+            is_readonly: true,
+            is_favorited: true,
+            ..note.clone()
+        };
+        assert_eq!(readonly_fav.favorite_label(), "取消收藏");
+        assert_eq!(readonly_fav.favorite_icon(), WeftleafIcon::BookmarkOff);
+        assert!(readonly_fav.can_toggle_favorite());
+        assert!(readonly_fav.can_find());
+        assert!(!readonly_fav.can_replace());
+
+        let no_vault = NoteMoreMenuState {
+            vault_root: None,
+            allow_system_open: false,
+            ..note
+        };
+        assert!(!no_vault.can_toggle_favorite());
+        assert!(!no_vault.can_open_with_default_app());
+        assert!(!no_vault.can_reveal_in_os());
+        assert!(no_vault.can_reveal_in_sidebar());
+        assert!(no_vault.can_copy_path());
     }
 }

@@ -83,3 +83,27 @@
 | 验证项 | 状态 | 说明 |
 | --- | --- | --- |
 | Windows 真机 GPU 渲染视觉、超长公式 / 宽 Mermaid / 宽表格横向滚动条拖动与 `Shift+滚轮` / 触控板横滑手感、拖动滚动条不误触行内编辑、中文 IME 与 100%–200% 多档 DPI | **未验证** | 本轮未启动真实桌面窗口交互验证，需在 Windows 真机窗口中实测确认 |
+
+## 触控板左右滑动完善验证（2026-12-06）
+
+### 根因分析与改动摘要
+
+1. **外层竖向滚动容器未锁轴（`crates/weftleaf-markdown/src/render.rs`、`crates/weftleaf-desktop/src/file_preview_view.rs`）**：
+   - `MarkdownView` 根容器及 `.mmd` 文件预览的 `fp-mermaid-scroll` 仅调用 `.overflow_y_scroll()`，未调用 `.restrict_scroll_to_axis()`。GPUI 默认会在单轴竖向滚动容器上将水平增量 `delta.x` 映射为 `delta_y`，导致触控板横向滑动一旦冒泡即变成页面上下滚动。现已补齐 `.restrict_scroll_to_axis()`。
+2. **统一 `HorizontalScrollBox` 触控板手势识别与边界裁剪（`crates/weftleaf-markdown/src/hscroll.rs`）**：
+   - 原实现叠加 `gpui-base` 的 `ScrollableMask` 与自定义 `ShiftWheelHorizontalMask`，其中 `ScrollableMask` 依赖 GPUI 默认 `OngoingScroll::filter`：首次触控落指若有微小纵向抖动即立刻锁死为 `Vertical`，且要求单帧位移 `>= 6px` 才能解锁，Windows Precision Touchpad（60–144 Hz DirectManipulation 常见 `1–5 px/帧`）细粒度横滑会持续被吞掉并冒泡给外层文档；同时 `ScrollableMask` 写入 `offset.x` 未按 `[-max_x, 0]` 裁剪，滑到边缘后惯性会累积不可见越界量导致反向回滑发滞。
+   - 改为单一全覆盖（`inset: 0`）的捕获阶段 `HorizontalScrollOverlay` + `HorizontalGestureLock` 状态机：对亚阈值初始抖动累计判定而非单帧草率锁轴、支持 DirectManipulation 横向轨道（`dy == 0`）与累计 `>= 3.5px` 细粒度横滑从竖向无缝切换至横向、滑到左右边缘时严格裁剪 `[-max_x, 0]` 且消费水平惯性不外泄、兼容 `WM_MOUSEHWHEEL` 与 `Shift + 滚轮` 并显式避让 `Ctrl + 滚轮` 字号缩放。
+
+### 实际执行的命令及结果
+
+| 命令 | 结果 | 摘要 |
+| --- | --- | --- |
+| `rustfmt --edition 2024 --check crates/weftleaf-markdown/src/hscroll.rs crates/weftleaf-markdown/src/render.rs crates/weftleaf-desktop/src/file_preview_view.rs` | 通过 | 3 个改动文件格式零差异 |
+| `cargo clippy -p weftleaf-markdown --all-targets --locked -- -D warnings` | 通过 | `weftleaf-markdown`（lib / test / showcase）零 warning / 零 error |
+| `cargo test --locked -p weftleaf-markdown -p weftleaf-desktop --all-targets` | 通过 | `weftleaf-markdown` **44/44 通过**（新增 6 项 `hscroll` 触控板初始抖动恢复、竖向切横向、细粒度累计解锁、手势间隔重置、边界防过滚与 `WM_MOUSEHWHEEL`/`Shift+滚轮` 单测）；`weftleaf-desktop` **122/122 通过**（1 项联网单测 ignored） |
+
+### 真机与交互验证状态
+
+| 验证项 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 真机 Precision Touchpad 双指左右滑动长公式 / Mermaid / 宽表格 / 代码块手感、边缘惯性回弹、竖滑与横滑切换、中文 IME 与多档 DPI | **未验证** | 本轮未在真实物理触控板硬件窗口中实测，需在真机桌面窗口中双指横滑复核 |

@@ -8,18 +8,22 @@
 //!   split vertically and never left-clipped by `justify_center()`), starting cleanly at the left
 //!   edge so 100% of the content is reachable via horizontal scrolling.
 //! - Provides a sleek pill-shaped bottom [`Scrollbar`] whenever content overflows horizontally,
-//!   along with trackpad/horizontal-wheel scrolling ([`ScrollableMask`]) and `Shift + Wheel`
-//!   support for standard Windows mice.
-//! - Leaves plain vertical mouse-wheel scrolling untouched so scrolling down a long Markdown note
-//!   is never trapped when the cursor passes over a wide block.
+//!   along with smooth Windows Precision Touchpad / trackpad two-finger horizontal swiping,
+//!   horizontal mouse wheel (`WM_MOUSEHWHEEL`), and `Shift + Wheel` support.
+//! - Leaves plain vertical mouse-wheel and vertical touchpad scrolling untouched so scrolling
+//!   down a long Markdown note is never trapped when the cursor passes over a wide block.
 
-use gpui_kit::component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::{
     AnyElement, App, Axis, Bounds, ContentMask, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, IsZero as _,
-    LayoutId, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Position, RenderOnce,
-    ScrollEvent, ScrollHandle, StatefulInteractiveElement as _, Style, Styled as _, ViewElement,
-    Window, div, px, relative, transparent_black,
+    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Position, RenderOnce,
+    ScrollEvent, ScrollHandle, StatefulInteractiveElement as _, Style, Styled as _, TouchPhase,
+    ViewElement, Window, div, px, relative, transparent_black,
 };
 
 /// Callback invoked on left mouse-down inside the scrollable content area (not on the scrollbar).
@@ -251,8 +255,7 @@ impl RenderOnce for HorizontalScrollBox {
                     })
             });
 
-        let mask_id: ElementId = (self.id.clone(), "hscroll-mask").into();
-        let shift_mask_id: ElementId = (self.id.clone(), "hscroll-shift-wheel").into();
+        let scroll_overlay_id: ElementId = (self.id.clone(), "hscroll-wheel-overlay").into();
 
         let mut outer = div()
             .id(self.id)
@@ -303,9 +306,8 @@ impl RenderOnce for HorizontalScrollBox {
 
         outer
             .child(viewport)
-            .child(ScrollableMask::new(Axis::Horizontal, &scroll_handle).id(mask_id))
-            .child(ShiftWheelHorizontalMask {
-                id: shift_mask_id,
+            .child(HorizontalScrollOverlay {
+                id: scroll_overlay_id,
                 scroll_handle: scroll_handle.clone(),
             })
             .child(div().absolute().inset_0().child(scrollbar))
@@ -320,15 +322,254 @@ impl IntoElement for HorizontalScrollBox {
     }
 }
 
-/// Captures `Shift + Mouse Wheel` over a horizontally-overflowing scroll region so standard
-/// Windows mice (without a horizontal tilt-wheel) can scroll wide blocks sideways while leaving
-/// normal vertical mouse-wheel scrolling completely free for the parent document.
-struct ShiftWheelHorizontalMask {
+/// Gap between precise touchpad scroll events after which a new gesture begins even if the
+/// platform did not deliver `TouchPhase::Ended` / `TouchPhase::Started`.
+const GESTURE_RESET_GAP: Duration = Duration::from_millis(80);
+/// Single-frame magnitude (px) above which an unambiguous directional motion locks immediately.
+const IMMEDIATE_LOCK_THRESHOLD: f32 = 2.0;
+/// Cumulative displacement (px) required to lock an axis when per-frame deltas are small
+/// (common on 60–144 Hz Windows Precision Touchpads).
+const ACCUM_LOCK_THRESHOLD: f32 = 3.5;
+/// Directional dominance ratio required when locking an axis with motion on both axes.
+const LOCK_DOMINANCE_RATIO: f32 = 1.15;
+/// Cumulative horizontal travel (px) required to pivot from a Vertical lock to Horizontal
+/// during a continuous gesture without lifting fingers.
+const UNLOCK_TO_HORIZONTAL_TRAVEL: f32 = 3.5;
+/// Cumulative vertical travel (px) required to pivot from a Horizontal lock back to Vertical
+/// (higher hysteresis so natural diagonal wobble during a horizontal swipe never jitters the page).
+const UNLOCK_TO_VERTICAL_TRAVEL: f32 = 10.0;
+/// Minimum horizontal overflow (px) required before intercepting horizontal scroll gestures.
+const MIN_HORIZONTAL_OVERFLOW: f32 = 0.5;
+
+/// Outcome of classifying one incoming scroll event for a [`HorizontalScrollBox`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HorizontalScrollDecision {
+    /// Apply this horizontal pixel delta (clamped to `[ -max_x, 0 ]`) and stop propagation.
+    ScrollHorizontal(f32),
+    /// Consume the event (stop propagation) without changing scroll offset, preventing horizontal
+    /// wobble or edge inertia from leaking into an ancestor scroller.
+    ConsumeNoOp,
+    /// Leave the event untouched so the parent vertical document scroller handles it.
+    PassThrough,
+}
+
+/// Per-box touchpad gesture axis classifier tailored for Windows DirectManipulation and
+/// macOS/Linux precision trackpads.
+///
+/// Unlike GPUI's default `OngoingScroll` (which locks on the very first sub-pixel sample and
+/// requires a single `>= 6px` frame to unlock, causing smooth 1–5 px/frame Windows touchpad
+/// horizontal swipes to get stuck in Vertical mode), this state machine accumulates small
+/// per-frame deltas before locking and unlocks cleanly on sustained or pure horizontal motion.
+#[derive(Debug, Clone, Copy, Default)]
+struct HorizontalGestureLock {
+    locked_axis: Option<Axis>,
+    accum_x: f32,
+    accum_y: f32,
+    switch_travel: f32,
+    last_event: Option<Instant>,
+}
+
+/// Inputs to [`HorizontalGestureLock::classify`] for a single incoming scroll event.
+#[derive(Debug, Clone, Copy)]
+struct ScrollSample {
+    delta_x: f32,
+    delta_y: f32,
+    is_precise: bool,
+    touch_phase: TouchPhase,
+    shift_held: bool,
+    has_horizontal_overflow: bool,
+    now: Instant,
+}
+
+impl HorizontalGestureLock {
+    fn reset_gesture(&mut self) {
+        self.locked_axis = None;
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.switch_travel = 0.0;
+    }
+
+    fn classify(&mut self, sample: ScrollSample) -> HorizontalScrollDecision {
+        let ScrollSample {
+            delta_x,
+            delta_y,
+            is_precise,
+            touch_phase,
+            shift_held,
+            has_horizontal_overflow,
+            now,
+        } = sample;
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return HorizontalScrollDecision::PassThrough;
+        }
+
+        if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.reset_gesture();
+            self.last_event = None;
+            return HorizontalScrollDecision::PassThrough;
+        }
+
+        if !has_horizontal_overflow {
+            return HorizontalScrollDecision::PassThrough;
+        }
+
+        let ax = delta_x.abs();
+        let ay = delta_y.abs();
+
+        // Explicit Shift + Scroll always scrolls horizontally (Windows maps Shift+Wheel to
+        // `delta.x`, while macOS/Linux keep it on `delta.y`).
+        if shift_held {
+            if ax > 0.0 {
+                return HorizontalScrollDecision::ScrollHorizontal(delta_x);
+            }
+            if ay > 0.0 {
+                return HorizontalScrollDecision::ScrollHorizontal(delta_y);
+            }
+            return HorizontalScrollDecision::PassThrough;
+        }
+
+        // Non-precise line wheel (e.g. `WM_MOUSEHWHEEL`, tilt wheels, legacy touchpad drivers).
+        if !is_precise {
+            if ax > 0.0 && ax >= ay {
+                return HorizontalScrollDecision::ScrollHorizontal(delta_x);
+            }
+            return HorizontalScrollDecision::PassThrough;
+        }
+
+        // Precise touchpad / trackpad pixel stream.
+        if ax == 0.0 && ay == 0.0 {
+            if touch_phase == TouchPhase::Started {
+                self.reset_gesture();
+                self.last_event = None;
+            }
+            return HorizontalScrollDecision::PassThrough;
+        }
+
+        let starts_new = touch_phase == TouchPhase::Started
+            || self
+                .last_event
+                .is_none_or(|last| now.saturating_duration_since(last) >= GESTURE_RESET_GAP);
+        if starts_new {
+            self.reset_gesture();
+        }
+        self.last_event = Some(now);
+
+        match self.locked_axis {
+            Some(Axis::Horizontal) => {
+                if ay > ax * 1.8 && ay > 0.5 {
+                    self.switch_travel += ay;
+                    if self.switch_travel >= UNLOCK_TO_VERTICAL_TRAVEL {
+                        self.locked_axis = Some(Axis::Vertical);
+                        self.switch_travel = 0.0;
+                        return HorizontalScrollDecision::PassThrough;
+                    }
+                    return if ax > 0.0 {
+                        HorizontalScrollDecision::ScrollHorizontal(delta_x)
+                    } else {
+                        HorizontalScrollDecision::ConsumeNoOp
+                    };
+                }
+                self.switch_travel = 0.0;
+                if ax > 0.0 {
+                    HorizontalScrollDecision::ScrollHorizontal(delta_x)
+                } else {
+                    HorizontalScrollDecision::ConsumeNoOp
+                }
+            }
+            Some(Axis::Vertical) => {
+                // Windows DirectManipulation with RAILS_X emits pure horizontal frames (`ay == 0`).
+                if ay == 0.0 && ax >= 0.5 {
+                    self.locked_axis = Some(Axis::Horizontal);
+                    self.switch_travel = 0.0;
+                    return HorizontalScrollDecision::ScrollHorizontal(delta_x);
+                }
+                if ax > ay * 1.4 && ax > 0.25 {
+                    self.switch_travel += ax;
+                    if self.switch_travel >= UNLOCK_TO_HORIZONTAL_TRAVEL {
+                        self.locked_axis = Some(Axis::Horizontal);
+                        self.switch_travel = 0.0;
+                        return HorizontalScrollDecision::ScrollHorizontal(delta_x);
+                    }
+                } else {
+                    self.switch_travel = 0.0;
+                }
+                HorizontalScrollDecision::PassThrough
+            }
+            None => {
+                self.accum_x += ax;
+                self.accum_y += ay;
+
+                // Pure horizontal motion (e.g. DirectManipulation horizontal rail) locks promptly.
+                if ay == 0.0 && ax > 0.0 {
+                    if self.accum_x >= 1.0 || self.accum_x > self.accum_y * LOCK_DOMINANCE_RATIO {
+                        self.locked_axis = Some(Axis::Horizontal);
+                    }
+                    return HorizontalScrollDecision::ScrollHorizontal(delta_x);
+                }
+
+                // Clear single-frame directional intent locks immediately with zero lag.
+                if ax >= IMMEDIATE_LOCK_THRESHOLD && ax > ay * LOCK_DOMINANCE_RATIO {
+                    self.locked_axis = Some(Axis::Horizontal);
+                    return HorizontalScrollDecision::ScrollHorizontal(delta_x);
+                }
+                if ay >= IMMEDIATE_LOCK_THRESHOLD && ay > ax * LOCK_DOMINANCE_RATIO {
+                    self.locked_axis = Some(Axis::Vertical);
+                    return HorizontalScrollDecision::PassThrough;
+                }
+
+                // Small high-frequency frames accumulate before committing to an axis.
+                if self.accum_x.max(self.accum_y) >= ACCUM_LOCK_THRESHOLD {
+                    if self.accum_x > self.accum_y {
+                        self.locked_axis = Some(Axis::Horizontal);
+                        return if ax > 0.0 {
+                            HorizontalScrollDecision::ScrollHorizontal(delta_x)
+                        } else {
+                            HorizontalScrollDecision::ConsumeNoOp
+                        };
+                    }
+                    self.locked_axis = Some(Axis::Vertical);
+                    return HorizontalScrollDecision::PassThrough;
+                }
+
+                // While undecided under threshold, stay responsive to horizontal-leaning motion
+                // without prematurely locking out vertical scrolling.
+                if ax > ay {
+                    HorizontalScrollDecision::ScrollHorizontal(delta_x)
+                } else {
+                    HorizontalScrollDecision::PassThrough
+                }
+            }
+        }
+    }
+}
+
+/// Applies a horizontal scroll delta with strict `[ -max_x, 0 ]` clamping so hitting an edge
+/// never accumulates invisible overscroll that would delay reversing direction.
+fn apply_clamped_horizontal_delta(current_x: f32, max_x: f32, delta_x: f32) -> Option<f32> {
+    if !current_x.is_finite() || !max_x.is_finite() || !delta_x.is_finite() || max_x <= 0.0 {
+        return None;
+    }
+    let clamped_current = current_x.clamp(-max_x, 0.0);
+    let next = (clamped_current + delta_x).clamp(-max_x, 0.0);
+    if (next - clamped_current).abs() > f32::EPSILON {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+/// Unified capture-phase scroll overlay for [`HorizontalScrollBox`].
+///
+/// Handles touchpad two-finger horizontal swipes, horizontal wheel (`WM_MOUSEHWHEEL`), and
+/// `Shift + Wheel` in the capture phase (winning over ancestor vertical scrollers when a
+/// horizontal gesture is active while staying inert when occluded by dialogs/menus), and
+/// cleanly passes vertical scrolls through to the parent document.
+struct HorizontalScrollOverlay {
     id: ElementId,
     scroll_handle: ScrollHandle,
 }
 
-impl Element for ShiftWheelHorizontalMask {
+impl Element for HorizontalScrollOverlay {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
 
@@ -352,6 +593,8 @@ impl Element for ShiftWheelHorizontalMask {
             ..Default::default()
         };
         style.inset.top = px(0.0).into();
+        style.inset.right = px(0.0).into();
+        style.inset.bottom = px(0.0).into();
         style.inset.left = px(0.0).into();
         style.size.width = relative(1.0).into();
         style.size.height = relative(1.0).into();
@@ -372,7 +615,7 @@ impl Element for ShiftWheelHorizontalMask {
 
     fn paint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
@@ -385,38 +628,320 @@ impl Element for ShiftWheelHorizontalMask {
         let scroll_handle = self.scroll_handle.clone();
         let line_height = window.line_height();
         let view_id = window.current_view();
+        let gesture_lock = global_id
+            .map(|global_id| {
+                window.with_element_state::<Rc<RefCell<HorizontalGestureLock>>, _>(
+                    global_id,
+                    |state, _| {
+                        let state = state.unwrap_or_default();
+                        (state.clone(), state)
+                    },
+                )
+            })
+            .unwrap_or_default();
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if !(phase.capture()
-                    && event.modifiers.shift
+                    && !event.modifiers.control
                     && hitbox_id.should_handle_scroll(window))
                 {
                     return;
                 }
 
+                let max_x: f32 = scroll_handle.max_offset().x.into();
+                let has_overflow = max_x > MIN_HORIZONTAL_OVERFLOW;
                 let delta = event.delta.pixel_delta(line_height);
-                if !delta.x.is_zero() || delta.y.is_zero() {
-                    return;
-                }
+                let dx: f32 = delta.x.into();
+                let dy: f32 = delta.y.into();
 
-                let max_x = scroll_handle.max_offset().x;
-                if max_x <= px(0.5) {
-                    return;
-                }
+                let decision = gesture_lock.borrow_mut().classify(ScrollSample {
+                    delta_x: dx,
+                    delta_y: dy,
+                    is_precise: event.delta.precise(),
+                    touch_phase: event.touch_phase,
+                    shift_held: event.modifiers.shift,
+                    has_horizontal_overflow: has_overflow,
+                    now: Instant::now(),
+                });
 
-                let mut offset = scroll_handle.offset();
-                let current = offset.x.clamp(-max_x, px(0.0));
-                let next = (current + delta.y).clamp(-max_x, px(0.0));
-                if next != current {
-                    offset.x = next;
-                    scroll_handle.set_offset(offset);
-                    cx.notify(view_id);
+                match decision {
+                    HorizontalScrollDecision::ScrollHorizontal(scroll_dx) => {
+                        let mut offset = scroll_handle.offset();
+                        let current_x: f32 = offset.x.into();
+                        if let Some(next_x) =
+                            apply_clamped_horizontal_delta(current_x, max_x, scroll_dx)
+                        {
+                            offset.x = px(next_x);
+                            scroll_handle.set_offset(offset);
+                            cx.notify(view_id);
+                        }
+                        // Always consume horizontal gestures over an overflowing block (even at
+                        // the left/right edge) so inertia or Shift+Wheel never jumps the page.
+                        cx.stop_propagation();
+                    }
+                    HorizontalScrollDecision::ConsumeNoOp => {
+                        cx.stop_propagation();
+                    }
+                    HorizontalScrollDecision::PassThrough => {}
                 }
-                // Consume Shift+Wheel even at the horizontal edge so holding Shift while
-                // scrolling sideways doesn't unexpectedly jump the vertical page.
-                cx.stop_propagation();
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touchpad(dx: f32, dy: f32, touch_phase: TouchPhase, now: Instant) -> ScrollSample {
+        ScrollSample {
+            delta_x: dx,
+            delta_y: dy,
+            is_precise: true,
+            touch_phase,
+            shift_held: false,
+            has_horizontal_overflow: true,
+            now,
+        }
+    }
+
+    #[test]
+    fn touchpad_horizontal_swipe_recovers_from_initial_vertical_jitter() {
+        let mut lock = HorizontalGestureLock::default();
+        let t0 = Instant::now();
+
+        // Sub-pixel initial contact settle with slight vertical bias should NOT lock Vertical.
+        assert_eq!(
+            lock.classify(touchpad(-0.1, -0.35, TouchPhase::Started, t0)),
+            HorizontalScrollDecision::PassThrough
+        );
+        assert_eq!(lock.locked_axis, None);
+
+        // Subsequent smooth 120Hz horizontal swipe (< 6px/frame) must immediately scroll sideways.
+        assert_eq!(
+            lock.classify(touchpad(
+                -1.8,
+                -0.2,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(8),
+            )),
+            HorizontalScrollDecision::ScrollHorizontal(-1.8)
+        );
+        assert_eq!(
+            lock.classify(touchpad(
+                -2.4,
+                0.0,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(16),
+            )),
+            HorizontalScrollDecision::ScrollHorizontal(-2.4)
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Horizontal));
+
+        // Mild diagonal wobble mid-swipe stays horizontally locked and keeps scrolling sideways.
+        assert_eq!(
+            lock.classify(touchpad(
+                -3.0,
+                -1.2,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(24),
+            )),
+            HorizontalScrollDecision::ScrollHorizontal(-3.0)
+        );
+    }
+
+    #[test]
+    fn touchpad_vertical_scroll_passes_through_and_can_pivot_horizontally() {
+        let mut lock = HorizontalGestureLock::default();
+        let t0 = Instant::now();
+
+        // Clear vertical scroll passes straight to parent document.
+        assert_eq!(
+            lock.classify(touchpad(-0.4, -8.0, TouchPhase::Started, t0)),
+            HorizontalScrollDecision::PassThrough
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Vertical));
+
+        // Pure horizontal rail frame from Windows DirectManipulation unlocks immediately.
+        assert_eq!(
+            lock.classify(touchpad(
+                -1.5,
+                0.0,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(12),
+            )),
+            HorizontalScrollDecision::ScrollHorizontal(-1.5)
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Horizontal));
+
+        // TouchPhase::Ended resets lock and passes through.
+        assert_eq!(
+            lock.classify(touchpad(
+                0.0,
+                0.0,
+                TouchPhase::Ended,
+                t0 + Duration::from_millis(24),
+            )),
+            HorizontalScrollDecision::PassThrough
+        );
+        assert_eq!(lock.locked_axis, None);
+    }
+
+    #[test]
+    fn vertical_lock_unlocks_on_sustained_small_horizontal_frames() {
+        let mut lock = HorizontalGestureLock::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            lock.classify(touchpad(0.0, -5.0, TouchPhase::Started, t0)),
+            HorizontalScrollDecision::PassThrough
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Vertical));
+
+        // Frame 1: 2.0px horizontal with slight vertical component (not yet >= 3.5px).
+        assert_eq!(
+            lock.classify(touchpad(
+                -2.0,
+                -0.4,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(10),
+            )),
+            HorizontalScrollDecision::PassThrough
+        );
+        // Frame 2: cumulative 4.0px horizontal (>= 3.5px) unlocks even though each frame < 6px!
+        assert_eq!(
+            lock.classify(touchpad(
+                -2.0,
+                -0.4,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(20),
+            )),
+            HorizontalScrollDecision::ScrollHorizontal(-2.0)
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Horizontal));
+    }
+
+    #[test]
+    fn line_wheel_and_shift_wheel_behave_correctly() {
+        let mut lock = HorizontalGestureLock::default();
+        let t0 = Instant::now();
+
+        // Plain vertical mouse wheel never trapped.
+        assert_eq!(
+            lock.classify(ScrollSample {
+                delta_x: 0.0,
+                delta_y: -60.0,
+                is_precise: false,
+                touch_phase: TouchPhase::Moved,
+                shift_held: false,
+                has_horizontal_overflow: true,
+                now: t0,
+            }),
+            HorizontalScrollDecision::PassThrough
+        );
+        // WM_MOUSEHWHEEL (horizontal line delta).
+        assert_eq!(
+            lock.classify(ScrollSample {
+                delta_x: -60.0,
+                delta_y: 0.0,
+                is_precise: false,
+                touch_phase: TouchPhase::Moved,
+                shift_held: false,
+                has_horizontal_overflow: true,
+                now: t0,
+            }),
+            HorizontalScrollDecision::ScrollHorizontal(-60.0)
+        );
+        // Windows Shift + Wheel (mapped to delta.x by platform).
+        assert_eq!(
+            lock.classify(ScrollSample {
+                delta_x: -60.0,
+                delta_y: 0.0,
+                is_precise: false,
+                touch_phase: TouchPhase::Moved,
+                shift_held: true,
+                has_horizontal_overflow: true,
+                now: t0,
+            }),
+            HorizontalScrollDecision::ScrollHorizontal(-60.0)
+        );
+        // macOS/Linux Shift + Wheel (stays on delta.y).
+        assert_eq!(
+            lock.classify(ScrollSample {
+                delta_x: 0.0,
+                delta_y: -60.0,
+                is_precise: false,
+                touch_phase: TouchPhase::Moved,
+                shift_held: true,
+                has_horizontal_overflow: true,
+                now: t0,
+            }),
+            HorizontalScrollDecision::ScrollHorizontal(-60.0)
+        );
+        // Non-overflowing block always passes through.
+        assert_eq!(
+            lock.classify(ScrollSample {
+                delta_x: -40.0,
+                delta_y: 0.0,
+                is_precise: true,
+                touch_phase: TouchPhase::Started,
+                shift_held: false,
+                has_horizontal_overflow: false,
+                now: t0,
+            }),
+            HorizontalScrollDecision::PassThrough
+        );
+        // Non-finite values are safely ignored.
+        assert_eq!(
+            lock.classify(touchpad(f32::NAN, 0.0, TouchPhase::Moved, t0)),
+            HorizontalScrollDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn gesture_gap_resets_axis_lock_without_ended_phase() {
+        let mut lock = HorizontalGestureLock::default();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            lock.classify(touchpad(0.0, -8.0, TouchPhase::Started, t0)),
+            HorizontalScrollDecision::PassThrough
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Vertical));
+
+        // After >= 80ms pause, a new horizontal swipe starts cleanly without TouchPhase::Ended.
+        assert_eq!(
+            lock.classify(touchpad(
+                -2.5,
+                -0.3,
+                TouchPhase::Moved,
+                t0 + Duration::from_millis(100),
+            )),
+            HorizontalScrollDecision::ScrollHorizontal(-2.5)
+        );
+        assert_eq!(lock.locked_axis, Some(Axis::Horizontal));
+    }
+
+    #[test]
+    fn clamped_horizontal_delta_prevents_overscroll_accumulation() {
+        // At left edge, swiping right is a no-op (never goes positive).
+        assert_eq!(apply_clamped_horizontal_delta(0.0, 200.0, 25.0), None);
+        // Scrolling right (negative delta) moves smoothly and clamps at -max_x.
+        assert_eq!(
+            apply_clamped_horizontal_delta(0.0, 200.0, -45.0),
+            Some(-45.0)
+        );
+        assert_eq!(
+            apply_clamped_horizontal_delta(-180.0, 200.0, -50.0),
+            Some(-200.0)
+        );
+        // At right edge, further negative delta does not overshoot past -200.0.
+        assert_eq!(apply_clamped_horizontal_delta(-200.0, 200.0, -50.0), None);
+        // Reversing immediately from right edge moves right away with zero dead-zone.
+        assert_eq!(
+            apply_clamped_horizontal_delta(-200.0, 200.0, 12.0),
+            Some(-188.0)
+        );
     }
 }

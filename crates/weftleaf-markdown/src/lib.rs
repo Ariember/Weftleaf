@@ -25,6 +25,7 @@
 //! ```
 
 pub mod code_block;
+pub mod hscroll;
 mod html;
 pub mod icons;
 pub mod inline_flow;
@@ -35,9 +36,11 @@ pub mod parser;
 pub mod render;
 pub mod scroll;
 pub mod syntax;
+mod table;
 pub mod theme;
 
 pub use code_block::CodeBlockView;
+pub use hscroll::{HScrollBarColors, HorizontalScrollBox};
 pub use icons::MdIcon;
 pub use inline_flow::{FlowAlign, InlineAction, InlineFlowElement};
 pub use latex::{MathBox, MathNode, MathStyle, MathView, parse_latex};

@@ -399,20 +399,13 @@ impl WeftleafApp {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_scroll()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_center()
-                                .min_w_full()
-                                .p(px(16.0))
-                                .child(MermaidDiagramView::new(
-                                    "fp-mermaid-view",
-                                    text.clone(),
-                                    md_theme.mermaid,
-                                )),
-                        )
+                        .overflow_y_scroll()
+                        .p(px(16.0))
+                        .child(MermaidDiagramView::new(
+                            "fp-mermaid-view",
+                            text.clone(),
+                            md_theme.mermaid,
+                        ))
                         .into_any_element()
                 } else {
                     let display_text = if fp.sub_mode == PreviewSubMode::Visual

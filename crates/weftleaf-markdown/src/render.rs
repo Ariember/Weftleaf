@@ -1617,6 +1617,7 @@ impl<'a> IntoElement for MarkdownView<'a> {
             .min_w_0()
             .size_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .bg(t.bg)
             .text_color(t.text_primary)
             .font_family(t.body_font_family.clone())

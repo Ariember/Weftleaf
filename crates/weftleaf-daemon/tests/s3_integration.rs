@@ -1,11 +1,10 @@
-//! Cross-process Windows Named Pipe integration tests for S3 (Phase 1):
-//! - Dual-domain `VaultKind::Memory` isolation & Windows NTFS junction overlap protection
-//! - Connection-level `AuthContext` handshake & hard-rejection of admin/notes IPC on scoped connections
-//! - Live revocation on already-open connections & global memory vault strict read-only guard
-//! - L0 deterministic rules (Project > Host AGENTS.md > Global), L1 tag+symptom search, L2 read_source
-//! - Controlled autonomous write, idempotency, self-correction, human lock, rollback & external drift
-//! - `index.sqlite` deletion/rebuild preserving persistent bindings/rules/memories
-//! - Real `weftleaf-cli.exe` human admin & scoped `agent --binding` end-to-end verification
+//! Cross-process Windows Named Pipe integration tests for unified two-layer AI memory (v2):
+//! - Connection-level AI client authentication & hard-rejection of admin/notes IPC on external connections
+//! - Cross-client shared memory (Codex writes -> Claude Code reads in same repo, isolated from other repo & Notes)
+//! - Live client revocation & master `memory_enabled` switch blocking open connections immediately
+//! - Explicit protection lock, true bidirectional move preserving short ID, trash/restore, and activity undo
+//! - `index.sqlite` physical deletion & rebuild preserving persistent state, clients, and memories
+//! - Real `weftleaf-cli.exe` (`client add`, `memory roots add`, `agent --client ...`) end-to-end verification
 
 #![cfg(windows)]
 
@@ -15,16 +14,14 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use weftleaf_core::{
-    ActivateRuleRequest, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
-    CreateVaultRequest, ErrorCode, GetProjectContextRequest, MemoryKind, MemoryScope,
-    MemoryTrustBadge, MemoryTrustState, MemoryWriteMode, MemoryWriteRequest, OperationId,
-    PromoteMemoryToGlobalRequest, ReadSourceRequest, ReadSourceResponse, ReviewMemoryAction,
-    ReviewMemoryRequest, RollbackMemoryRequest, RuleOriginKind, SearchMemoryRequest, VaultKind,
+    AiClientPreset, ConfigureMemoryStorageRequest, CreateAiClientRequest, CreateDocumentRequest,
+    ErrorCode, ListMemoriesRequest, ListMemoryEntriesRequest, MemoryActivityAction, MemoryScope,
+    MoveMemoryRequest, OperationId, ReadMemoryRequest, RememberRequest,
+    ResolveSessionProjectRequest, SetMemoryProtectedRequest, VaultKind,
 };
 use weftleaf_protocol::{
-    CAPABILITY_CONNECTION_AUTH, CAPABILITY_MEMORY, CAPABILITY_MEMORY_GOVERNANCE, ClientKind,
-    ProfilePaths, ServiceRequest, ensure_daemon, ensure_daemon_with_binding,
-    try_connect_existing_with_binding,
+    CAPABILITY_CONNECTION_AUTH, CAPABILITY_MEMORY, CAPABILITY_MEMORY_V2, ClientKind, ProfilePaths,
+    ServiceRequest, ensure_daemon, ensure_daemon_with_client, try_connect_existing_with_client,
 };
 
 struct DaemonProcessGuard {
@@ -65,7 +62,7 @@ async fn wait_for_admin_client(profile: &ProfilePaths) -> weftleaf_protocol::Con
         if let Ok(conn) = ensure_daemon(
             profile,
             ClientKind::Cli,
-            "0.1.0-test",
+            "0.2.0-test",
             Duration::from_secs(3),
         )
         .await
@@ -78,30 +75,32 @@ async fn wait_for_admin_client(profile: &ProfilePaths) -> weftleaf_protocol::Con
 }
 
 #[tokio::test]
-async fn s3_connection_auth_scoped_hard_rejection_and_live_revocation() {
+async fn memory_v2_auth_cross_client_sharing_isolation_and_live_revocation() {
     let tmp = TempDir::new().unwrap();
     let profile_dir = tmp.path().join("profile");
     let notes_dir = tmp.path().join("notes");
-    let proj_mem_dir = tmp.path().join("proj-mem");
-    let global_mem_dir = tmp.path().join("global-mem");
-    let repo_dir = tmp.path().join("repo");
-    for d in [&notes_dir, &proj_mem_dir, &global_mem_dir, &repo_dir] {
+    let code_root = tmp.path().join("code");
+    let repo_a = code_root.join("alpha");
+    let repo_b = code_root.join("beta");
+    for d in [&notes_dir, &repo_a, &repo_b] {
         std::fs::create_dir_all(d).unwrap();
     }
+    std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_b.join(".git")).unwrap();
 
     let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
     let _daemon = spawn_test_daemon(&profile_dir);
 
     let mut admin = wait_for_admin_client(&profile).await;
     assert!(admin.handshake.has_capability(CAPABILITY_MEMORY));
-    assert!(admin.handshake.has_capability(CAPABILITY_MEMORY_GOVERNANCE));
+    assert!(admin.handshake.has_capability(CAPABILITY_MEMORY_V2));
     assert!(admin.handshake.has_capability(CAPABILITY_CONNECTION_AUTH));
 
-    // 1. McpBridge without binding credentials MUST be rejected at handshake!
-    let unauth_mcp = match try_connect_existing_with_binding(
+    // 1. Unauthenticated McpBridge MUST be rejected at handshake.
+    let unauth = match try_connect_existing_with_client(
         &profile,
         ClientKind::McpBridge,
-        "0.1.0-test",
+        "0.2.0-test",
         None,
         None,
     )
@@ -110,8 +109,9 @@ async fn s3_connection_auth_scoped_hard_rejection_and_live_revocation() {
         Err(err) => err,
         Ok(_) => panic!("unauthenticated McpBridge handshake must fail"),
     };
-    assert_eq!(unauth_mcp.code, ErrorCode::PermissionDenied);
+    assert_eq!(unauth.code, ErrorCode::PermissionDenied);
 
+    // 2. Register a personal Notes vault with secret text that AI must NEVER see.
     let notes = admin
         .client
         .open_vault_with_kind(
@@ -121,570 +121,404 @@ async fn s3_connection_auth_scoped_hard_rejection_and_live_revocation() {
         )
         .await
         .unwrap();
-    let secret_note = admin
+    admin
         .client
         .create_document(CreateDocumentRequest {
             vault_id: notes.vault_id,
-            relative_path: "private.md".to_string(),
-            content: "# Secret\nTop secret personal note.\n".to_string(),
+            relative_path: "diary.md".into(),
+            content: "# 私密日记\n\nUNIQUE_PERSONAL_NOTE_TOKEN_999\n".into(),
             operation_id: OperationId::new(),
             auto_rename_on_conflict: false,
         })
         .await
         .unwrap();
 
-    let pmv = admin
+    // 3. Configure authorized dev root & create two separate AI clients (Codex + Claude Code).
+    admin
         .client
-        .open_vault_with_kind(
-            proj_mem_dir.to_string_lossy().into_owned(),
-            VaultKind::Memory,
-            Some(MemoryScope::Project),
-        )
-        .await
-        .unwrap();
-    let gmv = admin
-        .client
-        .open_vault_with_kind(
-            global_mem_dir.to_string_lossy().into_owned(),
-            VaultKind::Memory,
-            Some(MemoryScope::Global),
-        )
-        .await
-        .unwrap();
-
-    let project = admin
-        .client
-        .create_project(CreateProjectRequest {
-            name: "demo-proj".to_string(),
-            code_root_path: repo_dir.to_string_lossy().into_owned(),
-            project_memory_vault_id: Some(pmv.vault_id),
-            global_memory_vault_id: Some(gmv.vault_id),
-            attach_unified_global: None,
+        .configure_memory_storage(ConfigureMemoryStorageRequest {
+            root_dir: None,
+            memory_enabled: Some(true),
+            allowed_project_roots: Some(vec![code_root.to_string_lossy().into_owned()]),
         })
         .await
         .unwrap();
 
-    let created_binding = admin
+    let codex = admin
         .client
-        .create_client_binding(CreateClientBindingRequest {
-            project_id: project.project_id,
-            display_name: "agent-1".to_string(),
-            allow_project_write: true,
-            allow_global_read: true,
-            write_policy: None,
-            allowed_tools: Vec::new(),
-            max_output_bytes: None,
+        .create_ai_client(CreateAiClientRequest {
+            preset: AiClientPreset::Codex,
+            display_name: Some("Codex".into()),
+            slug: None,
+        })
+        .await
+        .unwrap();
+    let claude = admin
+        .client
+        .create_ai_client(CreateAiClientRequest {
+            preset: AiClientPreset::ClaudeCode,
+            display_name: Some("Claude Code".into()),
+            slug: None,
         })
         .await
         .unwrap();
 
-    // 2. Spoofing ClientKind::Desktop with a bad binding token MUST fail handshake!
-    let bad_tok_err = match try_connect_existing_with_binding(
+    // 4. Forged ClientKind::Desktop WITH client credentials is still strictly restricted!
+    let mut codex_conn = ensure_daemon_with_client(
         &profile,
         ClientKind::Desktop,
-        "0.1.0-test",
-        Some(created_binding.binding.binding_id),
-        Some("wl_bind_forged_wrong_token"),
-    )
-    .await
-    {
-        Err(err) => err,
-        Ok(_) => panic!("bad binding token handshake must fail"),
-    };
-    assert_eq!(bad_tok_err.code, ErrorCode::PermissionDenied);
-
-    // 3. Spoofing ClientKind::Desktop WITH a valid binding credential MUST STILL be scoped!
-    let mut spoofed_scoped = ensure_daemon_with_binding(
-        &profile,
-        ClientKind::Desktop,
-        "0.1.0-test",
-        Some(created_binding.binding.binding_id),
-        Some(&created_binding.binding_token),
+        "0.2.0-test",
+        Some(&codex.client.slug),
+        Some(&codex.raw_token),
         Duration::from_secs(3),
     )
     .await
     .unwrap();
-
-    // Every administrative / notes / governance IPC request MUST be hard-rejected!
-    let forbidden_requests: Vec<ServiceRequest> = vec![
-        ServiceRequest::ListVaults,
-        ServiceRequest::OpenVault {
-            root_path: notes_dir.to_string_lossy().into_owned(),
-            kind: None,
-            memory_scope: None,
-        },
-        ServiceRequest::LoadUserConfig,
-        ServiceRequest::ListRecoveries {
-            vault_id: notes.vault_id,
-        },
-        ServiceRequest::OpenDocument {
-            vault_id: notes.vault_id,
-            relative_path: "private.md".to_string(),
-        },
-        ServiceRequest::ListProjects,
-        ServiceRequest::ListClientBindings { project_id: None },
-        ServiceRequest::ListMemoryAuditLog {
-            project_id: None,
-            limit: 10,
-        },
-        ServiceRequest::SetTrayMode { enabled: false },
-        ServiceRequest::ShutdownDaemon,
-    ];
-    for req in forbidden_requests {
-        let err = spoofed_scoped.client.send_request(req).await.unwrap_err();
-        assert_eq!(
-            err.code,
-            ErrorCode::PermissionDenied,
-            "scoped connection must hard-reject admin/notes IPC"
-        );
-    }
-
-    // 4. Scoped connection cannot read Notes source or write to Global memory vault!
-    let read_notes_err = spoofed_scoped
+    let forbidden_vaults = codex_conn
         .client
-        .read_source(ReadSourceRequest {
-            source_id: secret_note.source_id,
-            expected_revision: secret_note.revision.clone(),
-            range: None,
-            max_output_bytes: None,
-        })
+        .send_request(ServiceRequest::ListVaults)
         .await
         .unwrap_err();
-    assert_eq!(read_notes_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(forbidden_vaults.code, ErrorCode::PermissionDenied);
 
-    let write_global_err = spoofed_scoped
+    // 5. Resolve Codex into repo A and write project + global memories.
+    let resolved_a = codex_conn
         .client
-        .memory_write(MemoryWriteRequest {
-            project_id: None,
-            target_scope: Some(MemoryScope::Global),
-            mode: MemoryWriteMode::Create,
-            kind: MemoryKind::Rule,
-            title: "Rogue global rule".to_string(),
-            body_md: "Must be blocked".to_string(),
-            tags: Vec::new(),
-            evidence: Vec::new(),
-            idempotency_key: "rogue-1".to_string(),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(write_global_err.code, ErrorCode::PermissionDenied);
-
-    // 5. Scoped connection CAN query context & write to Project memory vault!
-    let written = spoofed_scoped
-        .client
-        .memory_write(MemoryWriteRequest {
-            project_id: None,
-            target_scope: Some(MemoryScope::Project),
-            mode: MemoryWriteMode::Create,
-            kind: MemoryKind::Pitfall,
-            title: "跨进程写入避坑".to_string(),
-            body_md: "何时触发：连接鉴权测试。\n下次怎么做：走统一安全路径。".to_string(),
-            tags: vec!["Windows/IPC".to_string()],
-            evidence: Vec::new(),
-            idempotency_key: "ipc-ok-1".to_string(),
+        .resolve_session_project(ResolveSessionProjectRequest {
+            roots: vec![repo_a.to_string_lossy().into_owned()],
+            cwd: None,
+            explicit_project_root: None,
         })
         .await
         .unwrap();
-    assert_eq!(written.trust_state, MemoryTrustState::AiUnreviewed);
+    assert_eq!(resolved_a.project().unwrap().name, "alpha");
 
-    // 6. Revoking binding takes effect IMMEDIATELY on already-open connection!
-    admin
+    let proj_mem = codex_conn
         .client
-        .revoke_client_binding(created_binding.binding.binding_id)
-        .await
-        .unwrap();
-    let after_revoke_err = spoofed_scoped
-        .client
-        .get_project_context(GetProjectContextRequest {
-            project_id: None,
-            target_paths: Vec::new(),
-            task: None,
-            max_output_bytes: None,
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(after_revoke_err.code, ErrorCode::PermissionDenied);
-}
-
-#[tokio::test]
-async fn s3_windows_ntfs_junction_overlap_is_blocked_between_notes_and_memory() {
-    let tmp = TempDir::new().unwrap();
-    let profile_dir = tmp.path().join("profile");
-    let notes_dir = tmp.path().join("notes-real");
-    let junction_dir = tmp.path().join("memory-via-junction");
-    std::fs::create_dir_all(&notes_dir).unwrap();
-
-    // Create a real Windows NTFS directory junction pointing to `notes-real`.
-    let status = Command::new("cmd")
-        .args([
-            "/C",
-            "mklink",
-            "/J",
-            &junction_dir.to_string_lossy(),
-            &notes_dir.to_string_lossy(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("invoke cmd mklink /J");
-    assert!(status.success(), "mklink /J failed in test temp dir");
-
-    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
-    let _daemon = spawn_test_daemon(&profile_dir);
-    let mut admin = wait_for_admin_client(&profile).await;
-
-    admin
-        .client
-        .open_vault_with_kind(
-            notes_dir.to_string_lossy().into_owned(),
-            VaultKind::Notes,
-            None,
-        )
-        .await
-        .unwrap();
-
-    // Attempting to open the NTFS junction alias as a Memory vault MUST be rejected!
-    let err = admin
-        .client
-        .open_vault_with_kind(
-            junction_dir.to_string_lossy().into_owned(),
-            VaultKind::Memory,
-            Some(MemoryScope::Project),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidPath);
-
-    // Clean up junction before TempDir drop.
-    let _ = std::fs::remove_dir(&junction_dir);
-}
-
-#[tokio::test]
-async fn s3_full_lifecycle_rules_drift_rollback_rebuild_and_cli_verification() {
-    let tmp = TempDir::new().unwrap();
-    let profile_dir = tmp.path().join("profile");
-    let parent_dir = tmp.path().join("vaults");
-    let repo_dir = tmp.path().join("repo");
-    std::fs::create_dir_all(&parent_dir).unwrap();
-    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
-    std::fs::write(
-        repo_dir.join("AGENTS.md"),
-        "# Repo Agents\nAlways verify.\n",
-    )
-    .unwrap();
-    std::fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
-
-    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
-    let _daemon = spawn_test_daemon(&profile_dir);
-    let mut admin = wait_for_admin_client(&profile).await;
-
-    // Create Notes, Project Memory, and Global Memory vaults via IPC.
-    let _notes = admin
-        .client
-        .create_vault(CreateVaultRequest {
-            parent_dir: parent_dir.to_string_lossy().into_owned(),
-            name: "personal-notes".to_string(),
-            kind: VaultKind::Notes,
-            memory_scope: None,
+        .remember(RememberRequest {
+            title: "Alpha 构建约定".into(),
+            description: "始终使用 --locked 校验依赖".into(),
+            body: "在 alpha 仓库执行 cargo test 时必须携带 --locked。".into(),
+            layer: None,
+            op_id: Some("ipc-op-1".into()),
         })
         .await
         .unwrap();
-    let pmv = admin
+    assert_eq!(proj_mem.layer, MemoryScope::Project);
+
+    let glob_mem = codex_conn
         .client
-        .create_vault(CreateVaultRequest {
-            parent_dir: parent_dir.to_string_lossy().into_owned(),
-            name: "proj-memory".to_string(),
-            kind: VaultKind::Memory,
-            memory_scope: Some(MemoryScope::Project),
+        .remember(RememberRequest {
+            title: "中文回复偏好".into(),
+            description: "所有项目默认用简体中文沟通".into(),
+            body: "回答与提交说明默认使用简洁中文。".into(),
+            layer: Some(MemoryScope::Global),
+            op_id: None,
         })
         .await
         .unwrap();
-    let gmv = admin
-        .client
-        .create_vault(CreateVaultRequest {
-            parent_dir: parent_dir.to_string_lossy().into_owned(),
-            name: "global-memory".to_string(),
-            kind: VaultKind::Memory,
-            memory_scope: Some(MemoryScope::Global),
-        })
-        .await
-        .unwrap();
+    assert_eq!(glob_mem.layer, MemoryScope::Global);
 
-    let project = admin
-        .client
-        .create_project(CreateProjectRequest {
-            name: "weftleaf-s3".to_string(),
-            code_root_path: repo_dir.to_string_lossy().into_owned(),
-            project_memory_vault_id: Some(pmv.vault_id),
-            global_memory_vault_id: Some(gmv.vault_id),
-            attach_unified_global: None,
-        })
-        .await
-        .unwrap();
-
-    let binding = admin
-        .client
-        .create_client_binding(CreateClientBindingRequest {
-            project_id: project.project_id,
-            display_name: "cli-agent".to_string(),
-            allow_project_write: true,
-            allow_global_read: true,
-            write_policy: None,
-            allowed_tools: Vec::new(),
-            max_output_bytes: None,
-        })
-        .await
-        .unwrap();
-    // Persist local token for `weftleaf-cli agent --binding <id>`.
-    profile
-        .save_binding_token(binding.binding.binding_id, &binding.binding_token)
-        .unwrap();
-
-    // Exercise real `weftleaf-cli.exe` scoped agent write + context + search + read (if built)!
-    if cli_exe().is_file() {
-        let out = Command::new(cli_exe())
-            .args([
-                "--profile-dir",
-                &profile_dir.to_string_lossy(),
-                "agent",
-                "--binding",
-                &binding.binding.binding_id.to_string(),
-                "write",
-                "--kind",
-                "pitfall",
-                "--title",
-                "CLI 写入测试经验",
-                "--body",
-                "验证 CLI 受限连接自主落盘与标签规范化。",
-                "--tag",
-                "Windows/IME",
-                "--idempotency-key",
-                "cli-idem-1",
-                "--json",
-            ])
-            .output()
-            .expect("run weftleaf-cli agent write");
-        assert!(
-            out.status.success(),
-            "cli agent write failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(parsed["trust_state"], "ai_unreviewed");
-
-        // CLI scoped agent context check
-        let ctx_out = Command::new(cli_exe())
-            .args([
-                "--profile-dir",
-                &profile_dir.to_string_lossy(),
-                "agent",
-                "--binding",
-                &binding.binding.binding_id.to_string(),
-                "context",
-                "--path",
-                "src/main.rs",
-                "--json",
-            ])
-            .output()
-            .expect("run weftleaf-cli agent context");
-        assert!(ctx_out.status.success());
-        let ctx_val: serde_json::Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
-        assert_eq!(ctx_val["mandatory_rules_complete"], true);
-        assert_eq!(ctx_val["path_scope_resolved"], true);
-    }
-
-    // Connect scoped client directly for L1/L2 + self-correction + governance verification.
-    let mut agent = ensure_daemon_with_binding(
+    // 6. Claude Code in repo A immediately sees Codex's project & global memory, NOT Notes!
+    let mut claude_conn = ensure_daemon_with_client(
         &profile,
         ClientKind::McpBridge,
-        "0.1.0-test",
-        Some(binding.binding.binding_id),
-        Some(&binding.binding_token),
+        "0.2.0-test",
+        Some(&claude.client.slug),
+        Some(&claude.raw_token),
         Duration::from_secs(3),
     )
     .await
     .unwrap();
-
-    let w = agent
+    claude_conn
         .client
-        .memory_write(MemoryWriteRequest {
-            project_id: None,
-            target_scope: Some(MemoryScope::Project),
-            mode: MemoryWriteMode::Create,
-            kind: MemoryKind::Decision,
-            title: "双库隔离原则".to_string(),
-            body_md: "state.sqlite 存持久状态，index.sqlite 存派生索引。".to_string(),
-            tags: vec!["arch/storage".to_string()],
-            evidence: Vec::new(),
-            idempotency_key: "dec-1".to_string(),
+        .resolve_session_project(ResolveSessionProjectRequest {
+            roots: vec![repo_a.to_string_lossy().into_owned()],
+            cwd: None,
+            explicit_project_root: None,
         })
         .await
         .unwrap();
 
-    // Same binding self-correction creates snapshot!
-    let w2 = agent
+    let listed_a = claude_conn
         .client
-        .memory_write(MemoryWriteRequest {
-            project_id: None,
-            target_scope: Some(MemoryScope::Project),
-            mode: MemoryWriteMode::Update {
-                memory_id: w.memory_id,
-                expected_revision: w.revision.clone(),
-            },
-            kind: MemoryKind::Decision,
-            title: "双库隔离原则（v2）".to_string(),
-            body_md: "重建 index.sqlite 不得删除 state.sqlite 中的绑定与规则。".to_string(),
-            tags: vec!["arch/storage".to_string()],
-            evidence: Vec::new(),
-            idempotency_key: "dec-1-v2".to_string(),
-        })
+        .list_memories(ListMemoriesRequest::default())
         .await
         .unwrap();
+    assert_eq!(listed_a.project_total, 1);
+    assert_eq!(listed_a.global_total, 1);
 
-    // L1 search -> L2 read_source
-    let s = agent
+    // Searching for personal Notes token returns zero hits!
+    let notes_probe = claude_conn
         .client
-        .search_memory(SearchMemoryRequest {
-            project_id: None,
-            query: Some("双库隔离".to_string()),
-            tags: vec!["arch".to_string()],
-            scope: None,
-            kind: None,
-            limit: Some(10),
+        .list_memories(ListMemoriesRequest {
+            layer: None,
+            query: Some("UNIQUE_PERSONAL_NOTE_TOKEN_999".into()),
             cursor: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(s.hits.len(), 1);
-    assert_eq!(s.hits[0].trust_badge, MemoryTrustBadge::AiUnreviewed);
-
-    let read_ok = agent
-        .client
-        .read_source(ReadSourceRequest {
-            source_id: s.hits[0].source_id,
-            expected_revision: w2.revision.clone(),
-            range: None,
             max_output_bytes: None,
         })
         .await
         .unwrap();
-    assert!(matches!(read_ok, ReadSourceResponse::Current { .. }));
+    assert!(notes_probe.items.is_empty());
 
-    // Human approves, activates rule, promotes to global, then tests rollback!
-    let approved = admin
+    // 7. Switching Claude Code session to repo B immediately isolates repo A's project memory.
+    claude_conn
         .client
-        .review_memory(ReviewMemoryRequest {
-            memory_id: w.memory_id,
-            expected_revision: w2.revision.clone(),
-            action: ReviewMemoryAction::Approve,
-            superseded_by: None,
+        .resolve_session_project(ResolveSessionProjectRequest {
+            roots: vec![repo_b.to_string_lossy().into_owned()],
+            cwd: None,
+            explicit_project_root: None,
         })
         .await
         .unwrap();
-    assert_eq!(approved.trust_state, MemoryTrustState::Approved);
-
-    // After human approval, AI MUST lose self-correction overwrite right!
-    let ai_overwrite_err = agent
+    let listed_b = claude_conn
         .client
-        .memory_write(MemoryWriteRequest {
-            project_id: None,
-            target_scope: Some(MemoryScope::Project),
-            mode: MemoryWriteMode::Update {
-                memory_id: w.memory_id,
-                expected_revision: w2.revision.clone(),
-            },
-            kind: MemoryKind::Decision,
-            title: "AI 试图覆写已确认条目".to_string(),
-            body_md: "应被服务端硬拒".to_string(),
-            tags: Vec::new(),
-            evidence: Vec::new(),
-            idempotency_key: "dec-hijack".to_string(),
-        })
+        .list_memories(ListMemoriesRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(listed_b.project_total, 0);
+    assert_eq!(listed_b.global_total, 1);
+    assert_eq!(
+        claude_conn
+            .client
+            .read_memory(ReadMemoryRequest {
+                id: proj_mem.id.clone(),
+                max_output_bytes: None,
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+
+    // 8. Live revocation immediately blocks the already-open Codex connection!
+    admin
+        .client
+        .revoke_ai_client(codex.client.client_id)
+        .await
+        .unwrap();
+    let revoked_err = codex_conn
+        .client
+        .list_memories(ListMemoriesRequest::default())
         .await
         .unwrap_err();
-    assert_eq!(ai_overwrite_err.code, ErrorCode::PermissionDenied);
+    assert_eq!(revoked_err.code, ErrorCode::PermissionDenied);
 
-    let _rule = admin
+    // 9. Master switch off blocks Claude Code immediately; turning back on restores access.
+    admin
         .client
-        .activate_rule(ActivateRuleRequest {
-            memory_id: w.memory_id,
-            expected_revision: w2.revision.clone(),
-            scope_pattern: "src/**".to_string(),
-            priority: 10,
-            project_id: Some(project.project_id),
+        .configure_memory_storage(ConfigureMemoryStorageRequest {
+            root_dir: None,
+            memory_enabled: Some(false),
+            allowed_project_roots: None,
         })
         .await
         .unwrap();
-
-    let promoted = admin
+    assert_eq!(
+        claude_conn
+            .client
+            .list_memories(ListMemoriesRequest::default())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    admin
         .client
-        .promote_memory_to_global(PromoteMemoryToGlobalRequest {
-            memory_id: w.memory_id,
-            expected_revision: w2.revision.clone(),
-            target_global_vault_id: gmv.vault_id,
+        .configure_memory_storage(ConfigureMemoryStorageRequest {
+            root_dir: None,
+            memory_enabled: Some(true),
+            allowed_project_roots: None,
         })
         .await
         .unwrap();
-    assert_eq!(promoted.global_entry.scope, MemoryScope::Global);
-
-    // L0 context includes the active Project rule + Host AGENTS.md!
-    let ctx = agent
+    let read_glob = claude_conn
         .client
-        .get_project_context(GetProjectContextRequest {
-            project_id: None,
-            target_paths: vec!["src/main.rs".to_string()],
-            task: None,
+        .read_memory(ReadMemoryRequest {
+            id: glob_mem.id.clone(),
             max_output_bytes: None,
         })
         .await
         .unwrap();
-    assert!(ctx.mandatory_rules_complete);
-    assert!(
-        ctx.rules
-            .iter()
-            .any(|r| r.origin_kind == RuleOriginKind::ProjectRule)
-    );
-    assert!(
-        ctx.rules
-            .iter()
-            .any(|r| r.origin_kind == RuleOriginKind::HostRuleFile)
-    );
+    assert_eq!(read_glob.title, "中文回复偏好");
+}
 
-    // Rollback restores v1 snapshot cleanly and downgrades active_rule to changed_pending_review!
-    let detail = admin
-        .client
-        .get_memory_entry_by_id(w.memory_id)
+#[tokio::test]
+async fn memory_v2_protection_move_trash_undo_and_real_cli_flow() {
+    let tmp = TempDir::new().unwrap();
+    let profile_dir = tmp.path().join("profile");
+    let code_root = tmp.path().join("code");
+    let repo = code_root.join("weftleaf");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = spawn_test_daemon(&profile_dir);
+    let mut admin = wait_for_admin_client(&profile).await;
+
+    // Use real `weftleaf-cli.exe` to add dev root and client!
+    let cli = cli_exe();
+    if cli.exists() {
+        let out_root = Command::new(&cli)
+            .arg("--profile-dir")
+            .arg(&profile_dir)
+            .args(["memory", "roots", "add"])
+            .arg(&code_root)
+            .output()
+            .expect("run weftleaf-cli memory roots add");
+        assert!(
+            out_root.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_root.stderr)
+        );
+
+        let out_client = Command::new(&cli)
+            .arg("--profile-dir")
+            .arg(&profile_dir)
+            .args(["client", "add", "--preset", "codex", "--json"])
+            .output()
+            .expect("run weftleaf-cli client add");
+        assert!(
+            out_client.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_client.stderr)
+        );
+
+        let out_rem = Command::new(&cli)
+            .arg("--profile-dir")
+            .arg(&profile_dir)
+            .args(["agent", "--client", "codex", "--project-root"])
+            .arg(&repo)
+            .args([
+                "remember",
+                "--title",
+                "CLI 写入测试",
+                "--description",
+                "验证 CLI agent 命令",
+                "--body",
+                "通过真实 weftleaf-cli agent 命令落盘。",
+                "--json",
+            ])
+            .output()
+            .expect("run weftleaf-cli agent remember");
+        assert!(
+            out_rem.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_rem.stderr)
+        );
+    } else {
+        admin
+            .client
+            .configure_memory_storage(ConfigureMemoryStorageRequest {
+                root_dir: None,
+                memory_enabled: Some(true),
+                allowed_project_roots: Some(vec![code_root.to_string_lossy().into_owned()]),
+            })
+            .await
+            .unwrap();
+        let c = admin
+            .client
+            .create_ai_client(CreateAiClientRequest {
+                preset: AiClientPreset::Codex,
+                display_name: None,
+                slug: None,
+            })
+            .await
+            .unwrap();
+        let mut conn = ensure_daemon_with_client(
+            &profile,
+            ClientKind::Cli,
+            "0.2.0-test",
+            Some(&c.client.slug),
+            Some(&c.raw_token),
+            Duration::from_secs(3),
+        )
         .await
         .unwrap();
-    assert!(!detail.snapshots.is_empty());
-    let rb = admin
+        conn.client
+            .resolve_session_project(ResolveSessionProjectRequest {
+                roots: vec![repo.to_string_lossy().into_owned()],
+                cwd: None,
+                explicit_project_root: None,
+            })
+            .await
+            .unwrap();
+        conn.client
+            .remember(RememberRequest {
+                title: "CLI 写入测试".into(),
+                description: "验证 CLI agent 命令".into(),
+                body: "通过真实 weftleaf-cli agent 命令落盘。".into(),
+                layer: None,
+                op_id: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Human lists entry, moves to global (preserving short_id), protects, unprotects, trashes, undoes.
+    let entries = admin
         .client
-        .rollback_memory(RollbackMemoryRequest {
-            memory_id: w.memory_id,
-            snapshot_id: detail.snapshots[0].snapshot_id,
-            expected_revision: w2.revision.clone(),
+        .list_memory_entries(ListMemoryEntriesRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    let mem = &entries[0];
+    let short_id = mem.short_id.clone();
+
+    let moved = admin
+        .client
+        .move_memory(MoveMemoryRequest {
+            memory_id: mem.memory_id,
+            target_scope: MemoryScope::Global,
+            target_project_id: None,
         })
         .await
         .unwrap();
-    assert_eq!(rb.entry.current_revision, w.revision);
-    assert_eq!(rb.entry.trust_state, MemoryTrustState::ChangedPendingReview);
+    assert_eq!(moved.entry.short_id, short_id);
+    assert_eq!(moved.entry.scope, MemoryScope::Global);
 
-    // Rebuild derived index -> persistent projects, bindings, memories, and audit log are 100% preserved!
-    let _rep = admin.client.rebuild_index(pmv.vault_id).await.unwrap();
-    assert_eq!(admin.client.list_projects().await.unwrap().len(), 1);
-    assert_eq!(
-        admin
-            .client
-            .list_client_bindings(Some(project.project_id))
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    let audits = admin
+    let prot = admin
         .client
-        .list_memory_audit_log(Some(project.project_id), 50)
+        .set_memory_protected(SetMemoryProtectedRequest {
+            memory_id: mem.memory_id,
+            protected: true,
+        })
         .await
         .unwrap();
-    assert!(!audits.is_empty());
+    assert!(prot.protected);
+
+    admin.client.trash_memory(mem.memory_id).await.unwrap();
+    let trashed = admin
+        .client
+        .list_memory_entries(ListMemoryEntriesRequest {
+            vault_id: None,
+            scope: None,
+            include_trashed: true,
+            only_trashed: true,
+            query: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(trashed.len(), 1);
+
+    // Undo the trash activity -> entry is active again!
+    let activities = admin.client.list_memory_activities(None, 20).await.unwrap();
+    let forget_act = activities
+        .iter()
+        .find(|a| a.action == MemoryActivityAction::Forget)
+        .unwrap();
+    assert!(forget_act.can_undo);
+    admin
+        .client
+        .undo_memory_activity(forget_act.activity_id)
+        .await
+        .unwrap();
+
+    let active_after_undo = admin
+        .client
+        .list_memory_entries(ListMemoryEntriesRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(active_after_undo.len(), 1);
+    assert_eq!(active_after_undo[0].short_id, short_id);
 }

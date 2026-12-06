@@ -1,15 +1,16 @@
-//! Official `rmcp` stdio MCP bridge for Weftleaf S4 (Phase 2).
+//! Official `rmcp` stdio MCP bridge for Weftleaf unified two-layer AI memory.
 //!
-//! Architecture invariants (spec sections 4, 16, 17):
+//! Architecture invariants:
 //! - Zero GPUI, SQLite, `pulldown-cmark`, `notify`, or daemon-crate dependencies.
-//! - Protocol framing and version negotiation are handled exclusively by official `rmcp`.
-//! - `stdout` carries ONLY MCP JSON-RPC frames; all bridge diagnostics go strictly to `stderr`
-//!   and never log secrets, binding tokens, or full note bodies.
-//! - Authentication is enforced server-side on `weftleafd` via connection-level `AuthContext`
-//!   (`ClientKind::McpBridge` + revocable `binding_id` / `binding_token`).
-//! - Exposes exactly the four S4 core memory tools:
-//!   `get_project_context`, `search_memory`, `read_source`, `memory_write`.
+//! - `stdout` carries ONLY MCP JSON-RPC frames; diagnostics go strictly to `stderr`
+//!   and never log secrets, client tokens, or full memory bodies.
+//! - Authentication is enforced server-side on `weftleafd` via revocable client credentials
+//!   (`--client <slug>` resolved from `<profile_dir>/clients/<slug>.token`).
+//! - Session project scope is resolved server-side from explicit launch config, MCP `roots/list`,
+//!   or trusted startup `cwd` bounded by authorized development roots—never from model arguments.
+//! - Exposes exactly 5 tools: `list_memories`, `read_memory`, `remember`, `update_memory`, `forget_memory`.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeRequestParams, InitializeResult,
     ServerCapabilities, ServerConfig,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, Peer, RequestContext};
 use rmcp::transport::stdio;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler,
@@ -32,51 +33,54 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 use weftleaf_core::{
-    BindingId, CoreError, DEFAULT_MEMORY_MAX_OUTPUT_BYTES, ErrorCode, GetProjectContextRequest,
-    GetProjectContextResponse, MAX_MEMORY_OUTPUT_BYTES, MEMORY_TOOL_GET_PROJECT_CONTEXT,
-    MEMORY_TOOL_MEMORY_WRITE, MEMORY_TOOL_READ_SOURCE, MEMORY_TOOL_SEARCH_MEMORY,
-    MemoryEvidenceInput, MemoryId, MemoryKind, MemoryScope, MemoryTrustBadge, MemoryWriteMode,
-    MemoryWriteRequest, MemoryWriteResponse, MemoryWriteVisibility, ReadSourceRange,
-    ReadSourceRequest, ReadSourceResponse, RuleOriginKind, SearchMemoryRequest,
-    SearchMemoryResponse, SourceId, SourceRevision, WEFTLEAF_MCP_INSTRUCTIONS,
+    CoreError, ErrorCode, ForgetMemoryRequest, ForgetMemoryResponse, ListMemoriesRequest,
+    ListMemoriesResponse, MEMORY_TOOL_FORGET, MEMORY_TOOL_LIST, MEMORY_TOOL_READ,
+    MEMORY_TOOL_REMEMBER, MEMORY_TOOL_UPDATE, MemoryScope, ReadMemoryRequest, ReadMemoryResponse,
+    RememberRequest, RememberResponse, ResolveSessionProjectRequest, UpdateMemoryRequest,
+    UpdateMemoryResponse, WEFTLEAF_MCP_INSTRUCTIONS, normalize_client_slug,
 };
 use weftleaf_protocol::{
-    ClientKind, IpcClient, ProfilePaths, ServiceRequest, ServiceResponse,
-    ensure_daemon_with_binding,
+    ClientKind, IpcClient, ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon_with_client,
 };
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Subcommand)]
 pub enum McpCommands {
-    /// Run the official `rmcp` stdio MCP server bound to a revocable client binding.
+    /// Run the official `rmcp` stdio MCP server using a revocable AI client credential.
     Serve {
-        /// Client binding UUID created via Desktop UI or `weftleaf-cli binding create`.
+        /// AI client slug created via Desktop Settings or `weftleaf-cli client add` (e.g. `codex`).
         #[arg(long)]
-        binding: String,
-        /// Optional explicit binding token override (defaults to local profile credential file).
+        client: String,
+        /// Optional explicit client token override (defaults to local profile credential file).
         #[arg(long)]
         token: Option<String>,
+        /// Optional explicit project root directory passed by a host launcher template.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
     },
 }
 
 pub async fn run_mcp_cmd(profile: &ProfilePaths, action: McpCommands) -> ExitCode {
     match action {
-        McpCommands::Serve { binding, token } => {
-            serve_stdio(profile, &binding, token.as_deref()).await
-        }
+        McpCommands::Serve {
+            client,
+            token,
+            project_root,
+        } => serve_stdio(profile, &client, token.as_deref(), project_root).await,
     }
 }
 
 async fn serve_stdio(
     profile: &ProfilePaths,
-    binding_arg: &str,
+    client_arg: &str,
     token_override: Option<&str>,
+    explicit_project_root: Option<PathBuf>,
 ) -> ExitCode {
-    let binding_id = match BindingId::from_str(binding_arg.trim()) {
-        Ok(id) => id,
+    let client_slug = match normalize_client_slug(client_arg) {
+        Ok(s) => s,
         Err(err) => {
-            eprintln!("weftleaf mcp serve: invalid --binding UUID: {err}");
+            eprintln!("weftleaf mcp serve: invalid --client slug: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -87,7 +91,7 @@ async fn serve_stdio(
             eprintln!("weftleaf mcp serve: --token cannot be empty");
             return ExitCode::FAILURE;
         }
-        None => match profile.load_binding_token(binding_id) {
+        None => match profile.load_client_token(&client_slug) {
             Ok(t) => t,
             Err(err) => {
                 eprintln!("weftleaf mcp serve: {err}");
@@ -96,13 +100,11 @@ async fn serve_stdio(
         },
     };
 
-    // Establish and verify the scoped connection up front so invalid or revoked bindings
-    // fail fast rather than hanging silently behind an unauthenticated stdio loop.
-    let initial_client = match ensure_daemon_with_binding(
+    let initial_client = match ensure_daemon_with_client(
         profile,
         ClientKind::McpBridge,
         env!("CARGO_PKG_VERSION"),
-        Some(binding_id),
+        Some(&client_slug),
         Some(&token),
         DAEMON_CONNECT_TIMEOUT,
     )
@@ -118,7 +120,20 @@ async fn serve_stdio(
         }
     };
 
-    let server = WeftleafMcpServer::new(profile.clone(), binding_id, token, initial_client);
+    let startup_cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let explicit_str = explicit_project_root.map(|p| p.to_string_lossy().into_owned());
+
+    let server = WeftleafMcpServer::new(
+        profile.clone(),
+        client_slug.clone(),
+        token,
+        initial_client,
+        startup_cwd,
+        explicit_str,
+    );
+
     let running = match server.serve(stdio()).await {
         Ok(running) => running,
         Err(err) => {
@@ -129,11 +144,11 @@ async fn serve_stdio(
 
     let peer_summary = if let Some(peer) = running.peer().peer_info() {
         format!(
-            "mode=initialize binding={} client={}/{} negotiated_protocol={}",
-            binding_id, peer.client_info.name, peer.client_info.version, peer.protocol_version
+            "mode=initialize client_slug={} host={}/{} negotiated_protocol={}",
+            client_slug, peer.client_info.name, peer.client_info.version, peer.protocol_version
         )
     } else {
-        format!("mode=inline binding={binding_id}")
+        format!("mode=inline client_slug={client_slug}")
     };
     append_bridge_handshake_log(profile, &peer_summary);
 
@@ -146,163 +161,212 @@ async fn serve_stdio(
     }
 }
 
-// ── Tool Parameter Schemas ───────────────────────────────────────────────────
-
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-#[schemars(description = "Parameters for L0 deterministic project context and tag map loading.")]
-struct GetProjectContextParams {
-    /// Repository-relative file or directory paths currently being planned or edited.
-    #[serde(default)]
-    target_paths: Vec<String>,
-    /// Short description of the current task (optional context hint).
-    #[serde(default)]
-    task: Option<String>,
-    /// Optional UTF-8 byte budget cap (default 32768, hard server cap 65536).
-    #[serde(default)]
-    max_output_bytes: Option<usize>,
-}
+// ── Tool Parameter Schemas (5 Minimal Tools) ─────────────────────────────────
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[schemars(
-    description = "Parameters for L1 progressive memory search (supports tag-only browsing and/or keyword/symptom search)."
+    description = "Browse the compact memory index (omit `query`) or run full-text/code-symbol search (pass `query`)."
 )]
-struct SearchMemoryParams {
-    /// Optional literal search query (keywords, error messages, code symbols, CJK).
+struct ListMemoriesParams {
+    /// Optional layer filter: `\"project\"` or `\"global\"`. Omit to inspect both layers.
+    #[serde(default)]
+    layer: Option<String>,
+    /// Optional search query (supports Chinese, English, and code symbols). Omit for index overview.
     #[serde(default)]
     query: Option<String>,
-    /// Optional hierarchical tag filters (e.g. `[\"windows/ime\", \"rust/ipc\"]`). Can be used without `query`.
-    #[serde(default)]
-    tags: Vec<String>,
-    /// Optional scope filter: `\"project\"` or `\"global\"`. Can only narrow authorized scope.
-    #[serde(default)]
-    scope: Option<String>,
-    /// Optional memory kind filter: `\"rule\"`, `\"pitfall\"`, `\"decision\"`, `\"convention\"`, `\"preference\"`, or `\"reference\"`.
-    #[serde(default)]
-    kind: Option<String>,
-    /// Maximum cards to return (default 20, max 50).
-    #[serde(default)]
-    limit: Option<usize>,
-    /// Opaque pagination cursor from a previous `search_memory` call.
+    /// Optional pagination cursor returned by a previous `list_memories` call.
     #[serde(default)]
     cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[schemars(description = "Optional 1-based inclusive line range for bounded reading.")]
-struct ReadSourceRangeParams {
-    /// 1-based inclusive starting line number.
-    #[serde(default)]
-    start_line: Option<u32>,
-    /// 1-based inclusive ending line number.
-    #[serde(default)]
-    end_line: Option<u32>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[schemars(description = "Parameters for L2 bounded source reading with exact revision check.")]
-struct ReadSourceParams {
-    /// Source UUID obtained from `get_project_context` or `search_memory`.
-    source_id: String,
-    /// Expected BLAKE3 `SourceRevision` (e.g. `\"b3:...\"`) to detect stale content.
-    expected_revision: String,
-    /// Optional 1-based inclusive line range.
-    #[serde(default)]
-    range: Option<ReadSourceRangeParams>,
-    /// Optional UTF-8 byte cap (default 32768, hard server cap 65536).
+#[schemars(
+    description = "Read the full Markdown body and current `rev` token of one memory entry."
+)]
+struct ReadMemoryParams {
+    /// Short memory ID shown by `list_memories` (e.g. `m_7kd4w2p9`).
+    id: String,
+    /// Optional UTF-8 byte cap for large entries.
     #[serde(default)]
     max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[schemars(description = "Structured evidence supporting a recorded memory entry.")]
-struct MemoryEvidenceParams {
-    /// Repository-relative file path or identifier that verified this finding.
-    source_path: String,
-    /// Optional 1-based start line.
+#[schemars(
+    description = "Save one focused durable fact to project memory (default) or global user memory (`layer: \"global\"`)."
+)]
+struct RememberParams {
+    /// Concise human-readable title (at most 120 characters).
+    title: String,
+    /// One-line summary shown in the index so future sessions know when to read this memory.
+    description: String,
+    /// Markdown body explaining the fact, why it holds, and how to apply it (max 8 KiB, no secrets).
+    body: String,
+    /// Target layer: `\"project\"` (default when a project is active) or `\"global\"` (cross-project personal preferences).
     #[serde(default)]
-    line_start: Option<u32>,
-    /// Optional 1-based end line.
-    #[serde(default)]
-    line_end: Option<u32>,
-    /// Optional revision digest observed when verifying.
-    #[serde(default)]
-    revision: Option<String>,
-    /// Short factual note describing how this finding was verified.
-    verification_note: String,
+    layer: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[schemars(
-    description = "Parameters for controlled autonomous project memory write or self-correction update."
+    description = "Update an existing memory entry or move it between `project` and `global`. Pass only changed fields plus the latest `rev` from `read_memory`."
 )]
-struct MemoryWriteParams {
-    /// Memory kind: `\"pitfall\"`, `\"decision\"`, `\"convention\"`, `\"preference\"`, `\"reference\"`, or `\"rule\"` (writing `rule` does NOT activate a rule without human approval).
-    kind: String,
-    /// Concise human-readable title (becomes the `# H1` heading).
-    title: String,
-    /// Markdown body (recommended structure: when it triggers / what to do next / evidence). Must stay within 8 KiB and contain no secrets.
-    body_md: String,
-    /// Optional hierarchical tags (e.g. `[\"rust/ipc\", \"windows/named-pipe\"]`).
+struct UpdateMemoryParams {
+    /// Short memory ID (e.g. `m_7kd4w2p9`).
+    id: String,
+    /// Latest opaque `rev` token returned by `read_memory` (or `remember`/`update_memory`).
+    rev: String,
+    /// Optional replacement title.
     #[serde(default)]
-    tags: Vec<String>,
-    /// Optional supporting evidence records (verified paths/lines/notes).
+    title: Option<String>,
+    /// Optional replacement one-line summary.
     #[serde(default)]
-    evidence: Vec<MemoryEvidenceParams>,
-    /// Required idempotency key unique to this logical write (safe for retries).
-    idempotency_key: String,
-    /// Target memory partition: `\"project\"` (repository-specific) or `\"global\"` (cross-project personal conventions/preferences). Enforced server-side by the binding's write policy (`ai_auto` / `project_only` / `global_only` / `read_only`).
+    description: Option<String>,
+    /// Optional replacement Markdown body.
     #[serde(default)]
-    target_scope: Option<String>,
-    /// Optional existing `memory_id` UUID when revising your own `ai_unreviewed` entry. Must be paired with `expected_revision`.
+    body: Option<String>,
+    /// Optional target layer (`\"project\"` or `\"global\"`) to move the entry while keeping its ID.
     #[serde(default)]
-    memory_id: Option<String>,
-    /// Required exact BLAKE3 `SourceRevision` when `memory_id` is provided.
-    #[serde(default)]
-    expected_revision: Option<String>,
+    layer: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(
+    description = "Move an obsolete, wrong, or merged memory entry to the recoverable trash. Call `read_memory` first to confirm its content and obtain `rev`."
+)]
+struct ForgetMemoryParams {
+    /// Short memory ID (e.g. `m_7kd4w2p9`).
+    id: String,
+    /// Latest opaque `rev` token returned by `read_memory`.
+    rev: String,
 }
 
 // ── MCP Server Handler ───────────────────────────────────────────────────────
 
+#[derive(Debug, Clone)]
+struct SessionResolveState {
+    initialized: bool,
+    last_request: ResolveSessionProjectRequest,
+}
+
 #[derive(Clone)]
 struct WeftleafMcpServer {
     profile: ProfilePaths,
-    binding_id: BindingId,
-    binding_token: String,
-    client: Arc<Mutex<Option<IpcClient>>>,
+    client_slug: String,
+    client_token: String,
+    ipc: Arc<Mutex<Option<IpcClient>>>,
+    resolve_state: Arc<Mutex<SessionResolveState>>,
     tool_router: ToolRouter<Self>,
 }
 
 impl WeftleafMcpServer {
     fn new(
         profile: ProfilePaths,
-        binding_id: BindingId,
-        binding_token: String,
+        client_slug: String,
+        client_token: String,
         initial_client: IpcClient,
+        startup_cwd: Option<String>,
+        explicit_project_root: Option<String>,
     ) -> Self {
         Self {
             profile,
-            binding_id,
-            binding_token,
-            client: Arc::new(Mutex::new(Some(initial_client))),
+            client_slug,
+            client_token,
+            ipc: Arc::new(Mutex::new(Some(initial_client))),
+            resolve_state: Arc::new(Mutex::new(SessionResolveState {
+                initialized: false,
+                last_request: ResolveSessionProjectRequest {
+                    roots: Vec::new(),
+                    cwd: startup_cwd,
+                    explicit_project_root,
+                },
+            })),
             tool_router: Self::tool_router(),
         }
     }
 
-    /// Executes a scoped daemon IPC call, retrying ONCE if the local pipe disconnected.
-    /// Revoked or unauthorized bindings are NEVER retried with elevated privileges.
+    async fn sync_project_from_peer(&self, peer: &Peer<RoleServer>) {
+        let supports_roots = peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.roots.is_some());
+
+        let mut roots_paths = Vec::new();
+        if supports_roots {
+            #[allow(deprecated)]
+            match peer.list_roots().await {
+                Ok(result) => {
+                    for root in result.roots {
+                        if let Some(local_path) = file_uri_to_local_path(&root.uri) {
+                            roots_paths.push(local_path);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "weftleaf mcp: roots/list failed ({err}); falling back to cwd/global"
+                    );
+                }
+            }
+        }
+
+        let req = {
+            let mut st = self.resolve_state.lock().await;
+            st.last_request.roots = roots_paths;
+            st.initialized = true;
+            st.last_request.clone()
+        };
+
+        if let Err(err) = self
+            .send_scoped_raw(ServiceRequest::ResolveSessionProject(req))
+            .await
+        {
+            eprintln!("weftleaf mcp: resolve_session_project failed: {err}");
+        }
+    }
+
+    async fn ensure_project_resolved_once(&self) {
+        let maybe_req = {
+            let mut st = self.resolve_state.lock().await;
+            if st.initialized {
+                None
+            } else {
+                st.initialized = true;
+                Some(st.last_request.clone())
+            }
+        };
+        if let Some(req) = maybe_req {
+            let _ = self
+                .send_scoped_raw(ServiceRequest::ResolveSessionProject(req))
+                .await;
+        }
+    }
+
     async fn send_scoped(&self, request: ServiceRequest) -> Result<ServiceResponse, CoreError> {
-        let mut guard = self.client.lock().await;
+        self.ensure_project_resolved_once().await;
+        self.send_scoped_raw(request).await
+    }
+
+    /// Executes a scoped daemon IPC call, reconnecting ONCE on pipe disconnect and re-applying
+    /// the session's project resolution context before retrying.
+    async fn send_scoped_raw(&self, request: ServiceRequest) -> Result<ServiceResponse, CoreError> {
+        let mut guard = self.ipc.lock().await;
         if guard.is_none() {
-            let connected = ensure_daemon_with_binding(
+            let connected = ensure_daemon_with_client(
                 &self.profile,
                 ClientKind::McpBridge,
                 env!("CARGO_PKG_VERSION"),
-                Some(self.binding_id),
-                Some(&self.binding_token),
+                Some(&self.client_slug),
+                Some(&self.client_token),
                 DAEMON_CONNECT_TIMEOUT,
             )
             .await?;
             *guard = Some(connected.client);
+            let resolve_req = self.resolve_state.lock().await.last_request.clone();
+            if let Some(client) = guard.as_mut() {
+                let _ = client
+                    .send_request(ServiceRequest::ResolveSessionProject(resolve_req))
+                    .await;
+            }
         }
 
         let first_res = {
@@ -315,25 +379,29 @@ impl WeftleafMcpServer {
         match first_res {
             Ok(v) => Ok(v),
             Err(err) if err.code == ErrorCode::TransportDisconnected => {
-                // Pipe dropped or daemon restarted; attempt a single clean reconnect using the
-                // exact same binding credentials.
                 *guard = None;
-                let connected = ensure_daemon_with_binding(
+                let connected = ensure_daemon_with_client(
                     &self.profile,
                     ClientKind::McpBridge,
                     env!("CARGO_PKG_VERSION"),
-                    Some(self.binding_id),
-                    Some(&self.binding_token),
+                    Some(&self.client_slug),
+                    Some(&self.client_token),
                     DAEMON_CONNECT_TIMEOUT,
                 )
                 .await?;
                 *guard = Some(connected.client);
+                let resolve_req = self.resolve_state.lock().await.last_request.clone();
                 let client = guard.as_mut().ok_or_else(|| {
                     CoreError::new(
                         ErrorCode::TransportDisconnected,
                         "IPC client missing after reconnect",
                     )
                 })?;
+                if !matches!(request, ServiceRequest::ResolveSessionProject(_)) {
+                    let _ = client
+                        .send_request(ServiceRequest::ResolveSessionProject(resolve_req))
+                        .await;
+                }
                 client.send_request(request).await
             }
             Err(err) => Err(err),
@@ -344,250 +412,204 @@ impl WeftleafMcpServer {
 #[tool_router]
 impl WeftleafMcpServer {
     #[tool(
-        name = "get_project_context",
-        description = "L0: Load deterministic active rules (project > host AGENTS.md > global, conflicts preserved) and the authorized tag map for target paths.",
+        name = "list_memories",
+        description = "List compact index entries (project + global) or search across them by keywords/code symbols.",
         annotations(
-            title = "Get Project Context (L0)",
+            title = "List or Search Memories",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn get_project_context(
+    async fn list_memories(
         &self,
-        Parameters(params): Parameters<GetProjectContextParams>,
+        Parameters(params): Parameters<ListMemoriesParams>,
     ) -> Result<CallToolResult, McpError> {
-        let clamped_budget = params
-            .max_output_bytes
-            .map(|b| b.clamp(1024, MAX_MEMORY_OUTPUT_BYTES));
-        let req = GetProjectContextRequest {
-            project_id: None,
-            target_paths: params.target_paths,
-            task: params.task,
-            max_output_bytes: clamped_budget,
-        };
-
-        match self
-            .send_scoped(ServiceRequest::GetProjectContext(req))
-            .await
-        {
-            Ok(ServiceResponse::ProjectContextLoaded(resp)) => Ok(build_project_context_result(
-                &resp,
-                clamped_budget.unwrap_or(DEFAULT_MEMORY_MAX_OUTPUT_BYTES),
-            )),
-            Ok(_) => Ok(core_error_to_tool_result(
-                MEMORY_TOOL_GET_PROJECT_CONTEXT,
-                &CoreError::new(
-                    ErrorCode::ProtocolMismatch,
-                    "unexpected daemon response for get_project_context",
-                ),
-            )),
-            Err(err) => Ok(core_error_to_tool_result(
-                MEMORY_TOOL_GET_PROJECT_CONTEXT,
-                &err,
-            )),
-        }
-    }
-
-    #[tool(
-        name = "search_memory",
-        description = "L1: Search or browse authorized project/global memories by tags and/or literal query. Returns deduplicated lightweight cards with trust badges.",
-        annotations(
-            title = "Search Memory (L1)",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn search_memory(
-        &self,
-        Parameters(params): Parameters<SearchMemoryParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let parsed_scope = match params
-            .scope
+        let layer = match params
+            .layer
             .as_deref()
             .map(MemoryScope::from_str)
             .transpose()
         {
-            Ok(s) => s,
-            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_SEARCH_MEMORY, &err)),
-        };
-        let parsed_kind = match params.kind.as_deref().map(MemoryKind::from_str).transpose() {
-            Ok(k) => k,
-            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_SEARCH_MEMORY, &err)),
+            Ok(l) => l,
+            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_LIST, &err)),
         };
 
-        let req = SearchMemoryRequest {
-            project_id: None,
+        let req = ListMemoriesRequest {
+            layer,
             query: params.query,
-            tags: params.tags,
-            scope: parsed_scope,
-            kind: parsed_kind,
-            limit: params.limit,
             cursor: params.cursor,
+            max_output_bytes: None,
         };
-
-        match self.send_scoped(ServiceRequest::SearchMemory(req)).await {
-            Ok(ServiceResponse::MemorySearched(resp)) => Ok(build_search_memory_result(&resp)),
+        match self.send_scoped(ServiceRequest::ListMemories(req)).await {
+            Ok(ServiceResponse::MemoriesListed(resp)) => Ok(build_list_result(&resp)),
             Ok(_) => Ok(core_error_to_tool_result(
-                MEMORY_TOOL_SEARCH_MEMORY,
+                MEMORY_TOOL_LIST,
                 &CoreError::new(
                     ErrorCode::ProtocolMismatch,
-                    "unexpected daemon response for search_memory",
+                    "unexpected daemon response for list_memories",
                 ),
             )),
-            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_SEARCH_MEMORY, &err)),
+            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_LIST, &err)),
         }
     }
 
     #[tool(
-        name = "read_source",
-        description = "L2: Read bounded content and authorized linked sources for a memory source_id at an exact expected_revision (returns StaleRevision if changed).",
+        name = "read_memory",
+        description = "Read the full content and current `rev` token of one memory entry by its short ID.",
         annotations(
-            title = "Read Memory Source (L2)",
+            title = "Read Memory",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn read_source(
+    async fn read_memory(
         &self,
-        Parameters(params): Parameters<ReadSourceParams>,
+        Parameters(params): Parameters<ReadMemoryParams>,
     ) -> Result<CallToolResult, McpError> {
-        let source_id = match SourceId::from_str(params.source_id.trim()) {
-            Ok(id) => id,
-            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_READ_SOURCE, &err)),
+        let req = ReadMemoryRequest {
+            id: params.id,
+            max_output_bytes: params.max_output_bytes,
         };
-        let expected_revision = match SourceRevision::parse(params.expected_revision.trim()) {
-            Ok(r) => r,
-            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_READ_SOURCE, &err)),
-        };
-        let range = params.range.map(|r| ReadSourceRange {
-            start_line: r.start_line,
-            end_line: r.end_line,
-        });
-        let clamped_budget = params
-            .max_output_bytes
-            .map(|b| b.clamp(1024, MAX_MEMORY_OUTPUT_BYTES));
-
-        let req = ReadSourceRequest {
-            source_id,
-            expected_revision,
-            range,
-            max_output_bytes: clamped_budget,
-        };
-
-        match self.send_scoped(ServiceRequest::ReadSource(req)).await {
-            Ok(ServiceResponse::SourceRead(resp)) => Ok(build_read_source_result(
-                &resp,
-                clamped_budget.unwrap_or(DEFAULT_MEMORY_MAX_OUTPUT_BYTES),
-            )),
+        match self.send_scoped(ServiceRequest::ReadMemory(req)).await {
+            Ok(ServiceResponse::MemoryRead(resp)) => Ok(build_read_result(&resp)),
             Ok(_) => Ok(core_error_to_tool_result(
-                MEMORY_TOOL_READ_SOURCE,
+                MEMORY_TOOL_READ,
                 &CoreError::new(
                     ErrorCode::ProtocolMismatch,
-                    "unexpected daemon response for read_source",
+                    "unexpected daemon response for read_memory",
                 ),
             )),
-            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_READ_SOURCE, &err)),
+            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_READ, &err)),
         }
     }
 
     #[tool(
-        name = "memory_write",
-        description = "Write or revise a memory entry in the authorized project or global partition (ai_unreviewed, idempotent via idempotency_key; target_scope routing is enforced server-side by the binding policy).",
+        name = "remember",
+        description = "Save one durable fact to project memory (default) or global user memory (`layer: \"global\"`). Never save secrets or transient work logs.",
         annotations(
-            title = "Write Memory Entry",
+            title = "Remember Fact",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn remember(
+        &self,
+        Parameters(params): Parameters<RememberParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let layer = match params
+            .layer
+            .as_deref()
+            .map(MemoryScope::from_str)
+            .transpose()
+        {
+            Ok(l) => l,
+            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_REMEMBER, &err)),
+        };
+        let op_id = format!("mcp-rem-{}", weftleaf_core::OperationId::new());
+        let req = RememberRequest {
+            title: params.title,
+            description: params.description,
+            body: params.body,
+            layer,
+            op_id: Some(op_id),
+        };
+        match self.send_scoped(ServiceRequest::Remember(req)).await {
+            Ok(ServiceResponse::MemoryRemembered(resp)) => Ok(build_remember_result(&resp)),
+            Ok(_) => Ok(core_error_to_tool_result(
+                MEMORY_TOOL_REMEMBER,
+                &CoreError::new(
+                    ErrorCode::ProtocolMismatch,
+                    "unexpected daemon response for remember",
+                ),
+            )),
+            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_REMEMBER, &err)),
+        }
+    }
+
+    #[tool(
+        name = "update_memory",
+        description = "Update an existing memory entry or move it between `project` and `global`. Requires the latest `rev` from `read_memory`.",
+        annotations(
+            title = "Update Memory",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    async fn memory_write(
+    async fn update_memory(
         &self,
-        Parameters(params): Parameters<MemoryWriteParams>,
+        Parameters(params): Parameters<UpdateMemoryParams>,
     ) -> Result<CallToolResult, McpError> {
-        let kind = match MemoryKind::from_str(&params.kind) {
-            Ok(k) => k,
-            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_MEMORY_WRITE, &err)),
-        };
-        let target_scope = match params
-            .target_scope
+        let layer = match params
+            .layer
             .as_deref()
             .map(MemoryScope::from_str)
             .transpose()
         {
-            Ok(s) => s,
-            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_MEMORY_WRITE, &err)),
+            Ok(l) => l,
+            Err(err) => return Ok(core_error_to_tool_result(MEMORY_TOOL_UPDATE, &err)),
         };
-
-        let mode = match (params.memory_id, params.expected_revision) {
-            (Some(mid_s), Some(rev_s)) => {
-                let mid = match MemoryId::from_str(mid_s.trim()) {
-                    Ok(id) => id,
-                    Err(err) => {
-                        return Ok(core_error_to_tool_result(MEMORY_TOOL_MEMORY_WRITE, &err));
-                    }
-                };
-                let rev = match SourceRevision::parse(rev_s.trim()) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        return Ok(core_error_to_tool_result(MEMORY_TOOL_MEMORY_WRITE, &err));
-                    }
-                };
-                MemoryWriteMode::Update {
-                    memory_id: mid,
-                    expected_revision: rev,
-                }
-            }
-            (None, None) => MemoryWriteMode::Create,
-            _ => {
-                let err = CoreError::new(
-                    ErrorCode::InvalidPath,
-                    "memory_id and expected_revision must be provided together when updating an existing memory",
-                );
-                return Ok(core_error_to_tool_result(MEMORY_TOOL_MEMORY_WRITE, &err));
-            }
-        };
-
-        let evidence = params
-            .evidence
-            .into_iter()
-            .map(|e| MemoryEvidenceInput {
-                source_path: e.source_path,
-                line_start: e.line_start,
-                line_end: e.line_end,
-                revision: e.revision,
-                verification_note: e.verification_note,
-            })
-            .collect();
-
-        let req = MemoryWriteRequest {
-            project_id: None,
-            target_scope,
-            mode,
-            kind,
+        let op_id = format!("mcp-upd-{}", weftleaf_core::OperationId::new());
+        let req = UpdateMemoryRequest {
+            id: params.id,
+            rev: params.rev,
             title: params.title,
-            body_md: params.body_md,
-            tags: params.tags,
-            evidence,
-            idempotency_key: params.idempotency_key,
+            description: params.description,
+            body: params.body,
+            layer,
+            op_id: Some(op_id),
         };
-
-        match self.send_scoped(ServiceRequest::MemoryWrite(req)).await {
-            Ok(ServiceResponse::MemoryWritten(resp)) => Ok(build_memory_write_result(&resp)),
+        match self.send_scoped(ServiceRequest::UpdateMemory(req)).await {
+            Ok(ServiceResponse::MemoryUpdated(resp)) => Ok(build_update_result(&resp)),
             Ok(_) => Ok(core_error_to_tool_result(
-                MEMORY_TOOL_MEMORY_WRITE,
+                MEMORY_TOOL_UPDATE,
                 &CoreError::new(
                     ErrorCode::ProtocolMismatch,
-                    "unexpected daemon response for memory_write",
+                    "unexpected daemon response for update_memory",
                 ),
             )),
-            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_MEMORY_WRITE, &err)),
+            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_UPDATE, &err)),
+        }
+    }
+
+    #[tool(
+        name = "forget_memory",
+        description = "Move an obsolete or merged memory entry to recoverable trash. Requires `rev` from `read_memory`.",
+        annotations(
+            title = "Forget Memory",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn forget_memory(
+        &self,
+        Parameters(params): Parameters<ForgetMemoryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let op_id = format!("mcp-fgt-{}", weftleaf_core::OperationId::new());
+        let req = ForgetMemoryRequest {
+            id: params.id,
+            rev: params.rev,
+            op_id: Some(op_id),
+        };
+        match self.send_scoped(ServiceRequest::ForgetMemory(req)).await {
+            Ok(ServiceResponse::MemoryForgotten(resp)) => Ok(build_forget_result(&resp)),
+            Ok(_) => Ok(core_error_to_tool_result(
+                MEMORY_TOOL_FORGET,
+                &CoreError::new(
+                    ErrorCode::ProtocolMismatch,
+                    "unexpected daemon response for forget_memory",
+                ),
+            )),
+            Err(err) => Ok(core_error_to_tool_result(MEMORY_TOOL_FORGET, &err)),
         }
     }
 }
@@ -609,16 +631,79 @@ impl ServerHandler for WeftleafMcpServer {
     ) -> Result<InitializeResult, McpError> {
         context.peer.set_peer_info(request.clone());
         let result = self.negotiate_initialize(&request)?;
-        let line = format!(
-            "initialize binding={} client={}/{} requested_protocol={} negotiated_protocol={}",
-            self.binding_id,
+        eprintln!(
+            "weftleaf mcp: initialize client_slug={} host={}/{} negotiated_protocol={}",
+            self.client_slug,
             request.client_info.name,
             request.client_info.version,
-            request.protocol_version,
             result.protocol_version
         );
-        eprintln!("weftleaf mcp: {line}");
         Ok(result)
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        self.sync_project_from_peer(&context.peer).await;
+    }
+
+    async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
+        self.sync_project_from_peer(&context.peer).await;
+    }
+}
+
+// ── File URI Decoding & Result Rendering ─────────────────────────────────────
+
+fn file_uri_to_local_path(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
+        format!("/{after_local}")
+    } else {
+        rest.to_string()
+    };
+    let decoded = percent_decode(&path_part);
+    #[cfg(windows)]
+    {
+        // Convert `/E:/code/repo` -> `E:\code\repo`
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(decoded[1..].replace('/', "\\"));
+        }
+        Some(decoded.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(decoded)
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -636,404 +721,196 @@ fn append_bridge_handshake_log(profile: &ProfilePaths, line: &str) {
     }
 }
 
-// ── Single-Source-of-Truth Result Rendering & Budget Enforcement ─────────────
-
 fn core_error_to_tool_result(tool: &str, err: &CoreError) -> CallToolResult {
-    let code_str = err.code.to_string();
     let payload = json!({
         "tool": tool,
-        "error_code": code_str,
+        "error_code": err.code.to_string(),
         "message": err.message,
         "recoverable": err.recoverable,
-        "request_id": err.request_id.map(|id| id.to_string()),
     });
     let mut res = CallToolResult::structured_error(payload);
     res.content = vec![ContentBlock::text(format!(
-        "[weftleaf:{tool}] error ({}): {}",
+        "[{}] {}",
         err.code, err.message
     ))];
     res
 }
 
-fn origin_kind_label(origin: RuleOriginKind) -> &'static str {
-    match origin {
-        RuleOriginKind::ProjectRule => "project_rule",
-        RuleOriginKind::HostRuleFile => "host_rule_file",
-        RuleOriginKind::GlobalRule => "global_rule",
+fn build_list_result(resp: &ListMemoriesResponse) -> CallToolResult {
+    let mut lines = Vec::new();
+    match &resp.project_name {
+        Some(name) => lines.push(format!(
+            "Project memory ({name}) [{} entries]:",
+            resp.project_total
+        )),
+        None => {
+            let reason = resp
+                .project_unresolved_reason
+                .as_deref()
+                .unwrap_or("global-only mode");
+            lines.push(format!("Project memory: (unavailable — {reason})"));
+        }
     }
-}
 
-fn trust_badge_label(badge: MemoryTrustBadge) -> &'static str {
-    match badge {
-        MemoryTrustBadge::Rule => "rule",
-        MemoryTrustBadge::Approved => "approved",
-        MemoryTrustBadge::AiUnreviewed => "ai_unreviewed",
+    let proj_items: Vec<_> = resp
+        .items
+        .iter()
+        .filter(|i| i.layer == MemoryScope::Project)
+        .collect();
+    if proj_items.is_empty() && resp.project_name.is_some() {
+        lines.push("(none yet)".to_string());
     }
-}
-
-fn visibility_label(v: MemoryWriteVisibility) -> &'static str {
-    match v {
-        MemoryWriteVisibility::SameBindingUnreviewed => "same_binding_unreviewed",
-        MemoryWriteVisibility::Proposal => "proposal",
-        MemoryWriteVisibility::Approved => "approved",
+    for item in proj_items {
+        let lock = if item.protected { " [protected]" } else { "" };
+        let desc = if item.description.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", item.description)
+        };
+        lines.push(format!("- [{}] {}{}{}", item.id, item.title, desc, lock));
+        if let Some(ref ex) = item.excerpt {
+            lines.push(format!("  > {ex}"));
+        }
     }
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text.to_string(), false);
-    }
-    let suffix = "\n... [truncated to UTF-8 output budget]";
-    let keep = max_bytes.saturating_sub(suffix.len());
-    let mut cut = keep.min(text.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = String::with_capacity(cut + suffix.len());
-    out.push_str(&text[..cut]);
-    out.push_str(suffix);
-    (out, true)
-}
-
-fn build_project_context_result(
-    resp: &GetProjectContextResponse,
-    max_output_bytes: usize,
-) -> CallToolResult {
-    let budget = max_output_bytes.clamp(1024, MAX_MEMORY_OUTPUT_BYTES);
-    let mut out = String::new();
-    out.push_str(&format!(
-        "project_id: {}\nstatus: {}\nmandatory_rules_complete: {}\npath_scope_resolved: {}\nindex_state: {}\ntruncated: {}\n",
-        resp.project_id,
-        resp.status,
-        resp.mandatory_rules_complete,
-        resp.path_scope_resolved,
-        resp.index_state,
-        resp.truncated
-    ));
-    if !resp.omitted_rule_ids.is_empty() {
-        out.push_str(&format!(
-            "omitted_rule_ids: {}\n",
-            resp.omitted_rule_ids.join(", ")
+    if resp.project_omitted > 0 {
+        lines.push(format!(
+            "({} more project entries omitted)",
+            resp.project_omitted
         ));
     }
-    if !resp.warnings.is_empty() {
-        out.push_str("warnings:\n");
-        for w in &resp.warnings {
-            out.push_str(&format!("- {w}\n"));
-        }
-    }
-    if !resp.conflicts.is_empty() {
-        out.push_str("conflicts:\n");
-        for c in &resp.conflicts {
-            out.push_str(&format!(
-                "- scope={} project_rule={} vs global_rule={}: {}\n",
-                c.scope, c.project_rule_id, c.global_rule_id, c.note
-            ));
-        }
-    }
-    if resp.rules.is_empty() {
-        out.push_str("\nrules: (none matched)\n");
-    } else {
-        out.push_str(&format!("\nrules ({}):\n", resp.rules.len()));
-        for r in &resp.rules {
-            out.push_str(&format!(
-                "\n### [{}] {} (rule_id={}, source_id={}, scope={}, revision={})\nreason: {}\n{}\n",
-                origin_kind_label(r.origin_kind),
-                r.relative_path,
-                r.rule_id,
-                r.source_id
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "host_file".to_string()),
-                r.scope,
-                r.revision,
-                r.selection_reason,
-                r.content.trim_end()
-            ));
-        }
-    }
-    if resp.tag_map.is_empty() {
-        out.push_str("\ntag_map: (empty)\n");
-    } else {
-        let tags_line = resp
-            .tag_map
-            .iter()
-            .map(|t| format!("{} ({})", t.tag, t.note_count))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("\ntag_map: {tags_line}\n"));
-    }
 
-    let (text, _) = truncate_utf8_bytes(&out, budget);
-    let value = serde_json::to_value(resp).unwrap_or_else(|_| json!({ "status": resp.status }));
-    let mut result = CallToolResult::structured(value);
-    result.content = vec![ContentBlock::text(text)];
-    result
-}
-
-fn build_search_memory_result(resp: &SearchMemoryResponse) -> CallToolResult {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "project_id: {}\ntotal_hits: {}\nreturned: {}\nindex_generation: {}\nfreshness: {}\ntruncated: {}\n",
-        resp.project_id,
-        resp.total_hits,
-        resp.hits.len(),
-        resp.index_generation,
-        resp.freshness,
-        resp.truncated
+    lines.push(String::new());
+    lines.push(format!(
+        "Global memory (about the user) [{} entries]:",
+        resp.global_total
     ));
-    if !resp.normalized_tags.is_empty() {
-        out.push_str(&format!(
-            "normalized_tags: {}\n",
-            resp.normalized_tags.join(", ")
+    let glob_items: Vec<_> = resp
+        .items
+        .iter()
+        .filter(|i| i.layer == MemoryScope::Global)
+        .collect();
+    if glob_items.is_empty() {
+        lines.push("(none yet)".to_string());
+    }
+    for item in glob_items {
+        let lock = if item.protected { " [protected]" } else { "" };
+        let desc = if item.description.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", item.description)
+        };
+        lines.push(format!("- [{}] {}{}{}", item.id, item.title, desc, lock));
+        if let Some(ref ex) = item.excerpt {
+            lines.push(format!("  > {ex}"));
+        }
+    }
+    if resp.global_omitted > 0 {
+        lines.push(format!(
+            "({} more global entries omitted)",
+            resp.global_omitted
         ));
     }
-    if let Some(cursor) = &resp.next_cursor {
-        out.push_str(&format!("next_cursor: {cursor}\n"));
-    }
-    if resp.hits.is_empty() {
-        out.push_str("\nhits: (none)\n");
-    } else {
-        out.push_str("\nhits:\n");
-        for (i, h) in resp.hits.iter().enumerate() {
-            let tags_str = if h.tags.is_empty() {
-                "-".to_string()
-            } else {
-                h.tags.join(", ")
-            };
-            out.push_str(&format!(
-                "{}. [{}|{}|{}] {} ({})\n   memory_id={} source_id={} revision={}\n   tags: {}\n   snippet: {}\n",
-                i + 1,
-                h.scope,
-                trust_badge_label(h.trust_badge),
-                h.kind,
-                h.title,
-                h.relative_path,
-                h.memory_id,
-                h.source_id,
-                h.revision,
-                tags_str,
-                h.snippet.replace('\n', " ")
-            ));
-        }
+    if let Some(ref next) = resp.next_cursor {
+        lines.push(format!("next_cursor: {next}"));
     }
 
-    let (text, _) = truncate_utf8_bytes(&out, MAX_MEMORY_OUTPUT_BYTES);
-    let value =
-        serde_json::to_value(resp).unwrap_or_else(|_| json!({ "total_hits": resp.total_hits }));
-    let mut result = CallToolResult::structured(value);
-    result.content = vec![ContentBlock::text(text)];
-    result
+    let mut res = CallToolResult::structured(serde_json::to_value(resp).unwrap_or(json!({})));
+    res.content = vec![ContentBlock::text(lines.join("\n"))];
+    res
 }
 
-fn build_read_source_result(resp: &ReadSourceResponse, max_output_bytes: usize) -> CallToolResult {
-    let budget = max_output_bytes.clamp(1024, MAX_MEMORY_OUTPUT_BYTES);
-    let out = match resp {
-        ReadSourceResponse::Current {
-            source_id,
-            memory_id,
-            vault_id,
-            scope,
-            relative_path,
-            title,
-            revision,
-            trust_badge,
-            content,
-            truncated,
-            linked_sources,
-        } => {
-            let mut s = format!(
-                "status: current\nsource_id: {source_id}\nmemory_id: {}\nvault_id: {vault_id}\nscope: {scope}\ntrust_badge: {}\ntitle: {title}\nrelative_path: {relative_path}\nrevision: {revision}\ntruncated: {truncated}\n\n{content}\n",
-                memory_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-                trust_badge_label(*trust_badge),
-            );
-            if !linked_sources.is_empty() {
-                s.push_str("\nauthorized_linked_sources:\n");
-                for l in linked_sources {
-                    s.push_str(&format!(
-                        "- [{}] {} ({}) source_id={} revision={}\n",
-                        trust_badge_label(l.trust_badge),
-                        l.title,
-                        l.relative_path,
-                        l.source_id,
-                        l.revision
-                    ));
-                }
-            }
-            s
-        }
-        ReadSourceResponse::StaleRevision {
-            source_id,
-            relative_path,
-            expected_revision,
-            current_revision,
-            deleted,
-            reason,
-        } => format!(
-            "status: stale_revision\nsource_id: {source_id}\nrelative_path: {relative_path}\nexpected_revision: {expected_revision}\ncurrent_revision: {}\ndeleted: {deleted}\nreason: {reason}\n",
-            current_revision
-                .as_ref()
-                .map(|r| r.as_str().to_string())
-                .unwrap_or_else(|| "none".to_string()),
-        ),
+fn build_read_result(resp: &ReadMemoryResponse) -> CallToolResult {
+    let mut lines = vec![format!(
+        "[{}] {} (layer: {}, rev: {}, author: {}{})",
+        resp.id,
+        resp.title,
+        resp.layer,
+        resp.rev,
+        resp.author,
+        if resp.protected { ", protected" } else { "" }
+    )];
+    if !resp.description.is_empty() {
+        lines.push(format!("Summary: {}", resp.description));
+    }
+    lines.push(String::new());
+    lines.push(resp.body.clone());
+    if resp.truncated {
+        lines.push("\n(truncated by max_output_bytes)".to_string());
+    }
+
+    let mut res = CallToolResult::structured(serde_json::to_value(resp).unwrap_or(json!({})));
+    res.content = vec![ContentBlock::text(lines.join("\n"))];
+    res
+}
+
+fn build_remember_result(resp: &RememberResponse) -> CallToolResult {
+    let mut text = if resp.deduplicated {
+        format!(
+            "Already saved in {} memory as {} (rev {}).",
+            resp.layer, resp.id, resp.rev
+        )
+    } else {
+        format!(
+            "Saved to {} memory as {} (rev {}). The user can inspect or undo it in Weftleaf.",
+            resp.layer, resp.id, resp.rev
+        )
     };
-
-    let (text, _) = truncate_utf8_bytes(&out, budget);
-    let value = serde_json::to_value(resp).unwrap_or_else(|_| json!({ "status": "unknown" }));
-    let mut result = CallToolResult::structured(value);
-    result.content = vec![ContentBlock::text(text)];
-    result
-}
-
-fn build_memory_write_result(resp: &MemoryWriteResponse) -> CallToolResult {
-    let mut out = format!(
-        "persisted: {}\nvisibility: {}\ntrust_state: {}\nindex_state: {}\ndeduplicated: {}\nmemory_id: {}\nsource_id: {}\nvault_id: {}\nrelative_path: {}\nrevision: {}\n",
-        resp.persisted,
-        visibility_label(resp.visibility),
-        resp.trust_state,
-        resp.index_state,
-        resp.deduplicated,
-        resp.memory_id,
-        resp.source_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "none".to_string()),
-        resp.vault_id,
-        resp.relative_path,
-        resp.revision
-    );
-    if !resp.similar_existing.is_empty() {
-        out.push_str("\nsimilar_existing:\n");
-        for sim in &resp.similar_existing {
-            out.push_str(&format!(
-                "- [{}] {} memory_id={} source_id={} revision={} tags={}\n",
-                trust_badge_label(sim.trust_badge),
-                sim.title,
-                sim.memory_id,
-                sim.source_id,
-                sim.revision,
-                sim.tags.join(", ")
-            ));
+    if !resp.similar_hints.is_empty() {
+        text.push_str("\nSimilar existing entries (consider merging if overlapping):");
+        for h in &resp.similar_hints {
+            text.push_str(&format!("\n- [{}] {} ({})", h.id, h.title, h.layer));
         }
     }
 
-    let (text, _) = truncate_utf8_bytes(&out, MAX_MEMORY_OUTPUT_BYTES);
-    let value =
-        serde_json::to_value(resp).unwrap_or_else(|_| json!({ "persisted": resp.persisted }));
-    let mut result = CallToolResult::structured(value);
-    result.content = vec![ContentBlock::text(text)];
-    result
+    let mut res = CallToolResult::structured(serde_json::to_value(resp).unwrap_or(json!({})));
+    res.content = vec![ContentBlock::text(text)];
+    res
+}
+
+fn build_update_result(resp: &UpdateMemoryResponse) -> CallToolResult {
+    let text = if resp.moved {
+        format!(
+            "Updated and moved {} to {} memory (rev {}).",
+            resp.id, resp.layer, resp.rev
+        )
+    } else {
+        format!(
+            "Updated {} in {} memory (rev {}).",
+            resp.id, resp.layer, resp.rev
+        )
+    };
+    let mut res = CallToolResult::structured(serde_json::to_value(resp).unwrap_or(json!({})));
+    res.content = vec![ContentBlock::text(text)];
+    res
+}
+
+fn build_forget_result(resp: &ForgetMemoryResponse) -> CallToolResult {
+    let text = format!(
+        "Moved {} ({}) from {} memory to recoverable trash.",
+        resp.id, resp.title, resp.layer
+    );
+    let mut res = CallToolResult::structured(serde_json::to_value(resp).unwrap_or(json!({})));
+    res.content = vec![ContentBlock::text(text)];
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use weftleaf_core::{IndexGeneration, IndexState, ProjectId, TagSummary, VaultId};
 
     #[test]
-    fn tool_router_exposes_exact_four_s4_tools_with_annotations() {
-        let router = WeftleafMcpServer::tool_router();
-        let tools = router.list_all();
-        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            vec![
-                "get_project_context",
-                "memory_write",
-                "read_source",
-                "search_memory"
-            ]
-        );
-
-        for tool in &tools {
-            let ann = tool
-                .annotations
-                .as_ref()
-                .expect("every S4 tool should declare annotations");
-            if tool.name == "memory_write" {
-                assert_eq!(ann.read_only_hint, Some(false));
-                assert_eq!(ann.idempotent_hint, Some(true));
-            } else {
-                assert_eq!(ann.read_only_hint, Some(true));
-            }
-            assert_eq!(ann.open_world_hint, Some(false));
+    fn decodes_windows_file_uris_cleanly() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_uri_to_local_path("file:///E:/code/My%20Repo"),
+                Some(r"E:\code\My Repo".to_string())
+            );
+            assert_eq!(
+                file_uri_to_local_path("file://localhost/E:/code/WeftLeaf"),
+                Some(r"E:\code\WeftLeaf".to_string())
+            );
         }
-    }
-
-    #[test]
-    fn project_context_result_keeps_text_and_structured_content_in_sync() {
-        let resp = GetProjectContextResponse {
-            project_id: ProjectId::new(),
-            status: "complete".to_string(),
-            mandatory_rules_complete: true,
-            path_scope_resolved: true,
-            index_state: IndexState::Ready,
-            rules: Vec::new(),
-            omitted_rule_ids: Vec::new(),
-            tag_map: vec![TagSummary {
-                tag: "rust/ipc".to_string(),
-                note_count: 3,
-            }],
-            conflicts: Vec::new(),
-            warnings: Vec::new(),
-            truncated: false,
-        };
-        let result = build_project_context_result(&resp, DEFAULT_MEMORY_MAX_OUTPUT_BYTES);
-        assert_eq!(result.is_error, Some(false));
-        let structured = result.structured_content.expect("structured_content");
-        assert_eq!(structured["mandatory_rules_complete"], true);
-        assert_eq!(structured["tag_map"][0]["tag"], "rust/ipc");
-        let text = result.content[0]
-            .as_text()
-            .expect("text block")
-            .text
-            .as_str();
-        assert!(text.contains("rust/ipc (3)"));
-        assert!(text.contains("mandatory_rules_complete: true"));
-    }
-
-    #[test]
-    fn utf8_truncation_respects_char_boundaries_and_budget() {
-        let s = "你好世界".repeat(100);
-        let (out, truncated) = truncate_utf8_bytes(&s, 80);
-        assert!(truncated);
-        assert!(out.len() <= 80);
-        assert!(out.contains("truncated"));
-    }
-
-    #[test]
-    fn search_memory_result_renders_cards_and_structured_json() {
-        let resp = SearchMemoryResponse {
-            project_id: ProjectId::new(),
-            query: Some("ime".to_string()),
-            normalized_tags: vec!["windows/ime".to_string()],
-            index_generation: IndexGeneration::new(4),
-            freshness: IndexState::Ready,
-            total_hits: 1,
-            hits: vec![weftleaf_core::MemorySearchCard {
-                memory_id: MemoryId::new(),
-                source_id: SourceId::new(),
-                vault_id: VaultId::new(),
-                scope: MemoryScope::Project,
-                kind: MemoryKind::Pitfall,
-                title: "IME 组合态".to_string(),
-                relative_path: "pitfall-ime.md".to_string(),
-                tags: vec!["windows/ime".to_string()],
-                snippet: "组合态禁止自动落盘".to_string(),
-                trust_badge: MemoryTrustBadge::AiUnreviewed,
-                revision: SourceRevision::from_bytes(b"demo"),
-                score: 1.5,
-                updated_at_ms: 1,
-            }],
-            next_cursor: None,
-            truncated: false,
-        };
-        let res = build_search_memory_result(&resp);
-        assert_eq!(res.is_error, Some(false));
-        assert!(res.structured_content.is_some());
-        let text = &res.content[0].as_text().unwrap().text;
-        assert!(text.contains("ai_unreviewed"));
-        assert!(text.contains("IME 组合态"));
+        assert_eq!(file_uri_to_local_path("https://example.com/a"), None);
     }
 }

@@ -134,8 +134,8 @@ async fn protocol_version_mismatch_returns_explicit_error() {
         payload: MessagePayload::HandshakeRequest(HandshakeRequest {
             client_kind: ClientKind::Cli,
             client_version: "9.9.9".to_string(),
-            binding_id: None,
-            binding_token: None,
+            client_slug: None,
+            client_token: None,
             client_pid: None,
         }),
     };

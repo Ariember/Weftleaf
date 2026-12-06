@@ -101,8 +101,8 @@ mod tests {
             MessagePayload::HandshakeRequest(HandshakeRequest {
                 client_kind: ClientKind::Cli,
                 client_version: "0.1.0".into(),
-                binding_id: None,
-                binding_token: None,
+                client_slug: None,
+                client_token: None,
                 client_pid: Some(4242),
             }),
         );

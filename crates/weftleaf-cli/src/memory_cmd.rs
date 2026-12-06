@@ -1,52 +1,41 @@
-//! Human governance CLI (`vault` / `project` / `binding` / `memory`) and
-//! scoped Agent verification CLI (`agent --binding <id> ...`).
-//!
-//! Strictly communicates with `weftleafd` over local IPC — zero GPUI/SQLite/notify dependencies.
+//! Clean CLI subcommands for unified two-layer AI memory management and scoped Agent access.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
 use clap::Subcommand;
 use weftleaf_core::{
-    ActivateRuleRequest, BindingId, ConfigureMemoryStorageRequest, CreateClientBindingRequest,
-    CreateProjectRequest, CreateVaultRequest, DeactivateRuleRequest, EnsureMemoryPartitionRequest,
-    GetProjectContextRequest, ListMemoryEntriesRequest, MemoryId, MemoryKind, MemoryScope,
-    MemoryTrustState, MemoryWriteMode, MemoryWritePolicy, MemoryWriteRequest, ProjectId,
-    PromoteMemoryToGlobalRequest, ReadSourceRange, ReadSourceRequest, ReadSourceResponse,
-    ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest, RuleId, SearchMemoryRequest,
-    SnapshotId, SourceId, SourceRevision, UpdateProjectRequest, VaultId, VaultKind,
+    ActivityId, AiClientPreset, ClientId, ConfigureMemoryStorageRequest, CreateAiClientRequest,
+    CreateVaultRequest, ForgetMemoryRequest, ListMemoriesRequest, ListMemoryEntriesRequest,
+    MemoryId, MemoryScope, MoveMemoryRequest, ProjectId, ReadMemoryRequest, RememberRequest,
+    ResolveSessionProjectRequest, SetMemoryProtectedRequest, UpdateMemoryRequest, VaultId,
+    VaultKind, format_client_mcp_snippet, normalize_client_slug,
 };
-use weftleaf_protocol::{ClientKind, IpcClient, ProfilePaths, ensure_daemon_with_binding};
+use weftleaf_protocol::{ClientKind, ProfilePaths, ensure_daemon_with_client};
 
 use crate::{connect_cli, print_json_result};
 
 #[derive(Debug, Subcommand)]
 pub enum VaultCommands {
-    /// Open or register an existing local folder as a Notes or Memory vault.
-    Open {
-        path: String,
-        #[arg(long, default_value = "notes")]
-        kind: String,
-        #[arg(long)]
-        scope: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Create a new local Notes or Memory vault folder.
+    /// Create a new ordinary Markdown Notes vault.
     Create {
         #[arg(long)]
-        parent: String,
+        parent: PathBuf,
         #[arg(long)]
         name: String,
-        #[arg(long, default_value = "notes")]
-        kind: String,
-        #[arg(long)]
-        scope: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Unregister a Notes vault or logically deactivate a Memory vault (preserving audit history).
+    /// Open/register an existing Notes directory.
+    Open {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unregister/deactivate a vault without deleting files on disk.
     Remove {
         #[arg(long)]
         vault: String,
@@ -56,202 +45,146 @@ pub enum VaultCommands {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ProjectCommands {
-    /// Register a project with its code root (auto-creates project/global partitions under unified memory root when vault IDs are omitted).
-    Create {
+pub enum ClientCommands {
+    /// Add a revocable AI client (`codex`, `claude-code`, `cursor`, `generic`) and print its single MCP config snippet.
+    Add {
+        #[arg(long, default_value = "codex")]
+        preset: String,
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         #[arg(long)]
-        code_root: String,
-        #[arg(long)]
-        project_memory_vault: Option<String>,
-        #[arg(long)]
-        global_memory_vault: Option<String>,
+        slug: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// List active projects.
+    /// List registered AI clients and their last active project/call timestamp.
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Attach or detach a project's global memory vault.
-    SetGlobal {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        global_memory_vault: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum BindingCommands {
-    /// Create a revocable client binding and save its credential to the local profile store.
-    Create {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        allow_project_write: bool,
-        #[arg(long)]
-        allow_global_read: bool,
-        /// Write scope policy: `read_only`, `project_only`, `global_only`, or `ai_auto`.
-        #[arg(long)]
-        write_policy: Option<String>,
-        #[arg(long)]
-        max_output_bytes: Option<usize>,
-        /// Include raw binding token in stdout output (otherwise saved only in local profile store).
-        #[arg(long)]
-        show_token: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List client bindings (optionally filtered by project).
-    List {
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Revoke a client binding immediately (effective on live connections).
+    /// Revoke an AI client credential immediately.
     Revoke {
         #[arg(long)]
-        binding: String,
+        client_id: String,
         #[arg(long)]
         json: bool,
-    },
-    /// Print inspect-only MCP client configuration or thin AGENTS.md snippet (never embeds tokens or edits external files).
-    Config {
-        #[arg(long)]
-        binding: String,
-        /// Output format: `codex-toml` (default), `codex-cmd`, `json`, or `agents-md`.
-        #[arg(long, default_value = "codex-toml")]
-        format: String,
-        /// Optional override for the `weftleaf-cli` executable path shown in the snippet.
-        #[arg(long)]
-        cli_path: Option<String>,
-        /// Optional project name label (used for `agents-md` format).
-        #[arg(long)]
-        project_name: Option<String>,
-        /// Include `--profile-dir <profile>` in generated command arguments.
-        #[arg(long)]
-        include_profile_dir: bool,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum MemoryCommands {
-    /// List memory entries in a Memory vault.
-    List {
-        #[arg(long)]
-        vault: String,
-        #[arg(long)]
-        state: Option<String>,
-        #[arg(long)]
-        kind: Option<String>,
+    /// Show memory bank status, switch state, authorized dev roots, and partitions.
+    Status {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a memory entry at an exact BLAKE3 revision.
-    Approve {
-        #[arg(long)]
-        memory: String,
-        #[arg(long)]
-        expected_revision: String,
+    /// Enable external AI access to the memory bank.
+    Enable {
         #[arg(long)]
         json: bool,
     },
-    /// Reject a memory entry at an exact BLAKE3 revision.
-    Reject {
-        #[arg(long)]
-        memory: String,
-        #[arg(long)]
-        expected_revision: String,
+    /// Disable external AI access immediately (local desktop editing stays available).
+    Disable {
         #[arg(long)]
         json: bool,
     },
-    /// Archive a memory entry at an exact BLAKE3 revision.
-    Archive {
-        #[arg(long)]
-        memory: String,
-        #[arg(long)]
-        expected_revision: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Activate a memory entry as an L0 deterministic rule against its exact BLAKE3 revision.
-    ActivateRule {
-        #[arg(long)]
-        memory: String,
-        #[arg(long)]
-        expected_revision: String,
-        #[arg(long, default_value = "*")]
-        scope_pattern: String,
-        #[arg(long, default_value_t = 0)]
-        priority: i32,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Deactivate an active rule binding.
-    DeactivateRule {
-        #[arg(long)]
-        rule: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Promote a verified project memory entry into a Global memory vault.
-    Promote {
-        #[arg(long)]
-        memory: String,
-        #[arg(long)]
-        expected_revision: String,
-        #[arg(long)]
-        global_vault: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Roll back a memory entry to a previously recorded recovery snapshot.
-    Rollback {
-        #[arg(long)]
-        memory: String,
-        #[arg(long)]
-        snapshot: String,
-        #[arg(long)]
-        expected_revision: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List structured memory audit log entries (never includes note bodies or credentials).
-    Audit {
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect or configure the unified memory bank storage root (`global/` + `projects/`).
+    /// Configure unified memory bank root directory.
     Storage {
-        /// Optional new unified memory root path (`--reset` reverts to the default memory root).
-        #[arg(long)]
-        set_root: Option<String>,
-        /// Reset unified memory root back to the default location (`<Documents>/Weftleaf/Memory`, or `<profile>/memory` when isolated).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "reset")]
+        set_root: Option<PathBuf>,
+        #[arg(long, conflicts_with = "set_root")]
         reset: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Ensure (create or open) the global partition or a named project partition under the unified memory root.
-    Partition {
-        #[arg(long, default_value = "global")]
+    /// Manage authorized development root directories for automatic project memory detection.
+    Roots {
+        #[command(subcommand)]
+        action: RootsCommands,
+    },
+    /// List memory entries in the unified bank.
+    List {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        trashed: bool,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Toggle explicit AI protection lock on a memory entry.
+    Protect {
+        #[arg(long)]
+        memory: String,
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a memory entry between global and a project partition (preserves ID and history).
+    Move {
+        #[arg(long)]
+        memory: String,
+        #[arg(long)]
         scope: String,
         #[arg(long)]
-        name: Option<String>,
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a memory entry into the recoverable trash.
+    Trash {
+        #[arg(long)]
+        memory: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a memory entry from the trash.
+    Restore {
+        #[arg(long)]
+        memory: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently purge a memory entry and its snapshots.
+    Purge {
+        #[arg(long)]
+        memory: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recent memory change activities.
+    Activities {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo a recent memory activity if the entry has not changed since.
+    Undo {
+        #[arg(long)]
+        activity: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RootsCommands {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    Remove {
+        path: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -259,67 +192,59 @@ pub enum MemoryCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommands {
-    /// L0: Fetch deterministic project/global rules and authorized tag map.
-    Context {
-        #[arg(long = "path")]
-        target_paths: Vec<String>,
+    /// List or search memories visible to the current session.
+    List {
         #[arg(long)]
-        task: Option<String>,
-        #[arg(long)]
-        max_bytes: Option<usize>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// L1: Search or tag-browse authorized project/global memories.
-    Search {
+        layer: Option<String>,
         #[arg(long)]
         query: Option<String>,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        #[arg(long)]
-        scope: Option<String>,
-        #[arg(long)]
-        kind: Option<String>,
-        #[arg(long)]
-        limit: Option<usize>,
         #[arg(long)]
         cursor: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// L2: Bounded deep read of an authorized memory source at exact expected revision.
+    /// Read one memory entry in full with its current `rev` token.
     Read {
-        #[arg(long)]
-        source: String,
-        #[arg(long)]
-        revision: String,
-        #[arg(long)]
-        start_line: Option<u32>,
-        #[arg(long)]
-        end_line: Option<u32>,
-        #[arg(long)]
-        max_bytes: Option<usize>,
+        id: String,
         #[arg(long)]
         json: bool,
     },
-    /// Write or self-correct an autonomous project memory entry.
-    Write {
-        #[arg(long)]
-        kind: String,
+    /// Save a new durable fact to project (default) or global memory.
+    Remember {
         #[arg(long)]
         title: String,
         #[arg(long)]
+        description: String,
+        #[arg(long)]
         body: String,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
         #[arg(long)]
-        scope: Option<String>,
+        layer: Option<String>,
         #[arg(long)]
-        idempotency_key: String,
+        json: bool,
+    },
+    /// Update an existing memory entry or move it across layers.
+    Update {
         #[arg(long)]
-        memory_id: Option<String>,
+        id: String,
         #[arg(long)]
-        expected_revision: Option<String>,
+        rev: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move an obsolete memory entry to recoverable trash.
+    Forget {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        rev: String,
         #[arg(long)]
         json: bool,
     },
@@ -331,35 +256,19 @@ pub async fn run_vault_cmd(profile: &ProfilePaths, action: VaultCommands) -> Exi
         Err(code) => return code,
     };
     match action {
-        VaultCommands::Open {
-            path,
-            kind,
-            scope,
-            json,
-        } => {
-            let k = match VaultKind::from_str(&kind) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
+        VaultCommands::Create { parent, name, json } => {
+            let req = CreateVaultRequest {
+                parent_dir: parent.to_string_lossy().into_owned(),
+                name,
+                kind: VaultKind::Notes,
+                memory_scope: None,
             };
-            let s = match scope.as_deref().map(MemoryScope::from_str).transpose() {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client.open_vault_with_kind(path, k, s).await {
+            match client.create_vault(req).await {
                 Ok(v) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&v));
                     }
-                    println!(
-                        "Opened vault {} ({:?}/{:?}): {}",
-                        v.vault_id, v.kind, v.memory_scope, v.root_path
-                    );
+                    println!("Created vault {} ({})", v.display_name, v.root_path);
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -368,44 +277,13 @@ pub async fn run_vault_cmd(profile: &ProfilePaths, action: VaultCommands) -> Exi
                 }
             }
         }
-        VaultCommands::Create {
-            parent,
-            name,
-            kind,
-            scope,
-            json,
-        } => {
-            let k = match VaultKind::from_str(&kind) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let s = match scope.as_deref().map(MemoryScope::from_str).transpose() {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .create_vault(CreateVaultRequest {
-                    parent_dir: parent,
-                    name,
-                    kind: k,
-                    memory_scope: s,
-                })
-                .await
-            {
+        VaultCommands::Open { path, json } => {
+            match client.open_vault(path.to_string_lossy().into_owned()).await {
                 Ok(v) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&v));
                     }
-                    println!(
-                        "Created vault {} ({:?}/{:?}): {}",
-                        v.vault_id, v.kind, v.memory_scope, v.root_path
-                    );
+                    println!("Opened vault {} ({})", v.display_name, v.root_path);
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -415,24 +293,18 @@ pub async fn run_vault_cmd(profile: &ProfilePaths, action: VaultCommands) -> Exi
             }
         }
         VaultCommands::Remove { vault, json } => {
-            let vid = match VaultId::from_str(&vault) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
+            let Ok(vault_id) = VaultId::from_str(vault.trim()) else {
+                eprintln!("error: invalid vault UUID `{vault}`");
+                return ExitCode::FAILURE;
             };
-            match client.remove_vault(vid).await {
-                Ok(removed_id) => {
+            match client.remove_vault(vault_id).await {
+                Ok(_) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(
-                            &serde_json::json!({
-                                "vault_id": removed_id,
-                                "removed": true
-                            }),
+                            &serde_json::json!({ "removed": true, "vault_id": vault_id }),
                         ));
                     }
-                    println!("Removed/deactivated vault {removed_id}");
+                    println!("Removed vault {vault_id}");
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -444,56 +316,67 @@ pub async fn run_vault_cmd(profile: &ProfilePaths, action: VaultCommands) -> Exi
     }
 }
 
-pub async fn run_project_cmd(profile: &ProfilePaths, action: ProjectCommands) -> ExitCode {
+pub async fn run_client_cmd(profile: &ProfilePaths, action: ClientCommands) -> ExitCode {
     let mut client = match connect_cli(profile).await {
         Ok(c) => c,
         Err(code) => return code,
     };
     match action {
-        ProjectCommands::Create {
+        ClientCommands::Add {
+            preset,
             name,
-            code_root,
-            project_memory_vault,
-            global_memory_vault,
+            slug,
             json,
         } => {
-            let pmv = match project_memory_vault
-                .as_deref()
-                .map(VaultId::from_str)
-                .transpose()
-            {
-                Ok(id) => id,
+            let parsed_preset = match AiClientPreset::from_str(&preset) {
+                Ok(p) => p,
                 Err(err) => {
-                    eprintln!("error: invalid project_memory_vault: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let gmv = match global_memory_vault
-                .as_deref()
-                .map(VaultId::from_str)
-                .transpose()
-            {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: invalid global_memory_vault: {err}");
+                    eprintln!("error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
             match client
-                .create_project(CreateProjectRequest {
-                    name,
-                    code_root_path: code_root,
-                    project_memory_vault_id: pmv,
-                    global_memory_vault_id: gmv,
-                    attach_unified_global: None,
+                .create_ai_client(CreateAiClientRequest {
+                    preset: parsed_preset,
+                    display_name: name,
+                    slug,
                 })
                 .await
             {
-                Ok(p) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&p));
+                Ok(created) => {
+                    if let Err(err) =
+                        profile.save_client_token(&created.client.slug, &created.raw_token)
+                    {
+                        eprintln!("error: created client but failed to save local token: {err}");
+                        return ExitCode::FAILURE;
                     }
-                    println!("Created project {} ({})", p.project_id, p.name);
+                    let cli_exe = std::env::current_exe()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "weftleaf-cli".to_string());
+                    let snippet = format_client_mcp_snippet(
+                        created.client.preset,
+                        &cli_exe,
+                        &created.client.slug,
+                        None,
+                    );
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(
+                            &serde_json::json!({
+                                "client": created.client,
+                                "snippet": snippet,
+                            }),
+                        ));
+                    }
+                    println!(
+                        "Added AI client `{}` ({}) [slug: {}]",
+                        created.client.display_name, created.client.client_id, created.client.slug
+                    );
+                    println!(
+                        "\n{}:\n{}",
+                        created.client.preset.snippet_label_zh(),
+                        snippet
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -502,22 +385,23 @@ pub async fn run_project_cmd(profile: &ProfilePaths, action: ProjectCommands) ->
                 }
             }
         }
-        ProjectCommands::List { json } => match client.list_projects().await {
+        ClientCommands::List { json } => match client.list_ai_clients().await {
             Ok(list) => {
                 if json {
                     return print_json_result(serde_json::to_string_pretty(&list));
                 }
                 if list.is_empty() {
-                    println!("No active projects.");
+                    println!("No AI clients configured.");
                 } else {
-                    for p in list {
+                    for c in list {
+                        let proj = c.last_project_name.as_deref().unwrap_or("—");
                         println!(
-                            "{}  {}  code={}  pmv={}  gmv={:?}",
-                            p.project_id,
-                            p.name,
-                            p.code_root_path,
-                            p.project_memory_vault_id,
-                            p.global_memory_vault_id
+                            "{}  [{} | {}]  {}  (last project: {})",
+                            c.client_id,
+                            c.slug,
+                            c.status.as_str(),
+                            c.display_name,
+                            proj
                         );
                     }
                 }
@@ -528,244 +412,21 @@ pub async fn run_project_cmd(profile: &ProfilePaths, action: ProjectCommands) ->
                 ExitCode::FAILURE
             }
         },
-        ProjectCommands::SetGlobal {
-            project,
-            global_memory_vault,
-            json,
-        } => {
-            let pid = match ProjectId::from_str(&project) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let gmv = match global_memory_vault
-                .as_deref()
-                .map(VaultId::from_str)
-                .transpose()
-            {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .update_project(UpdateProjectRequest {
-                    project_id: pid,
-                    name: None,
-                    global_memory_vault_id: Some(gmv),
-                })
-                .await
-            {
-                Ok(p) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&p));
-                    }
-                    println!(
-                        "Updated project {} global_memory_vault={:?}",
-                        p.project_id, p.global_memory_vault_id
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-    }
-}
-
-pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) -> ExitCode {
-    if let BindingCommands::Config {
-        binding,
-        format,
-        cli_path,
-        project_name,
-        include_profile_dir,
-    } = action
-    {
-        let bid = match BindingId::from_str(binding.trim()) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("error: invalid --binding UUID: {err}");
+        ClientCommands::Revoke { client_id, json } => {
+            let Ok(cid) = ClientId::from_str(client_id.trim()) else {
+                eprintln!("error: invalid client UUID `{client_id}`");
                 return ExitCode::FAILURE;
-            }
-        };
-        let exe = cli_path.unwrap_or_else(|| {
-            std::env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "weftleaf-cli.exe".to_string())
-        });
-        let profile_arg =
-            include_profile_dir.then(|| profile.profile_dir.to_string_lossy().into_owned());
-        let snippet = match format.trim().to_ascii_lowercase().as_str() {
-            "codex-toml" | "codex" => {
-                weftleaf_core::format_codex_mcp_toml_snippet(&exe, bid, profile_arg.as_deref())
-            }
-            "codex-cmd" => {
-                weftleaf_core::format_codex_mcp_add_command(&exe, bid, profile_arg.as_deref())
-            }
-            "json" => {
-                weftleaf_core::format_generic_mcp_json_snippet(&exe, bid, profile_arg.as_deref())
-            }
-            "agents-md" | "agents" => {
-                let label = project_name.as_deref().unwrap_or("Weftleaf Project");
-                weftleaf_core::format_thin_agents_md_snippet(label)
-            }
-            other => {
-                eprintln!(
-                    "error: unsupported --format `{other}` (expected codex-toml, codex-cmd, json, or agents-md)"
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        print!("{snippet}");
-        if !snippet.ends_with('\n') {
-            println!();
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    let mut client = match connect_cli(profile).await {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    match action {
-        BindingCommands::Create {
-            project,
-            name,
-            allow_project_write,
-            allow_global_read,
-            write_policy,
-            max_output_bytes,
-            show_token,
-            json,
-        } => {
-            let pid = match ProjectId::from_str(&project) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
             };
-            let parsed_policy = match write_policy
-                .as_deref()
-                .map(MemoryWritePolicy::from_str)
-                .transpose()
-            {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .create_client_binding(CreateClientBindingRequest {
-                    project_id: pid,
-                    display_name: name,
-                    allow_project_write,
-                    allow_global_read,
-                    write_policy: parsed_policy,
-                    allowed_tools: Vec::new(),
-                    max_output_bytes,
-                })
-                .await
-            {
-                Ok(created) => {
-                    let saved_path = match profile
-                        .save_binding_token(created.binding.binding_id, &created.binding_token)
-                    {
-                        Ok(p) => p,
-                        Err(err) => {
-                            eprintln!(
-                                "error: binding created but failed to save local token: {err}"
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if json {
-                        if show_token {
-                            return print_json_result(serde_json::to_string_pretty(&created));
-                        }
-                        return print_json_result(serde_json::to_string_pretty(
-                            &serde_json::json!({
-                                "binding": created.binding,
-                                "token_saved_at": saved_path
-                            }),
-                        ));
-                    }
-                    println!(
-                        "Created binding {} ({}) [policy={}, global_read={}]",
-                        created.binding.binding_id,
-                        created.binding.display_name,
-                        created.binding.write_policy,
-                        created.binding.allow_global_read
-                    );
-                    println!(
-                        "  credential stored in local profile: {}",
-                        saved_path.display()
-                    );
-                    if show_token {
-                        println!("  binding_token: {}", created.binding_token);
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        BindingCommands::List { project, json } => {
-            let pid = match project.as_deref().map(ProjectId::from_str).transpose() {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client.list_client_bindings(pid).await {
-                Ok(list) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&list));
-                    }
-                    for b in list {
-                        println!(
-                            "{}  [{}]  {}  project={}  write={}  global_read={}",
-                            b.binding_id,
-                            b.status.as_str(),
-                            b.display_name,
-                            b.project_id,
-                            b.allow_project_write,
-                            b.allow_global_read
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        BindingCommands::Revoke { binding, json } => {
-            let bid = match BindingId::from_str(&binding) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client.revoke_client_binding(bid).await {
+            match client.revoke_ai_client(cid).await {
                 Ok(revoked) => {
-                    profile.remove_binding_token(bid);
+                    profile.remove_client_token(&revoked.slug);
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&revoked));
                     }
-                    println!("Revoked client binding {}", revoked.binding_id);
+                    println!(
+                        "Revoked AI client `{}` ({})",
+                        revoked.display_name, revoked.slug
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -774,7 +435,6 @@ pub async fn run_binding_cmd(profile: &ProfilePaths, action: BindingCommands) ->
                 }
             }
         }
-        BindingCommands::Config { .. } => unreachable!("handled offline above"),
     }
 }
 
@@ -784,316 +444,60 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
         Err(code) => return code,
     };
     match action {
-        MemoryCommands::List {
-            vault,
-            state,
-            kind,
-            json,
-        } => {
-            let vid = match VaultId::from_str(&vault) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
+        MemoryCommands::Status { json } => match client.get_memory_storage_status().await {
+            Ok(status) => {
+                if json {
+                    return print_json_result(serde_json::to_string_pretty(&status));
                 }
-            };
-            let ts = match state.as_deref().map(MemoryTrustState::from_str).transpose() {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mk = match kind.as_deref().map(MemoryKind::from_str).transpose() {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .list_memory_entries(ListMemoryEntriesRequest {
-                    vault_id: vid,
-                    trust_state: ts,
-                    kind: mk,
-                    limit: None,
-                })
-                .await
-            {
-                Ok(list) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&list));
+                println!("Weftleaf Memory Bank");
+                println!("  enabled:       {}", status.memory_enabled);
+                println!(
+                    "  root_path:     {} ({})",
+                    status.root_path,
+                    if status.is_default {
+                        "default"
+                    } else {
+                        "custom"
                     }
-                    for m in list {
-                        println!(
-                            "{}  [{}]  ({})  {}  tags={:?}  rev={}",
-                            m.memory_id, m.trust_state, m.kind, m.title, m.tags, m.current_revision
-                        );
+                );
+                println!(
+                    "  allowed_roots: {}",
+                    if status.allowed_project_roots.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        status.allowed_project_roots.join(", ")
                     }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
+                );
+                println!("  projects:      {}", status.project_vaults.len());
+                ExitCode::SUCCESS
             }
-        }
-        MemoryCommands::Approve {
-            memory,
-            expected_revision,
-            json,
-        } => {
-            run_review_action(
-                &mut client,
-                &memory,
-                &expected_revision,
-                ReviewMemoryAction::Approve,
-                json,
-            )
-            .await
-        }
-        MemoryCommands::Reject {
-            memory,
-            expected_revision,
-            json,
-        } => {
-            run_review_action(
-                &mut client,
-                &memory,
-                &expected_revision,
-                ReviewMemoryAction::Reject,
-                json,
-            )
-            .await
-        }
-        MemoryCommands::Archive {
-            memory,
-            expected_revision,
-            json,
-        } => {
-            run_review_action(
-                &mut client,
-                &memory,
-                &expected_revision,
-                ReviewMemoryAction::Archive,
-                json,
-            )
-            .await
-        }
-        MemoryCommands::ActivateRule {
-            memory,
-            expected_revision,
-            scope_pattern,
-            priority,
-            project,
-            json,
-        } => {
-            let mid = match MemoryId::from_str(&memory) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let rev = match SourceRevision::parse(expected_revision) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let pid = match project.as_deref().map(ProjectId::from_str).transpose() {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        MemoryCommands::Enable { json } | MemoryCommands::Disable { json } => {
+            let enabled = matches!(action, MemoryCommands::Enable { .. });
             match client
-                .activate_rule(ActivateRuleRequest {
-                    memory_id: mid,
-                    expected_revision: rev,
-                    scope_pattern,
-                    priority,
-                    project_id: pid,
+                .configure_memory_storage(ConfigureMemoryStorageRequest {
+                    root_dir: None,
+                    memory_enabled: Some(enabled),
+                    allowed_project_roots: None,
                 })
                 .await
             {
-                Ok(rb) => {
+                Ok(status) => {
                     if json {
-                        return print_json_result(serde_json::to_string_pretty(&rb));
+                        return print_json_result(serde_json::to_string_pretty(&status));
                     }
                     println!(
-                        "Activated rule {} (scope={}, priority={})",
-                        rb.rule_id, rb.scope_pattern, rb.priority
+                        "External AI memory access: {}",
+                        if status.memory_enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
                     );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        MemoryCommands::DeactivateRule { rule, json } => {
-            let rid = match RuleId::from_str(&rule) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .deactivate_rule(DeactivateRuleRequest { rule_id: rid })
-                .await
-            {
-                Ok(rb) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&rb));
-                    }
-                    println!("Deactivated rule {}", rb.rule_id);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        MemoryCommands::Promote {
-            memory,
-            expected_revision,
-            global_vault,
-            json,
-        } => {
-            let mid = match MemoryId::from_str(&memory) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let rev = match SourceRevision::parse(expected_revision) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let gvid = match VaultId::from_str(&global_vault) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .promote_memory_to_global(PromoteMemoryToGlobalRequest {
-                    memory_id: mid,
-                    expected_revision: rev,
-                    target_global_vault_id: gvid,
-                })
-                .await
-            {
-                Ok(resp) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&resp));
-                    }
-                    println!(
-                        "Promoted {} -> global entry {} ({})",
-                        resp.source_memory_id,
-                        resp.global_entry.memory_id,
-                        resp.global_entry.relative_path
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        MemoryCommands::Rollback {
-            memory,
-            snapshot,
-            expected_revision,
-            json,
-        } => {
-            let mid = match MemoryId::from_str(&memory) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let sid = match SnapshotId::from_str(&snapshot) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let rev = match SourceRevision::parse(expected_revision) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .rollback_memory(RollbackMemoryRequest {
-                    memory_id: mid,
-                    snapshot_id: sid,
-                    expected_revision: rev,
-                })
-                .await
-            {
-                Ok(resp) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&resp));
-                    }
-                    println!(
-                        "Rolled back {} to snapshot {} (new rev={})",
-                        resp.entry.memory_id,
-                        resp.restored_from_snapshot,
-                        resp.entry.current_revision
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        MemoryCommands::Audit {
-            project,
-            limit,
-            json,
-        } => {
-            let pid = match project.as_deref().map(ProjectId::from_str).transpose() {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client.list_memory_audit_log(pid, limit).await {
-                Ok(list) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&list));
-                    }
-                    for a in list {
-                        println!(
-                            "{}  [{}]  {}  outcome={}  items={}  {}ms",
-                            a.timestamp_ms,
-                            a.actor_kind,
-                            a.action,
-                            a.outcome,
-                            a.item_count,
-                            a.latency_ms
-                        );
-                    }
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -1107,18 +511,17 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
             reset,
             json,
         } => {
-            let res = if reset {
+            let root_dir = if reset {
+                Some(None)
+            } else {
+                set_root.map(|p| Some(p.to_string_lossy().into_owned()))
+            };
+            let res = if root_dir.is_some() {
                 client
                     .configure_memory_storage(ConfigureMemoryStorageRequest {
-                        root_path: None,
-                        initialize: true,
-                    })
-                    .await
-            } else if let Some(root_path) = set_root {
-                client
-                    .configure_memory_storage(ConfigureMemoryStorageRequest {
-                        root_path: Some(root_path),
-                        initialize: true,
+                        root_dir,
+                        memory_enabled: None,
+                        allowed_project_roots: None,
                     })
                     .await
             } else {
@@ -1129,23 +532,7 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&status));
                     }
-                    println!(
-                        "Unified memory root: {} ({})",
-                        status.root_path,
-                        if status.is_default {
-                            "default"
-                        } else {
-                            "custom"
-                        }
-                    );
-                    if let Some(g) = status.global_vault {
-                        println!("  global:  {} ({})", g.display_name, g.root_path);
-                    } else {
-                        println!("  global:  <not initialized>");
-                    }
-                    for pv in status.project_vaults {
-                        println!("  project: {} ({})", pv.display_name, pv.root_path);
-                    }
+                    println!("Memory root: {}", status.root_path);
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -1154,8 +541,113 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
                 }
             }
         }
-        MemoryCommands::Partition { scope, name, json } => {
-            let parsed_scope = match MemoryScope::from_str(&scope) {
+        MemoryCommands::Roots { action } => match action {
+            RootsCommands::List { json } => match client.get_memory_storage_status().await {
+                Ok(status) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(
+                            &status.allowed_project_roots,
+                        ));
+                    }
+                    for r in status.allowed_project_roots {
+                        println!("{r}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            RootsCommands::Add { path, json } => {
+                let mut status = match client.get_memory_storage_status().await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                status
+                    .allowed_project_roots
+                    .push(path.to_string_lossy().into_owned());
+                match client
+                    .configure_memory_storage(ConfigureMemoryStorageRequest {
+                        root_dir: None,
+                        memory_enabled: None,
+                        allowed_project_roots: Some(status.allowed_project_roots),
+                    })
+                    .await
+                {
+                    Ok(updated) => {
+                        if json {
+                            return print_json_result(serde_json::to_string_pretty(
+                                &updated.allowed_project_roots,
+                            ));
+                        }
+                        println!(
+                            "Authorized dev roots: {}",
+                            updated.allowed_project_roots.join(", ")
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            RootsCommands::Remove { path, json } => {
+                let mut status = match client.get_memory_storage_status().await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let target = path
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                status.allowed_project_roots.retain(|r| {
+                    r.replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                        != target.trim_end_matches('/')
+                });
+                match client
+                    .configure_memory_storage(ConfigureMemoryStorageRequest {
+                        root_dir: None,
+                        memory_enabled: None,
+                        allowed_project_roots: Some(status.allowed_project_roots),
+                    })
+                    .await
+                {
+                    Ok(updated) => {
+                        if json {
+                            return print_json_result(serde_json::to_string_pretty(
+                                &updated.allowed_project_roots,
+                            ));
+                        }
+                        println!(
+                            "Authorized dev roots: {}",
+                            updated.allowed_project_roots.join(", ")
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        MemoryCommands::List {
+            scope,
+            trashed,
+            query,
+            json,
+        } => {
+            let parsed_scope = match scope.as_deref().map(MemoryScope::from_str).transpose() {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -1163,20 +655,206 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
                 }
             };
             match client
-                .ensure_memory_partition(EnsureMemoryPartitionRequest {
+                .list_memory_entries(ListMemoryEntriesRequest {
+                    vault_id: None,
                     scope: parsed_scope,
-                    name,
+                    include_trashed: trashed,
+                    only_trashed: trashed,
+                    query,
+                    limit: Some(200),
                 })
                 .await
             {
-                Ok(vault) => {
+                Ok(list) => {
                     if json {
-                        return print_json_result(serde_json::to_string_pretty(&vault));
+                        return print_json_result(serde_json::to_string_pretty(&list));
+                    }
+                    for item in list {
+                        let prot = if item.protected { " [protected]" } else { "" };
+                        println!(
+                            "[{}] ({}) {}{}",
+                            item.short_id, item.scope, item.title, prot
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Protect {
+            memory,
+            on,
+            off,
+            json,
+        } => {
+            let Ok(memory_id) = MemoryId::from_str(memory.trim()) else {
+                eprintln!("error: invalid memory UUID `{memory}`");
+                return ExitCode::FAILURE;
+            };
+            let protected = if off { false } else { on || true };
+            match client
+                .set_memory_protected(SetMemoryProtectedRequest {
+                    memory_id,
+                    protected,
+                })
+                .await
+            {
+                Ok(entry) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&entry));
                     }
                     println!(
-                        "Ensured {} partition: {} ({}) [{}]",
-                        parsed_scope, vault.display_name, vault.root_path, vault.vault_id
+                        "Memory {} protection: {}",
+                        entry.short_id,
+                        if entry.protected { "ON" } else { "OFF" }
                     );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Move {
+            memory,
+            scope,
+            project,
+            json,
+        } => {
+            let Ok(memory_id) = MemoryId::from_str(memory.trim()) else {
+                eprintln!("error: invalid memory UUID `{memory}`");
+                return ExitCode::FAILURE;
+            };
+            let target_scope = match MemoryScope::from_str(&scope) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let target_project_id = match project {
+                Some(p) => match ProjectId::from_str(p.trim()) {
+                    Ok(pid) => Some(pid),
+                    Err(err) => {
+                        eprintln!("error: invalid project UUID: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            match client
+                .move_memory(MoveMemoryRequest {
+                    memory_id,
+                    target_scope,
+                    target_project_id,
+                })
+                .await
+            {
+                Ok(resp) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&resp));
+                    }
+                    println!("Moved {} to {}", resp.entry.short_id, resp.entry.scope);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Trash { memory, json } => {
+            let Ok(memory_id) = MemoryId::from_str(memory.trim()) else {
+                eprintln!("error: invalid memory UUID `{memory}`");
+                return ExitCode::FAILURE;
+            };
+            match client.trash_memory(memory_id).await {
+                Ok(entry) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&entry));
+                    }
+                    println!("Trashed {} ({})", entry.short_id, entry.title);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Restore { memory, json } => {
+            let Ok(memory_id) = MemoryId::from_str(memory.trim()) else {
+                eprintln!("error: invalid memory UUID `{memory}`");
+                return ExitCode::FAILURE;
+            };
+            match client.restore_memory(memory_id).await {
+                Ok(entry) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&entry));
+                    }
+                    println!("Restored {} ({})", entry.short_id, entry.title);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Purge { memory, json } => {
+            let Ok(memory_id) = MemoryId::from_str(memory.trim()) else {
+                eprintln!("error: invalid memory UUID `{memory}`");
+                return ExitCode::FAILURE;
+            };
+            match client.purge_memory(memory_id).await {
+                Ok(()) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(
+                            &serde_json::json!({ "purged": true, "memory_id": memory_id }),
+                        ));
+                    }
+                    println!("Purged memory {memory_id}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Activities { limit, json } => {
+            match client.list_memory_activities(None, limit).await {
+                Ok(list) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&list));
+                    }
+                    for a in list {
+                        let undo = if a.can_undo { " [undoable]" } else { "" };
+                        println!("{}  {}{}", a.activity_id, a.summary_zh, undo);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        MemoryCommands::Undo { activity, json } => {
+            let Ok(activity_id) = ActivityId::from_str(activity.trim()) else {
+                eprintln!("error: invalid activity UUID `{activity}`");
+                return ExitCode::FAILURE;
+            };
+            match client.undo_memory_activity(activity_id).await {
+                Ok(resp) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&resp));
+                    }
+                    println!("{}", resp.summary_zh);
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -1188,69 +866,23 @@ pub async fn run_memory_cmd(profile: &ProfilePaths, action: MemoryCommands) -> E
     }
 }
 
-async fn run_review_action(
-    client: &mut IpcClient,
-    memory: &str,
-    expected_revision: &str,
-    action: ReviewMemoryAction,
-    json: bool,
-) -> ExitCode {
-    let mid = match MemoryId::from_str(memory) {
-        Ok(id) => id,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let rev = match SourceRevision::parse(expected_revision) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match client
-        .review_memory(ReviewMemoryRequest {
-            memory_id: mid,
-            expected_revision: rev,
-            action,
-            superseded_by: None,
-        })
-        .await
-    {
-        Ok(entry) => {
-            if json {
-                return print_json_result(serde_json::to_string_pretty(&entry));
-            }
-            println!(
-                "Updated memory {} -> state={}",
-                entry.memory_id, entry.trust_state
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 pub async fn run_agent_cmd(
     profile: &ProfilePaths,
-    binding_arg: &str,
+    client_arg: &str,
     token_override: Option<&str>,
+    project_root: Option<PathBuf>,
     action: AgentCommands,
 ) -> ExitCode {
-    let binding_id = match BindingId::from_str(binding_arg.trim()) {
-        Ok(id) => id,
+    let slug = match normalize_client_slug(client_arg) {
+        Ok(s) => s,
         Err(err) => {
-            eprintln!("error: invalid --binding UUID: {err}");
+            eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
     let token = match token_override {
-        Some(t) => t.to_string(),
-        None => match profile.load_binding_token(binding_id) {
+        Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => match profile.load_client_token(&slug) {
             Ok(t) => t,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1258,12 +890,11 @@ pub async fn run_agent_cmd(
             }
         },
     };
-
-    let mut client = match ensure_daemon_with_binding(
+    let mut ipc = match ensure_daemon_with_client(
         profile,
-        ClientKind::McpBridge,
+        ClientKind::Cli,
         env!("CARGO_PKG_VERSION"),
-        Some(binding_id),
+        Some(&slug),
         Some(&token),
         Duration::from_secs(5),
     )
@@ -1276,80 +907,42 @@ pub async fn run_agent_cmd(
         }
     };
 
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let explicit = project_root.map(|p| p.to_string_lossy().into_owned());
+    if let Err(err) = ipc
+        .resolve_session_project(ResolveSessionProjectRequest {
+            roots: Vec::new(),
+            cwd,
+            explicit_project_root: explicit,
+        })
+        .await
+    {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
     match action {
-        AgentCommands::Context {
-            target_paths,
-            task,
-            max_bytes,
-            json,
-        } => {
-            match client
-                .get_project_context(GetProjectContextRequest {
-                    project_id: None,
-                    target_paths,
-                    task,
-                    max_output_bytes: max_bytes,
-                })
-                .await
-            {
-                Ok(resp) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&resp));
-                    }
-                    println!(
-                        "Project {} context: status={} mandatory_complete={} rules={} tags={}",
-                        resp.project_id,
-                        resp.status,
-                        resp.mandatory_rules_complete,
-                        resp.rules.len(),
-                        resp.tag_map.len()
-                    );
-                    for r in &resp.rules {
-                        println!(
-                            "  - [{:?}] {} ({}) rev={}",
-                            r.origin_kind, r.relative_path, r.scope, r.revision
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        AgentCommands::Search {
+        AgentCommands::List {
+            layer,
             query,
-            tags,
-            scope,
-            kind,
-            limit,
             cursor,
             json,
         } => {
-            let parsed_scope = match scope.as_deref().map(MemoryScope::from_str).transpose() {
-                Ok(v) => v,
+            let parsed_layer = match layer.as_deref().map(MemoryScope::from_str).transpose() {
+                Ok(l) => l,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            let parsed_kind = match kind.as_deref().map(MemoryKind::from_str).transpose() {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .search_memory(SearchMemoryRequest {
-                    project_id: None,
+            match ipc
+                .list_memories(ListMemoriesRequest {
+                    layer: parsed_layer,
                     query,
-                    tags,
-                    scope: parsed_scope,
-                    kind: parsed_kind,
-                    limit,
                     cursor,
+                    max_output_bytes: None,
                 })
                 .await
             {
@@ -1357,11 +950,10 @@ pub async fn run_agent_cmd(
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&resp));
                     }
-                    println!("Found {} memory hit(s)", resp.total_hits);
-                    for h in &resp.hits {
+                    for item in resp.items {
                         println!(
-                            "  - {} [{:?}/{:?}] {} ({}) tags={:?}",
-                            h.memory_id, h.scope, h.trust_badge, h.title, h.relative_path, h.tags
+                            "[{}] ({}) {} — {}",
+                            item.id, item.layer, item.title, item.description
                         );
                     }
                     ExitCode::SUCCESS
@@ -1372,137 +964,11 @@ pub async fn run_agent_cmd(
                 }
             }
         }
-        AgentCommands::Read {
-            source,
-            revision,
-            start_line,
-            end_line,
-            max_bytes,
-            json,
-        } => {
-            let sid = match SourceId::from_str(&source) {
-                Ok(id) => id,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let rev = match SourceRevision::parse(revision) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let range = if start_line.is_some() || end_line.is_some() {
-                Some(ReadSourceRange {
-                    start_line,
-                    end_line,
-                })
-            } else {
-                None
-            };
-            match client
-                .read_source(ReadSourceRequest {
-                    source_id: sid,
-                    expected_revision: rev,
-                    range,
-                    max_output_bytes: max_bytes,
-                })
-                .await
-            {
-                Ok(resp) => {
-                    if json {
-                        return print_json_result(serde_json::to_string_pretty(&resp));
-                    }
-                    match resp {
-                        ReadSourceResponse::Current {
-                            title,
-                            relative_path,
-                            trust_badge,
-                            content,
-                            ..
-                        } => {
-                            println!("[{:?}] {} ({})", trust_badge, title, relative_path);
-                            println!("{content}");
-                        }
-                        ReadSourceResponse::StaleRevision { reason, .. } => {
-                            println!("StaleRevision: {reason}");
-                        }
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        AgentCommands::Write {
-            kind,
-            title,
-            body,
-            tags,
-            scope,
-            idempotency_key,
-            memory_id,
-            expected_revision,
-            json,
-        } => {
-            let parsed_kind = match MemoryKind::from_str(&kind) {
-                Ok(k) => k,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let parsed_scope = match scope.as_deref().map(MemoryScope::from_str).transpose() {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mode = match (memory_id, expected_revision) {
-                (Some(mid_s), Some(rev_s)) => {
-                    let mid = match MemoryId::from_str(&mid_s) {
-                        Ok(id) => id,
-                        Err(err) => {
-                            eprintln!("error: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    let rev = match SourceRevision::parse(rev_s) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            eprintln!("error: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    MemoryWriteMode::Update {
-                        memory_id: mid,
-                        expected_revision: rev,
-                    }
-                }
-                (None, None) => MemoryWriteMode::Create,
-                _ => {
-                    eprintln!(
-                        "error: --memory-id and --expected-revision must be supplied together"
-                    );
-                    return ExitCode::FAILURE;
-                }
-            };
-            match client
-                .memory_write(MemoryWriteRequest {
-                    project_id: None,
-                    target_scope: parsed_scope,
-                    mode,
-                    kind: parsed_kind,
-                    title,
-                    body_md: body,
-                    tags,
-                    evidence: Vec::new(),
-                    idempotency_key,
+        AgentCommands::Read { id, json } => {
+            match ipc
+                .read_memory(ReadMemoryRequest {
+                    id,
+                    max_output_bytes: None,
                 })
                 .await
             {
@@ -1511,13 +977,109 @@ pub async fn run_agent_cmd(
                         return print_json_result(serde_json::to_string_pretty(&resp));
                     }
                     println!(
-                        "Memory written: id={} path={} state={} visibility={:?} rev={}",
-                        resp.memory_id,
-                        resp.relative_path,
-                        resp.trust_state,
-                        resp.visibility,
-                        resp.revision
+                        "[{}] {} (rev: {})\n\n{}",
+                        resp.id, resp.title, resp.rev, resp.body
                     );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        AgentCommands::Remember {
+            title,
+            description,
+            body,
+            layer,
+            json,
+        } => {
+            let parsed_layer = match layer.as_deref().map(MemoryScope::from_str).transpose() {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match ipc
+                .remember(RememberRequest {
+                    title,
+                    description,
+                    body,
+                    layer: parsed_layer,
+                    op_id: None,
+                })
+                .await
+            {
+                Ok(resp) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&resp));
+                    }
+                    println!("Saved {} ({}, rev {})", resp.id, resp.layer, resp.rev);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        AgentCommands::Update {
+            id,
+            rev,
+            title,
+            description,
+            body,
+            layer,
+            json,
+        } => {
+            let parsed_layer = match layer.as_deref().map(MemoryScope::from_str).transpose() {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match ipc
+                .update_memory(UpdateMemoryRequest {
+                    id,
+                    rev,
+                    title,
+                    description,
+                    body,
+                    layer: parsed_layer,
+                    op_id: None,
+                })
+                .await
+            {
+                Ok(resp) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&resp));
+                    }
+                    println!("Updated {} ({}, rev {})", resp.id, resp.layer, resp.rev);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        AgentCommands::Forget { id, rev, json } => {
+            match ipc
+                .forget_memory(ForgetMemoryRequest {
+                    id,
+                    rev,
+                    op_id: None,
+                })
+                .await
+            {
+                Ok(resp) => {
+                    if json {
+                        return print_json_result(serde_json::to_string_pretty(&resp));
+                    }
+                    println!("Trashed {} ({})", resp.id, resp.title);
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

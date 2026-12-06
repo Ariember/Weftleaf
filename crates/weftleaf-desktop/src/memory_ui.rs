@@ -1,28 +1,35 @@
-//! Desktop dual-domain (`Notes` / `Memory`) workspace switcher & Memory Governance Bar (S3 / Phase 1).
+//! Desktop dual-domain (`Notes` / `Memory`) workspace switcher, streamlined Memory editor bar,
+//! and Memory Workspace sidebar views (`记忆` / `最近变更` / `回收站`).
 //!
-//! Keeps memory governance strictly mediated through `weftleafd` IPC with exact BLAKE3 revision
-//! checks and sequence-guarded async updates (dropping stale responses on fast tab/doc switching).
+//! Keeps human intervention friction-free:
+//! - Browse and edit Markdown directly without approval queues or rule-activation ceremonies.
+//! - Toggle explicit AI protection lock (`protected`), move entries cleanly between Global and
+//!   Project layers while preserving ID & history, roll back snapshots, undo recent AI/human
+//!   activities in one click, and restore or purge items in Trash.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Window, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use weftleaf_core::{
-    ActivateRuleRequest, DeactivateRuleRequest, EnsureMemoryPartitionRequest, MemoryEntryDetail,
-    MemoryScope, MemoryTrustState, PromoteMemoryToGlobalRequest, ReviewMemoryAction,
-    ReviewMemoryRequest, RollbackMemoryRequest, RuleId, SnapshotId, SourceId, VaultId, VaultKind,
+    ActivityId, EnsureMemoryPartitionRequest, ListMemoryEntriesRequest, MemoryActivityEntry,
+    MemoryAuthorKind, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
+    MoveMemoryRequest, ProjectId, ProjectSummary, RollbackMemoryRequest, SetMemoryProtectedRequest,
+    SnapshotId, SourceId, VaultId, VaultKind,
 };
 
+use crate::ai_bindings_ui::format_relative_time_zh;
 use crate::icons::{WeftleafIcon, labeled_icon_button};
-use crate::theme::{WeftleafPalette, radius, ui_rem};
+use crate::theme::{radius, ui_rem};
 use crate::vault_manager::VaultManagerPage;
 use crate::view_models::EditorSession;
 use crate::views::WeftleafApp;
 
-/// Top-level workspace domain selected in the leftmost ribbon (ADR-010).
+/// Top-level workspace domain selected in the leftmost ribbon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceDomain {
     #[default]
@@ -39,50 +46,46 @@ impl WorkspaceDomain {
     }
 }
 
-/// UI state owned by [`WeftleafApp`] for the inline Memory Governance Bar.
+/// Active sub-view in the Memory Workspace left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemorySidebarView {
+    #[default]
+    Entries,
+    RecentChanges,
+    Trash,
+}
+
+/// UI state owned by [`WeftleafApp`] for the streamlined Memory Workspace.
 pub struct MemoryGovernanceState {
     pub active_detail: Option<MemoryEntryDetail>,
+    pub sidebar_view: MemorySidebarView,
+    pub activities: Vec<MemoryActivityEntry>,
+    pub trashed_entries: Vec<MemoryEntrySummary>,
+    pub projects: Vec<ProjectSummary>,
+    pub move_picker_open: bool,
     pub loading: bool,
     pub action_busy: bool,
-    pub rule_scope_editor_open: bool,
-    pub rule_scope_input: Entity<InputState>,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl MemoryGovernanceState {
-    pub fn new(window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
-        let rule_scope_input = cx.new(|cx| {
-            let mut input =
-                InputState::new(window, cx).placeholder("规则作用域（如 * 或 crates/**/*.rs）");
-            input.set_value("*", window, cx);
-            input
-        });
-        let sub = cx.subscribe_in(
-            &rule_scope_input,
-            window,
-            |view, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. })
-                    && view.memory_gov.rule_scope_editor_open
-                {
-                    view.activate_active_memory_rule(window, cx);
-                }
-            },
-        );
+    pub fn new(_window: &mut Window, _cx: &mut Context<WeftleafApp>) -> Self {
         Self {
             active_detail: None,
+            sidebar_view: MemorySidebarView::Entries,
+            activities: Vec::new(),
+            trashed_entries: Vec::new(),
+            projects: Vec::new(),
+            move_picker_open: false,
             loading: false,
             action_busy: false,
-            rule_scope_editor_open: false,
-            rule_scope_input,
-            _subscriptions: vec![sub],
         }
     }
 
     pub fn clear(&mut self) {
         self.active_detail = None;
+        self.move_picker_open = false;
         self.loading = false;
         self.action_busy = false;
-        self.rule_scope_editor_open = false;
     }
 }
 
@@ -97,7 +100,7 @@ pub fn vault_domain_badge(kind: VaultKind, scope: Option<MemoryScope>) -> &'stat
 }
 
 impl WeftleafApp {
-    /// Switches the leftmost top domain between `Notes` and `Memory` (ADR-010).
+    /// Switches the leftmost top domain between `Notes` and `Memory`.
     pub(crate) fn switch_workspace_domain(
         &mut self,
         domain: WorkspaceDomain,
@@ -105,6 +108,9 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         self.workspace_domain = domain;
+        if domain == WorkspaceDomain::Memory {
+            self.refresh_memory_workspace_lists(cx);
+        }
         let current_matches = self
             .vault
             .as_ref()
@@ -114,7 +120,6 @@ impl WeftleafApp {
             return;
         }
 
-        // Switch to the most recent available vault in the target domain if one exists.
         let target_opt = match domain {
             WorkspaceDomain::Notes => self
                 .known_vaults
@@ -141,8 +146,6 @@ impl WeftleafApp {
             return;
         }
 
-        // For Memory domain: auto-initialize and open the unified Global partition directly
-        // without asking the user to pick separate folders for every memory vault.
         if domain == WorkspaceDomain::Memory {
             let client = self.service_client.clone();
             self.info_notice = Some("正在初始化统一记忆库（全局分区）…".to_string());
@@ -160,10 +163,7 @@ impl WeftleafApp {
                             view.refresh_known_vaults(window, cx);
                             if view.workspace_domain == WorkspaceDomain::Memory {
                                 view.request_open_vault(root, window, cx);
-                                view.info_notice = Some(
-                                    "已打开统一记忆库「全局分区」（可在「设置 → AI 与记忆」修改统一存放位置与分区）"
-                                        .to_string(),
-                                );
+                                view.info_notice = Some("已打开全局记忆分区".to_string());
                             }
                         }
                         Err(err) => {
@@ -179,13 +179,55 @@ impl WeftleafApp {
             return;
         }
 
-        // Notes domain with no registered Notes vault -> open Notes Vault Manager.
         self.open_vault_manager(VaultManagerPage::Home, window, cx);
         self.info_notice = Some("当前尚未注册本地笔记库，可在此新建或打开目录".to_string());
         cx.notify();
     }
 
-    /// Refreshes memory governance metadata for the active Memory vault document.
+    pub(crate) fn set_memory_sidebar_view(
+        &mut self,
+        next: MemorySidebarView,
+        cx: &mut Context<Self>,
+    ) {
+        self.memory_gov.sidebar_view = next;
+        if next != MemorySidebarView::Entries {
+            self.refresh_memory_workspace_lists(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_memory_workspace_lists(&mut self, cx: &mut Context<Self>) {
+        let client = self.service_client.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let acts = client.list_memory_activities(None, 50).await;
+            let trashed = client
+                .list_memory_entries(ListMemoryEntriesRequest {
+                    vault_id: None,
+                    scope: None,
+                    include_trashed: true,
+                    only_trashed: true,
+                    query: None,
+                    limit: Some(200),
+                })
+                .await;
+            let projects = client.list_projects().await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(a) = acts {
+                    view.memory_gov.activities = a;
+                }
+                if let Ok(t) = trashed {
+                    view.memory_gov.trashed_entries = t;
+                }
+                if let Ok(p) = projects {
+                    view.memory_gov.projects = p;
+                }
+                cx.notify();
+            });
+        });
+        self._memory_task = Some(task);
+    }
+
+    /// Refreshes metadata for the active Memory vault document.
     pub(crate) fn refresh_active_memory_detail(
         &mut self,
         vault_id: VaultId,
@@ -205,11 +247,13 @@ impl WeftleafApp {
         self.latest_memory_seq = self.latest_memory_seq.saturating_add(1);
         let seq = self.latest_memory_seq;
         self.memory_gov.loading = true;
+        self.memory_gov.move_picker_open = false;
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client.get_memory_entry(vault_id, source_id).await;
-            let _ = this.update_in(cx, |view, window, cx| {
+            let projects_res = client.list_projects().await;
+            let _ = this.update_in(cx, |view, _window, cx| {
                 if view.latest_memory_seq != seq {
                     return;
                 }
@@ -218,15 +262,10 @@ impl WeftleafApp {
                 }
                 view.memory_gov.loading = false;
                 if let Ok(detail) = res {
-                    if let Some(ref d) = detail
-                        && let Some(ref rb) = d.rule_binding
-                    {
-                        let pat = rb.scope_pattern.clone();
-                        view.memory_gov.rule_scope_input.update(cx, |input, cx| {
-                            input.set_value(pat, window, cx);
-                        });
-                    }
                     view.memory_gov.active_detail = detail;
+                }
+                if let Ok(projects) = projects_res {
+                    view.memory_gov.projects = projects;
                 }
                 cx.notify();
             });
@@ -234,296 +273,501 @@ impl WeftleafApp {
         self._memory_task = Some(task);
     }
 
-    pub(crate) fn review_active_memory(
+    fn toggle_active_memory_protected(
         &mut self,
-        action: ReviewMemoryAction,
+        protected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(detail) = self.memory_gov.active_detail.clone() else {
+        let Some(detail) = self.memory_gov.active_detail.as_ref() else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        if session.dirty {
-            self.info_notice = Some("请等待实时保存完成后再执行记忆审阅操作".to_string());
-            cx.notify();
-            return;
-        }
-        let vault_id = session.vault_id;
-        let source_id = session.source_id;
-        let expected_revision = detail
-            .live_revision
-            .unwrap_or_else(|| session.base_revision.clone());
         let memory_id = detail.entry.memory_id;
-
+        let vault_id = detail.entry.vault_id;
+        let source_id = detail.entry.source_id;
         self.memory_gov.action_busy = true;
-        self.banner_error = None;
-        cx.notify();
-
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client
-                .review_memory(ReviewMemoryRequest {
+                .set_memory_protected(SetMemoryProtectedRequest {
                     memory_id,
-                    expected_revision,
-                    action,
-                    superseded_by: None,
+                    protected,
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
                     Ok(entry) => {
-                        view.info_notice =
-                            Some(format!("已更新记忆状态：{}", entry.trust_state.label_zh()));
+                        view.info_notice = Some(if entry.protected {
+                            "已开启保护：外部 AI 仅可读，不可修改或删除".to_string()
+                        } else {
+                            "已解除保护：外部 AI 可在读到新版后自主维护".to_string()
+                        });
                         view.refresh_active_memory_detail(vault_id, source_id, window, cx);
                     }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
+                    Err(err) => view.banner_error = Some(err),
                 }
                 cx.notify();
             });
         });
         self._memory_task = Some(task);
+        cx.notify();
     }
 
-    pub(crate) fn activate_active_memory_rule(
+    fn move_active_memory(
         &mut self,
+        target_scope: MemoryScope,
+        target_project_id: Option<ProjectId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(detail) = self.memory_gov.active_detail.clone() else {
+        let Some(detail) = self.memory_gov.active_detail.as_ref() else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        if session.dirty {
-            self.info_notice = Some("请等待实时保存完成后再升格为硬规范".to_string());
-            cx.notify();
-            return;
-        }
-        let scope_pattern = self
-            .memory_gov
-            .rule_scope_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let scope_pattern = if scope_pattern.is_empty() {
-            "*".to_string()
-        } else {
-            scope_pattern
-        };
-        let vault_id = session.vault_id;
-        let source_id = session.source_id;
-        let expected_revision = detail
-            .live_revision
-            .unwrap_or_else(|| session.base_revision.clone());
         let memory_id = detail.entry.memory_id;
-
+        let title = detail.entry.title.clone();
         self.memory_gov.action_busy = true;
-        self.banner_error = None;
-        cx.notify();
-
+        self.memory_gov.move_picker_open = false;
         let client = self.service_client.clone();
+
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client
-                .activate_rule(ActivateRuleRequest {
+                .move_memory(MoveMemoryRequest {
                     memory_id,
-                    expected_revision,
-                    scope_pattern: scope_pattern.clone(),
-                    priority: 0,
-                    project_id: None,
+                    target_scope,
+                    target_project_id,
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
-                view.memory_gov.rule_scope_editor_open = false;
                 match res {
-                    Ok(rb) => {
+                    Ok(resp) => {
+                        let target_label = match resp.entry.scope {
+                            MemoryScope::Global => "全局记忆".to_string(),
+                            MemoryScope::Project => resp
+                                .entry
+                                .project_name
+                                .clone()
+                                .unwrap_or_else(|| "项目记忆".to_string()),
+                        };
                         view.info_notice = Some(format!(
-                            "已升格为 L0 确定性硬规范（作用域：{}）",
-                            rb.scope_pattern
+                            "已将〈{title}〉移至 {target_label}（ID {} 与历史保持不变）",
+                            resp.entry.short_id
                         ));
-                        view.refresh_active_memory_detail(vault_id, source_id, window, cx);
+                        view.session = None;
+                        view.memory_gov.clear();
+                        view.refresh_known_vaults(window, cx);
+                        view.refresh_memory_workspace_lists(cx);
+                        if let Some(vault) = view.vault.clone() {
+                            view.request_open_vault(vault.root_path, window, cx);
+                        }
                     }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
+                    Err(err) => view.banner_error = Some(err),
                 }
                 cx.notify();
             });
         });
         self._memory_task = Some(task);
+        cx.notify();
     }
 
-    pub(crate) fn deactivate_active_memory_rule(
-        &mut self,
-        rule_id: RuleId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.session.as_ref() else {
+    fn trash_active_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.memory_gov.active_detail.as_ref() else {
             return;
         };
-        let vault_id = session.vault_id;
-        let source_id = session.source_id;
+        let memory_id = detail.entry.memory_id;
+        let title = detail.entry.title.clone();
         self.memory_gov.action_busy = true;
-        self.banner_error = None;
-        cx.notify();
-
         let client = self.service_client.clone();
+
         let task = cx.spawn_in(window, async move |this, cx| {
-            let res = client
-                .deactivate_rule(DeactivateRuleRequest { rule_id })
-                .await;
+            let res = client.trash_memory(memory_id).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
                     Ok(_) => {
-                        view.info_notice = Some("已停用硬规范，条目降为普通已确认记忆".to_string());
-                        view.refresh_active_memory_detail(vault_id, source_id, window, cx);
-                    }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._memory_task = Some(task);
-    }
-
-    pub(crate) fn promote_active_memory_to_global(
-        &mut self,
-        target_global_vault_id: Option<VaultId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(detail) = self.memory_gov.active_detail.clone() else {
-            return;
-        };
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        if session.dirty {
-            self.info_notice = Some("请等待实时保存完成后再提升至全局记忆库".to_string());
-            cx.notify();
-            return;
-        }
-        let expected_revision = detail
-            .live_revision
-            .unwrap_or_else(|| session.base_revision.clone());
-        let memory_id = detail.entry.memory_id;
-        self.memory_gov.action_busy = true;
-        self.banner_error = None;
-        cx.notify();
-
-        let client = self.service_client.clone();
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let resolved_global = match target_global_vault_id {
-                Some(id) => Ok((id, false)),
-                None => client
-                    .ensure_memory_partition(EnsureMemoryPartitionRequest {
-                        scope: MemoryScope::Global,
-                        name: None,
-                    })
-                    .await
-                    .map(|vault| (vault.vault_id, true)),
-            };
-            let res = match resolved_global {
-                Ok((gvid, auto_created)) => client
-                    .promote_memory_to_global(PromoteMemoryToGlobalRequest {
-                        memory_id,
-                        expected_revision,
-                        target_global_vault_id: gvid,
-                    })
-                    .await
-                    .map(|promoted| (promoted, auto_created)),
-                Err(err) => Err(err),
-            };
-            let _ = this.update_in(cx, |view, window, cx| {
-                view.memory_gov.action_busy = false;
-                match res {
-                    Ok((promoted, auto_created)) => {
-                        if auto_created {
-                            view.refresh_known_vaults(window, cx);
+                        view.info_notice =
+                            Some(format!("已将〈{title}〉移入回收站，可在侧栏「回收站」恢复"));
+                        view.session = None;
+                        view.memory_gov.clear();
+                        view.refresh_memory_workspace_lists(cx);
+                        if let Some(vault) = view.vault.clone() {
+                            view.request_open_vault(vault.root_path, window, cx);
                         }
-                        view.info_notice = Some(format!(
-                            "已提升至全局记忆库：{}",
-                            promoted.global_entry.relative_path
-                        ));
                     }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
+                    Err(err) => view.banner_error = Some(err),
                 }
                 cx.notify();
             });
         });
         self._memory_task = Some(task);
+        cx.notify();
     }
 
-    pub(crate) fn rollback_active_memory(
+    fn rollback_active_memory(
         &mut self,
         snapshot_id: SnapshotId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(detail) = self.memory_gov.active_detail.clone() else {
+        let Some(detail) = self.memory_gov.active_detail.as_ref() else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        if session.dirty {
-            self.info_notice = Some("当前有未保存修改，请等待保存完成后再执行回滚".to_string());
-            cx.notify();
-            return;
-        }
-        let expected_revision = detail
-            .live_revision
-            .unwrap_or_else(|| session.base_revision.clone());
         let memory_id = detail.entry.memory_id;
-        let rel_path = session.relative_path.clone();
-
+        let rel_path = detail.entry.relative_path.clone();
         self.memory_gov.action_busy = true;
-        self.banner_error = None;
-        cx.notify();
-
         let client = self.service_client.clone();
+
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client
                 .rollback_memory(RollbackMemoryRequest {
                     memory_id,
                     snapshot_id,
-                    expected_revision,
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
                     Ok(_) => {
-                        view.info_notice =
-                            Some("已回滚到上一版本快照，并保留回滚前备份".to_string());
+                        view.info_notice = Some("已回滚到上一版本快照".to_string());
                         view.open_document_now(rel_path, None, false, window, cx);
+                        view.refresh_memory_workspace_lists(cx);
                     }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
+                    Err(err) => view.banner_error = Some(err),
                 }
                 cx.notify();
             });
         });
         self._memory_task = Some(task);
+        cx.notify();
     }
 
-    /// Renders the inline Memory Governance Bar above the editor/preview when a Memory vault
-    /// document is open (spec S3).
+    fn undo_activity_from_sidebar(
+        &mut self,
+        activity_id: ActivityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory_gov.action_busy {
+            return;
+        }
+        self.memory_gov.action_busy = true;
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.undo_memory_activity(activity_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.memory_gov.action_busy = false;
+                match res {
+                    Ok(resp) => {
+                        view.info_notice = Some(resp.summary_zh);
+                        view.refresh_memory_workspace_lists(cx);
+                        if let Some(vault) = view.vault.clone() {
+                            view.request_open_vault(vault.root_path, window, cx);
+                        }
+                    }
+                    Err(err) => view.banner_error = Some(err),
+                }
+                cx.notify();
+            });
+        });
+        self._memory_task = Some(task);
+        cx.notify();
+    }
+
+    fn restore_trashed_memory_from_sidebar(
+        &mut self,
+        memory_id: MemoryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory_gov.action_busy {
+            return;
+        }
+        self.memory_gov.action_busy = true;
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.restore_memory(memory_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.memory_gov.action_busy = false;
+                match res {
+                    Ok(entry) => {
+                        view.info_notice = Some(format!("已恢复记忆〈{}〉", entry.title));
+                        view.refresh_memory_workspace_lists(cx);
+                        if let Some(vault) = view.vault.clone() {
+                            view.request_open_vault(vault.root_path, window, cx);
+                        }
+                    }
+                    Err(err) => view.banner_error = Some(err),
+                }
+                cx.notify();
+            });
+        });
+        self._memory_task = Some(task);
+        cx.notify();
+    }
+
+    fn purge_trashed_memory_from_sidebar(&mut self, memory_id: MemoryId, cx: &mut Context<Self>) {
+        if self.memory_gov.action_busy {
+            return;
+        }
+        self.memory_gov.action_busy = true;
+        let client = self.service_client.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.purge_memory(memory_id).await;
+            let _ = this.update(cx, |view, cx| {
+                view.memory_gov.action_busy = false;
+                match res {
+                    Ok(()) => {
+                        view.info_notice = Some("已彻底清除该回收站记忆".to_string());
+                        view.refresh_memory_workspace_lists(cx);
+                    }
+                    Err(err) => view.banner_error = Some(err),
+                }
+                cx.notify();
+            });
+        });
+        self._memory_task = Some(task);
+        cx.notify();
+    }
+
+    // ── Sidebar Memory Sub-Navigation (记忆 / 最近变更 / 回收站) ─────────────
+
+    pub(crate) fn render_memory_sidebar_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let active = self.memory_gov.sidebar_view;
+        let trash_count = self.memory_gov.trashed_entries.len();
+
+        let tabs = [
+            (MemorySidebarView::Entries, "记忆".to_string()),
+            (MemorySidebarView::RecentChanges, "最近变更".to_string()),
+            (
+                MemorySidebarView::Trash,
+                if trash_count > 0 {
+                    format!("回收站 ({trash_count})")
+                } else {
+                    "回收站".to_string()
+                },
+            ),
+        ];
+
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .p(px(2.0))
+            .rounded(radius::SM)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle);
+
+        for (idx, (view_kind, label)) in tabs.into_iter().enumerate() {
+            let is_active = active == view_kind;
+            bar = bar.child(
+                div()
+                    .id(("mem-sb-tab", idx))
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(4.0))
+                    .rounded(radius::SM)
+                    .cursor_pointer()
+                    .text_size(ui_rem(11.5))
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(if is_active { p.accent_soft } else { p.surface })
+                    .text_color(if is_active {
+                        p.accent
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_memory_sidebar_view(view_kind, cx);
+                    }))
+                    .child(label),
+            );
+        }
+
+        bar.into_any_element()
+    }
+
+    pub(crate) fn render_memory_sidebar_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let mut container = div()
+            .id("memory-sidebar-panel-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.0))
+            .overflow_y_scroll();
+
+        match self.memory_gov.sidebar_view {
+            MemorySidebarView::Entries => {}
+            MemorySidebarView::RecentChanges => {
+                if self.memory_gov.activities.is_empty() {
+                    container = container.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(14.0))
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.text_secondary)
+                            .child("暂无变更记录。外部 AI 或你在工作区修改记忆后，会在此按时间线展示并支持一键撤销。"),
+                    );
+                } else {
+                    for (idx, act) in self.memory_gov.activities.iter().enumerate() {
+                        let aid = act.activity_id;
+                        let when = format_relative_time_zh(act.created_at_ms);
+                        container = container.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(8.0))
+                                .rounded(radius::SM)
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(ui_rem(12.0))
+                                        .text_color(p.text_primary)
+                                        .child(act.summary_zh.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(ui_rem(11.0))
+                                                .text_color(p.text_secondary)
+                                                .child(format!("{} · {when}", act.short_id)),
+                                        )
+                                        .when(act.can_undo, |el| {
+                                            el.child(
+                                                Button::new(("undo-act-btn", idx))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .disabled(self.memory_gov.action_busy)
+                                                    .label("撤销")
+                                                    .on_click(cx.listener(
+                                                        move |view, _, window, cx| {
+                                                            view.undo_activity_from_sidebar(
+                                                                aid, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(act.undone_at_ms.is_some(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(ui_rem(10.5))
+                                                    .text_color(p.text_secondary)
+                                                    .child("已撤销"),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                }
+            }
+            MemorySidebarView::Trash => {
+                if self.memory_gov.trashed_entries.is_empty() {
+                    container = container.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(14.0))
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.text_secondary)
+                            .child("回收站为空。被 AI 遗忘或手动删除的记忆会先暂存这里。"),
+                    );
+                } else {
+                    for (idx, item) in self.memory_gov.trashed_entries.iter().enumerate() {
+                        let mid = item.memory_id;
+                        let scope_tag = match item.scope {
+                            MemoryScope::Global => "全局记忆".to_string(),
+                            MemoryScope::Project => item
+                                .project_name
+                                .clone()
+                                .unwrap_or_else(|| "项目记忆".to_string()),
+                        };
+                        container = container.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(8.0))
+                                .rounded(radius::SM)
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(ui_rem(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ui_rem(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(format!("{scope_tag} · {}", item.short_id)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            Button::new(("restore-trash-btn", idx))
+                                                .xsmall()
+                                                .outline()
+                                                .disabled(self.memory_gov.action_busy)
+                                                .label("恢复")
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.restore_trashed_memory_from_sidebar(
+                                                            mid, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(("purge-trash-btn", idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .disabled(self.memory_gov.action_busy)
+                                                .label("彻底删除")
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.purge_trashed_memory_from_sidebar(mid, cx);
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        container.into_any_element()
+    }
+
+    // ── Streamlined Editor Top Bar (Zero Approval / Hard-Rule Ceremony) ──────
+
     pub(crate) fn render_memory_governance_bar(
         &self,
         session: &EditorSession,
@@ -537,53 +781,14 @@ impl WeftleafApp {
         let detail = self.memory_gov.active_detail.as_ref();
         let busy = self.memory_gov.action_busy || session.dirty;
 
-        let global_target = self
-            .known_vaults
-            .iter()
-            .find(|v| {
-                v.available
-                    && v.kind == VaultKind::Memory
-                    && v.memory_scope == Some(MemoryScope::Global)
-                    && v.vault_id != vault.vault_id
-            })
-            .map(|v| v.vault_id);
-
-        let scope_label = vault
-            .memory_scope
-            .map(MemoryScope::label_zh)
-            .unwrap_or("记忆库");
-
-        let (state_label, state_fg, state_bg) = match detail.map(|d| d.entry.trust_state) {
-            Some(MemoryTrustState::ActiveRule) => (
-                MemoryTrustState::ActiveRule.label_zh(),
-                p.accent,
-                p.accent_soft,
-            ),
-            Some(MemoryTrustState::Approved) => (
-                MemoryTrustState::Approved.label_zh(),
-                p.status_ok,
-                p.status_ok.opacity(0.14),
-            ),
-            Some(MemoryTrustState::AiUnreviewed) => (
-                MemoryTrustState::AiUnreviewed.label_zh(),
-                p.status_warn,
-                p.status_warn_bg,
-            ),
-            Some(MemoryTrustState::ChangedPendingReview) => (
-                MemoryTrustState::ChangedPendingReview.label_zh(),
-                p.status_err,
-                p.status_err_bg,
-            ),
-            Some(other) => (other.label_zh(), p.text_secondary, p.hover_bg),
-            None => (
-                if self.memory_gov.loading {
-                    "加载记忆状态…"
-                } else {
-                    "记忆条目"
-                },
-                p.text_secondary,
-                p.hover_bg,
-            ),
+        let scope_label = match (
+            vault.memory_scope,
+            detail.and_then(|d| d.entry.project_name.as_deref()),
+        ) {
+            (Some(MemoryScope::Global), _) => "全局记忆".to_string(),
+            (Some(MemoryScope::Project), Some(name)) => format!("项目 · {name}"),
+            (Some(MemoryScope::Project), None) => format!("项目 · {}", vault.display_name),
+            (None, _) => "记忆库".to_string(),
         };
 
         let mut bar = div()
@@ -598,68 +803,54 @@ impl WeftleafApp {
             .border_color(p.border_subtle)
             .rounded(radius::MD);
 
-        let mut top_row = div()
+        let mut left = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .justify_between()
             .gap(px(8.0))
-            .w_full();
-
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
             .min_w_0()
-            .child(
-                div()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(radius::SM)
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
-                    .text_size(ui_rem(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
-                    .child(scope_label),
-            )
             .child(
                 div()
                     .px(px(8.0))
                     .py(px(2.0))
                     .rounded(radius::SM)
-                    .bg(state_bg)
+                    .bg(p.accent_soft)
                     .text_size(ui_rem(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(state_fg)
-                    .child(state_label),
+                    .text_color(p.accent)
+                    .child(scope_label),
             );
 
         if let Some(d) = detail {
+            let who = match d.entry.author_kind {
+                MemoryAuthorKind::Human => "你".to_string(),
+                MemoryAuthorKind::AiClient => d
+                    .entry
+                    .source_client_name
+                    .clone()
+                    .unwrap_or_else(|| "AI".to_string()),
+            };
             left = left.child(
                 div()
                     .text_size(ui_rem(11.5))
                     .text_color(p.text_secondary)
-                    .child(format!("类型：{}", d.entry.kind.label_zh())),
+                    .child(format!(
+                        "{} · 由 {who} 更新于 {}",
+                        d.entry.short_id,
+                        format_relative_time_zh(d.entry.updated_at_ms)
+                    )),
             );
-            if let Some(ref rb) = d.rule_binding {
+            if let Some(ref warn) = d.secret_warning {
                 left = left.child(
                     div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(radius::SM)
+                        .bg(p.status_err_bg)
                         .text_size(ui_rem(11.0))
-                        .text_color(p.accent)
-                        .child(format!("作用域：{}", rb.scope_pattern)),
-                );
-            }
-            if d.revision_drifted {
-                left = left.child(
-                    div()
-                        .text_size(ui_rem(11.0))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.status_err)
-                        .child("外部变更待复核"),
+                        .child(warn.clone()),
                 );
             }
         }
@@ -668,59 +859,49 @@ impl WeftleafApp {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .flex_none();
 
         if let Some(d) = detail {
-            let trust = d.entry.trust_state;
-            if matches!(
-                trust,
-                MemoryTrustState::AiUnreviewed
-                    | MemoryTrustState::Proposed
-                    | MemoryTrustState::ChangedPendingReview
-            ) {
-                right = right.child(
-                    labeled_icon_button(
-                        "mem-approve-btn",
-                        WeftleafIcon::Check,
-                        "批准确认",
-                        14.0,
-                        false,
+            // Explicit protection toggle (opt-in lock against AI edits/deletes)
+            let is_protected = d.entry.protected;
+            right = right.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.5))
+                            .text_color(if is_protected {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(if is_protected {
+                                "已保护（禁止 AI 修改）"
+                            } else {
+                                "保护"
+                            }),
                     )
-                    .xsmall()
-                    .primary()
-                    .disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.review_active_memory(ReviewMemoryAction::Approve, window, cx);
-                    })),
-                );
-            }
+                    .child(
+                        Switch::new("mem-protect-switch")
+                            .checked(is_protected)
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, checked, window, cx| {
+                                view.toggle_active_memory_protected(*checked, window, cx);
+                            })),
+                    ),
+            );
 
-            if let Some(ref rb) = d.rule_binding
-                && trust == MemoryTrustState::ActiveRule
-            {
-                let rid = rb.rule_id;
+            // Bidirectional move between Global and Project
+            if d.entry.scope == MemoryScope::Project {
                 right = right.child(
                     labeled_icon_button(
-                        "mem-deact-rule-btn",
-                        WeftleafIcon::PinOff,
-                        "停用规则",
-                        14.0,
-                        false,
-                    )
-                    .xsmall()
-                    .outline()
-                    .disabled(busy)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.deactivate_active_memory_rule(rid, window, cx);
-                    })),
-                );
-            } else if trust != MemoryTrustState::Archived && trust != MemoryTrustState::Rejected {
-                right = right.child(
-                    labeled_icon_button(
-                        "mem-act-rule-toggle-btn",
-                        WeftleafIcon::Pin,
-                        "升格硬规范",
+                        "mem-move-global-btn",
+                        WeftleafIcon::FolderMove,
+                        "移至全局",
                         14.0,
                         false,
                     )
@@ -728,42 +909,31 @@ impl WeftleafApp {
                     .outline()
                     .disabled(busy)
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.memory_gov.rule_scope_editor_open =
-                            !view.memory_gov.rule_scope_editor_open;
-                        if view.memory_gov.rule_scope_editor_open {
-                            view.memory_gov
-                                .rule_scope_input
-                                .update(cx, |input, cx| input.focus(window, cx));
-                        }
+                        view.move_active_memory(MemoryScope::Global, None, window, cx);
+                    })),
+                );
+            } else if !self.memory_gov.projects.is_empty() {
+                right = right.child(
+                    labeled_icon_button(
+                        "mem-move-project-btn",
+                        WeftleafIcon::FolderMove,
+                        "移至项目…",
+                        14.0,
+                        false,
+                    )
+                    .xsmall()
+                    .outline()
+                    .disabled(busy)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.memory_gov.move_picker_open = !view.memory_gov.move_picker_open;
                         cx.notify();
-                    })),
-                );
-            }
-
-            if d.entry.scope == MemoryScope::Project
-                && trust != MemoryTrustState::Archived
-                && trust != MemoryTrustState::Rejected
-            {
-                right = right.child(
-                    labeled_icon_button(
-                        "mem-promote-global-btn",
-                        WeftleafIcon::ExternalLink,
-                        "提升至全局",
-                        14.0,
-                        false,
-                    )
-                    .xsmall()
-                    .outline()
-                    .disabled(busy)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.promote_active_memory_to_global(global_target, window, cx);
                     })),
                 );
             }
 
             if let Some(latest_snap) = d.snapshots.first() {
                 let snap_id = latest_snap.snapshot_id;
-                let label = format!("回滚上版 ({})", d.snapshots.len());
+                let label = format!("回滚 ({})", d.snapshots.len());
                 right = right.child(
                     labeled_icon_button(
                         "mem-rollback-btn",
@@ -773,7 +943,7 @@ impl WeftleafApp {
                         false,
                     )
                     .xsmall()
-                    .outline()
+                    .ghost()
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.rollback_active_memory(snap_id, window, cx);
@@ -781,30 +951,28 @@ impl WeftleafApp {
                 );
             }
 
-            if trust != MemoryTrustState::Archived {
-                right = right.child(
-                    labeled_icon_button(
-                        "mem-archive-btn",
-                        WeftleafIcon::Trash2,
-                        "归档",
-                        14.0,
-                        false,
-                    )
-                    .xsmall()
-                    .ghost()
-                    .disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.review_active_memory(ReviewMemoryAction::Archive, window, cx);
-                    })),
-                );
-            }
+            right = right.child(
+                labeled_icon_button(
+                    "mem-trash-btn",
+                    WeftleafIcon::Trash2,
+                    "移入回收站",
+                    14.0,
+                    false,
+                )
+                .xsmall()
+                .ghost()
+                .disabled(busy)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.trash_active_memory(window, cx);
+                })),
+            );
         }
 
         right = right.child(
             labeled_icon_button(
-                "mem-ai-bindings-btn",
+                "mem-ai-settings-btn",
                 WeftleafIcon::SquareTerminal,
-                "AI 接入",
+                "AI 设置",
                 14.0,
                 false,
             )
@@ -815,64 +983,53 @@ impl WeftleafApp {
             })),
         );
 
-        top_row = top_row.child(left).child(right);
-        bar = bar.child(top_row);
+        bar = bar.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .child(left)
+                .child(right),
+        );
 
-        if self.memory_gov.rule_scope_editor_open {
-            bar = bar.child(render_rule_scope_confirm_row(
-                &self.memory_gov.rule_scope_input,
-                busy,
-                p,
-                cx,
-            ));
+        if self.memory_gov.move_picker_open && !self.memory_gov.projects.is_empty() {
+            let mut picker = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(ui_rem(11.5))
+                        .text_color(p.text_secondary)
+                        .child("选择目标项目："),
+                );
+            for (idx, proj) in self.memory_gov.projects.iter().enumerate() {
+                let pid = proj.project_id;
+                picker = picker.child(
+                    Button::new(("pick-move-proj", idx))
+                        .xsmall()
+                        .outline()
+                        .disabled(busy)
+                        .label(proj.name.clone())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.move_active_memory(MemoryScope::Project, Some(pid), window, cx);
+                        })),
+                );
+            }
+            bar = bar.child(picker);
         }
 
         Some(bar.into_any_element())
     }
-}
-
-fn render_rule_scope_confirm_row(
-    input: &Entity<InputState>,
-    busy: bool,
-    p: WeftleafPalette,
-    cx: &mut Context<WeftleafApp>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(4.0))
-        .border_t_1()
-        .border_color(p.border_subtle)
-        .child(
-            div()
-                .text_size(ui_rem(11.5))
-                .text_color(p.text_secondary)
-                .child("确认当前 revision 并绑定规则作用域："),
-        )
-        .child(div().w(px(220.0)).child(Input::new(input)))
-        .child(
-            Button::new("mem-confirm-rule-btn")
-                .xsmall()
-                .primary()
-                .disabled(busy)
-                .label("确认生效")
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.activate_active_memory_rule(window, cx);
-                })),
-        )
-        .child(
-            Button::new("mem-cancel-rule-btn")
-                .xsmall()
-                .ghost()
-                .label("取消")
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.memory_gov.rule_scope_editor_open = false;
-                    cx.notify();
-                })),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]

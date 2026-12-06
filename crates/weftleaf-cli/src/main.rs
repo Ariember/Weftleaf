@@ -14,9 +14,7 @@ use weftleaf_protocol::{
 };
 
 use crate::mcp_bridge::McpCommands;
-use crate::memory_cmd::{
-    AgentCommands, BindingCommands, MemoryCommands, ProjectCommands, VaultCommands,
-};
+use crate::memory_cmd::{AgentCommands, ClientCommands, MemoryCommands, VaultCommands};
 
 #[derive(Debug, Parser)]
 #[command(name = "weftleaf-cli", version, about = "Weftleaf command-line client")]
@@ -83,38 +81,36 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Create, open, or remove/deactivate Notes and Memory vaults.
+    /// Create, open, or remove Notes vaults.
     Vault {
         #[command(subcommand)]
         action: VaultCommands,
     },
-    /// Manage dual-layer Memory projects (code root + project memory + optional global memory).
-    Project {
+    /// Manage revocable external AI clients (`codex`, `claude-code`, `cursor`, `generic`).
+    Client {
         #[command(subcommand)]
-        action: ProjectCommands,
+        action: ClientCommands,
     },
-    /// Manage revocable AI client bindings.
-    Binding {
-        #[command(subcommand)]
-        action: BindingCommands,
-    },
-    /// Human memory governance: review, activate/deactivate rules, promote to global, rollback, audit.
+    /// Manage the unified two-layer AI memory bank, authorized dev roots, trash, and undo.
     Memory {
         #[command(subcommand)]
         action: MemoryCommands,
     },
-    /// Scoped Agent CLI connecting under connection-level binding authentication.
+    /// Scoped Agent CLI using the same 5-tool contract as MCP (`--client <slug>`).
     Agent {
-        /// Client binding UUID.
+        /// AI client slug (e.g. `codex`).
         #[arg(long)]
-        binding: String,
-        /// Optional explicit binding token (defaults to reading local profile store).
+        client: String,
+        /// Optional explicit client token override (defaults to local profile credential file).
         #[arg(long)]
         token: Option<String>,
+        /// Optional explicit project root directory.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
         #[command(subcommand)]
         action: AgentCommands,
     },
-    /// Official rmcp stdio MCP bridge (`weftleaf-cli mcp serve --binding <id>`).
+    /// Official rmcp stdio MCP bridge (`weftleaf-cli mcp serve --client <slug>`).
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
@@ -199,14 +195,17 @@ fn main() -> ExitCode {
                 json,
             } => run_search(&profile, &vault, query, tag, limit, cursor, json).await,
             Commands::Vault { action } => memory_cmd::run_vault_cmd(&profile, action).await,
-            Commands::Project { action } => memory_cmd::run_project_cmd(&profile, action).await,
-            Commands::Binding { action } => memory_cmd::run_binding_cmd(&profile, action).await,
+            Commands::Client { action } => memory_cmd::run_client_cmd(&profile, action).await,
             Commands::Memory { action } => memory_cmd::run_memory_cmd(&profile, action).await,
             Commands::Agent {
-                binding,
+                client,
                 token,
+                project_root,
                 action,
-            } => memory_cmd::run_agent_cmd(&profile, &binding, token.as_deref(), action).await,
+            } => {
+                memory_cmd::run_agent_cmd(&profile, &client, token.as_deref(), project_root, action)
+                    .await
+            }
             Commands::Mcp { action } => mcp_bridge::run_mcp_cmd(&profile, action).await,
         }
     })

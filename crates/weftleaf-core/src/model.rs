@@ -61,9 +61,9 @@ define_uuid_id!(OperationId);
 define_uuid_id!(RequestId);
 define_uuid_id!(DaemonInstanceId);
 define_uuid_id!(ProjectId);
-define_uuid_id!(BindingId);
+define_uuid_id!(ClientId);
 define_uuid_id!(MemoryId);
-define_uuid_id!(RuleId);
+define_uuid_id!(ActivityId);
 define_uuid_id!(SnapshotId);
 
 /// Content revision computed from raw file bytes using BLAKE3 with algorithm prefix (`b3:<64-hex>`).

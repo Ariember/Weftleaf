@@ -683,45 +683,37 @@ Markdown 以标题、段落、列表和代码围栏边界切块。代码示例�
 
 规则查询优先使用最新已核对的文件内容，不接受未标明的新鲜度降级。冲突只能检测可明确定义的作用域、版本和元信息问题，不承诺自动理解并解决所有自然语言矛盾。
 
-## 14. AI 记忆库：分层存储、受控自主写入与信任边界
+## 14. AI 记忆库：两层自主记忆、显式保护与可撤销治理
 
-> 本章于 2026-12-05 按产品决策修订（同步更新 ADR-007 与 ADR-010）：将记忆库独立为 `VaultKind::Memory`（全局普遍性 + 项目特殊性），并解耦「项目经验自主写入」与「跨项目传播 / 硬规范升格」。
+> 本章于 2026-12-06 按 AI 记忆 v2 方案修订（同步更新 ADR-006、ADR-007 与 ADR-010）：参照“AI 自主管理 + 人类随时干预”模式，取消 `RuleBinding` 硬规范自动下发与逐项目手动绑定矩阵，收口为统一记忆根目录下的 `global/` 与 `projects/<slug-hash>/` 两层结构、5 个精简 MCP 工具及客户端级一次性接入。
 
 ### 14.1 记什么与文件形态
 
-优先记录具有持续价值的信息：架构决策及原因、稳定的开发约定、经过验证的踩坑与解决方式、用户明确偏好、已核实的运行环境约束。
+优先记录具有持续价值的信息：架构决策及原因、稳定的开发约定、经过验证的踩坑与解决方式、跨项目个人偏好、已核实的运行环境约束。仓库级强制红线继续维护在各代码仓库的 `AGENTS.md` 中。
 
-不保存临时聊天过程、大段终端输出、未经验证的猜测或密钥/口令/凭据。一次“执行成功”不自动升级为强制开发规范。
+不保存临时聊天过程、大段终端输出、未经验证的猜测或密钥/口令/凭据。
 
-- **一记忆一 Markdown 文件**：保存在独立记忆库根目录，采用人类可读的不可变 slug 文件名（符合 Windows 命名规范，重名附加短后缀，**关闭标题同步改文件名**），侧栏文件树优先展示首个 `# H1` 标题。
-- **极简 Frontmatter**：首版仅保留可移植描述字段 `kind`（`rule` / `pitfall` / `decision` / `convention` / `preference` / `reference`）与规范化层级 `tags`（如 `windows/ime`、`rust/error`）；正文建议结构为「何时触发 / 下次怎么做 / 依据」。
-- **正文不等于授权**：`frontmatter` 中手写 `approved`、`locked`、`global` 或 `kind: rule` 本身绝不授予权限、跨项目可见性或规则激活地位；一切信任与发布状态由本机 `state.sqlite` 裁定。
+- **一记忆一 Markdown 文件**：统一存放在记忆根目录下的 `global/` 或 `projects/<slug-hash>/`；采用人类可读的不可变 slug 文件名（关闭标题同步改文件名），侧栏优先展示标题。
+- **极简 Frontmatter**：仅保留 `title` 与单行 `description`（并无损保留用户自定义键与原始换行符）；`frontmatter` 中任何手写权限键（如 `protected`、`approved`、`global`）均不构成授权，一切权威状态由 `state.sqlite` 维护。
+- **实体回收站**：遗忘/删除的记忆文件物理移至 `<memory_root>/.weftleaf/trash/<memory_id>.md`，从而天然移出活跃目录、外置编辑器视图与 FTS5 索引，支持随时恢复或永久清除。
 
-### 14.2 信任层级与状态机
+### 14.2 生命周期、保护与并发
 
-| 状态 | 含义 | 默认 AI 召回与传播范围 |
+| 状态 / 属性 | 含义 | AI 与人类行为 |
 | --- | --- | --- |
-| `proposed` | 未启用自主写入时的候选，或对受保护项的变更建议 | 不进入默认召回，仅桌面端待审阅 |
-| `ai_unreviewed` | 经用户一次性绑定授权，由 AI 自主写入项目记忆库的经验 | **仅对同一项目、同一绑定的后续会话即时可检索**，返回显式标注「AI 写入·未审阅」；绝不扩散至其他绑定或全局库 |
-| `approved` | 人类在桌面端审阅/编辑并确认精确 revision 的记忆 | 授权范围内可检索，标注「已确认」 |
-| `active_rule` | 人类显式启用并绑定作用域与精确 revision 的硬规范（全局或项目） | 进入 L0 确定性规则选择，不与普通经验竞争 top-k |
-| `changed_pending_review` | 外部编辑导致已确认/已启用条目的实际 revision 与记录不符 | 自动降级，不再作为当前已批准内容或活跃规则返回 |
-| `superseded` | 被明确的新记忆替代 | 默认排除，可查历史 |
-| `rejected` / `archived` | 已拒绝或已归档 | 默认排除，撤销立即生效无需等待索引重建 |
+| `active` | 活跃记忆（位于 `global/` 或 `projects/<slug-hash>/`） | 在总开关开启且处于授权项目/全局范围内时，所有活跃 AI 客户端共享可读可写 |
+| `protected = true` | 人类在桌面端或 CLI 显式开启保护 | AI 只读可见，服务端硬拒绝 AI 修改、移动或遗忘；**人类普通编辑不会自动加锁** |
+| `trashed` | 已移入回收站（`.weftleaf/trash/<id>.md`） | 对 AI 不可见，桌面端「回收站」支持一键恢复或永久清除 |
 
-### 14.3 自主写入、纠错与人工治理
+- **条目绑定修订令牌（`rev`）**：每个活跃条目对外暴露 `r_<12-hex>` 短修订令牌（由 `memory_id` 与当前磁盘 BLAKE3 `content_revision` 派生）；AI 执行 `update_memory` / `forget_memory` 必须携带当前 `rev`，版本不符返回 `RevisionConflict`。
+- **可撤销变更流（`memory_activities`）**：记录 `create` / `update` / `move` / `trash` / `restore` / `protect` / `unprotect`（附来源客户端、时间、前后层与恢复快照 ID）；桌面端记忆工作台「最近变更」支持一键撤销（带冲突校验）。
+- **每层容量与防污染**：每层上限 300 条、单条正文上限 8 KiB；写入与读取双侧均拦截高置信敏感凭据（不回显原文）；MCP 桥自动为写操作注入传输层 `op_id` 防止超时重试重复落盘；数据库从 schema v3 平滑迁移至 v4。
 
-- **项目记忆库受控自主写入**：客户端绑定默认关闭自动写入；用户对该项目绑定勾选「允许自主记录项目经验」后，AI 调用 `memory_write` 直接经 `weftleafd` 统一安全写入路径落盘为项目库 `.md` 文件并排队高优先级索引，返回明确区分 `persisted`（落盘）、`visibility`（`same_binding_unreviewed` / `proposal`）与 `index_state`（`ready` / `indexing`）。
-- **同绑定有限自纠错**：允许同一绑定通过 `memory_write` 的显式更新模式（必带 `memory_id` 与 `expected_revision`）修订自己创建的、且尚未被人工编辑/批准/锁定的 `ai_unreviewed` 条目；保存前在 `.weftleaf/recovery/` 保留有上限的前版本快照供人工一键回滚。条目一旦被人类编辑、批准、锁定或检测到外部修改，AI 立即失去覆盖权。
-- **全局记忆库对 AI 严格只读**：服务端硬拒绝任何 MCP / 受限 CLI 对全局记忆库的写入请求；仅支持用户在桌面端维护全局库，或将成熟的项目经验核对 revision 后一键「提升至全局」。
-- **人工编辑与审批**：用户在 GUI 编辑记忆沿用实时自动保存；人工编辑自己已批准的普通记忆自动延续确认，但**升格为 `active_rule` 或提升至全局库**始终需要一次显式确认动作并绑定精确 revision。
-- **故障恢复**：文件写入前在 `state.sqlite` 记录意图，崩溃后按磁盘真实 revision 对账；未完成发布的写入绝不提前进入召回层。记忆库撤权/移除时保留审计日志与未处理恢复记录，不级联清空。
+### 14.3 会话项目自动解析与客户端接入
 
-### 14.4 依据、防污染与幂等合同
-
-- 每条记忆在 `state.sqlite` 保存 `memory_id`（UUID）、`vault_id`、`source_id`、当前/批准 revision、真实作者与来源 `binding_id`、状态、时间、替代关系与结构化 `evidence[]`（包含声明来源路径/行号/revision/简短验证说明；服务端核验存在性与匹配度并标明“模型声明”）。
-- `memory_write` 必须携带 `idempotency_key`，按 `binding_id + idempotency_key` 绑定规范化请求重放同一回执；相同键配不同内容返回冲突。
-- 写入前服务端执行：单条字节上限（默认 8 KiB）、调用频率限流、高置信敏感凭据正则拒写（且不在错误中回显原文）、精确重复返回既有条目、相似 FTS 命中返回 `similar_existing[]` 建议（不静默合并覆盖）。
+- 用户仅需按外部工具（Codex / Claude Code / Cursor / 通用）一次性添加客户端（`--client <slug>`）并添加授权开发目录（`allowed_project_roots`）。
+- 会话连接后，MCP 桥按优先级「MCP `roots` → 位于授权开发目录内的工作目录（自动识别真实 Git worktree 共享同一主仓库项目）→ 无匹配时退化为仅 `global`」解析项目，不再需要逐项目维护绑定。
+- 总开关关闭或客户端被撤销时，`weftleafd` 通过 `policy_epoch` 即时阻断已有连接。
 
 ## 15. 本地版本文档库
 
@@ -779,20 +771,20 @@ manifest 不保存敏感机器绝对路径作为必须共享的字段；本机�
 
 首版只开放 stdio。stdout 只允许协议消息，日志写 stderr；不能打印欢迎横幅、调试文字或后台启动日志。[R16]
 
-### 16.2 首版四个核心记忆工具与标签渐进式披露
+### 16.2 AI 记忆 v2 五个核心 MCP 工具
 
-以下名称和语义是 Weftleaf 记忆库主线（S4）的 MCP 公开合同；`search_docs` 将在后续本地版本文档包阶段追加。
+以下名称和语义是 Weftleaf AI 记忆 v2（2026-12-06 修订）的 MCP 公开合同；`search_docs` 将在后续本地版本文档包阶段追加。
 
-| 工具 | 渐进层级 | 输入 | 输出 | 修改用户内容 |
+| 工具 | 作用 | 核心输入 | 核心输出 | 修改用户内容 |
 | --- | --- | --- | --- | --- |
-| `get_project_context` | **L0** | `target_paths?`、`task?`、`max_output_bytes?` | 确定性命中规则（项目优先于全局，冲突并列保留出处）、完整性状态及余下预算的**授权标签地图（Tag Map）** | 否 |
-| `search_memory` | **L1** | `query?`、`tags?`、`scope?`、`kind?`、`limit?`、`cursor?` | 去重后的极简记忆目录卡（标题、标签、短摘录、`scope`、`trust_badge`、`memory_id`、`source_id`、`revision`）；支持仅传 `tags` 浏览 | 否 |
-| `read_source` | **L2** | `source_id`、`expected_revision`、`range?`、`max_output_bytes?` | 授权范围内的有界正文、来源与信任等级、授权内关联链接，或 `StaleRevision` | 否 |
-| `memory_write` | **写** | 新建：`kind`、`title`、`body_md`、`evidence`、`tags?`、`idempotency_key`<br/>更新：另加 `memory_id`、`expected_revision` | `memory_id`、`source_id`、`revision`、`persisted`、`visibility`、`index_state` 与可选 `similar_existing[]` | 仅限绑定授权的项目记忆库（全局库硬拒写） |
+| `list_memories` | 浏览/检索目录 | `layer?`（`project`/`global`）、`query?`、`cursor?` | 约 12 KiB 预算内的精简记忆索引（`id`、`rev`、`layer`、`title`、`description`、`protected`、`updated_at_ms`）、`project_name`/`project_unresolved_reason`、`next_cursor` | 否 |
+| `read_memory` | 按需读全文 | `id` | 完整 Markdown 正文、元数据与当前短修订令牌 `rev`（含高置信敏感凭据时返回拦截提示） | 否 |
+| `remember` | 自主记录新记忆 | `layer`、`title`、`description`、`body` | 新建的 `id`、`rev`、`layer`、容量计数（每层上限 300 条） | 是（仅限记忆库） |
+| `update_memory` | 修改或跨层移动 | `id`、`rev`、`layer?`、`title?`、`description?`、`body?` | 更新后的 `id`（跨层移动保持不变）、新 `rev`、`layer` | 是（受 `rev` 与 `protected` 保护） |
+| `forget_memory` | 移入回收站 | `id`、`rev`、`reason?` | 已软删除条目信息（文件移入 `.weftleaf/trash/<id>.md`） | 是（受 `rev` 与 `protected` 保护） |
 
-- **双路径渐进披露**：规则靠 L0 确定性作用域选择，经验靠「L0 标签地图 + L1 标签/症状混合检索 + L2 按需深读」。所有标签计数、相似候选、双链与分页游标均先限定在当前绑定的可见集合内。
-- **行为契约（`ServerInfo.instructions` + 薄引导片段）**：MCP 初始化时通过简短 `instructions` 声明三类查询时机（规划前、切路径后、同类报错重试前）与三类写入时机（用户明确纠偏、验证过的踩坑、跨会话决策），同时明确跳过临时日志、未验证推测与敏感原文；桌面端另提供可一键复制的薄 `AGENTS.md` / `CLAUDE.md` 片段，绝不自动篡改外部文件。
-- 只读工具按 SDK 支持的方式标注只读语义；`memory_write` 标为有写入效果。工具注解不能代替服务端权限检查。
+- **行为契约（`ServerInfo.instructions` + 可选 1 行用户提示）**：MCP 初始化时通过精炼 `instructions` 声明何时查记忆、何时自主写入/更新/遗忘、以及永不写入密钥凭据；桌面端额外提供可选 1 行用户提示词一键复制，绝不自动篡改外部宿主配置。
+- 只读工具标注 `read_only_hint = true`；写工具声明写入语义。工具注解不能代替服务端权限检查。
 
 ### 16.3 上下文返回示例
 
@@ -846,7 +838,7 @@ manifest 不保存敏感机器绝对路径作为必须共享的字段；本机�
   "mcpServers": {
     "weftleaf": {
       "command": "C:\\Tools\\Weftleaf\\weftleaf-cli.exe",
-      "args": ["mcp", "serve", "--binding", "YOUR_BINDING_ID"]
+      "args": ["mcp", "serve", "--client", "cursor"]
     }
   }
 }
@@ -884,11 +876,11 @@ Weftleaf 能准确记录前四项中自己可观察到的部分，不能声称�
 
 `weftleafd` 在 IPC 握手阶段即为每条连接建立服务端 `AuthContext`：
 - **桌面端 / 人工管理 CLI（`DesktopAdmin`）**：拥有完整本地管理与编辑能力。
-- **MCP 桥 / Agent 受限 CLI（`ScopedBinding`）**：握手时必须提交可撤销的绑定凭据，经服务端校验解析为绑定上下文后，在分发器入口**硬拒绝所有非受限管理请求**（如 `OpenVault`、`CreateVault`、`RemoveVault`、`SaveDocument`、`ImportFiles`、`LoadUserConfig`、`ListRecoveries` 等）。仅凭自报 `ClientKind` 绝不构成授权。
+- **MCP 桥 / Agent 受限 CLI（`AiClient`）**：握手时必须提交 `client_slug` 与可撤销的本地凭据（`<profile>/clients/<slug>.token`），经服务端校验解析为客户端身份后，在分发器入口**硬拒绝所有非记忆管理请求**（如 `OpenVault`、`CreateVault`、`RemoveVault`、`SaveDocument`、`ImportFiles`、`LoadUserConfig`、`ListRecoveries`、`ShutdownDaemon` 等）。仅凭自报 `ClientKind` 绝不构成授权。
 
-客户端绑定持久保存：绑定的专属项目记忆库（可选开启项目经验自主写入）、可选只读挂载的全局记忆库、允许的工具白名单与返回体上限。普通笔记库（`VaultKind::Notes`）默认不可绑定至 AI 客户端。
+会话项目作用域由服务端校验 MCP `roots` 或工作目录是否位于用户显式授权的 `allowed_project_roots` 内（支持已验证 Git worktree 共享同一主仓库项目）；未匹配任何授权目录时自动降级为仅 `global` 层。普通笔记库（`VaultKind::Notes`）对 AI 客户端完全不可见。
 
-模型传入的 `target_paths`、`scope`、filters 只能缩小查询，不能授予权限。MCP 不暴露批准/升格规则、写入全局库、扩大权限、绑定任意根目录或改写全局规范的管理接口。
+模型传入的 `layer`、`query`、`id` 不能突破授权范围，也不能解除 `protected` 保护、修改配置、添加客户端或访问个人笔记。
 
 ### 17.2 Windows 路径处理
 

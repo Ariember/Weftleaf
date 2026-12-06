@@ -813,11 +813,13 @@ impl WeftleafApp {
                                         .min_w_0()
                                         .truncate()
                                         .text_size(ui_rem(13.0))
-                                        .text_color(if item.status == LinkResolutionStatus::Unresolved {
-                                            p.text_secondary
-                                        } else {
-                                            p.text_primary
-                                        })
+                                        .text_color(
+                                            if item.status == LinkResolutionStatus::Unresolved {
+                                                p.text_secondary
+                                            } else {
+                                                p.text_primary
+                                            },
+                                        )
                                         .child(primary_label),
                                 )
                                 .when_some(status_badge, |el, (label, color)| {
@@ -900,7 +902,11 @@ impl WeftleafApp {
             .cloned()
             .collect();
         if sort_by_count {
-            tags.sort_by(|a, b| b.note_count.cmp(&a.note_count).then_with(|| a.tag.cmp(&b.tag)));
+            tags.sort_by(|a, b| {
+                b.note_count
+                    .cmp(&a.note_count)
+                    .then_with(|| a.tag.cmp(&b.tag))
+            });
         } else {
             tags.sort_by(|a, b| a.tag.cmp(&b.tag));
         }
@@ -1141,9 +1147,9 @@ impl WeftleafApp {
                         FrontmatterValue::Scalar(v) | FrontmatterValue::Nested(v) => {
                             v.to_lowercase().contains(&query)
                         }
-                        FrontmatterValue::List(items) => {
-                            items.iter().any(|item| item.to_lowercase().contains(&query))
-                        }
+                        FrontmatterValue::List(items) => items
+                            .iter()
+                            .any(|item| item.to_lowercase().contains(&query)),
                     }
                 })
                 .collect();

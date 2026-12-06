@@ -6,7 +6,7 @@
   - 扩展既有 Vault 领域模型引入 `VaultKind`（`Notes` / `Memory`）与记忆库作用域 `MemoryScope`（`Global` / `Project`），而非在普通笔记库下硬编码 `Memory/` 子目录，也不另建平行的 `MemoryStore` 存储/索引引擎
   - 记忆库使用独立本地根目录与 `VaultId`（项目记忆库建议位于代码仓库之外），服务端拒绝笔记库与记忆库根目录相同、父子包含或经 Windows 符号链接/NTFS 联接点/路径别名重叠
   - 记忆库 100% 复用既有 `weftleaf-storage` 安全写入、`notify` watcher、`index.sqlite` FTS5 索引与桌面端编辑/原生预览/就地编辑/标签/多标签页/关系图谱引擎；同时针对记忆库关闭标题自动改文件名（采用人类可读的不可变 slug 文件名，文件树优先显示 H1 标题），并将「撤权/卸载」改为逻辑停用并保留 `state.sqlite` 审计与恢复记录
-  - 首版项目绑定原生支持「**1 个必选项目记忆库（特殊性，可授权 AI 读写）+ 1 个可选全局记忆库（普遍性，显式授权后对 AI 只读挂载）**」双层结构；普通笔记库（`VaultKind::Notes`）默认禁止绑定至 AI 客户端
+  - 统一记忆根目录（默认 `<Documents>/Weftleaf/Memory`，独立隔离 `--profile-dir` 下为 `<profile>/memory`）内自动划分为 `global/`（跨项目全局记忆）、`projects/<slug-hash>/`（按已授权代码目录自动归类的项目记忆）与 `.weftleaf/trash/`（软删除回收站）；所有活跃 AI 客户端共享当前项目的两层记忆并由 AI 自主决定分层，普通笔记库（`VaultKind::Notes`）仍与 AI 严格物理隔离。
 - **替代方案**：
   - 在普通笔记库内建 `Memory/` 目录（目录边界易在搜索、图谱、反链、计数入口漏控，私密笔记与 AI 写入耦合过紧）
   - 独立新建与 Vault 完全平行的 `MemoryStore`（重复实现文件安全写入、路径校验、watcher、索引与桌面编辑链，显著增加维护成本与内存占用）

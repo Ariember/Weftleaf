@@ -23,8 +23,8 @@ use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
     DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, FavoriteToggleOutcome,
     FilePreviewCategory, IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind,
-    LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, MemoryKind, NoteMetadata,
-    OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
+    LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OperationId,
+    PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
     RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SearchHit, SearchNotesRequest,
     SourceId, SourceRange, SourceRevision, TagSummary, UI_ZOOM_MAX, UI_ZOOM_MIN, UserConfig,
     VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
@@ -63,7 +63,7 @@ use crate::icons::{
 };
 use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::{InlineBlockEdit, InlineTitleEdit, InlineTitleSurface, note_file_stem};
-use crate::memory_ui::{MemoryGovernanceState, WorkspaceDomain};
+use crate::memory_ui::{MemoryGovernanceState, MemorySidebarView, WorkspaceDomain};
 use crate::outline::{
     RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
 };
@@ -2910,7 +2910,7 @@ impl WeftleafApp {
             .as_ref()
             .is_some_and(|v| v.kind == VaultKind::Memory);
         let relative_path = if is_memory_vault {
-            let slug = generate_memory_slug(MemoryKind::Reference, "新记忆条目");
+            let slug = generate_memory_slug("新记忆条目");
             if self.current_dir.is_empty() {
                 slug
             } else {
@@ -2948,10 +2948,9 @@ impl WeftleafApp {
             .is_some_and(|v| v.kind == VaultKind::Memory);
         let initial_content = if is_memory_vault {
             render_memory_markdown(
-                MemoryKind::Reference,
                 "新记忆条目",
-                &[],
-                "## 何时触发\n\n## 下次怎么做\n\n## 依据\n",
+                "一句话说明这条记忆何时生效",
+                "记录事实、原因及后续应用方式。\n",
             )
         } else {
             format!("# {stem}\n\n")
@@ -4766,8 +4765,23 @@ impl WeftleafApp {
             .pb(px(8.0))
             .gap(px(8.0))
             .child(toolbar)
-            .child(search)
-            .child(list_drop_container)
+            .when(self.workspace_domain == WorkspaceDomain::Memory, |el| {
+                el.child(self.render_memory_sidebar_tabs(cx))
+            })
+            .when(
+                self.workspace_domain != WorkspaceDomain::Memory
+                    || self.memory_gov.sidebar_view == MemorySidebarView::Entries,
+                |el| el.child(search),
+            )
+            .child(
+                if self.workspace_domain == WorkspaceDomain::Memory
+                    && self.memory_gov.sidebar_view != MemorySidebarView::Entries
+                {
+                    self.render_memory_sidebar_panel(cx)
+                } else {
+                    list_drop_container.into_any_element()
+                },
+            )
             .when(show_alerts, |el| {
                 el.child(
                     div()

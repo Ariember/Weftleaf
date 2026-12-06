@@ -1,24 +1,24 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
-    ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
-    CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonInstanceId, DaemonStatus,
-    DeactivateRuleRequest, DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport,
-    DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
-    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
-    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
-    MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
-    ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse,
-    QuickOpenItem, QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
-    RecoveryDraftSummary, RenameDocumentRequest, RenameDocumentResponse, RequestId,
-    ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest,
-    RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest,
-    SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
-    UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest,
-    VaultId, VaultKind, VaultSummary,
+    ActivityId, AiClientSummary, BacklinkEntry, ClientId, ConfigLoadOutcome,
+    ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest, CreateDocumentRequest,
+    CreateVaultRequest, CreatedAiClient, DaemonInstanceId, DaemonStatus, DeleteDocumentRequest,
+    DeleteDocumentResponse, DiagnosticsReport, DirectoryListing, DocumentExternalState,
+    EnsureMemoryPartitionRequest, ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo,
+    ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoriesRequest,
+    ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
+    MemoryScope, MemoryStorageStatus, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
+    ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest, RecoveryDraftSummary,
+    RelocateProjectRequest, RememberRequest, RememberResponse, RenameDocumentRequest,
+    RenameDocumentResponse, RequestId, ResolveLinkRequest, ResolveSessionProjectRequest,
+    ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
+    SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest, SourceId,
+    SourceRevision, TagSummary, UndoMemoryActivityResponse, UpdateMemoryRequest,
+    UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -41,8 +41,7 @@ pub const CAPABILITY_FILE_PREVIEW: &str = "file_preview";
 pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
 pub const CAPABILITY_IMPORT: &str = "import";
 pub const CAPABILITY_MEMORY: &str = "memory";
-pub const CAPABILITY_MEMORY_GOVERNANCE: &str = "memory_governance";
-pub const CAPABILITY_UNIFIED_MEMORY_STORAGE: &str = "unified_memory_storage";
+pub const CAPABILITY_MEMORY_V2: &str = "memory_v2";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 
@@ -66,8 +65,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_ATTACHMENTS,
     CAPABILITY_IMPORT,
     CAPABILITY_MEMORY,
-    CAPABILITY_MEMORY_GOVERNANCE,
-    CAPABILITY_UNIFIED_MEMORY_STORAGE,
+    CAPABILITY_MEMORY_V2,
     CAPABILITY_CONNECTION_AUTH,
     CAPABILITY_TRAY_LIFECYCLE,
 ];
@@ -85,9 +83,9 @@ pub struct HandshakeRequest {
     pub client_kind: ClientKind,
     pub client_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding_id: Option<BindingId>,
+    pub client_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding_token: Option<String>,
+    pub client_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_pid: Option<u32>,
 }
@@ -201,27 +199,25 @@ pub enum ServiceRequest {
         relative_path: String,
     },
     GetVaultGraph(VaultGraphRequest),
-    // Unified memory storage root & partition management (DesktopAdmin only)
+    // Memory v2: Settings, Clients & Session Project Resolution
     GetMemoryStorageStatus,
     ConfigureMemoryStorage(ConfigureMemoryStorageRequest),
     EnsureMemoryPartition(EnsureMemoryPartitionRequest),
-    // S3 dual-domain memory bank, project/binding lifecycle, deterministic rules & governance
-    CreateProject(CreateProjectRequest),
-    UpdateProject(UpdateProjectRequest),
     ListProjects,
-    CreateClientBinding(CreateClientBindingRequest),
-    UpdateClientBinding(UpdateClientBindingRequest),
-    RevokeClientBinding {
-        binding_id: BindingId,
+    RelocateProject(RelocateProjectRequest),
+    CreateAiClient(CreateAiClientRequest),
+    RevokeAiClient {
+        client_id: ClientId,
     },
-    ListClientBindings {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<ProjectId>,
-    },
-    GetProjectContext(GetProjectContextRequest),
-    SearchMemory(SearchMemoryRequest),
-    ReadSource(ReadSourceRequest),
-    MemoryWrite(MemoryWriteRequest),
+    ListAiClients,
+    ResolveSessionProject(ResolveSessionProjectRequest),
+    // Memory v2: 5 AI Memory Operations
+    ListMemories(ListMemoriesRequest),
+    ReadMemory(ReadMemoryRequest),
+    Remember(RememberRequest),
+    UpdateMemory(UpdateMemoryRequest),
+    ForgetMemory(ForgetMemoryRequest),
+    // Memory v2: Human Memory Workspace Operations (DesktopAdmin only)
     GetMemoryEntry {
         vault_id: VaultId,
         source_id: SourceId,
@@ -230,16 +226,26 @@ pub enum ServiceRequest {
         memory_id: MemoryId,
     },
     ListMemoryEntries(ListMemoryEntriesRequest),
-    ReviewMemory(ReviewMemoryRequest),
-    ActivateRule(ActivateRuleRequest),
-    DeactivateRule(DeactivateRuleRequest),
-    PromoteMemoryToGlobal(PromoteMemoryToGlobalRequest),
+    SetMemoryProtected(SetMemoryProtectedRequest),
+    MoveMemory(MoveMemoryRequest),
+    TrashMemory {
+        memory_id: MemoryId,
+    },
+    RestoreMemory {
+        memory_id: MemoryId,
+    },
+    PurgeMemory {
+        memory_id: MemoryId,
+    },
     RollbackMemory(RollbackMemoryRequest),
-    ListMemoryAuditLog {
+    ListMemoryActivities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        project_id: Option<ProjectId>,
+        client_id: Option<ClientId>,
         #[serde(default)]
         limit: usize,
+    },
+    UndoMemoryActivity {
+        activity_id: ActivityId,
     },
     // Tray resident & explicit daemon lifecycle (DesktopAdmin only)
     SetTrayMode {
@@ -249,16 +255,18 @@ pub enum ServiceRequest {
 }
 
 impl ServiceRequest {
-    /// Strict whitelist of requests a `ScopedBinding` connection may invoke (spec section 17.1).
-    /// All administrative, notes, vault-management, config, and governance requests are hard-rejected.
-    pub fn is_allowed_for_scoped_binding(&self) -> bool {
+    /// Strict whitelist of requests an external `AiClient` connection may invoke.
+    /// All notes, vault-management, config, client-admin, and workspace requests are hard-rejected.
+    pub fn is_allowed_for_ai_client(&self) -> bool {
         matches!(
             self,
             Self::Health
-                | Self::GetProjectContext(_)
-                | Self::SearchMemory(_)
-                | Self::ReadSource(_)
-                | Self::MemoryWrite(_)
+                | Self::ResolveSessionProject(_)
+                | Self::ListMemories(_)
+                | Self::ReadMemory(_)
+                | Self::Remember(_)
+                | Self::UpdateMemory(_)
+                | Self::ForgetMemory(_)
         )
     }
 
@@ -294,29 +302,31 @@ impl ServiceRequest {
             Self::SaveLocalImage(_) => CAPABILITY_ATTACHMENTS,
             Self::ImportFiles(_) => CAPABILITY_IMPORT,
             Self::GetVaultGraph(_) => CAPABILITY_GRAPH,
-            Self::GetProjectContext(_)
-            | Self::SearchMemory(_)
-            | Self::ReadSource(_)
-            | Self::MemoryWrite(_) => CAPABILITY_MEMORY,
+            Self::ResolveSessionProject(_)
+            | Self::ListMemories(_)
+            | Self::ReadMemory(_)
+            | Self::Remember(_)
+            | Self::UpdateMemory(_)
+            | Self::ForgetMemory(_) => CAPABILITY_MEMORY,
             Self::GetMemoryStorageStatus
             | Self::ConfigureMemoryStorage(_)
-            | Self::EnsureMemoryPartition(_) => CAPABILITY_UNIFIED_MEMORY_STORAGE,
-            Self::CreateProject(_)
-            | Self::UpdateProject(_)
+            | Self::EnsureMemoryPartition(_)
             | Self::ListProjects
-            | Self::CreateClientBinding(_)
-            | Self::UpdateClientBinding(_)
-            | Self::RevokeClientBinding { .. }
-            | Self::ListClientBindings { .. }
+            | Self::RelocateProject(_)
+            | Self::CreateAiClient(_)
+            | Self::RevokeAiClient { .. }
+            | Self::ListAiClients
             | Self::GetMemoryEntry { .. }
             | Self::GetMemoryEntryById { .. }
             | Self::ListMemoryEntries(_)
-            | Self::ReviewMemory(_)
-            | Self::ActivateRule(_)
-            | Self::DeactivateRule(_)
-            | Self::PromoteMemoryToGlobal(_)
+            | Self::SetMemoryProtected(_)
+            | Self::MoveMemory(_)
+            | Self::TrashMemory { .. }
+            | Self::RestoreMemory { .. }
+            | Self::PurgeMemory { .. }
             | Self::RollbackMemory(_)
-            | Self::ListMemoryAuditLog { .. } => CAPABILITY_MEMORY_GOVERNANCE,
+            | Self::ListMemoryActivities { .. }
+            | Self::UndoMemoryActivity { .. } => CAPABILITY_MEMORY_V2,
             Self::SetTrayMode { .. } | Self::ShutdownDaemon => CAPABILITY_TRAY_LIFECYCLE,
         }
     }
@@ -359,29 +369,30 @@ pub enum ServiceResponse {
     FilesImported(ImportFilesResponse),
     FilePreviewOpened(Box<OpenedFilePreview>),
     VaultGraphLoaded(Box<VaultGraph>),
-    // Unified memory storage responses
+    // Memory v2 responses
     MemoryStorageStatusLoaded(MemoryStorageStatus),
     MemoryPartitionEnsured(VaultSummary),
-    // S3 memory responses
-    ProjectCreated(ProjectSummary),
-    ProjectUpdated(ProjectSummary),
     ProjectsListed(Vec<ProjectSummary>),
-    ClientBindingCreated(Box<CreatedClientBinding>),
-    ClientBindingUpdated(ClientBindingSummary),
-    ClientBindingRevoked(ClientBindingSummary),
-    ClientBindingsListed(Vec<ClientBindingSummary>),
-    ProjectContextLoaded(Box<GetProjectContextResponse>),
-    MemorySearched(SearchMemoryResponse),
-    SourceRead(Box<ReadSourceResponse>),
-    MemoryWritten(Box<MemoryWriteResponse>),
+    ProjectRelocated(ProjectSummary),
+    AiClientCreated(Box<CreatedAiClient>),
+    AiClientRevoked(AiClientSummary),
+    AiClientsListed(Vec<AiClientSummary>),
+    SessionProjectResolved(Box<SessionProjectContext>),
+    MemoriesListed(Box<ListMemoriesResponse>),
+    MemoryRead(Box<ReadMemoryResponse>),
+    MemoryRemembered(Box<RememberResponse>),
+    MemoryUpdated(Box<UpdateMemoryResponse>),
+    MemoryForgotten(ForgetMemoryResponse),
     MemoryEntryLoaded(Option<Box<MemoryEntryDetail>>),
     MemoryEntriesListed(Vec<MemoryEntrySummary>),
-    MemoryReviewed(MemoryEntrySummary),
-    RuleActivated(RuleBindingSummary),
-    RuleDeactivated(RuleBindingSummary),
-    MemoryPromotedToGlobal(PromoteMemoryToGlobalResponse),
+    MemoryProtectedUpdated(MemoryEntrySummary),
+    MemoryMoved(MoveMemoryResponse),
+    MemoryTrashed(MemoryEntrySummary),
+    MemoryRestored(MemoryEntrySummary),
+    MemoryPurged { memory_id: MemoryId },
     MemoryRolledBack(RollbackMemoryResponse),
-    MemoryAuditLogListed(Vec<MemoryAuditEntry>),
+    MemoryActivitiesListed(Vec<MemoryActivityEntry>),
+    MemoryActivityUndone(UndoMemoryActivityResponse),
     TrayModeUpdated { tray_active: bool },
     ShutdownScheduled,
 }
@@ -435,153 +446,66 @@ mod tests {
         };
 
         assert!(older.has_capability(CAPABILITY_DOCUMENTS));
-        assert!(!older.has_capability(CAPABILITY_FILE_PREVIEW));
-        assert!(!older.has_capability(CAPABILITY_GRAPH));
+        assert!(!older.has_capability(CAPABILITY_MEMORY_V2));
         assert_eq!(
-            older.missing_capabilities(&[
-                CAPABILITY_VAULT,
-                CAPABILITY_FILE_PREVIEW,
-                CAPABILITY_GRAPH,
-            ]),
-            vec![CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH]
+            older.missing_capabilities(&[CAPABILITY_VAULT, CAPABILITY_MEMORY_V2]),
+            vec![CAPABILITY_MEMORY_V2]
         );
     }
 
     #[test]
-    fn required_capabilities_are_advertised_by_current_daemon() {
-        use weftleaf_core::OperationId;
-        let requests = [
+    fn required_capabilities_and_ai_client_whitelist_are_consistent() {
+        let allowed = [
             ServiceRequest::Health,
-            ServiceRequest::GetStatus,
-            ServiceRequest::GetDiagnostics,
-            ServiceRequest::ListVaults,
-            ServiceRequest::OpenDocument {
-                vault_id: VaultId::new(),
-                relative_path: "a.md".to_string(),
-            },
-            ServiceRequest::ListRecoveries {
-                vault_id: VaultId::new(),
-            },
-            ServiceRequest::ResolveRecoveries {
-                vault_id: VaultId::new(),
-                recovery_id: None,
-            },
-            ServiceRequest::LoadUserConfig,
-            ServiceRequest::GetIndexStatus { vault_id: None },
-            ServiceRequest::QuickOpen(QuickOpenRequest {
-                vault_id: VaultId::new(),
-                query: String::new(),
-                tag_filter: None,
-                limit: Some(10),
+            ServiceRequest::ResolveSessionProject(ResolveSessionProjectRequest::default()),
+            ServiceRequest::ListMemories(ListMemoriesRequest::default()),
+            ServiceRequest::ReadMemory(ReadMemoryRequest {
+                id: "m_abcd1234".to_string(),
+                max_output_bytes: None,
             }),
-            ServiceRequest::GetBacklinks {
-                vault_id: VaultId::new(),
-                source_id: SourceId::new(),
-            },
-            ServiceRequest::OpenFilePreview {
-                vault_id: VaultId::new(),
-                relative_path: "assets/mark.png".to_string(),
-            },
-            ServiceRequest::GetVaultGraph(VaultGraphRequest {
-                vault_id: VaultId::new(),
-                include_unresolved: true,
-                max_nodes: None,
+            ServiceRequest::Remember(RememberRequest {
+                title: "t".to_string(),
+                description: "d".to_string(),
+                body: "b".to_string(),
+                layer: None,
+                op_id: None,
             }),
-            ServiceRequest::CreateVault(CreateVaultRequest {
-                parent_dir: ".".to_string(),
-                name: "demo".to_string(),
-                kind: VaultKind::Notes,
-                memory_scope: None,
+            ServiceRequest::UpdateMemory(UpdateMemoryRequest {
+                id: "m_abcd1234".to_string(),
+                rev: "r_0123456789ab".to_string(),
+                title: Some("t2".to_string()),
+                description: None,
+                body: None,
+                layer: None,
+                op_id: None,
             }),
-            ServiceRequest::RemoveVault {
-                vault_id: VaultId::new(),
-            },
-            ServiceRequest::SaveLocalImage(SaveLocalImageRequest {
-                vault_id: VaultId::new(),
-                from_relative_path: "notes/demo.md".to_string(),
-                suggested_name: Some("diagram.png".to_string()),
-                format_hint: None,
-                bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
-            }),
-            ServiceRequest::ImportFiles(ImportFilesRequest {
-                vault_id: VaultId::new(),
-                target_relative_dir: String::new(),
-                source_paths: vec![r"C:\tmp\hello.md".to_string()],
-            }),
-            ServiceRequest::SetTrayMode { enabled: true },
-            ServiceRequest::ShutdownDaemon,
-            ServiceRequest::GetMemoryStorageStatus,
-            ServiceRequest::ConfigureMemoryStorage(ConfigureMemoryStorageRequest {
-                root_path: None,
-                initialize: true,
-            }),
-            ServiceRequest::EnsureMemoryPartition(EnsureMemoryPartitionRequest {
-                scope: MemoryScope::Global,
-                name: None,
-            }),
-            ServiceRequest::RenameDocument(RenameDocumentRequest {
-                vault_id: VaultId::new(),
-                relative_path: "old.md".to_string(),
-                new_name: "new".to_string(),
-                sync_primary_heading: true,
-                expected_revision: None,
-                operation_id: OperationId::new(),
-            }),
-            ServiceRequest::DeleteDocument(DeleteDocumentRequest {
-                vault_id: VaultId::new(),
-                relative_path: "old.md".to_string(),
-                move_to_trash: true,
-                operation_id: OperationId::new(),
+            ServiceRequest::ForgetMemory(ForgetMemoryRequest {
+                id: "m_abcd1234".to_string(),
+                rev: "r_0123456789ab".to_string(),
+                op_id: None,
             }),
         ];
+        for req in &allowed {
+            assert!(req.is_allowed_for_ai_client());
+            assert!(DAEMON_CAPABILITIES.contains(&req.required_capability()));
+        }
 
-        assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
-        assert_eq!(requests[12].required_capability(), CAPABILITY_GRAPH);
-        assert_eq!(requests[13].required_capability(), CAPABILITY_VAULT_MANAGE);
-        assert_eq!(requests[14].required_capability(), CAPABILITY_VAULT_MANAGE);
-        assert_eq!(requests[15].required_capability(), CAPABILITY_ATTACHMENTS);
-        assert_eq!(requests[16].required_capability(), CAPABILITY_IMPORT);
-        assert_eq!(
-            requests[17].required_capability(),
-            CAPABILITY_TRAY_LIFECYCLE
-        );
-        assert_eq!(
-            requests[18].required_capability(),
-            CAPABILITY_TRAY_LIFECYCLE
-        );
-        assert!(!requests[17].is_allowed_for_scoped_binding());
-        assert_eq!(
-            requests[19].required_capability(),
-            CAPABILITY_UNIFIED_MEMORY_STORAGE
-        );
-        assert_eq!(
-            requests[20].required_capability(),
-            CAPABILITY_UNIFIED_MEMORY_STORAGE
-        );
-        assert_eq!(
-            requests[21].required_capability(),
-            CAPABILITY_UNIFIED_MEMORY_STORAGE
-        );
-        assert!(!requests[19].is_allowed_for_scoped_binding());
-        assert!(!requests[20].is_allowed_for_scoped_binding());
-        assert!(!requests[21].is_allowed_for_scoped_binding());
-        assert!(!requests[18].is_allowed_for_scoped_binding());
-        assert_eq!(
-            requests[22].required_capability(),
-            CAPABILITY_DOCUMENT_MANAGE
-        );
-        assert_eq!(
-            requests[23].required_capability(),
-            CAPABILITY_DOCUMENT_MANAGE
-        );
-        assert!(!requests[22].is_allowed_for_scoped_binding());
-        assert!(!requests[23].is_allowed_for_scoped_binding());
-        for req in &requests {
-            let cap = req.required_capability();
-            assert!(
-                DAEMON_CAPABILITIES.contains(&cap),
-                "capability `{cap}` missing from DAEMON_CAPABILITIES"
-            );
+        let denied = [
+            ServiceRequest::ListVaults,
+            ServiceRequest::LoadUserConfig,
+            ServiceRequest::GetMemoryStorageStatus,
+            ServiceRequest::ConfigureMemoryStorage(ConfigureMemoryStorageRequest::default()),
+            ServiceRequest::ListAiClients,
+            ServiceRequest::ListMemoryActivities {
+                client_id: None,
+                limit: 10,
+            },
+            ServiceRequest::SetTrayMode { enabled: true },
+            ServiceRequest::ShutdownDaemon,
+        ];
+        for req in &denied {
+            assert!(!req.is_allowed_for_ai_client());
+            assert!(DAEMON_CAPABILITIES.contains(&req.required_capability()));
         }
     }
 }

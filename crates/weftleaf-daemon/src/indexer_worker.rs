@@ -528,7 +528,7 @@ mod tests {
                 ev_rx.close();
             }
             let request_id = RequestId::new();
-            let reply = crate::handle_envelope(
+            let (reply, _) = crate::handle_envelope(
                 Arc::clone(&state),
                 AuthContext::DesktopAdmin,
                 Envelope::new(
@@ -718,7 +718,7 @@ mod tests {
             state.finish_tray_quit(std::time::Instant::now()).await;
             assert!(!state.shutting_down.load(Ordering::SeqCst));
             assert!(!*shutdown_rx.borrow());
-            let response = crate::handle_envelope(
+            let (response, _) = crate::handle_envelope(
                 Arc::clone(&state),
                 AuthContext::DesktopAdmin,
                 Envelope::new(

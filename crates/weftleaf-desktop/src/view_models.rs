@@ -914,9 +914,7 @@ impl SettingsSection {
             Self::Interface => "工作区默认视图、侧栏布局与整体缩放比例",
             Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",
             Self::FilesAndLinks => "笔记库目录、实时自动保存、恢复草稿与派生索引",
-            Self::AiAndMemory => {
-                "统一记忆库存放位置、全局与项目分区、AI 写入策略（手动/自主决策）及 MCP 绑定"
-            }
+            Self::AiAndMemory => "外部 AI 总开关、一次接入客户端与允许自动识别的开发目录",
             Self::Shortcuts => "全局快捷键开关、自定义组合键绑定、冲突检测与按条件筛选",
         }
     }

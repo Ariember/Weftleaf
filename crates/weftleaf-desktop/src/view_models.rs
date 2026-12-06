@@ -407,7 +407,23 @@ impl ViewMode {
 pub enum SidebarTab {
     #[default]
     Files,
-    Tags,
+    Favorites,
+}
+
+/// Filters a vault's ordered favorite paths by a case-insensitive substring query
+/// matching either the display label or the full vault-relative path.
+pub fn filter_favorite_paths<'a>(favorites: &'a [String], query: &str) -> Vec<&'a String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return favorites.iter().collect();
+    }
+    favorites
+        .iter()
+        .filter(|rel| {
+            let file_name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+            rel.to_lowercase().contains(&needle) || file_name.to_lowercase().contains(&needle)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1365,5 +1381,20 @@ mod tests {
         assert_eq!(ViewMode::Source.icon(), WeftleafIcon::PenLine);
         assert_eq!(ViewMode::Split.icon(), WeftleafIcon::BookOpen);
         assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::Eye);
+    }
+
+    #[test]
+    fn filter_favorite_paths_preserves_order_and_matches_unicode_case_insensitively() {
+        let favorites = vec![
+            "信息论与编码/平均互信息.md".to_string(),
+            "notes/Architecture.md".to_string(),
+            "boards/架构白板.canvas".to_string(),
+        ];
+        assert_eq!(filter_favorite_paths(&favorites, "").len(), 3);
+        let hits = filter_favorite_paths(&favorites, "ARCH");
+        assert_eq!(hits, vec![&favorites[1]]);
+        let cjk = filter_favorite_paths(&favorites, "互信息");
+        assert_eq!(cjk, vec![&favorites[0]]);
+        assert!(filter_favorite_paths(&favorites, "不存在").is_empty());
     }
 }

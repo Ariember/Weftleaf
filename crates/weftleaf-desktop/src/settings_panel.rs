@@ -1859,7 +1859,7 @@ impl WeftleafApp {
                     ),
                     setting_row(
                         "显示左侧文件栏",
-                        "展开或折叠文件树与标签导航面板（快捷键 Ctrl+B）。",
+                        "展开或折叠文件树与收藏导航面板（快捷键 Ctrl+B）。",
                         sidebar_switch,
                         p,
                     ),

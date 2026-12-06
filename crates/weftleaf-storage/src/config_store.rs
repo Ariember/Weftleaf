@@ -40,6 +40,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "window_height",
     "sidebar_open",
     "graph",
+    "vault_favorites",
 ];
 
 /// Loads TOML user configuration and explicitly surfaces unknown keys instead of silently ignoring them.
@@ -236,6 +237,13 @@ mod tests {
                 link_force: 0.85,
                 link_distance: 240.0,
             },
+            vault_favorites: std::collections::BTreeMap::from([(
+                r"\\?\E:\Notes\知识库".to_string(),
+                vec![
+                    "信息论与编码/平均互信息.md".to_string(),
+                    "index.md".to_string(),
+                ],
+            )]),
             ..UserConfig::default()
         };
 

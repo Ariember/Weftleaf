@@ -876,7 +876,7 @@ impl WeftleafApp {
 
     // ── Context menu builders ─────────────────────────────────────────────────
 
-    /// Right-click context menu for a file row in the sidebar tree or filter list.
+    /// Right-click context menu for a file row in the sidebar tree, filter list, or favorites list.
     pub(crate) fn build_sidebar_file_menu(
         app: WeakEntity<Self>,
         relative_path: String,
@@ -888,7 +888,12 @@ impl WeftleafApp {
         let is_md = is_markdown_path(&relative_path);
         let allow_system_open =
             FilePreviewCategory::from_path(&relative_path) != FilePreviewCategory::Executable;
+        let is_favorited = app
+            .upgrade()
+            .is_some_and(|e| e.read(cx).is_path_favorited(&relative_path));
+        let has_vault_root = vault_root.is_some();
 
+        // ── Group 1: Open targets ──
         {
             let app = app.clone();
             let rel = relative_path.clone();
@@ -903,43 +908,27 @@ impl WeftleafApp {
                     }),
             );
         }
-        {
-            let app = app.clone();
-            let rel = relative_path.clone();
-            popup = popup.item(
-                PopupMenuItem::new("在后台标签页中打开")
-                    .icon(sized_icon(WeftleafIcon::Plus, 14.0))
-                    .on_click(move |_, window, cx| {
-                        let _ = app.update(cx, |view, cx| {
-                            view.current_dir = parent_dir(&rel).to_string();
-                            view.request_open_path_in_new_tab(rel.clone(), None, false, window, cx);
-                        });
-                    }),
+        popup = popup
+            .item(
+                PopupMenuItem::new("在新标签组中打开")
+                    .icon(sized_icon(WeftleafIcon::SplitView, 14.0))
+                    .disabled(true),
+            )
+            .item(
+                PopupMenuItem::new("在新窗口中打开")
+                    .icon(sized_icon(WeftleafIcon::AppWindow, 14.0))
+                    .disabled(true),
             );
-        }
-        {
-            let app = app.clone();
-            let rel = relative_path.clone();
-            popup = popup.item(
-                PopupMenuItem::new("在当前标签页中打开")
-                    .icon(sized_icon(WeftleafIcon::FileText, 14.0))
-                    .on_click(move |_, window, cx| {
-                        let _ = app.update(cx, |view, cx| {
-                            view.current_dir = parent_dir(&rel).to_string();
-                            view.request_open_path(rel.clone(), None, true, window, cx);
-                        });
-                    }),
-            );
-        }
 
+        // ── Group 2: Duplicate, move, favorite & merge ──
         popup = popup.separator();
-
-        if is_md {
+        {
             let app = app.clone();
             let rel = relative_path.clone();
             popup = popup.item(
                 PopupMenuItem::new("创建副本")
                     .icon(sized_icon(WeftleafIcon::Copy, 14.0))
+                    .disabled(!is_md)
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
                             view.duplicate_note_file(rel.clone(), window, cx);
@@ -947,7 +936,38 @@ impl WeftleafApp {
                     }),
             );
         }
+        popup = popup.item(
+            PopupMenuItem::new("将文件移动到...")
+                .icon(sized_icon(WeftleafIcon::FolderMove, 14.0))
+                .disabled(true),
+        );
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            let (fav_label, fav_icon) = if is_favorited {
+                ("取消收藏", WeftleafIcon::BookmarkOff)
+            } else {
+                ("收藏", WeftleafIcon::Bookmark)
+            };
+            popup = popup.item(
+                PopupMenuItem::new(fav_label)
+                    .icon(sized_icon(fav_icon, 14.0))
+                    .disabled(!has_vault_root)
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.toggle_favorite_note(rel.clone(), cx);
+                        });
+                    }),
+            );
+        }
+        popup = popup.item(
+            PopupMenuItem::new("将该笔记合并到...")
+                .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
+                .disabled(true),
+        );
 
+        // ── Group 3: Copy path submenu ──
+        popup = popup.separator();
         popup = build_copy_path_submenu(
             popup,
             app.clone(),
@@ -958,26 +978,36 @@ impl WeftleafApp {
             cx,
         );
 
-        if vault_root.is_some() {
-            popup = popup.separator();
-            if allow_system_open {
-                let app = app.clone();
-                let rel = relative_path.clone();
-                popup = popup.item(
-                    PopupMenuItem::new("使用默认应用打开")
-                        .icon(sized_icon(WeftleafIcon::ExternalLink, 14.0))
-                        .on_click(move |_, _, cx| {
-                            let _ = app.update(cx, |view, cx| {
-                                view.open_vault_path_with_system(&rel, cx);
-                            });
-                        }),
-                );
-            }
+        // ── Group 4: Version history ──
+        popup = popup.separator().item(
+            PopupMenuItem::new("打开版本历史")
+                .icon(sized_icon(WeftleafIcon::History, 14.0))
+                .disabled(true),
+        );
+
+        // ── Group 5: OS integration ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("使用默认应用打开")
+                    .icon(sized_icon(WeftleafIcon::ArrowUpRight, 14.0))
+                    .disabled(!has_vault_root || !allow_system_open)
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_vault_path_with_system(&rel, cx);
+                        });
+                    }),
+            );
+        }
+        {
             let app = app.clone();
             let rel = relative_path;
             popup = popup.item(
                 PopupMenuItem::new("在系统资源管理器中显示")
-                    .icon(sized_icon(WeftleafIcon::FolderSearch, 14.0))
+                    .icon(sized_icon(WeftleafIcon::ArrowUpRight, 14.0))
+                    .disabled(!has_vault_root)
                     .on_click(move |_, _, cx| {
                         let _ = app.update(cx, |view, cx| {
                             view.reveal_vault_path_in_os(&rel, cx);
@@ -986,7 +1016,20 @@ impl WeftleafApp {
             );
         }
 
+        // ── Group 6: Rename & Delete ──
         popup
+            .separator()
+            .item(
+                PopupMenuItem::new("重命名")
+                    .icon(sized_icon(WeftleafIcon::PenLine, 14.0))
+                    .disabled(true),
+            )
+            .item(
+                PopupMenuItem::new("删除")
+                    .icon(sized_icon(WeftleafIcon::Trash2, 14.0))
+                    .danger()
+                    .disabled(true),
+            )
     }
 
     /// Right-click context menu for a folder row in the sidebar file tree.
@@ -1498,7 +1541,8 @@ impl WeftleafApp {
             );
 
         let inspector_visible = self.is_inspector_visible();
-        let inspector_enabled = !self.graph_open && (self.session.is_some() || self.vault.is_some());
+        let inspector_enabled =
+            !self.graph_open && (self.session.is_some() || self.vault.is_some());
         let right_controls = div()
             .flex()
             .flex_row()
@@ -1973,7 +2017,7 @@ fn build_copy_path_submenu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     popup.submenu_with_icon(
-        Some(sized_icon(WeftleafIcon::Copy, 14.0)),
+        Some(sized_icon(WeftleafIcon::Clipboard, 14.0)),
         "复制路径",
         window,
         cx,

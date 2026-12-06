@@ -245,6 +245,14 @@ define_weftleaf_icons! {
     RotateCw => "rotate-cw.svg",
     RotateCcw => "rotate-ccw.svg",
     Copy => "copy.svg",
+    Clipboard => "clipboard.svg",
+    Bookmark => "bookmark.svg",
+    BookmarkOff => "bookmark-off.svg",
+    SplitView => "split-view.svg",
+    AppWindow => "app-window.svg",
+    FolderMove => "folder-move.svg",
+    History => "history.svg",
+    ArrowUpRight => "arrow-up-right.svg",
     Trash2 => "trash-2.svg",
     ExternalLink => "external-link.svg",
 
@@ -272,6 +280,7 @@ define_weftleaf_icons! {
     // 4. Domain & Knowledge Concepts
     Network => "network.svg",
     GitFork => "git-fork.svg",
+    GitMerge => "git-merge.svg",
     LayoutDashboard => "layout-dashboard.svg",
     BookOpen => "book-open.svg",
     Vault => "vault.svg",

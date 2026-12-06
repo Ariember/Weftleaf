@@ -110,6 +110,12 @@ pub struct PdfExportCompleted {
     pub summary: PdfExportSummary,
 }
 
+#[derive(Debug, Clone)]
+pub struct PdfExportConflict {
+    pub target_path: PathBuf,
+    pub keep_both_path: PathBuf,
+}
+
 /// Active state of the PDF export modal dialog (stored inside [`ActiveOverlay::ExportPdf`]).
 #[derive(Debug, Clone)]
 pub struct PdfExportDialogState {
@@ -118,7 +124,8 @@ pub struct PdfExportDialogState {
     pub tab_id: Option<TabId>,
     pub mermaid_mode: MermaidDisplayMode,
     pub active_job_id: Option<u64>,
-    pub pending_overwrite: Option<PathBuf>,
+    pub picking_path: bool,
+    pub pending_conflict: Option<PdfExportConflict>,
     pub exporting: bool,
     pub error: Option<String>,
     pub completed: Option<PdfExportCompleted>,
@@ -161,10 +168,256 @@ pub(crate) fn ensure_pdf_extension(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Returns `true` when auto-appending `.pdf` changed the user-picked path to a different file that
-/// already exists on disk — in which case the OS Save dialog did NOT prompt about overwriting it.
-pub(crate) fn needs_overwrite_confirmation(raw_path: &Path, normalized_path: &Path) -> bool {
-    raw_path != normalized_path && normalized_path.exists()
+/// Returns `true` if any filesystem entry (including broken symlinks) already exists at `path`.
+pub(crate) fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Splits a trailing `" (N)"` suffix from a file stem so `"report (1)"` increments to
+/// `"report (2)"` instead of `"report (1) (1)"`.
+fn split_numeric_copy_suffix(stem: &str) -> (&str, u32) {
+    if let Some(without_close) = stem.strip_suffix(')')
+        && let Some((base, num_str)) = without_close.rsplit_once(" (")
+        && !base.is_empty()
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = num_str.parse::<u32>()
+        && n > 0
+    {
+        return (base, n);
+    }
+    (stem, 0)
+}
+
+/// Computes a non-colliding sibling `.pdf` path for "两者都保留" (Keep Both), e.g.
+/// `report.pdf` -> `report (1).pdf`, `report (1).pdf` -> `report (2).pdf`.
+pub(crate) fn next_available_pdf_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("pdf");
+    let raw_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("export");
+    let (base_stem, start_num) = split_numeric_copy_suffix(raw_stem);
+
+    for offset in 1..=10_000u32 {
+        let index = start_num.saturating_add(offset);
+        let candidate = parent.join(format!("{base_stem} ({index}).{ext}"));
+        if !path_exists(&candidate) {
+            return candidate;
+        }
+    }
+
+    let fallback = format!(
+        "{base_stem} ({}).{ext}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1)
+    );
+    parent.join(fallback)
+}
+
+/// Native Windows Save File dialog invoked on a dedicated STA thread WITHOUT `OFN_OVERWRITEPROMPT`
+/// and WITHOUT cross-thread `hwndOwner`.
+///
+/// Avoiding `OFN_OVERWRITEPROMPT` with a cross-thread owner HWND prevents Windows's nested
+/// "Confirm Save As" TaskDialog from deadlocking GPUI's main window message loop, and lets
+/// Weftleaf show its own Overwrite / Keep Both / Cancel confirmation modal.
+#[cfg(windows)]
+mod win_save_dialog {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: usize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init_sta() -> Self {
+            // SAFETY: Standard Win32 COM initialization on a dedicated dialog thread.
+            let hr = unsafe {
+                CoInitializeEx(
+                    core::ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            Self {
+                should_uninit: hr == S_OK || hr == S_FALSE,
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn normalize_initial_dir_wide(dir: &Path) -> Option<Vec<u16>> {
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        let raw = dir.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if stripped.is_empty() {
+            return None;
+        }
+        Some(stripped.encode_utf16().chain(Some(0)).collect())
+    }
+
+    fn show_save_dialog_blocking(
+        initial_dir: &Path,
+        suggested_name: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let _com = ComGuard::init_sta();
+
+        const MAX_PATH_BUF: usize = 32_768;
+        let mut file_buf = vec![0u16; MAX_PATH_BUF];
+        let suggested_wide: Vec<u16> = Path::new(suggested_name)
+            .as_os_str()
+            .encode_wide()
+            .take(MAX_PATH_BUF - 1)
+            .collect();
+        file_buf[..suggested_wide.len()].copy_from_slice(&suggested_wide);
+
+        let filter: Vec<u16> = "PDF 文档 (*.pdf)\0*.pdf\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let def_ext = encode_wide_nul("pdf");
+        let title = encode_wide_nul("导出为 PDF");
+        let initial_dir_wide = normalize_initial_dir_wide(initial_dir);
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: core::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: core::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: core::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: initial_dir_wide
+                .as_ref()
+                .map_or(core::ptr::null(), Vec::as_ptr),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: core::ptr::null(),
+            pv_reserved: core::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        // SAFETY: All pointers in `ofn` remain valid and pinned in local Vecs across the call.
+        let accepted = unsafe { GetSaveFileNameW(&mut ofn) };
+        if accepted != 0 {
+            let len = file_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(file_buf.len());
+            if len == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(PathBuf::from(OsString::from_wide(&file_buf[..len]))));
+        }
+
+        // SAFETY: Reads the last common-dialog error for this thread.
+        let err_code = unsafe { CommDlgExtendedError() };
+        if err_code == 0 {
+            Ok(None)
+        } else {
+            Err(format!("打开保存对话框失败（错误码 0x{err_code:04x}）"))
+        }
+    }
+
+    pub(super) fn prompt_pdf_save_path(
+        initial_dir: PathBuf,
+        suggested_name: String,
+    ) -> tokio::sync::oneshot::Receiver<Result<Option<PathBuf>, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("weftleaf-pdf-save-dialog".into())
+            .spawn(move || {
+                let outcome = show_save_dialog_blocking(&initial_dir, &suggested_name);
+                let _ = tx.send(outcome);
+            });
+        if let Err(err) = spawn_res {
+            let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+            let _ = err_tx.send(Err(format!("无法启动保存对话框线程：{err}")));
+            return err_rx;
+        }
+        rx
+    }
 }
 
 /// Suggests a Windows-safe default PDF file name for a vault-relative note path.
@@ -666,7 +919,8 @@ impl WeftleafApp {
             tab_id,
             mermaid_mode,
             active_job_id: None,
-            pending_overwrite: None,
+            picking_path: false,
+            pending_conflict: None,
             exporting: false,
             error: None,
             completed: None,
@@ -704,19 +958,21 @@ impl WeftleafApp {
         md_theme
     }
 
-    /// Prompts for a destination `.pdf` path and either asks for explicit overwrite confirmation
-    /// (when auto-appending `.pdf` collided with an existing file) or starts exporting.
+    /// Prompts for a destination `.pdf` path and either opens the conflict resolution modal
+    /// (Overwrite / Keep Both / Cancel) when a file already exists, or starts exporting immediately.
     pub(crate) fn trigger_pdf_export_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(ActiveOverlay::ExportPdf(dialog)) = self.active_overlay.as_mut() else {
             return;
         };
-        if dialog.exporting {
+        if dialog.exporting || dialog.picking_path {
             return;
         }
-        dialog.pending_overwrite = None;
+        dialog.picking_path = true;
+        dialog.pending_conflict = None;
         dialog.error = None;
         let target_vault_id = dialog.vault_id;
         let relative_path = dialog.relative_path.clone();
+        cx.notify();
 
         let initial_dir = self
             .pdf_last_export_dir
@@ -729,27 +985,18 @@ impl WeftleafApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let suggested = suggested_pdf_filename(&relative_path);
 
+        #[cfg(windows)]
+        let receiver = win_save_dialog::prompt_pdf_save_path(initial_dir, suggested);
+        #[cfg(not(windows))]
         let receiver = cx.prompt_for_new_path(&initial_dir, Some(&suggested));
+
         cx.spawn(async move |this, cx| {
-            let raw_chosen = match receiver.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Ok(None)) => return, // User cancelled Save dialog
-                Ok(Err(err)) => {
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(ActiveOverlay::ExportPdf(d)) = view.active_overlay.as_mut()
-                            && d.vault_id == target_vault_id
-                            && d.relative_path.eq_ignore_ascii_case(&relative_path)
-                        {
-                            d.error = Some(format!("打开保存对话框失败：{err}"));
-                        }
-                        cx.notify();
-                    });
-                    return;
-                }
-                Err(_) => return,
+            let pick_result: Result<Option<PathBuf>, String> = match receiver.await {
+                Ok(Ok(path)) => Ok(path),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Ok(None),
             };
 
-            let normalized = ensure_pdf_extension(raw_chosen.clone());
             let _ = this.update(cx, |view, cx| {
                 let is_same_dialog = matches!(
                     view.active_overlay.as_ref(),
@@ -761,36 +1008,89 @@ impl WeftleafApp {
                 if !is_same_dialog {
                     return;
                 }
+                if let Some(ActiveOverlay::ExportPdf(d)) = view.active_overlay.as_mut() {
+                    d.picking_path = false;
+                }
+
+                let raw_chosen = match pick_result {
+                    Ok(Some(path)) => path,
+                    Ok(None) => {
+                        cx.notify();
+                        return;
+                    }
+                    Err(err) => {
+                        if let Some(ActiveOverlay::ExportPdf(d)) = view.active_overlay.as_mut() {
+                            d.error = Some(err);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+
+                let normalized = ensure_pdf_extension(raw_chosen);
                 if let Some(dir) = normalized.parent().map(Path::to_path_buf) {
                     view.pdf_last_export_dir = Some(dir);
                 }
-                if needs_overwrite_confirmation(&raw_chosen, &normalized) {
+                if normalized.is_dir() {
                     if let Some(ActiveOverlay::ExportPdf(d)) = view.active_overlay.as_mut() {
-                        d.pending_overwrite = Some(normalized);
+                        d.error = Some("目标路径是一个文件夹，请重新选择文件名".to_string());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if path_exists(&normalized) {
+                    let keep_both_path = next_available_pdf_path(&normalized);
+                    if let Some(ActiveOverlay::ExportPdf(d)) = view.active_overlay.as_mut() {
+                        d.pending_conflict = Some(PdfExportConflict {
+                            target_path: normalized,
+                            keep_both_path,
+                        });
                         d.error = None;
                         d.completed = None;
                     }
                     cx.notify();
                     return;
                 }
-                // If `raw_chosen == normalized`, the OS Save dialog already confirmed any
-                // overwrite. If `.pdf` was auto-appended onto a non-existent path, forbid
-                // overwriting so a TOCTOU race cannot clobber a newly appearing file.
-                let allow_overwrite = raw_chosen == normalized;
-                view.start_pdf_export_to_path(normalized, allow_overwrite, cx);
+
+                view.start_pdf_export_to_path(normalized, false, cx);
             });
         })
         .detach();
     }
 
-    /// Confirms overwriting the auto-`.pdf`-normalized destination path and begins exporting.
-    pub(crate) fn confirm_pending_pdf_overwrite(&mut self, cx: &mut Context<Self>) {
-        let path = match self.active_overlay.as_mut() {
-            Some(ActiveOverlay::ExportPdf(d)) if !d.exporting => d.pending_overwrite.take(),
+    /// Confirms overwriting the existing destination PDF and begins exporting.
+    pub(crate) fn overwrite_pending_pdf_conflict(&mut self, cx: &mut Context<Self>) {
+        let conflict = match self.active_overlay.as_mut() {
+            Some(ActiveOverlay::ExportPdf(d)) if !d.exporting => d.pending_conflict.take(),
             _ => None,
         };
-        if let Some(path) = path {
-            self.start_pdf_export_to_path(path, true, cx);
+        if let Some(conflict) = conflict {
+            self.start_pdf_export_to_path(conflict.target_path, true, cx);
+        }
+    }
+
+    /// Keeps both the existing file and the new export by saving to a numbered sibling filename.
+    pub(crate) fn keep_both_pending_pdf_conflict(&mut self, cx: &mut Context<Self>) {
+        let conflict = match self.active_overlay.as_mut() {
+            Some(ActiveOverlay::ExportPdf(d)) if !d.exporting => d.pending_conflict.take(),
+            _ => None,
+        };
+        if let Some(conflict) = conflict {
+            let dest = if path_exists(&conflict.keep_both_path) {
+                next_available_pdf_path(&conflict.target_path)
+            } else {
+                conflict.keep_both_path
+            };
+            self.start_pdf_export_to_path(dest, false, cx);
+        }
+    }
+
+    /// Dismisses the file-conflict confirmation popup without modifying any files.
+    pub(crate) fn cancel_pending_pdf_conflict(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveOverlay::ExportPdf(d)) = self.active_overlay.as_mut()
+            && d.pending_conflict.take().is_some()
+        {
+            cx.notify();
         }
     }
 
@@ -821,7 +1121,8 @@ impl WeftleafApp {
 
         if let Some(ActiveOverlay::ExportPdf(dialog)) = self.active_overlay.as_mut() {
             dialog.active_job_id = Some(job_id);
-            dialog.pending_overwrite = None;
+            dialog.picking_path = false;
+            dialog.pending_conflict = None;
             dialog.exporting = true;
             dialog.error = None;
             dialog.completed = None;
@@ -1487,62 +1788,6 @@ impl WeftleafApp {
 
         card = card.child(opts_box);
 
-        // Explicit overwrite confirmation banner when auto-appending `.pdf` collided with an existing file
-        if let Some(ref conflict_path) = state.pending_overwrite {
-            let file_name = conflict_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("export.pdf");
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(radius::MD)
-                    .bg(p.status_warn_bg)
-                    .border_1()
-                    .border_color(p.status_warn_border)
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.status_warn)
-                            .child(format!(
-                                "目标文件「{file_name}」已存在（自动补全 .pdf 扩展名），是否确认覆盖？"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                Button::new("export-pdf-confirm-overwrite")
-                                    .primary()
-                                    .compact()
-                                    .disabled(state.exporting)
-                                    .label("确认覆盖并导出")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.confirm_pending_pdf_overwrite(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("export-pdf-repick-path")
-                                    .ghost()
-                                    .compact()
-                                    .disabled(state.exporting)
-                                    .label("重新选择位置")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.trigger_pdf_export_save(window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-
         // Error notice
         if let Some(ref err) = state.error {
             card = card.child(
@@ -1625,6 +1870,8 @@ impl WeftleafApp {
         // Footer buttons
         let primary_label = if state.exporting {
             "正在导出 PDF…"
+        } else if state.picking_path {
+            "正在选择保存位置…"
         } else if state.completed.is_some() {
             "重新导出..."
         } else {
@@ -1669,7 +1916,7 @@ impl WeftleafApp {
                             Button::new("export-pdf-confirm")
                                 .primary()
                                 .compact()
-                                .disabled(state.exporting)
+                                .disabled(state.exporting || state.picking_path)
                                 .label(primary_label)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.trigger_pdf_export_save(window, cx);
@@ -1679,6 +1926,171 @@ impl WeftleafApp {
         );
 
         card.into_any_element()
+    }
+
+    /// Renders the modal confirmation dialog when the chosen PDF destination already exists,
+    /// allowing the user to Overwrite, Keep Both, or Cancel.
+    pub(crate) fn render_export_pdf_conflict_modal(
+        &self,
+        conflict: &PdfExportConflict,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target_name = conflict
+            .target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export.pdf")
+            .to_string();
+        let keep_both_name = conflict
+            .keep_both_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export (1).pdf")
+            .to_string();
+        let full_path = conflict.target_path.display().to_string();
+
+        div()
+            .id("export-pdf-conflict-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.30))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(20.0))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|view, _, _, cx| {
+                cx.stop_propagation();
+                view.cancel_pending_pdf_conflict(cx);
+            }))
+            .child(
+                div()
+                    .id("export-pdf-conflict-card")
+                    .w(px(460.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(20.0))
+                    .rounded(radius::XL)
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .shadow(elevation::floating(&p))
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(34.0))
+                                    .rounded(radius::MD)
+                                    .bg(p.status_warn_bg)
+                                    .border_1()
+                                    .border_color(p.status_warn_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        sized_icon(WeftleafIcon::TriangleAlert, 17.0)
+                                            .text_color(p.status_warn),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("目标位置已存在同名文件"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(11.5))
+                                            .text_color(p.text_secondary)
+                                            .truncate()
+                                            .child(target_name.clone()),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(radius::MD)
+                            .bg(p.canvas)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.5))
+                                    .text_color(p.text_primary)
+                                    .child(format!(
+                                        "文件「{target_name}」已存在。你可以覆盖原文件，或选择“两者都保留”另存为「{keep_both_name}」。"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(format!("路径：{full_path}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("export-pdf-conflict-cancel")
+                                    .ghost()
+                                    .compact()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.cancel_pending_pdf_conflict(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("export-pdf-conflict-keep-both")
+                                    .outline()
+                                    .compact()
+                                    .label("两者都保留")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.keep_both_pending_pdf_conflict(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("export-pdf-conflict-overwrite")
+                                    .primary()
+                                    .compact()
+                                    .label("覆盖")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.overwrite_pending_pdf_conflict(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -1803,23 +2215,34 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_confirmation_triggers_when_auto_pdf_collides_with_existing_file() {
+    fn next_available_pdf_path_increments_cleanly_for_keep_both() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let existing = dir.path().join("notes.pdf");
+        let existing = dir.path().join("架构设计.pdf");
         fs::write(&existing, b"existing").expect("seed existing");
+        assert!(path_exists(&existing));
 
-        let raw_without_ext = dir.path().join("notes");
-        let normalized = ensure_pdf_extension(raw_without_ext.clone());
-        assert_eq!(normalized, existing);
-        assert!(needs_overwrite_confirmation(&raw_without_ext, &normalized));
+        // First collision -> `架构设计 (1).pdf`
+        let first = next_available_pdf_path(&existing);
+        assert_eq!(first, dir.path().join("架构设计 (1).pdf"));
 
-        // If user explicitly picked `notes.pdf`, the OS dialog already confirmed overwrite.
-        assert!(!needs_overwrite_confirmation(&existing, &existing));
+        // Second collision -> `架构设计 (2).pdf`
+        fs::write(&first, b"copy-1").expect("seed copy 1");
+        let second = next_available_pdf_path(&existing);
+        assert_eq!(second, dir.path().join("架构设计 (2).pdf"));
 
-        // Non-existent target needs no extra prompt.
-        let fresh_raw = dir.path().join("brand-new");
-        let fresh_norm = ensure_pdf_extension(fresh_raw.clone());
-        assert!(!needs_overwrite_confirmation(&fresh_raw, &fresh_norm));
+        // Picking an already-numbered file `架构设计 (1).pdf` increments to `(2)` rather than `(1) (1)`.
+        assert_eq!(
+            next_available_pdf_path(&first),
+            dir.path().join("架构设计 (2).pdf")
+        );
+
+        // Preserves uppercase `.PDF` extension when present.
+        let upper = dir.path().join("Report.PDF");
+        fs::write(&upper, b"upper").expect("seed upper");
+        assert_eq!(
+            next_available_pdf_path(&upper),
+            dir.path().join("Report (1).PDF")
+        );
     }
 
     #[test]

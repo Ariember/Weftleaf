@@ -6479,6 +6479,11 @@ impl Render for WeftleafApp {
                     && view.vault_manager.page == VaultManagerPage::Create
                 {
                     view.back_to_vault_manager_home(window, cx);
+                } else if matches!(
+                    view.active_overlay,
+                    Some(ActiveOverlay::ExportPdf(ref d)) if d.pending_conflict.is_some()
+                ) {
+                    view.cancel_pending_pdf_conflict(cx);
                 } else if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
                 } else if view.graph_open && view.graph.settings_open {
@@ -6523,6 +6528,11 @@ impl Render for WeftleafApp {
                     && view.vault_manager.page == VaultManagerPage::Create
                 {
                     view.back_to_vault_manager_home(window, cx);
+                } else if matches!(
+                    view.active_overlay,
+                    Some(ActiveOverlay::ExportPdf(ref d)) if d.pending_conflict.is_some()
+                ) {
+                    view.cancel_pending_pdf_conflict(cx);
                 } else if view.active_overlay.is_some() {
                     view.close_active_overlay(window, cx);
                 } else if view.graph_open && view.graph.settings_open {

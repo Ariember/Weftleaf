@@ -402,6 +402,14 @@ impl WeftleafApp {
             ActiveOverlay::ExportPdf(dialog) => self.render_export_pdf_card(dialog, p, cx),
         };
 
+        let pdf_conflict_modal = match overlay {
+            ActiveOverlay::ExportPdf(dialog) => dialog
+                .pending_conflict
+                .as_ref()
+                .map(|conflict| self.render_export_pdf_conflict_modal(conflict, p, cx)),
+            _ => None,
+        };
+
         let scrim_alpha = if is_centered_modal { 0.32 } else { 0.24 };
         // The dialog rises a little further than the top-anchored popovers.
         let rise = if is_centered_modal { 14.0 } else { 8.0 };
@@ -450,6 +458,7 @@ impl WeftleafApp {
                             move |el, t| el.opacity(t).top(px(rise * (1.0 - t))),
                         ),
                 )
+                .when_some(pdf_conflict_modal, |el, modal| el.child(modal))
                 .into_any_element(),
         )
     }

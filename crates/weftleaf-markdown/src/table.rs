@@ -19,9 +19,11 @@ use gpui_kit::{
 use crate::hscroll::HorizontalScrollBox;
 use crate::inline_flow::{
     FlowAlign, InlineClickHandler, InlineFlowElement, InlineWidthMetrics, measure_inline_widths,
+    measure_inline_widths_with,
 };
 use crate::parser::{Inline, SourceSpan, TableAlign};
 use crate::render::{BlockActivateCallback, BlockActivation};
+use crate::text_shaper::TextShaper;
 use crate::theme::{MarkdownTheme, radius};
 
 /// Horizontal padding inside every table cell (`px(12.0)` left + `px(12.0)` right).
@@ -57,6 +59,55 @@ pub(crate) fn compute_table_column_width(
     (pref.max(unbreakable) + TABLE_CELL_PAD_X + TABLE_CELL_SAFETY_PX)
         .ceil()
         .max(TABLE_MIN_COL_W)
+}
+
+/// Backend-neutral table column width solver matching [`MarkdownTableView`].
+pub(crate) fn measure_table_column_widths_with<S: TextShaper + ?Sized>(
+    headers: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    theme: &MarkdownTheme,
+    shaper: &S,
+) -> Vec<f32> {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return Vec::new();
+    }
+
+    let cell_fs = theme.base_font_size - 1.5;
+    let mut widths = Vec::with_capacity(col_count);
+
+    for c in 0..col_count {
+        let header_metrics = headers.get(c).map(|cell| {
+            measure_inline_widths_with(
+                cell,
+                theme,
+                cell_fs,
+                theme.text_heading,
+                FontWeight::SEMIBOLD,
+                shaper,
+            )
+        });
+
+        let mut body_metrics = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(cell) = row.get(c) {
+                body_metrics.push(measure_inline_widths_with(
+                    cell,
+                    theme,
+                    cell_fs,
+                    theme.text_primary,
+                    FontWeight::NORMAL,
+                    shaper,
+                ));
+            }
+        }
+
+        widths.push(compute_table_column_width(header_metrics, &body_metrics));
+    }
+
+    widths
 }
 
 #[derive(Clone)]

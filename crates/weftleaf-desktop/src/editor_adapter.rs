@@ -348,6 +348,12 @@ impl<V: 'static> EditorAdapter<V> {
         self.active_state().read(cx).value().to_string()
     }
 
+    pub fn text_for_source(&self, source_id: SourceId, cx: &App) -> Option<String> {
+        self.docs
+            .get(&source_id)
+            .map(|entry| entry.state.read(cx).value().to_string())
+    }
+
     /// Surgically replaces a UTF-8 byte range in the active document while preserving its native
     /// undo/redo history and without stealing focus from an inline preview editor.
     ///

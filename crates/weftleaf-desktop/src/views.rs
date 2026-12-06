@@ -38,21 +38,21 @@ use crate::canvas_view::CanvasUiState;
 use crate::commands::{
     CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseTab, CloseTabsToRight,
     CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme, DecreaseFontSize,
-    DuplicateActiveNote, DuplicateTab, FocusSidebarFilter, GlobalSearch, IncreaseFontSize,
-    InsertBlockquote, InsertBold, InsertBulletList, InsertCodeBlock, InsertHeading1,
-    InsertHeading2, InsertHeading3, InsertHorizontalRule, InsertInlineCode, InsertItalic,
-    InsertLink, InsertOrderedList, InsertStrikethrough, InsertTaskItem, InsertWikilink,
-    InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline, InspectorTabProperties,
-    InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview, ModeSource, ModeSplit,
-    NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
-    OpenSettings, OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen,
-    QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize,
-    RevealInExplorer, RevealInSidebar, SaveDocument, SidebarTabFavorites, SidebarTabFiles,
-    SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight,
-    ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode,
-    ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap,
-    ToggleVaultSwitcher, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi, apply_keybindings,
-    effective_shortcut_label_display,
+    DuplicateActiveNote, DuplicateTab, ExportPdf, FocusSidebarFilter, GlobalSearch,
+    IncreaseFontSize, InsertBlockquote, InsertBold, InsertBulletList, InsertCodeBlock,
+    InsertHeading1, InsertHeading2, InsertHeading3, InsertHorizontalRule, InsertInlineCode,
+    InsertItalic, InsertLink, InsertOrderedList, InsertStrikethrough, InsertTaskItem,
+    InsertWikilink, InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline,
+    InspectorTabProperties, InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview,
+    ModeSource, ModeSplit, NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab,
+    OpenAiMemoryBindings, OpenSettings, OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem,
+    PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab,
+    ResetFontSize, RevealInExplorer, RevealInSidebar, SaveDocument, SidebarTabFavorites,
+    SidebarTabFiles, SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab,
+    ThemeDark, ThemeLight, ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers,
+    ToggleMermaidMode, ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar,
+    ToggleSoftWrap, ToggleVaultSwitcher, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi,
+    apply_keybindings, effective_shortcut_label_display,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -68,6 +68,7 @@ use crate::outline::{
     RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
 };
 use crate::overlays::{filter_palette_commands_with_shortcuts, should_open_selected_search_hit};
+use crate::pdf_export::PdfExportPrefs;
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
@@ -211,6 +212,10 @@ pub struct WeftleafApp {
     pub(crate) command_input: Entity<InputState>,
     pub(crate) command_selected: usize,
     pub(crate) rename_modal_input: Entity<InputState>,
+    pub(crate) pdf_export_prefs: PdfExportPrefs,
+    pub(crate) pdf_last_export_dir: Option<std::path::PathBuf>,
+    pub(crate) pdf_export_seq: u64,
+    pub(crate) pdf_export_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 
     // Feedback, stale-locate banner, index & daemon status
     pub(crate) stale_locate_notice: Option<StaleLocateNotice>,
@@ -649,6 +654,10 @@ impl WeftleafApp {
             command_input,
             command_selected: 0,
             rename_modal_input,
+            pdf_export_prefs: PdfExportPrefs::default(),
+            pdf_last_export_dir: None,
+            pdf_export_seq: 0,
+            pdf_export_cancel: None,
             stale_locate_notice: None,
             banner_error: None,
             info_notice: None,
@@ -969,6 +978,9 @@ impl WeftleafApp {
         self.vault_manager.page = VaultManagerPage::Home;
         self.vault_manager.error_message = None;
         self.vault_manager.menu_vault_id = None;
+        if matches!(self.active_overlay, Some(ActiveOverlay::ExportPdf(_))) {
+            self.cancel_active_pdf_export();
+        }
         if self.active_overlay.take().is_some() {
             self.restore_focus(window, cx);
             cx.notify();
@@ -6168,6 +6180,9 @@ impl Render for WeftleafApp {
             // ── Notes & Files ──
             .on_action(cx.listener(|view, _: &NewCanvas, window, cx| {
                 view.create_untitled_canvas(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ExportPdf, window, cx| {
+                view.open_export_pdf_for_active_note(window, cx);
             }))
             .on_action(cx.listener(|view, _: &DuplicateActiveNote, window, cx| {
                 if let Some(path) = view.active_path().map(str::to_string) {

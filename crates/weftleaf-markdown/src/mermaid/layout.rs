@@ -16,6 +16,7 @@ use super::canvas::{
 };
 use super::layered::{layout_class, layout_er, layout_flowchart, layout_state};
 use super::parser::format_epoch_day_md;
+use crate::text_shaper::{GpuiTextShaper, TextShaper};
 use crate::theme::MermaidTheme;
 
 /// Lays out any parsed [`MermaidDiagram`] into a native GPUI [`MermaidCanvas`].
@@ -25,16 +26,26 @@ pub fn layout_mermaid(
     scale: f32,
     window: &mut Window,
 ) -> MermaidCanvas {
+    layout_mermaid_with(diagram, theme, scale, &GpuiTextShaper(window))
+}
+
+/// Backend-neutral Mermaid diagram layout shared between GPUI preview and PDF export.
+pub fn layout_mermaid_with<S: TextShaper + ?Sized>(
+    diagram: &MermaidDiagram,
+    theme: &MermaidTheme,
+    scale: f32,
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let scale = scale.clamp(0.5, 2.5);
     match diagram {
-        MermaidDiagram::Flowchart(d) => layout_flowchart(d, theme, scale, window),
-        MermaidDiagram::Sequence(d) => layout_sequence(d, theme, scale, window),
-        MermaidDiagram::State(d) => layout_state(d, theme, scale, window),
-        MermaidDiagram::Class(d) => layout_class(d, theme, scale, window),
-        MermaidDiagram::Er(d) => layout_er(d, theme, scale, window),
-        MermaidDiagram::Pie(d) => layout_pie(d, theme, scale, window),
-        MermaidDiagram::Mindmap(d) => layout_mindmap(d, theme, scale, window),
-        MermaidDiagram::Gantt(d) => layout_gantt(d, theme, scale, window),
+        MermaidDiagram::Flowchart(d) => layout_flowchart(d, theme, scale, shaper),
+        MermaidDiagram::Sequence(d) => layout_sequence(d, theme, scale, shaper),
+        MermaidDiagram::State(d) => layout_state(d, theme, scale, shaper),
+        MermaidDiagram::Class(d) => layout_class(d, theme, scale, shaper),
+        MermaidDiagram::Er(d) => layout_er(d, theme, scale, shaper),
+        MermaidDiagram::Pie(d) => layout_pie(d, theme, scale, shaper),
+        MermaidDiagram::Mindmap(d) => layout_mindmap(d, theme, scale, shaper),
+        MermaidDiagram::Gantt(d) => layout_gantt(d, theme, scale, shaper),
     }
 }
 
@@ -42,12 +53,12 @@ pub fn layout_mermaid(
 // Sequence Diagram Layout
 // ============================================================================
 
-fn layout_sequence(
+fn layout_sequence<S: TextShaper + ?Sized>(
     diag: &SequenceDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let n = diag.participants.len();
     if n == 0 {
         return MermaidCanvas::default();
@@ -72,7 +83,7 @@ fn layout_sequence(
             false,
             theme.node_text,
             theme,
-            window,
+            shaper,
         );
         let bw = (tb.width + 28.0 * scale).max(88.0 * scale);
         let bh = match p.kind {
@@ -99,7 +110,7 @@ fn layout_sequence(
         msg_font_size,
         theme,
         scale,
-        window,
+        shaper,
         &mut min_span,
         &mut left_overhang,
         &mut right_overhang,
@@ -127,7 +138,7 @@ fn layout_sequence(
             false,
             theme.title_text,
             theme,
-            window,
+            shaper,
         )
     });
     let title_h = title_block
@@ -158,7 +169,7 @@ fn layout_sequence(
         activation_bars: &mut activation_bars,
         msg_seq: &mut msg_seq,
     };
-    emit_seq_items(&diag.items, &mut cur_y, 0, &mut seq_ctx, window);
+    emit_seq_items(&diag.items, &mut cur_y, 0, &mut seq_ctx, shaper);
 
     // Close any still-open activations cleanly at the bottom of the lifeline
     let lifeline_end_y = cur_y + 18.0 * scale;
@@ -228,7 +239,7 @@ fn layout_sequence(
                 false,
                 theme.node_text,
                 theme,
-                window,
+                shaper,
             );
             match p.kind {
                 ParticipantKind::Participant => {
@@ -281,13 +292,13 @@ fn layout_sequence(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_seq_spacing(
+fn collect_seq_spacing<S: TextShaper + ?Sized>(
     items: &[SeqItem],
     n: usize,
     msg_font_size: f32,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
+    shaper: &S,
     min_span: &mut [Vec<f32>],
     left_overhang: &mut f32,
     right_overhang: &mut f32,
@@ -306,7 +317,7 @@ fn collect_seq_spacing(
                     false,
                     theme.node_text,
                     theme,
-                    window,
+                    shaper,
                 );
                 if from == to {
                     let needed = tb.width + 64.0 * scale;
@@ -335,7 +346,7 @@ fn collect_seq_spacing(
                     false,
                     theme.note_text,
                     theme,
-                    window,
+                    shaper,
                 );
                 let nw = tb.width + 26.0 * scale;
                 if let Some(&first) = participants.first() {
@@ -381,7 +392,7 @@ fn collect_seq_spacing(
                         msg_font_size,
                         theme,
                         scale,
-                        window,
+                        shaper,
                         min_span,
                         left_overhang,
                         right_overhang,
@@ -393,26 +404,26 @@ fn collect_seq_spacing(
     }
 }
 
-struct SeqEmitCtx<'a> {
+struct SeqEmitCtx<'a, L> {
     col_x: &'a [f32],
     box_widths: &'a [f32],
     autonumber: bool,
     msg_font_size: f32,
     theme: &'a MermaidTheme,
     scale: f32,
-    bg_ops: &'a mut Vec<CanvasOp>,
-    fg_ops: &'a mut Vec<CanvasOp>,
+    bg_ops: &'a mut Vec<CanvasOp<L>>,
+    fg_ops: &'a mut Vec<CanvasOp<L>>,
     active_stacks: &'a mut [Vec<f32>],
     activation_bars: &'a mut Vec<(usize, usize, f32, f32)>,
     msg_seq: &'a mut usize,
 }
 
-fn emit_seq_items(
+fn emit_seq_items<S: TextShaper + ?Sized>(
     items: &[SeqItem],
     cur_y: &mut f32,
     depth: usize,
-    ctx: &mut SeqEmitCtx<'_>,
-    window: &mut Window,
+    ctx: &mut SeqEmitCtx<'_, S::Line>,
+    shaper: &S,
 ) {
     let scale = ctx.scale;
     let theme = ctx.theme;
@@ -451,7 +462,7 @@ fn emit_seq_items(
                     false,
                     theme.node_text,
                     theme,
-                    window,
+                    shaper,
                 );
                 let dash = arrow.is_dotted().then_some((5.5 * scale, 4.0 * scale));
                 let x_from = ctx.col_x[*from];
@@ -580,7 +591,7 @@ fn emit_seq_items(
                     false,
                     theme.note_text,
                     theme,
-                    window,
+                    shaper,
                 );
                 let nw = (tb.width + 22.0 * scale).max(74.0 * scale);
                 let nh = tb.height + 14.0 * scale;
@@ -637,7 +648,7 @@ fn emit_seq_items(
                         divider_ys.push((div_y, sec.label.clone()));
                         *cur_y += 22.0 * scale;
                     }
-                    emit_seq_items(&sec.items, cur_y, depth + 1, ctx, window);
+                    emit_seq_items(&sec.items, cur_y, depth + 1, ctx, shaper);
                 }
                 let bot_y = *cur_y + 4.0 * scale;
                 *cur_y = bot_y + 18.0 * scale;
@@ -665,9 +676,9 @@ fn emit_seq_items(
                     false,
                     theme.seq_block_badge_text,
                     theme,
-                    window,
+                    shaper,
                 );
-                let badge_w = f32::from(badge_text.width) + 18.0 * scale;
+                let badge_w = badge_text.width + 18.0 * scale;
                 ctx.bg_ops.push(CanvasOp::Quad {
                     x: left_x,
                     y: top_y,
@@ -681,7 +692,7 @@ fn emit_seq_items(
                 ctx.bg_ops.push(CanvasOp::Text {
                     x: left_x + 9.0 * scale,
                     y: top_y + 3.0 * scale,
-                    shaped: Box::new(badge_text),
+                    shaped: badge_text.shaped,
                     line_height: 15.0 * scale,
                 });
 
@@ -696,9 +707,9 @@ fn emit_seq_items(
                         false,
                         theme.subgraph_title,
                         theme,
-                        window,
+                        shaper,
                     );
-                    let cw = f32::from(cond.width);
+                    let cw = cond.width;
                     let cx = left_x + badge_w + 10.0 * scale;
                     ctx.fg_ops.push(CanvasOp::Quad {
                         x: cx - 4.0 * scale,
@@ -713,7 +724,7 @@ fn emit_seq_items(
                     ctx.fg_ops.push(CanvasOp::Text {
                         x: cx,
                         y: top_y + 3.0 * scale,
-                        shaped: Box::new(cond),
+                        shaped: cond.shaped,
                         line_height: 16.0 * scale,
                     });
                 }
@@ -734,9 +745,9 @@ fn emit_seq_items(
                             false,
                             theme.subgraph_title,
                             theme,
-                            window,
+                            shaper,
                         );
-                        let cw = f32::from(cond.width);
+                        let cw = cond.width;
                         let cx = left_x + badge_w + 10.0 * scale;
                         ctx.fg_ops.push(CanvasOp::Quad {
                             x: cx - 4.0 * scale,
@@ -751,7 +762,7 @@ fn emit_seq_items(
                         ctx.fg_ops.push(CanvasOp::Text {
                             x: cx,
                             y: dy + 4.0 * scale,
-                            shaped: Box::new(cond),
+                            shaped: cond.shaped,
                             line_height: 15.0 * scale,
                         });
                     }
@@ -765,12 +776,12 @@ fn emit_seq_items(
 // Pie Chart Layout
 // ============================================================================
 
-fn layout_pie(
+fn layout_pie<S: TextShaper + ?Sized>(
     diag: &PieDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let total: f64 = diag.slices.iter().map(|s| s.value).sum();
     if total <= 0.0 || diag.slices.is_empty() {
         return MermaidCanvas::default();
@@ -788,7 +799,7 @@ fn layout_pie(
             false,
             theme.title_text,
             theme,
-            window,
+            shaper,
         )
     });
     let title_h = title_block
@@ -819,10 +830,10 @@ fn layout_pie(
             false,
             theme.node_text,
             theme,
-            window,
+            shaper,
         );
-        max_legend_w = max_legend_w.max(f32::from(shaped.width));
-        legend_lines.push(shaped);
+        max_legend_w = max_legend_w.max(shaped.width);
+        legend_lines.push(shaped.shaped);
     }
 
     let legend_h = diag.slices.len() as f32 * row_h;
@@ -886,14 +897,14 @@ fn layout_pie(
             false,
             rgb_hex(0xFFFFFF),
             theme,
-            window,
+            shaper,
         );
-        let lw: f32 = shaped.width.into();
+        let lw = shaped.width;
         let lh = 15.0 * scale;
         ops.push(CanvasOp::Text {
             x: lx - lw * 0.5,
             y: ly - lh * 0.5,
-            shaped: Box::new(shaped),
+            shaped: shaped.shaped,
             line_height: lh,
         });
     }
@@ -915,7 +926,7 @@ fn layout_pie(
         ops.push(CanvasOp::Text {
             x: legend_x + swatch_w + 9.0 * scale,
             y: ry + (row_h - 16.0 * scale) * 0.5,
-            shaped: Box::new(shaped),
+            shaped,
             line_height: 16.0 * scale,
         });
     }
@@ -939,35 +950,35 @@ fn format_num(v: f64) -> String {
 // Mindmap Layout (Balanced Radial / Left-to-Right Tree)
 // ============================================================================
 
-struct MeasuredMindNode {
-    text: MeasuredTextBlock,
+struct MeasuredMindNode<L> {
+    text: MeasuredTextBlock<L>,
     shape: NodeShape,
     w: f32,
     h: f32,
     subtree_h: f32,
     branch_idx: usize,
-    children: Vec<MeasuredMindNode>,
+    children: Vec<MeasuredMindNode<L>>,
 }
 
-fn layout_mindmap(
+fn layout_mindmap<S: TextShaper + ?Sized>(
     diag: &MindmapDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let v_gap = 14.0 * scale;
     let h_gap = 42.0 * scale;
     let pad = 26.0 * scale;
 
-    fn measure_rec(
+    fn measure_rec<S: TextShaper + ?Sized>(
         node: &MindmapNode,
         depth: usize,
         branch_idx: usize,
         theme: &MermaidTheme,
         scale: f32,
         v_gap: f32,
-        window: &mut Window,
-    ) -> MeasuredMindNode {
+        shaper: &S,
+    ) -> MeasuredMindNode<S::Line> {
         let font_size = match depth {
             0 => 14.5 * scale,
             1 => 13.0 * scale,
@@ -992,7 +1003,7 @@ fn layout_mindmap(
             false,
             text_color,
             theme,
-            window,
+            shaper,
         );
         let pad_x = if depth == 0 { 22.0 } else { 15.0 } * scale;
         let pad_y = if depth == 0 { 11.0 } else { 7.5 } * scale;
@@ -1009,7 +1020,7 @@ fn layout_mindmap(
                 theme,
                 scale,
                 v_gap,
-                window,
+                shaper,
             ));
         }
         let children_h: f32 = if children.is_empty() {
@@ -1035,7 +1046,7 @@ fn layout_mindmap(
         }
     }
 
-    let mut root = measure_rec(&diag.root, 0, 0, theme, scale, v_gap, window);
+    let mut root = measure_rec(&diag.root, 0, 0, theme, scale, v_gap, shaper);
 
     // Split top-level branches symmetrically left & right when root has >= 4 branches
     let symmetric = root.children.len() >= 4;
@@ -1048,7 +1059,7 @@ fn layout_mindmap(
         (Vec::new(), std::mem::take(&mut root.children))
     };
 
-    fn subtree_width(nodes: &[MeasuredMindNode], h_gap: f32) -> f32 {
+    fn subtree_width<L>(nodes: &[MeasuredMindNode<L>], h_gap: f32) -> f32 {
         nodes
             .iter()
             .map(|n| {
@@ -1060,7 +1071,7 @@ fn layout_mindmap(
             })
             .fold(0.0f32, f32::max)
     }
-    fn branch_group_h(nodes: &[MeasuredMindNode], v_gap: f32) -> f32 {
+    fn branch_group_h<L>(nodes: &[MeasuredMindNode<L>], v_gap: f32) -> f32 {
         if nodes.is_empty() {
             0.0
         } else {
@@ -1092,8 +1103,8 @@ fn layout_mindmap(
     let mut node_ops = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
-    fn place_side(
-        nodes: Vec<MeasuredMindNode>,
+    fn place_side<L>(
+        nodes: Vec<MeasuredMindNode<L>>,
         parent_anchor_x: f32,
         parent_anchor_y: f32,
         start_y: f32,
@@ -1103,8 +1114,8 @@ fn layout_mindmap(
         v_gap: f32,
         theme: &MermaidTheme,
         scale: f32,
-        edge_ops: &mut Vec<CanvasOp>,
-        node_ops: &mut Vec<CanvasOp>,
+        edge_ops: &mut Vec<CanvasOp<L>>,
+        node_ops: &mut Vec<CanvasOp<L>>,
     ) {
         let mut cy = start_y;
         for node in nodes {
@@ -1250,12 +1261,12 @@ fn layout_mindmap(
 // Gantt Chart Layout
 // ============================================================================
 
-fn layout_gantt(
+fn layout_gantt<S: TextShaper + ?Sized>(
     diag: &GanttDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     if diag.tasks.is_empty() {
         return MermaidCanvas::default();
     }
@@ -1274,7 +1285,7 @@ fn layout_gantt(
             false,
             theme.title_text,
             theme,
-            window,
+            shaper,
         )
     });
     let title_h = title_block
@@ -1292,9 +1303,9 @@ fn layout_gantt(
             false,
             theme.node_text,
             theme,
-            window,
+            shaper,
         );
-        max_lbl_w = max_lbl_w.max(f32::from(s.width) + 20.0 * scale);
+        max_lbl_w = max_lbl_w.max(s.width + 20.0 * scale);
     }
     let label_col_w = max_lbl_w.min(230.0 * scale);
 
@@ -1375,13 +1386,13 @@ fn layout_gantt(
             true,
             theme.subgraph_title,
             theme,
-            window,
+            shaper,
         );
-        let lw: f32 = shaped.width.into();
+        let lw = shaped.width;
         ops.push(CanvasOp::Text {
             x: (tx - lw * 0.5).max(chart_left - 8.0 * scale),
             y: chart_top - 20.0 * scale,
-            shaped: Box::new(shaped),
+            shaped: shaped.shaped,
             line_height: 15.0 * scale,
         });
         d += step_days;
@@ -1409,12 +1420,12 @@ fn layout_gantt(
                 false,
                 theme.seq_block_badge_text,
                 theme,
-                window,
+                shaper,
             );
             ops.push(CanvasOp::Text {
                 x: pad + 8.0 * scale,
                 y: ry + (row_h - 16.0 * scale) * 0.5,
-                shaped: Box::new(shaped),
+                shaped: shaped.shaped,
                 line_height: 16.0 * scale,
             });
             continue;
@@ -1442,12 +1453,12 @@ fn layout_gantt(
             false,
             theme.node_text,
             theme,
-            window,
+            shaper,
         );
         ops.push(CanvasOp::Text {
             x: pad + 6.0 * scale,
             y: ry + (row_h - 16.0 * scale) * 0.5,
-            shaped: Box::new(shaped),
+            shaped: shaped.shaped,
             line_height: 16.0 * scale,
         });
 

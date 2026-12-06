@@ -30,6 +30,7 @@ pub enum PaletteCommandId {
     NextTab,
     PrevTab,
     SaveNote,
+    ExportPdf,
     OpenVault,
     ManageVaults,
     ToggleSidebar,
@@ -123,6 +124,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         shortcut_id: "save_document",
         label: "保存当前笔记",
         keywords: "save write 保存",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::ExportPdf,
+        shortcut_id: "export_pdf",
+        label: "导出当前笔记为 PDF",
+        keywords: "export pdf print document 导出 打印 文档",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::OpenVault,
@@ -287,6 +294,7 @@ impl WeftleafApp {
             PaletteCommandId::NextTab => self.cycle_tab(1, window, cx),
             PaletteCommandId::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
+            PaletteCommandId::ExportPdf => self.open_export_pdf_for_active_note(window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ManageVaults => {
                 self.open_vault_manager(VaultManagerPage::Home, window, cx);
@@ -328,6 +336,7 @@ impl WeftleafApp {
                 | ActiveOverlay::VaultManager
                 | ActiveOverlay::RenameDocument { .. }
                 | ActiveOverlay::ConfirmDeleteDocument { .. }
+                | ActiveOverlay::ExportPdf(_)
         );
         // Re-key the entrance per overlay kind so switching surfaces replays it.
         let enter_key: &'static str = match overlay {
@@ -340,6 +349,7 @@ impl WeftleafApp {
             ActiveOverlay::UnresolvedLink { .. } => "overlay-enter-unresolved",
             ActiveOverlay::RenameDocument { .. } => "overlay-enter-rename",
             ActiveOverlay::ConfirmDeleteDocument { .. } => "overlay-enter-confirm-delete",
+            ActiveOverlay::ExportPdf(_) => "overlay-enter-export-pdf",
         };
         let card = match overlay {
             ActiveOverlay::QuickOpen => self.render_quick_open_card(p, cx),
@@ -369,6 +379,7 @@ impl WeftleafApp {
             ActiveOverlay::ConfirmDeleteDocument { relative_path } => {
                 self.render_confirm_delete_card(relative_path, p, cx)
             }
+            ActiveOverlay::ExportPdf(dialog) => self.render_export_pdf_card(dialog, p, cx),
         };
 
         let scrim_alpha = if is_centered_modal { 0.32 } else { 0.24 };

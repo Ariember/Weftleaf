@@ -8,7 +8,12 @@ description = "Standalone native GPUI Markdown, LaTeX math, and syntax-highlight
 [dependencies]
 gpui-kit.workspace = true
 pulldown-cmark.workspace = true
+weftleaf-pdf.workspace = true
 
 [[example]]
 name = "showcase"
 path = "examples/showcase.rs"
+
+[[example]]
+name = "export_pdf"
+path = "examples/export_pdf.rs"

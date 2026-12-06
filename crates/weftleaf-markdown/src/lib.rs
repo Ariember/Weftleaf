@@ -33,10 +33,12 @@ pub mod latex;
 pub mod live_math;
 pub mod mermaid;
 pub mod parser;
+pub mod pdf;
 pub mod render;
 pub mod scroll;
 pub mod syntax;
 mod table;
+pub(crate) mod text_shaper;
 pub mod theme;
 
 pub use code_block::CodeBlockView;
@@ -55,6 +57,10 @@ pub use mermaid::{
 pub use parser::{
     Block, FootnoteDef, Frontmatter, FrontmatterProperty, FrontmatterValue, Inline, LineRange,
     ListItem, MarkdownDocument, OutlineHeading, SourceSpan, TableAlign,
+};
+pub use pdf::{
+    PdfExportOptions, PdfExportSummary, PdfImageAsset, PdfMargins, PdfOrientation, PdfPageSize,
+    export_markdown_to_pdf, export_markdown_to_pdf_bytes,
 };
 pub use render::{BlockActivation, ImageRenderRequest, MarkdownView};
 pub use scroll::MarkdownScrollController;

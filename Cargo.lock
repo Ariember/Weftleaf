@@ -7909,16 +7909,20 @@ name = "weftleaf-desktop"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "directories",
  "gpui-kit",
  "image",
+ "resvg",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "weftleaf-core",
  "weftleaf-markdown",
+ "weftleaf-pdf",
  "weftleaf-protocol",
  "windows-sys 0.101.0",
 ]
@@ -7929,6 +7933,7 @@ version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "pulldown-cmark",
+ "weftleaf-pdf",
 ]
 
 [[package]]

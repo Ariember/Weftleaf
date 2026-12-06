@@ -10,8 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+directories.workspace = true
 gpui-kit.workspace = true
 image.workspace = true
+resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -20,8 +22,12 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 weftleaf-core.workspace = true
 weftleaf-markdown.workspace = true
+weftleaf-pdf.workspace = true
 weftleaf-protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Opt-in remote image preview uses the system WinHTTP stack (system proxy + Schannel TLS).
 windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

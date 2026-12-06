@@ -30,6 +30,7 @@ actions!(
         CloseOverlay,
         // Notes & Files (default unassigned)
         NewCanvas,
+        ExportPdf,
         DuplicateActiveNote,
         ReloadActiveTab,
         RevealInSidebar,
@@ -264,6 +265,14 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         "new canvas whiteboard board 新建 白板 画布",
         &[],
         NewCanvas
+    ),
+    shortcut_cmd!(
+        "export_pdf",
+        NotesAndFiles,
+        "导出当前笔记为 PDF",
+        "export pdf print document save 导出 打印 文档",
+        &[],
+        ExportPdf
     ),
     shortcut_cmd!(
         "duplicate_active_note",

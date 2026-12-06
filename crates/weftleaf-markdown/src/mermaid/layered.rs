@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use gpui_kit::{FontWeight, Hsla, Window, transparent_black};
+use gpui_kit::{FontWeight, Hsla, transparent_black};
 
 use super::ast::{
     ArrowEnd, ClassDiagram, EdgeLineStyle, ErDiagram, FlowDirection, FlowchartDiagram, NodeShape,
@@ -14,13 +14,14 @@ use super::canvas::{
     emit_arrow_marker, emit_centered_text, emit_edge_label, emit_left_text, emit_node_shape,
     eval_cubic, measure_text_block, rgb_hex, shape_line,
 };
+use crate::text_shaper::TextShaper;
 use crate::theme::MermaidTheme;
 
 /// Visual content flavor for a node laid out by the layered engine.
-enum LayeredNodeBody {
+enum LayeredNodeBody<L> {
     /// Standard Flowchart or Mindmap-style shaped label node.
     Flow {
-        text: MeasuredTextBlock,
+        text: MeasuredTextBlock<L>,
         shape: NodeShape,
         fill: Hsla,
         border: Hsla,
@@ -30,36 +31,38 @@ enum LayeredNodeBody {
     StateMarker(StateNodeKind),
     /// State diagram rounded card with optional separator + multi-line description.
     StateCard {
-        title: MeasuredTextBlock,
-        desc: Option<MeasuredTextBlock>,
+        title: MeasuredTextBlock<L>,
+        desc: Option<MeasuredTextBlock<L>>,
     },
     /// UML 3-compartment Class box (header + fields + methods).
     UmlClass {
-        annotation: Option<MeasuredTextBlock>,
-        name: MeasuredTextBlock,
-        fields: Vec<MeasuredTextBlock>,
-        methods: Vec<MeasuredTextBlock>,
+        annotation: Option<MeasuredTextBlock<L>>,
+        name: MeasuredTextBlock<L>,
+        fields: Vec<MeasuredTextBlock<L>>,
+        methods: Vec<MeasuredTextBlock<L>>,
     },
     /// ER entity table card (header + attribute rows).
     ErEntity {
-        name: MeasuredTextBlock,
-        rows: Vec<(
-            MeasuredTextBlock,
-            MeasuredTextBlock,
-            Option<MeasuredTextBlock>,
-        )>,
+        name: MeasuredTextBlock<L>,
+        rows: Vec<ErAttributeRow<L>>,
         col_type_w: f32,
         col_name_w: f32,
     },
 }
 
-struct LayeredNode {
+type ErAttributeRow<L> = (
+    MeasuredTextBlock<L>,
+    MeasuredTextBlock<L>,
+    Option<MeasuredTextBlock<L>>,
+);
+
+struct LayeredNode<L> {
     id: String,
     width: f32,
     height: f32,
     shape_for_clip: NodeShape,
     group: Option<usize>,
-    body: LayeredNodeBody,
+    body: LayeredNodeBody<L>,
 }
 
 struct LayeredEdge {
@@ -77,10 +80,10 @@ struct LayeredGroup {
     style: NodeStyleOverride,
 }
 
-struct LayeredSpec {
+struct LayeredSpec<L> {
     title: Option<String>,
     direction: FlowDirection,
-    nodes: Vec<LayeredNode>,
+    nodes: Vec<LayeredNode<L>>,
     edges: Vec<LayeredEdge>,
     groups: Vec<LayeredGroup>,
 }
@@ -89,12 +92,12 @@ struct LayeredSpec {
 // Diagram -> LayeredSpec Adapters
 // ============================================================================
 
-pub fn layout_flowchart(
+pub fn layout_flowchart<S: TextShaper + ?Sized>(
     diag: &FlowchartDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let mut id_map = HashMap::new();
     let mut nodes = Vec::with_capacity(diag.nodes.len());
     let font_size = 13.0 * scale;
@@ -127,7 +130,7 @@ pub fn layout_flowchart(
             false,
             text_color,
             theme,
-            window,
+            shaper,
         );
 
         let (w, h) = node_dimensions_for_shape(n.shape, text.width, text.height, scale);
@@ -181,16 +184,16 @@ pub fn layout_flowchart(
         },
         theme,
         scale,
-        window,
+        shaper,
     )
 }
 
-pub fn layout_state(
+pub fn layout_state<S: TextShaper + ?Sized>(
     diag: &StateDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let mut id_map = HashMap::new();
     let mut nodes = Vec::with_capacity(diag.states.len());
     let font_size = 13.0 * scale;
@@ -256,7 +259,7 @@ pub fn layout_state(
                     false,
                     theme.node_text,
                     theme,
-                    window,
+                    shaper,
                 );
                 let desc = st.description.as_ref().map(|d| {
                     measure_text_block(
@@ -268,7 +271,7 @@ pub fn layout_state(
                         false,
                         theme.edge_label_text,
                         theme,
-                        window,
+                        shaper,
                     )
                 });
                 let pad_x = 18.0 * scale;
@@ -329,16 +332,16 @@ pub fn layout_state(
         },
         theme,
         scale,
-        window,
+        shaper,
     )
 }
 
-pub fn layout_class(
+pub fn layout_class<S: TextShaper + ?Sized>(
     diag: &ClassDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let mut id_map = HashMap::new();
     let mut nodes = Vec::with_capacity(diag.classes.len());
     let pad_x = 14.0 * scale;
@@ -356,7 +359,7 @@ pub fn layout_class(
                 false,
                 theme.subgraph_title,
                 theme,
-                window,
+                shaper,
             )
         });
         let name = measure_text_block(
@@ -368,9 +371,9 @@ pub fn layout_class(
             false,
             theme.node_text,
             theme,
-            window,
+            shaper,
         );
-        let fields: Vec<MeasuredTextBlock> = cls
+        let fields: Vec<MeasuredTextBlock<S::Line>> = cls
             .fields
             .iter()
             .map(|f| {
@@ -383,11 +386,11 @@ pub fn layout_class(
                     true,
                     theme.node_text,
                     theme,
-                    window,
+                    shaper,
                 )
             })
             .collect();
-        let methods: Vec<MeasuredTextBlock> = cls
+        let methods: Vec<MeasuredTextBlock<S::Line>> = cls
             .methods
             .iter()
             .map(|m| {
@@ -400,7 +403,7 @@ pub fn layout_class(
                     true,
                     theme.node_text,
                     theme,
-                    window,
+                    shaper,
                 )
             })
             .collect();
@@ -488,16 +491,16 @@ pub fn layout_class(
         },
         theme,
         scale,
-        window,
+        shaper,
     )
 }
 
-pub fn layout_er(
+pub fn layout_er<S: TextShaper + ?Sized>(
     diag: &ErDiagram,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let mut id_map = HashMap::new();
     let mut nodes = Vec::with_capacity(diag.entities.len());
     let pad_x = 14.0 * scale;
@@ -515,7 +518,7 @@ pub fn layout_er(
             false,
             theme.node_text,
             theme,
-            window,
+            shaper,
         );
 
         let mut rows = Vec::with_capacity(ent.attributes.len());
@@ -533,7 +536,7 @@ pub fn layout_er(
                 true,
                 theme.subgraph_title,
                 theme,
-                window,
+                shaper,
             );
             let n_blk = measure_text_block(
                 &attr.name,
@@ -544,7 +547,7 @@ pub fn layout_er(
                 true,
                 theme.node_text,
                 theme,
-                window,
+                shaper,
             );
             let k_blk = if attr.keys.is_empty() {
                 None
@@ -558,7 +561,7 @@ pub fn layout_er(
                     true,
                     theme.node_border,
                     theme,
-                    window,
+                    shaper,
                 ))
             };
             col_type_w = col_type_w.max(t_blk.width);
@@ -637,7 +640,7 @@ pub fn layout_er(
         },
         theme,
         scale,
-        window,
+        shaper,
     )
 }
 
@@ -694,12 +697,12 @@ fn node_dimensions_for_shape(shape: NodeShape, text_w: f32, text_h: f32, scale: 
 // Core Sugiyama-Inspired Layered Graph Engine
 // ============================================================================
 
-fn render_layered_spec(
-    spec: LayeredSpec,
+fn render_layered_spec<S: TextShaper + ?Sized>(
+    spec: LayeredSpec<S::Line>,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
-) -> MermaidCanvas {
+    shaper: &S,
+) -> MermaidCanvas<S::Line> {
     let n = spec.nodes.len();
     if n == 0 {
         return MermaidCanvas {
@@ -869,7 +872,7 @@ fn render_layered_spec(
                 false,
                 theme.edge_label_text,
                 theme,
-                window,
+                shaper,
             );
             let needed = if horiz {
                 tb.width + 52.0 * scale
@@ -1097,7 +1100,7 @@ fn render_layered_spec(
             false,
             theme.title_text,
             theme,
-            window,
+            shaper,
         )
     });
     let title_h = title_block
@@ -1170,12 +1173,12 @@ fn render_layered_spec(
                 false,
                 title_col,
                 theme,
-                window,
+                shaper,
             );
             ops.push(CanvasOp::Text {
                 x: x0 + 12.0 * scale,
                 y: y0 + 8.0 * scale,
-                shaped: Box::new(shaped),
+                shaped: shaped.shaped,
                 line_height: 16.0 * scale,
             });
         }
@@ -1853,7 +1856,7 @@ fn render_layered_spec(
 
     // 10. Paint edge label pills on top so they are always crisp & legible
     for (mx, my, lbl) in deferred_labels {
-        emit_edge_label(&mut ops, mx, my, &lbl, theme, scale, window);
+        emit_edge_label(&mut ops, mx, my, &lbl, theme, scale, shaper);
     }
 
     MermaidCanvas {

@@ -16,8 +16,8 @@ pub use ast::{
     GanttDiagram, MermaidDiagram, MermaidDiagramKind, MermaidParseError, MindmapDiagram, NodeShape,
     PieDiagram, SequenceDiagram, StateDiagram,
 };
-pub use canvas::{MermaidCanvas, paint_mermaid_canvas};
-pub use layout::layout_mermaid;
+pub use canvas::{CanvasOp, DrawCmd, MermaidCanvas, paint_mermaid_canvas};
+pub use layout::{layout_mermaid, layout_mermaid_with};
 pub use parser::parse_mermaid;
 pub use view::{MermaidBlockView, MermaidDiagramView, MermaidDisplayMode};
 

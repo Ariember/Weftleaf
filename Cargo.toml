@@ -24,9 +24,10 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 fontdb = { version = "=0.24.0", default-features = false, features = ["fs"] }
 gpui-kit = "=0.12.0"
 harfrust = "=0.12.0"
-image = { version = "0.25.10", default-features = false, features = ["bmp", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 notify = "9.0.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+resvg = { version = "=0.49.0", default-features = false, features = ["raster-images", "svgz", "system-fonts", "text"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 roxmltree = "=0.21.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

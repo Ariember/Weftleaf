@@ -7,12 +7,12 @@
 use std::f32::consts::PI;
 
 use gpui_kit::{
-    App, BorderStyle, Bounds, ContentMask, Corners, Edges, Font, FontFallbacks, FontFeatures,
-    FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point, ShapedLine, SharedString, TextAlign,
-    TextRun, Window, point, px, quad, rgb, size, transparent_black,
+    App, BorderStyle, Bounds, ContentMask, Corners, Edges, FontWeight, Hsla, PathBuilder, Pixels,
+    Point, ShapedLine, TextAlign, Window, point, px, quad, rgb, size, transparent_black,
 };
 
 use super::ast::{ArrowEnd, NodeShape};
+use crate::text_shaper::{FontSpec, TextShaper};
 use crate::theme::MermaidTheme;
 
 /// Vector path command in canvas-local coordinates (px, top-left origin).
@@ -37,9 +37,9 @@ pub enum DrawCmd {
     Close,
 }
 
-/// GPU draw operation positioned in canvas-local coordinates.
+/// GPU / PDF draw operation positioned in canvas-local coordinates.
 #[derive(Clone)]
-pub enum CanvasOp {
+pub enum CanvasOp<L = Box<ShapedLine>> {
     Quad {
         x: f32,
         y: f32,
@@ -63,17 +63,27 @@ pub enum CanvasOp {
     Text {
         x: f32,
         y: f32,
-        shaped: Box<ShapedLine>,
+        shaped: L,
         line_height: f32,
     },
 }
 
-/// Measured, pre-shaped 2D diagram canvas ready for GPU painting.
-#[derive(Clone, Default)]
-pub struct MermaidCanvas {
+/// Measured, pre-shaped 2D diagram canvas ready for GPU or PDF painting.
+#[derive(Clone)]
+pub struct MermaidCanvas<L = Box<ShapedLine>> {
     pub width: f32,
     pub height: f32,
-    pub ops: Vec<CanvasOp>,
+    pub ops: Vec<CanvasOp<L>>,
+}
+
+impl<L> Default for MermaidCanvas<L> {
+    fn default() -> Self {
+        Self {
+            width: 0.0,
+            height: 0.0,
+            ops: Vec::new(),
+        }
+    }
 }
 
 /// Paints a [`MermaidCanvas`] at `bounds.origin`, clipped to `bounds`.
@@ -203,9 +213,16 @@ pub fn contrast_text_for_rgb(hex: u32) -> Hsla {
     }
 }
 
-/// Shapes a single line of text via GPUI's native text system (exact CJK + Latin metrics).
+/// A single shaped text line paired with its measured logical-px width.
+#[derive(Clone)]
+pub struct MeasuredLine<L = Box<ShapedLine>> {
+    pub shaped: L,
+    pub width: f32,
+}
+
+/// Shapes a single line of text via the shared [`TextShaper`] backend (exact CJK + Latin metrics).
 #[allow(clippy::too_many_arguments)]
-pub fn shape_line(
+pub fn shape_line<S: TextShaper + ?Sized>(
     text: &str,
     font_size: f32,
     weight: FontWeight,
@@ -213,48 +230,32 @@ pub fn shape_line(
     mono: bool,
     color: Hsla,
     theme: &MermaidTheme,
-    window: &mut Window,
-) -> ShapedLine {
+    shaper: &S,
+) -> MeasuredLine<S::Line> {
     let family = if mono {
         theme.mono_font_family.clone()
     } else {
         theme.font_family.clone()
     };
-    let font = Font {
+    let font = FontSpec {
         family,
-        features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![
+        fallbacks: vec![
             "Segoe UI".to_string(),
             "Microsoft YaHei UI".to_string(),
             "Segoe UI Symbol".to_string(),
-        ])),
+        ],
         weight,
-        style: if italic {
-            FontStyle::Italic
-        } else {
-            FontStyle::Normal
-        },
+        italic,
     };
     let display = if text.is_empty() { " " } else { text };
-    let run = TextRun {
-        len: display.len(),
-        font,
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window.text_system().shape_line(
-        SharedString::from(display.to_string()),
-        px(font_size),
-        &[run],
-        None,
-    )
+    let shaped = shaper.shape_single(display, font, font_size, color);
+    let width = shaper.metrics(&shaped).width;
+    MeasuredLine { shaped, width }
 }
 
 /// Measured multi-line text block ready to be centered inside any node or pill.
-pub struct MeasuredTextBlock {
-    pub lines: Vec<ShapedLine>,
+pub struct MeasuredTextBlock<L = Box<ShapedLine>> {
+    pub lines: Vec<MeasuredLine<L>>,
     pub width: f32,
     pub height: f32,
     pub line_height: f32,
@@ -263,7 +264,7 @@ pub struct MeasuredTextBlock {
 /// Splits explicit `\n` lines and softly wraps overly long lines to `max_width` (CJK-aware),
 /// shaping each resulting visual line once.
 #[allow(clippy::too_many_arguments)]
-pub fn measure_text_block(
+pub fn measure_text_block<S: TextShaper + ?Sized>(
     text: &str,
     font_size: f32,
     max_width: f32,
@@ -272,8 +273,8 @@ pub fn measure_text_block(
     mono: bool,
     color: Hsla,
     theme: &MermaidTheme,
-    window: &mut Window,
-) -> MeasuredTextBlock {
+    shaper: &S,
+) -> MeasuredTextBlock<S::Line> {
     let line_height = (font_size * 1.38).ceil();
     let mut shaped_lines = Vec::new();
 
@@ -283,16 +284,15 @@ pub fn measure_text_block(
             continue;
         }
         let whole = shape_line(
-            trimmed, font_size, weight, italic, mono, color, theme, window,
+            trimmed, font_size, weight, italic, mono, color, theme, shaper,
         );
-        let whole_w: f32 = whole.width.into();
-        if whole_w <= max_width || max_width <= 40.0 {
+        if whole.width <= max_width || max_width <= 40.0 {
             shaped_lines.push(whole);
         } else {
             // Greedy wrap on spaces or CJK character boundaries
             for wrapped in wrap_line_greedy(trimmed, max_width, font_size) {
                 shaped_lines.push(shape_line(
-                    &wrapped, font_size, weight, italic, mono, color, theme, window,
+                    &wrapped, font_size, weight, italic, mono, color, theme, shaper,
                 ));
             }
         }
@@ -300,14 +300,11 @@ pub fn measure_text_block(
 
     if shaped_lines.is_empty() {
         shaped_lines.push(shape_line(
-            "", font_size, weight, italic, mono, color, theme, window,
+            "", font_size, weight, italic, mono, color, theme, shaper,
         ));
     }
 
-    let width = shaped_lines
-        .iter()
-        .map(|l| f32::from(l.width))
-        .fold(0.0f32, f32::max);
+    let width = shaped_lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
     let height = shaped_lines.len() as f32 * line_height;
 
     MeasuredTextBlock {
@@ -395,9 +392,9 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Emits centered text ops for a [`MeasuredTextBlock`] inside box `(x, y, w, h)`.
-pub fn emit_centered_text(
-    ops: &mut Vec<CanvasOp>,
-    block: MeasuredTextBlock,
+pub fn emit_centered_text<L>(
+    ops: &mut Vec<CanvasOp<L>>,
+    block: MeasuredTextBlock<L>,
     x: f32,
     y: f32,
     w: f32,
@@ -405,25 +402,24 @@ pub fn emit_centered_text(
 ) {
     let start_y = y + (h - block.height) * 0.5;
     for (idx, line) in block.lines.into_iter().enumerate() {
-        let lw: f32 = line.width.into();
-        let lx = x + (w - lw) * 0.5;
+        let lx = x + (w - line.width) * 0.5;
         let ly = start_y + idx as f32 * block.line_height;
         ops.push(CanvasOp::Text {
             x: lx,
             y: ly,
-            shaped: Box::new(line),
+            shaped: line.shaped,
             line_height: block.line_height,
         });
     }
 }
 
 /// Emits left-aligned text ops for a [`MeasuredTextBlock`] starting at `(x, y)`.
-pub fn emit_left_text(ops: &mut Vec<CanvasOp>, block: MeasuredTextBlock, x: f32, y: f32) {
+pub fn emit_left_text<L>(ops: &mut Vec<CanvasOp<L>>, block: MeasuredTextBlock<L>, x: f32, y: f32) {
     for (idx, line) in block.lines.into_iter().enumerate() {
         ops.push(CanvasOp::Text {
             x,
             y: y + idx as f32 * block.line_height,
-            shaped: Box::new(line),
+            shaped: line.shaped,
             line_height: block.line_height,
         });
     }
@@ -431,8 +427,8 @@ pub fn emit_left_text(ops: &mut Vec<CanvasOp>, block: MeasuredTextBlock, x: f32,
 
 /// Draws any of Mermaid's 14 flowchart/mindmap node shapes cleanly into `ops`.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_node_shape(
-    ops: &mut Vec<CanvasOp>,
+pub fn emit_node_shape<L>(
+    ops: &mut Vec<CanvasOp<L>>,
     x: f32,
     y: f32,
     w: f32,
@@ -717,8 +713,8 @@ pub fn emit_node_shape(
     }
 }
 
-pub fn emit_polygon(
-    ops: &mut Vec<CanvasOp>,
+pub fn emit_polygon<L>(
+    ops: &mut Vec<CanvasOp<L>>,
     pts: &[(f32, f32)],
     fill: Hsla,
     border: Hsla,
@@ -819,8 +815,8 @@ pub fn eval_cubic(
 
 /// Draws an arrowhead / UML / ER marker whose tip sits at `(tip_x, tip_y)` pointing along `(dir_x, dir_y)`.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_arrow_marker(
-    ops: &mut Vec<CanvasOp>,
+pub fn emit_arrow_marker<L>(
+    ops: &mut Vec<CanvasOp<L>>,
     tip_x: f32,
     tip_y: f32,
     dir_x: f32,
@@ -1029,14 +1025,14 @@ pub fn emit_arrow_marker(
 }
 
 /// Emits a rounded pill edge label centered at `(mx, my)`.
-pub fn emit_edge_label(
-    ops: &mut Vec<CanvasOp>,
+pub fn emit_edge_label<S: TextShaper + ?Sized>(
+    ops: &mut Vec<CanvasOp<S::Line>>,
     mx: f32,
     my: f32,
     label: &str,
     theme: &MermaidTheme,
     scale: f32,
-    window: &mut Window,
+    shaper: &S,
 ) {
     let font_size = 11.2 * scale;
     let tb = measure_text_block(
@@ -1048,7 +1044,7 @@ pub fn emit_edge_label(
         false,
         theme.edge_label_text,
         theme,
-        window,
+        shaper,
     );
     let pad_x = 7.0 * scale;
     let pad_y = 2.5 * scale;
@@ -1070,8 +1066,8 @@ pub fn emit_edge_label(
 }
 
 /// Draws a crisp stick-figure vector icon for Sequence `actor` participants.
-pub fn emit_actor_figure(
-    ops: &mut Vec<CanvasOp>,
+pub fn emit_actor_figure<L>(
+    ops: &mut Vec<CanvasOp<L>>,
     cx: f32,
     top_y: f32,
     scale: f32,
@@ -1118,8 +1114,8 @@ pub fn emit_actor_figure(
 
 /// Draws a smooth tessellated circular pie wedge from `start_rad` to `end_rad`.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_pie_wedge(
-    ops: &mut Vec<CanvasOp>,
+pub fn emit_pie_wedge<L>(
+    ops: &mut Vec<CanvasOp<L>>,
     cx: f32,
     cy: f32,
     radius: f32,

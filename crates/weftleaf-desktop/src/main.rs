@@ -14,6 +14,7 @@ mod inline_edit;
 mod memory_ui;
 mod outline;
 mod overlays;
+mod pdf_export;
 mod preview;
 mod remote_image;
 mod service_client;

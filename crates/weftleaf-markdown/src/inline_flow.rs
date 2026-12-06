@@ -10,14 +10,14 @@ use std::rc::Rc;
 
 use gpui_kit::{
     App, AvailableSpace, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element,
-    ElementId, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseUpEvent,
-    Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
-    UnderlineStyle, Window, point, px, quad, size, transparent_black,
+    ElementId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, ShapedLine, StrikethroughStyle,
+    Style, TextAlign, UnderlineStyle, Window, point, px, quad, size, transparent_black,
 };
 
-use crate::latex::{MathBox, MathStyle, layout_math, paint_math_box, parse_latex};
+use crate::latex::{MathBox, MathStyle, layout_math_with, paint_math_box, parse_latex};
 use crate::parser::Inline;
+use crate::text_shaper::{FontSpec, GpuiTextShaper, TextRunSpec, TextShaper};
 use crate::theme::MarkdownTheme;
 
 /// Clickable action associated with an inline span (link, wikilink, tag, or inline math).
@@ -76,20 +76,22 @@ pub enum FlowAlign {
     Right,
 }
 
-struct PlacedItem {
-    x: f32,
-    width: f32,
-    action: Option<InlineAction>,
-    kind: PlacedKind,
+pub(crate) struct PlacedItem<L = Box<ShapedLine>> {
+    pub x: f32,
+    pub width: f32,
+    pub action: Option<InlineAction>,
+    pub kind: PlacedKind<L>,
 }
 
-enum PlacedKind {
+pub(crate) enum PlacedKind<L = Box<ShapedLine>> {
     ShapedText {
-        shaped: Box<ShapedLine>,
+        shaped: L,
         baseline_shift: f32,
     },
     Pill {
-        shaped: Box<ShapedLine>,
+        shaped: L,
+        text_ascent: f32,
+        text_descent: f32,
         bg: Hsla,
         hover_bg: Option<Hsla>,
         border: Option<Hsla>,
@@ -99,22 +101,29 @@ enum PlacedKind {
         baseline_shift: f32,
     },
     Math {
-        mbox: MathBox,
+        mbox: MathBox<L>,
     },
 }
 
-struct VisualLine {
-    y_top: f32,
-    baseline_y: f32,
-    height: f32,
-    content_width: f32,
-    items: Vec<PlacedItem>,
+pub(crate) struct VisualLine<L = Box<ShapedLine>> {
+    pub y_top: f32,
+    pub baseline_y: f32,
+    pub height: f32,
+    pub content_width: f32,
+    pub items: Vec<PlacedItem<L>>,
+}
+
+pub(crate) struct FlowLayout<L = Box<ShapedLine>> {
+    pub measured_width: f32,
+    pub total_width: f32,
+    pub total_height: f32,
+    pub lines: Vec<VisualLine<L>>,
 }
 
 struct FlowLayoutCache {
     measured_width: f32,
     total_size: gpui_kit::Size<Pixels>,
-    lines: Vec<VisualLine>,
+    lines: Vec<VisualLine<Box<ShapedLine>>>,
 }
 
 struct HitTarget {
@@ -138,6 +147,28 @@ pub struct InlineWidthMetrics {
     pub min_unbreakable_width: f32,
 }
 
+pub(crate) fn body_font_spec(theme: &MarkdownTheme, weight: FontWeight, italic: bool) -> FontSpec {
+    FontSpec {
+        family: theme.body_font_family.clone(),
+        fallbacks: vec![
+            "Segoe UI".to_string(),
+            "Microsoft YaHei UI".to_string(),
+            "Microsoft YaHei".to_string(),
+        ],
+        weight,
+        italic,
+    }
+}
+
+pub(crate) fn mono_font_spec(theme: &MarkdownTheme) -> FontSpec {
+    FontSpec {
+        family: theme.mono_font_family.clone(),
+        fallbacks: vec!["Consolas".to_string(), "Microsoft YaHei UI".to_string()],
+        weight: FontWeight::NORMAL,
+        italic: false,
+    }
+}
+
 /// Measures the single-line natural width and widest unbreakable atom of `inlines` using the exact
 /// same font fallback chain and LaTeX box layout engine as [`InlineFlowElement`].
 pub fn measure_inline_widths(
@@ -148,23 +179,45 @@ pub fn measure_inline_widths(
     base_weight: FontWeight,
     window: &Window,
 ) -> InlineWidthMetrics {
-    let helper = InlineFlowElement::new(
-        "inline-measure",
+    measure_inline_widths_with(
         inlines,
         theme,
         font_size,
         base_color,
         base_weight,
-        None,
-    );
+        &GpuiTextShaper(window),
+    )
+}
+
+/// Backend-neutral inline width measurement shared between GPUI tables and PDF tables.
+pub(crate) fn measure_inline_widths_with<S: TextShaper + ?Sized>(
+    inlines: &[Inline],
+    theme: &MarkdownTheme,
+    font_size: f32,
+    base_color: Hsla,
+    base_weight: FontWeight,
+    shaper: &S,
+) -> InlineWidthMetrics {
+    let mut atoms = Vec::new();
+    let initial_style = SpanStyle {
+        color: base_color,
+        weight: base_weight,
+        italic: false,
+        underline: None,
+        strikethrough: None,
+        background: None,
+        scale: 1.0,
+        baseline_shift_em: 0.0,
+    };
+    flatten_inlines(inlines, initial_style, None, theme, &mut atoms);
 
     let mut max_line_w = 0.0f32;
     let mut cur_line_w = 0.0f32;
     let mut min_unbreakable = 0.0f32;
 
-    for (atom_idx, atom) in helper.atoms.iter().enumerate() {
+    for (atom_idx, atom) in atoms.iter().enumerate() {
         let next_is_punct = matches!(
-            helper.atoms.get(atom_idx + 1),
+            atoms.get(atom_idx + 1),
             Some(FlowAtom::Text {
                 no_line_start: true,
                 ..
@@ -180,21 +233,18 @@ pub fn measure_inline_widths(
                     continue;
                 }
                 let fs = (font_size * style.scale).max(10.0);
-                let run = TextRun {
-                    len: text.len(),
-                    font: helper.body_font(style.weight, style.italic),
-                    color: style.color,
-                    background_color: style.background,
-                    underline: style.underline,
-                    strikethrough: style.strikethrough,
-                };
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(text.clone()),
-                    px(fs),
-                    &[run],
-                    None,
+                let shaped = shaper.shape_runs(
+                    &[TextRunSpec {
+                        text: text.clone(),
+                        font: body_font_spec(theme, style.weight, style.italic),
+                        color: style.color,
+                        background: style.background,
+                        underline: style.underline,
+                        strikethrough: style.strikethrough,
+                    }],
+                    fs,
                 );
-                let w = f32::from(shaped.width);
+                let w = shaper.metrics(&shaped).width;
                 cur_line_w += w;
                 if !text.chars().all(|c| c == ' ') {
                     min_unbreakable = min_unbreakable.max(w);
@@ -202,80 +252,49 @@ pub fn measure_inline_widths(
             }
             FlowAtom::CodePill { text, scale } => {
                 let fs = (font_size * 0.87 * *scale).max(11.0);
-                let shared = SharedString::from(text.clone());
-                let run = TextRun {
-                    len: shared.len(),
-                    font: helper.mono_font(),
-                    color: theme.inline_code_text,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(shared, px(fs), &[run], None);
-                let total_w = f32::from(shaped.width) + 5.5 * 2.0 + 2.0 * 2.0;
+                let shaped =
+                    shaper.shape_single(text, mono_font_spec(theme), fs, theme.inline_code_text);
+                let total_w = shaper.metrics(&shaped).width + 5.5 * 2.0 + 2.0 * 2.0;
                 cur_line_w += total_w;
                 min_unbreakable = min_unbreakable.max(total_w);
             }
             FlowAtom::TagPill { tag } => {
                 let fs = (font_size * 0.82).max(11.5);
-                let shared = SharedString::from(format!("#{tag}"));
-                let run = TextRun {
-                    len: shared.len(),
-                    font: helper.body_font(FontWeight::MEDIUM, false),
-                    color: theme.tag_text,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(shared, px(fs), &[run], None);
-                let total_w = f32::from(shaped.width) + 8.0 * 2.0 + 2.5 * 2.0;
+                let label = format!("#{tag}");
+                let shaped = shaper.shape_single(
+                    &label,
+                    body_font_spec(theme, FontWeight::MEDIUM, false),
+                    fs,
+                    theme.tag_text,
+                );
+                let total_w = shaper.metrics(&shaped).width + 8.0 * 2.0 + 2.5 * 2.0;
                 cur_line_w += total_w;
                 min_unbreakable = min_unbreakable.max(total_w);
             }
             FlowAtom::FootnoteBadge { label } => {
                 let fs = (font_size * 0.72).max(10.0);
-                let shared = SharedString::from(label.clone());
-                let run = TextRun {
-                    len: shared.len(),
-                    font: helper.body_font(FontWeight::SEMIBOLD, false),
-                    color: theme.link,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(shared, px(fs), &[run], None);
-                let total_w = f32::from(shaped.width) + 4.0 * 2.0 + 1.5 * 2.0;
+                let shaped = shaper.shape_single(
+                    label,
+                    body_font_spec(theme, FontWeight::SEMIBOLD, false),
+                    fs,
+                    theme.link,
+                );
+                let total_w = shaper.metrics(&shaped).width + 4.0 * 2.0 + 1.5 * 2.0;
                 cur_line_w += total_w;
                 min_unbreakable = min_unbreakable.max(total_w);
             }
             FlowAtom::RawHtmlPill { raw } => {
                 let fs = (font_size * 0.82).max(11.0);
-                let shared = SharedString::from(raw.clone());
-                let run = TextRun {
-                    len: shared.len(),
-                    font: helper.mono_font(),
-                    color: theme.text_secondary,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(shared, px(fs), &[run], None);
-                let total_w = f32::from(shaped.width) + 5.0 * 2.0 + 2.0 * 2.0;
+                let shaped =
+                    shaper.shape_single(raw, mono_font_spec(theme), fs, theme.text_secondary);
+                let total_w = shaper.metrics(&shaped).width + 5.0 * 2.0 + 2.0 * 2.0;
                 cur_line_w += total_w;
                 min_unbreakable = min_unbreakable.max(total_w);
             }
             FlowAtom::Math { latex, scale } => {
                 let ast = parse_latex(latex);
                 let math_fs = (font_size * theme.math.inline_scale * *scale).max(11.0);
-                let mbox = layout_math(&ast, math_fs, MathStyle::Text, &theme.math, window);
+                let mbox = layout_math_with(&ast, math_fs, MathStyle::Text, &theme.math, shaper);
                 let right_margin = if next_is_punct { 0.5 } else { 2.0 };
                 let total_w = mbox.width + 2.0 + right_margin;
                 cur_line_w += total_w;
@@ -287,6 +306,555 @@ pub fn measure_inline_widths(
     InlineWidthMetrics {
         single_line_width: max_line_w.max(cur_line_w),
         min_unbreakable_width: min_unbreakable,
+    }
+}
+
+/// Backend-neutral rich inline flow layout (CJK Kinsoku wrapping, pills, baseline-aligned math).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_inline_flow_with<S: TextShaper + ?Sized>(
+    inlines: &[Inline],
+    theme: &MarkdownTheme,
+    font_size: f32,
+    line_height_ratio: f32,
+    base_color: Hsla,
+    base_weight: FontWeight,
+    max_width: f32,
+    inline_math_clickable: bool,
+    shaper: &S,
+) -> FlowLayout<S::Line> {
+    let mut atoms = Vec::new();
+    let initial_style = SpanStyle {
+        color: base_color,
+        weight: base_weight,
+        italic: false,
+        underline: None,
+        strikethrough: None,
+        background: None,
+        scale: 1.0,
+        baseline_shift_em: 0.0,
+    };
+    flatten_inlines(inlines, initial_style, None, theme, &mut atoms);
+    compute_inline_flow_atoms(
+        &atoms,
+        theme,
+        font_size,
+        line_height_ratio,
+        max_width,
+        inline_math_clickable,
+        shaper,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
+    atoms: &[FlowAtom],
+    theme: &MarkdownTheme,
+    font_size: f32,
+    line_height_ratio: f32,
+    max_width: f32,
+    inline_math_clickable: bool,
+    shaper: &S,
+) -> FlowLayout<S::Line> {
+    let wrap_limit = if max_width.is_finite() && max_width > 0.0 {
+        max_width
+    } else {
+        100_000.0
+    };
+
+    let base_line_h = font_size * line_height_ratio;
+    let base_ascent = font_size * 0.86;
+    let base_descent = font_size * 0.24;
+
+    // Measure every atomic fragment first so we can wrap accurately.
+    enum MeasuredAtom<L> {
+        Text {
+            text: String,
+            style: SpanStyle,
+            action: Option<InlineAction>,
+            no_line_start: bool,
+            width: f32,
+            ascent: f32,
+            descent: f32,
+        },
+        Pill {
+            shaped: L,
+            text_ascent: f32,
+            text_descent: f32,
+            bg: Hsla,
+            hover_bg: Option<Hsla>,
+            border: Option<Hsla>,
+            radius: f32,
+            pad_x: f32,
+            pad_y: f32,
+            margin_x: f32,
+            baseline_shift: f32,
+            action: Option<InlineAction>,
+            total_w: f32,
+            ascent: f32,
+            descent: f32,
+        },
+        Math {
+            latex: String,
+            occurrence: usize,
+            mbox: MathBox<L>,
+            left_margin: f32,
+            right_margin: f32,
+        },
+        HardBreak,
+    }
+
+    let mut measured = Vec::with_capacity(atoms.len());
+    let mut seen_math: Vec<(String, usize)> = Vec::new();
+    for (atom_idx, atom) in atoms.iter().enumerate() {
+        let next_is_punct = matches!(
+            atoms.get(atom_idx + 1),
+            Some(FlowAtom::Text {
+                no_line_start: true,
+                ..
+            })
+        );
+        match atom {
+            FlowAtom::HardBreak => measured.push(MeasuredAtom::HardBreak),
+            FlowAtom::Text {
+                text,
+                style,
+                action,
+                no_line_start,
+            } => {
+                if text.is_empty() {
+                    continue;
+                }
+                let fs = (font_size * style.scale).max(10.0);
+                let shaped = shaper.shape_runs(
+                    &[TextRunSpec {
+                        text: text.clone(),
+                        font: body_font_spec(theme, style.weight, style.italic),
+                        color: style.color,
+                        background: style.background,
+                        underline: style.underline,
+                        strikethrough: style.strikethrough,
+                    }],
+                    fs,
+                );
+                let m = shaper.metrics(&shaped);
+                let shift = style.baseline_shift_em * font_size;
+                measured.push(MeasuredAtom::Text {
+                    text: text.clone(),
+                    style: *style,
+                    action: action.clone(),
+                    no_line_start: *no_line_start,
+                    width: m.width,
+                    ascent: (m.ascent - shift).max(0.0),
+                    descent: (m.descent + shift).max(0.0),
+                });
+            }
+            FlowAtom::CodePill { text, scale } => {
+                let fs = (font_size * 0.87 * *scale).max(11.0);
+                let shaped =
+                    shaper.shape_single(text, mono_font_spec(theme), fs, theme.inline_code_text);
+                let m = shaper.metrics(&shaped);
+                let pad_x = 5.5;
+                let pad_y = 1.8;
+                let margin_x = 2.0;
+                let total_w = m.width + pad_x * 2.0 + margin_x * 2.0;
+                let ascent = m.ascent + pad_y;
+                let descent = m.descent + pad_y;
+                measured.push(MeasuredAtom::Pill {
+                    shaped,
+                    text_ascent: m.ascent,
+                    text_descent: m.descent,
+                    bg: theme.inline_code_bg,
+                    hover_bg: None,
+                    border: Some(theme.inline_code_border),
+                    radius: 4.5,
+                    pad_x,
+                    pad_y,
+                    margin_x,
+                    baseline_shift: 0.0,
+                    action: None,
+                    total_w,
+                    ascent,
+                    descent,
+                });
+            }
+            FlowAtom::TagPill { tag } => {
+                let fs = (font_size * 0.82).max(11.5);
+                let label = format!("#{tag}");
+                let shaped = shaper.shape_single(
+                    &label,
+                    body_font_spec(theme, FontWeight::MEDIUM, false),
+                    fs,
+                    theme.tag_text,
+                );
+                let m = shaper.metrics(&shaped);
+                let pad_x = 8.0;
+                let pad_y = 1.8;
+                let margin_x = 2.5;
+                let total_w = m.width + pad_x * 2.0 + margin_x * 2.0;
+                let ascent = m.ascent + pad_y;
+                let descent = m.descent + pad_y;
+                measured.push(MeasuredAtom::Pill {
+                    shaped,
+                    text_ascent: m.ascent,
+                    text_descent: m.descent,
+                    bg: theme.tag_bg,
+                    hover_bg: Some(theme.tag_hover_bg),
+                    border: Some(theme.tag_border),
+                    radius: 999.0,
+                    pad_x,
+                    pad_y,
+                    margin_x,
+                    baseline_shift: 0.0,
+                    action: Some(InlineAction::Tag(tag.clone())),
+                    total_w,
+                    ascent,
+                    descent,
+                });
+            }
+            FlowAtom::FootnoteBadge { label } => {
+                let fs = (font_size * 0.72).max(10.0);
+                let shaped = shaper.shape_single(
+                    label,
+                    body_font_spec(theme, FontWeight::SEMIBOLD, false),
+                    fs,
+                    theme.link,
+                );
+                let m = shaper.metrics(&shaped);
+                let pad_x = 4.0;
+                let pad_y = 0.5;
+                let margin_x = 1.5;
+                let shift = -font_size * 0.30;
+                let total_w = m.width + pad_x * 2.0 + margin_x * 2.0;
+                let ascent = (m.ascent - shift + pad_y).max(0.0);
+                let descent = (m.descent + shift + pad_y).max(0.0);
+                measured.push(MeasuredAtom::Pill {
+                    shaped,
+                    text_ascent: m.ascent,
+                    text_descent: m.descent,
+                    bg: theme.tag_bg,
+                    hover_bg: None,
+                    border: None,
+                    radius: 4.0,
+                    pad_x,
+                    pad_y,
+                    margin_x,
+                    baseline_shift: shift,
+                    action: None,
+                    total_w,
+                    ascent,
+                    descent,
+                });
+            }
+            FlowAtom::RawHtmlPill { raw } => {
+                let fs = (font_size * 0.82).max(11.0);
+                let shaped =
+                    shaper.shape_single(raw, mono_font_spec(theme), fs, theme.text_secondary);
+                let m = shaper.metrics(&shaped);
+                let pad_x = 5.0;
+                let pad_y = 1.5;
+                let margin_x = 2.0;
+                let total_w = m.width + pad_x * 2.0 + margin_x * 2.0;
+                let ascent = m.ascent + pad_y;
+                let descent = m.descent + pad_y;
+                measured.push(MeasuredAtom::Pill {
+                    shaped,
+                    text_ascent: m.ascent,
+                    text_descent: m.descent,
+                    bg: theme.surface_subtle,
+                    hover_bg: None,
+                    border: Some(theme.border),
+                    radius: 4.0,
+                    pad_x,
+                    pad_y,
+                    margin_x,
+                    baseline_shift: 0.0,
+                    action: None,
+                    total_w,
+                    ascent,
+                    descent,
+                });
+            }
+            FlowAtom::Math { latex, scale } => {
+                let key = latex.trim();
+                let occurrence = if let Some((_, count)) =
+                    seen_math.iter_mut().find(|(k, _)| k.as_str() == key)
+                {
+                    let idx = *count;
+                    *count += 1;
+                    idx
+                } else {
+                    seen_math.push((key.to_string(), 1));
+                    0
+                };
+                let ast = parse_latex(latex);
+                let math_fs = (font_size * theme.math.inline_scale * *scale).max(11.0);
+                let mbox = layout_math_with(&ast, math_fs, MathStyle::Text, &theme.math, shaper);
+                measured.push(MeasuredAtom::Math {
+                    latex: latex.clone(),
+                    occurrence,
+                    mbox,
+                    left_margin: 2.0,
+                    right_margin: if next_is_punct { 0.5 } else { 2.0 },
+                });
+            }
+        }
+    }
+
+    // Greedy line wrapper with CJK Kinsoku protection + adjacent text run coalescing.
+    let mut raw_lines: Vec<Vec<MeasuredAtom<S::Line>>> = vec![Vec::new()];
+    let mut line_w = 0.0f32;
+
+    for atom in measured {
+        if matches!(atom, MeasuredAtom::HardBreak) {
+            raw_lines.push(Vec::new());
+            line_w = 0.0;
+            continue;
+        }
+
+        let (atom_w, is_whitespace_only, no_line_start) = match &atom {
+            MeasuredAtom::Text {
+                text,
+                width,
+                no_line_start,
+                ..
+            } => (*width, text.chars().all(|c| c == ' '), *no_line_start),
+            MeasuredAtom::Pill { total_w, .. } => (*total_w, false, false),
+            MeasuredAtom::Math {
+                mbox,
+                left_margin,
+                right_margin,
+                ..
+            } => (mbox.width + *left_margin + *right_margin, false, false),
+            MeasuredAtom::HardBreak => (0.0, false, false),
+        };
+
+        let Some(current_line) = raw_lines.last_mut() else {
+            continue;
+        };
+        if current_line.is_empty() && is_whitespace_only {
+            continue;
+        }
+
+        // Kinsoku: allow fullwidth CJK closing punctuation (~1.0em) to hang slightly rather than starting a line.
+        let limit = if no_line_start {
+            wrap_limit + font_size * 1.08
+        } else {
+            wrap_limit
+        };
+
+        if !current_line.is_empty() && line_w + atom_w > limit {
+            raw_lines.push(Vec::new());
+            line_w = 0.0;
+            if is_whitespace_only {
+                continue;
+            }
+        }
+
+        if let Some(last_line) = raw_lines.last_mut() {
+            last_line.push(atom);
+        }
+        line_w += atom_w;
+    }
+
+    // Trim trailing whitespace-only atom on each line and coalesce adjacent same-scale text runs.
+    let mut visual_lines = Vec::with_capacity(raw_lines.len());
+    let mut y_cursor = 0.0f32;
+    let mut widest_line = 0.0f32;
+
+    for mut line_atoms in raw_lines {
+        while let Some(MeasuredAtom::Text { text, .. }) = line_atoms.last() {
+            if text.chars().all(|c| c == ' ') {
+                line_atoms.pop();
+            } else {
+                break;
+            }
+        }
+
+        let mut max_ascent = base_ascent;
+        let mut max_descent = base_descent;
+        for a in &line_atoms {
+            match a {
+                MeasuredAtom::Text {
+                    ascent, descent, ..
+                }
+                | MeasuredAtom::Pill {
+                    ascent, descent, ..
+                } => {
+                    max_ascent = max_ascent.max(*ascent);
+                    max_descent = max_descent.max(*descent);
+                }
+                MeasuredAtom::Math { mbox, .. } => {
+                    max_ascent = max_ascent.max(mbox.ascent + 2.0);
+                    max_descent = max_descent.max(mbox.descent + 2.0);
+                }
+                MeasuredAtom::HardBreak => {}
+            }
+        }
+
+        let natural_h = max_ascent + max_descent;
+        let extra_leading = (base_line_h - natural_h).max(4.0);
+        let line_h = natural_h + extra_leading;
+        let baseline_y = y_cursor + extra_leading * 0.5 + max_ascent;
+
+        let mut placed = Vec::new();
+        let mut x = 0.0f32;
+
+        // Coalesce consecutive Text atoms that share identical font_size, baseline_shift, and action.
+        let mut idx = 0;
+        while idx < line_atoms.len() {
+            match &line_atoms[idx] {
+                MeasuredAtom::Text {
+                    style: first_style,
+                    action: first_action,
+                    ..
+                } => {
+                    let group_scale = first_style.scale;
+                    let group_shift = first_style.baseline_shift_em;
+                    let group_action = first_action.clone();
+
+                    let mut runs: Vec<TextRunSpec> = Vec::new();
+                    let mut j = idx;
+                    while j < line_atoms.len() {
+                        if let MeasuredAtom::Text {
+                            text,
+                            style,
+                            action,
+                            ..
+                        } = &line_atoms[j]
+                            && (style.scale - group_scale).abs() < 0.001
+                            && (style.baseline_shift_em - group_shift).abs() < 0.001
+                            && *action == group_action
+                        {
+                            let font = body_font_spec(theme, style.weight, style.italic);
+                            let merged = if let Some(prev) = runs.last_mut()
+                                && prev.font == font
+                                && prev.color == style.color
+                                && prev.background == style.background
+                                && prev.underline == style.underline
+                                && prev.strikethrough == style.strikethrough
+                            {
+                                prev.text.push_str(text);
+                                true
+                            } else {
+                                false
+                            };
+                            if !merged {
+                                runs.push(TextRunSpec {
+                                    text: text.clone(),
+                                    font,
+                                    color: style.color,
+                                    background: style.background,
+                                    underline: style.underline,
+                                    strikethrough: style.strikethrough,
+                                });
+                            }
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let fs = (font_size * group_scale).max(10.0);
+                    let shaped = shaper.shape_runs(&runs, fs);
+                    let w = shaper.metrics(&shaped).width;
+                    placed.push(PlacedItem {
+                        x,
+                        width: w,
+                        action: group_action,
+                        kind: PlacedKind::ShapedText {
+                            shaped,
+                            baseline_shift: group_shift * font_size,
+                        },
+                    });
+                    x += w;
+                    idx = j;
+                }
+                _ => {
+                    let atom = std::mem::replace(&mut line_atoms[idx], MeasuredAtom::HardBreak);
+                    match atom {
+                        MeasuredAtom::Pill {
+                            shaped,
+                            text_ascent,
+                            text_descent,
+                            bg,
+                            hover_bg,
+                            border,
+                            radius,
+                            pad_x,
+                            pad_y,
+                            margin_x,
+                            baseline_shift,
+                            action,
+                            total_w,
+                            ..
+                        } => {
+                            let pill_w = total_w - margin_x * 2.0;
+                            placed.push(PlacedItem {
+                                x: x + margin_x,
+                                width: pill_w,
+                                action,
+                                kind: PlacedKind::Pill {
+                                    shaped,
+                                    text_ascent,
+                                    text_descent,
+                                    bg,
+                                    hover_bg,
+                                    border,
+                                    radius,
+                                    pad_x,
+                                    pad_y,
+                                    baseline_shift,
+                                },
+                            });
+                            x += total_w;
+                        }
+                        MeasuredAtom::Math {
+                            latex,
+                            occurrence,
+                            mbox,
+                            left_margin,
+                            right_margin,
+                        } => {
+                            let w = mbox.width;
+                            placed.push(PlacedItem {
+                                x: x + left_margin,
+                                width: w,
+                                action: inline_math_clickable
+                                    .then_some(InlineAction::InlineMath { latex, occurrence }),
+                                kind: PlacedKind::Math { mbox },
+                            });
+                            x += w + left_margin + right_margin;
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        widest_line = widest_line.max(x);
+        visual_lines.push(VisualLine {
+            y_top: y_cursor,
+            baseline_y,
+            height: line_h,
+            content_width: x,
+            items: placed,
+        });
+        y_cursor += line_h;
+    }
+
+    let final_w = if max_width.is_finite() && max_width > 0.0 {
+        widest_line.min(max_width).ceil()
+    } else {
+        widest_line.ceil()
+    };
+    let final_h = y_cursor.max(base_line_h).ceil();
+
+    FlowLayout {
+        measured_width: max_width,
+        total_width: final_w,
+        total_height: final_h,
+        lines: visual_lines,
     }
 }
 
@@ -359,559 +927,20 @@ impl InlineFlowElement {
         self
     }
 
-    fn body_font(&self, weight: FontWeight, italic: bool) -> Font {
-        Font {
-            family: self.theme.body_font_family.clone(),
-            features: FontFeatures::default(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec![
-                "Segoe UI".to_string(),
-                "Microsoft YaHei UI".to_string(),
-                "Microsoft YaHei".to_string(),
-            ])),
-            weight,
-            style: if italic {
-                FontStyle::Italic
-            } else {
-                FontStyle::Normal
-            },
-        }
-    }
-
-    fn mono_font(&self) -> Font {
-        Font {
-            family: self.theme.mono_font_family.clone(),
-            features: FontFeatures::default(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec![
-                "Consolas".to_string(),
-                "Microsoft YaHei UI".to_string(),
-            ])),
-            weight: FontWeight::NORMAL,
-            style: FontStyle::Normal,
-        }
-    }
-
     fn compute_layout(&self, max_width: f32, window: &Window) -> FlowLayoutCache {
-        let wrap_limit = if max_width.is_finite() && max_width > 20.0 {
-            max_width
-        } else {
-            100_000.0
-        };
-
-        let base_line_h = self.font_size * self.line_height_ratio;
-        let base_ascent = self.font_size * 0.86;
-        let base_descent = self.font_size * 0.24;
-
-        // Measure every atomic fragment first so we can wrap accurately.
-        enum MeasuredAtom {
-            Text {
-                text: String,
-                style: SpanStyle,
-                action: Option<InlineAction>,
-                no_line_start: bool,
-                width: f32,
-                ascent: f32,
-                descent: f32,
-            },
-            Pill {
-                shaped: Box<ShapedLine>,
-                bg: Hsla,
-                hover_bg: Option<Hsla>,
-                border: Option<Hsla>,
-                radius: f32,
-                pad_x: f32,
-                pad_y: f32,
-                margin_x: f32,
-                baseline_shift: f32,
-                action: Option<InlineAction>,
-                total_w: f32,
-                ascent: f32,
-                descent: f32,
-            },
-            Math {
-                latex: String,
-                occurrence: usize,
-                mbox: MathBox,
-                left_margin: f32,
-                right_margin: f32,
-            },
-            HardBreak,
-        }
-
-        let mut measured = Vec::with_capacity(self.atoms.len());
-        let mut seen_math: Vec<(String, usize)> = Vec::new();
-        for (atom_idx, atom) in self.atoms.iter().enumerate() {
-            let next_is_punct = matches!(
-                self.atoms.get(atom_idx + 1),
-                Some(FlowAtom::Text {
-                    no_line_start: true,
-                    ..
-                })
-            );
-            match atom {
-                FlowAtom::HardBreak => measured.push(MeasuredAtom::HardBreak),
-                FlowAtom::Text {
-                    text,
-                    style,
-                    action,
-                    no_line_start,
-                } => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let fs = (self.font_size * style.scale).max(10.0);
-                    let run = TextRun {
-                        len: text.len(),
-                        font: self.body_font(style.weight, style.italic),
-                        color: style.color,
-                        background_color: style.background,
-                        underline: style.underline,
-                        strikethrough: style.strikethrough,
-                    };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(text.clone()),
-                        px(fs),
-                        &[run],
-                        None,
-                    );
-                    let shift = style.baseline_shift_em * self.font_size;
-                    measured.push(MeasuredAtom::Text {
-                        text: text.clone(),
-                        style: *style,
-                        action: action.clone(),
-                        no_line_start: *no_line_start,
-                        width: f32::from(shaped.width),
-                        ascent: (f32::from(shaped.ascent) - shift).max(0.0),
-                        descent: (f32::from(shaped.descent) + shift).max(0.0),
-                    });
-                }
-                FlowAtom::CodePill { text, scale } => {
-                    let fs = (self.font_size * 0.87 * *scale).max(11.0);
-                    let shared = SharedString::from(text.clone());
-                    let run = TextRun {
-                        len: shared.len(),
-                        font: self.mono_font(),
-                        color: self.theme.inline_code_text,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window
-                        .text_system()
-                        .shape_line(shared, px(fs), &[run], None);
-                    let pad_x = 5.5;
-                    let pad_y = 1.8;
-                    let margin_x = 2.0;
-                    let total_w = f32::from(shaped.width) + pad_x * 2.0 + margin_x * 2.0;
-                    let ascent = f32::from(shaped.ascent) + pad_y;
-                    let descent = f32::from(shaped.descent) + pad_y;
-                    measured.push(MeasuredAtom::Pill {
-                        shaped: Box::new(shaped),
-                        bg: self.theme.inline_code_bg,
-                        hover_bg: None,
-                        border: Some(self.theme.inline_code_border),
-                        radius: 4.5,
-                        pad_x,
-                        pad_y,
-                        margin_x,
-                        baseline_shift: 0.0,
-                        action: None,
-                        total_w,
-                        ascent,
-                        descent,
-                    });
-                }
-                FlowAtom::TagPill { tag } => {
-                    let fs = (self.font_size * 0.82).max(11.5);
-                    let shared = SharedString::from(format!("#{tag}"));
-                    let run = TextRun {
-                        len: shared.len(),
-                        font: self.body_font(FontWeight::MEDIUM, false),
-                        color: self.theme.tag_text,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window
-                        .text_system()
-                        .shape_line(shared, px(fs), &[run], None);
-                    let pad_x = 8.0;
-                    let pad_y = 1.8;
-                    let margin_x = 2.5;
-                    let total_w = f32::from(shaped.width) + pad_x * 2.0 + margin_x * 2.0;
-                    let ascent = f32::from(shaped.ascent) + pad_y;
-                    let descent = f32::from(shaped.descent) + pad_y;
-                    measured.push(MeasuredAtom::Pill {
-                        shaped: Box::new(shaped),
-                        bg: self.theme.tag_bg,
-                        hover_bg: Some(self.theme.tag_hover_bg),
-                        border: Some(self.theme.tag_border),
-                        radius: 999.0,
-                        pad_x,
-                        pad_y,
-                        margin_x,
-                        baseline_shift: 0.0,
-                        action: Some(InlineAction::Tag(tag.clone())),
-                        total_w,
-                        ascent,
-                        descent,
-                    });
-                }
-                FlowAtom::FootnoteBadge { label } => {
-                    let fs = (self.font_size * 0.72).max(10.0);
-                    let shared = SharedString::from(label.clone());
-                    let run = TextRun {
-                        len: shared.len(),
-                        font: self.body_font(FontWeight::SEMIBOLD, false),
-                        color: self.theme.link,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window
-                        .text_system()
-                        .shape_line(shared, px(fs), &[run], None);
-                    let pad_x = 4.0;
-                    let pad_y = 0.5;
-                    let margin_x = 1.5;
-                    let shift = -self.font_size * 0.30;
-                    let total_w = f32::from(shaped.width) + pad_x * 2.0 + margin_x * 2.0;
-                    let ascent = (f32::from(shaped.ascent) - shift + pad_y).max(0.0);
-                    let descent = (f32::from(shaped.descent) + shift + pad_y).max(0.0);
-                    measured.push(MeasuredAtom::Pill {
-                        shaped: Box::new(shaped),
-                        bg: self.theme.tag_bg,
-                        hover_bg: None,
-                        border: None,
-                        radius: 4.0,
-                        pad_x,
-                        pad_y,
-                        margin_x,
-                        baseline_shift: shift,
-                        action: None,
-                        total_w,
-                        ascent,
-                        descent,
-                    });
-                }
-                FlowAtom::RawHtmlPill { raw } => {
-                    let fs = (self.font_size * 0.82).max(11.0);
-                    let shared = SharedString::from(raw.clone());
-                    let run = TextRun {
-                        len: shared.len(),
-                        font: self.mono_font(),
-                        color: self.theme.text_secondary,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window
-                        .text_system()
-                        .shape_line(shared, px(fs), &[run], None);
-                    let pad_x = 5.0;
-                    let pad_y = 1.5;
-                    let margin_x = 2.0;
-                    let total_w = f32::from(shaped.width) + pad_x * 2.0 + margin_x * 2.0;
-                    let ascent = f32::from(shaped.ascent) + pad_y;
-                    let descent = f32::from(shaped.descent) + pad_y;
-                    measured.push(MeasuredAtom::Pill {
-                        shaped: Box::new(shaped),
-                        bg: self.theme.surface_subtle,
-                        hover_bg: None,
-                        border: Some(self.theme.border),
-                        radius: 4.0,
-                        pad_x,
-                        pad_y,
-                        margin_x,
-                        baseline_shift: 0.0,
-                        action: None,
-                        total_w,
-                        ascent,
-                        descent,
-                    });
-                }
-                FlowAtom::Math { latex, scale } => {
-                    let key = latex.trim();
-                    let occurrence = if let Some((_, count)) =
-                        seen_math.iter_mut().find(|(k, _)| k.as_str() == key)
-                    {
-                        let idx = *count;
-                        *count += 1;
-                        idx
-                    } else {
-                        seen_math.push((key.to_string(), 1));
-                        0
-                    };
-                    let ast = parse_latex(latex);
-                    let math_fs =
-                        (self.font_size * self.theme.math.inline_scale * *scale).max(11.0);
-                    let mbox =
-                        layout_math(&ast, math_fs, MathStyle::Text, &self.theme.math, window);
-                    measured.push(MeasuredAtom::Math {
-                        latex: latex.clone(),
-                        occurrence,
-                        mbox,
-                        left_margin: 2.0,
-                        right_margin: if next_is_punct { 0.5 } else { 2.0 },
-                    });
-                }
-            }
-        }
-
-        // Greedy line wrapper with CJK Kinsoku protection + adjacent text run coalescing.
-        let mut raw_lines: Vec<Vec<MeasuredAtom>> = vec![Vec::new()];
-        let mut line_w = 0.0f32;
-
-        for atom in measured {
-            if matches!(atom, MeasuredAtom::HardBreak) {
-                raw_lines.push(Vec::new());
-                line_w = 0.0;
-                continue;
-            }
-
-            let (atom_w, is_whitespace_only, no_line_start) = match &atom {
-                MeasuredAtom::Text {
-                    text,
-                    width,
-                    no_line_start,
-                    ..
-                } => (*width, text.chars().all(|c| c == ' '), *no_line_start),
-                MeasuredAtom::Pill { total_w, .. } => (*total_w, false, false),
-                MeasuredAtom::Math {
-                    mbox,
-                    left_margin,
-                    right_margin,
-                    ..
-                } => (mbox.width + *left_margin + *right_margin, false, false),
-                MeasuredAtom::HardBreak => (0.0, false, false),
-            };
-
-            let current_line = raw_lines.last_mut().expect("at least one line");
-            if current_line.is_empty() && is_whitespace_only {
-                continue;
-            }
-
-            // Kinsoku: allow closing punctuation to hang slightly (~14px) rather than starting a line.
-            let limit = if no_line_start {
-                wrap_limit + self.font_size * 0.9
-            } else {
-                wrap_limit
-            };
-
-            if !current_line.is_empty() && line_w + atom_w > limit {
-                raw_lines.push(Vec::new());
-                line_w = 0.0;
-                if is_whitespace_only {
-                    continue;
-                }
-            }
-
-            raw_lines.last_mut().expect("line exists").push(atom);
-            line_w += atom_w;
-        }
-
-        // Trim trailing whitespace-only atom on each line and coalesce adjacent same-scale text runs.
-        let mut visual_lines = Vec::with_capacity(raw_lines.len());
-        let mut y_cursor = 0.0f32;
-        let mut widest_line = 0.0f32;
-
-        for mut line_atoms in raw_lines {
-            while let Some(MeasuredAtom::Text { text, .. }) = line_atoms.last() {
-                if text.chars().all(|c| c == ' ') {
-                    line_atoms.pop();
-                } else {
-                    break;
-                }
-            }
-
-            let mut max_ascent = base_ascent;
-            let mut max_descent = base_descent;
-            for a in &line_atoms {
-                match a {
-                    MeasuredAtom::Text {
-                        ascent, descent, ..
-                    }
-                    | MeasuredAtom::Pill {
-                        ascent, descent, ..
-                    } => {
-                        max_ascent = max_ascent.max(*ascent);
-                        max_descent = max_descent.max(*descent);
-                    }
-                    MeasuredAtom::Math { mbox, .. } => {
-                        max_ascent = max_ascent.max(mbox.ascent + 2.0);
-                        max_descent = max_descent.max(mbox.descent + 2.0);
-                    }
-                    MeasuredAtom::HardBreak => {}
-                }
-            }
-
-            let natural_h = max_ascent + max_descent;
-            let extra_leading = (base_line_h - natural_h).max(4.0);
-            let line_h = natural_h + extra_leading;
-            let baseline_y = y_cursor + extra_leading * 0.5 + max_ascent;
-
-            let mut placed = Vec::new();
-            let mut x = 0.0f32;
-
-            // Coalesce consecutive Text atoms that share identical font_size, baseline_shift, and action.
-            let mut idx = 0;
-            while idx < line_atoms.len() {
-                match &line_atoms[idx] {
-                    MeasuredAtom::Text {
-                        style: first_style,
-                        action: first_action,
-                        ..
-                    } => {
-                        let group_scale = first_style.scale;
-                        let group_shift = first_style.baseline_shift_em;
-                        let group_action = first_action.clone();
-
-                        let mut combined = String::new();
-                        let mut runs: Vec<TextRun> = Vec::new();
-                        let mut j = idx;
-                        while j < line_atoms.len() {
-                            if let MeasuredAtom::Text {
-                                text,
-                                style,
-                                action,
-                                ..
-                            } = &line_atoms[j]
-                                && (style.scale - group_scale).abs() < 0.001
-                                && (style.baseline_shift_em - group_shift).abs() < 0.001
-                                && *action == group_action
-                            {
-                                combined.push_str(text);
-                                let font = self.body_font(style.weight, style.italic);
-                                // Merge consecutive identical TextRuns to minimize shaping runs.
-                                let merged = if let Some(prev) = runs.last_mut()
-                                    && prev.font == font
-                                    && prev.color == style.color
-                                    && prev.background_color == style.background
-                                    && prev.underline == style.underline
-                                    && prev.strikethrough == style.strikethrough
-                                {
-                                    prev.len += text.len();
-                                    true
-                                } else {
-                                    false
-                                };
-                                if !merged {
-                                    runs.push(TextRun {
-                                        len: text.len(),
-                                        font,
-                                        color: style.color,
-                                        background_color: style.background,
-                                        underline: style.underline,
-                                        strikethrough: style.strikethrough,
-                                    });
-                                }
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-
-                        let fs = (self.font_size * group_scale).max(10.0);
-                        let shaped = window.text_system().shape_line(
-                            SharedString::from(combined),
-                            px(fs),
-                            &runs,
-                            None,
-                        );
-                        let w = f32::from(shaped.width);
-                        placed.push(PlacedItem {
-                            x,
-                            width: w,
-                            action: group_action,
-                            kind: PlacedKind::ShapedText {
-                                shaped: Box::new(shaped),
-                                baseline_shift: group_shift * self.font_size,
-                            },
-                        });
-                        x += w;
-                        idx = j;
-                    }
-                    _ => {
-                        let atom = std::mem::replace(&mut line_atoms[idx], MeasuredAtom::HardBreak);
-                        match atom {
-                            MeasuredAtom::Pill {
-                                shaped,
-                                bg,
-                                hover_bg,
-                                border,
-                                radius,
-                                pad_x,
-                                pad_y,
-                                margin_x,
-                                baseline_shift,
-                                action,
-                                total_w,
-                                ..
-                            } => {
-                                let pill_w = total_w - margin_x * 2.0;
-                                placed.push(PlacedItem {
-                                    x: x + margin_x,
-                                    width: pill_w,
-                                    action,
-                                    kind: PlacedKind::Pill {
-                                        shaped,
-                                        bg,
-                                        hover_bg,
-                                        border,
-                                        radius,
-                                        pad_x,
-                                        pad_y,
-                                        baseline_shift,
-                                    },
-                                });
-                                x += total_w;
-                            }
-                            MeasuredAtom::Math {
-                                latex,
-                                occurrence,
-                                mbox,
-                                left_margin,
-                                right_margin,
-                            } => {
-                                let w = mbox.width;
-                                placed.push(PlacedItem {
-                                    x: x + left_margin,
-                                    width: w,
-                                    action: self
-                                        .inline_math_clickable
-                                        .then_some(InlineAction::InlineMath { latex, occurrence }),
-                                    kind: PlacedKind::Math { mbox },
-                                });
-                                x += w + left_margin + right_margin;
-                            }
-                            _ => {}
-                        }
-                        idx += 1;
-                    }
-                }
-            }
-
-            widest_line = widest_line.max(x);
-            visual_lines.push(VisualLine {
-                y_top: y_cursor,
-                baseline_y,
-                height: line_h,
-                content_width: x,
-                items: placed,
-            });
-            y_cursor += line_h;
-        }
-
-        let final_w = if max_width.is_finite() && max_width > 20.0 {
-            widest_line.min(max_width).ceil()
-        } else {
-            widest_line.ceil()
-        };
-        let final_h = y_cursor.max(base_line_h).ceil();
-
+        let computed = compute_inline_flow_atoms(
+            &self.atoms,
+            &self.theme,
+            self.font_size,
+            self.line_height_ratio,
+            max_width,
+            self.inline_math_clickable,
+            &GpuiTextShaper(window),
+        );
         FlowLayoutCache {
-            measured_width: max_width,
-            total_size: size(px(final_w), px(final_h)),
-            lines: visual_lines,
+            measured_width: computed.measured_width,
+            total_size: size(px(computed.total_width), px(computed.total_height)),
+            lines: computed.lines,
         }
     }
 }
@@ -1140,6 +1169,8 @@ impl Element for InlineFlowElement {
                         }
                         PlacedKind::Pill {
                             shaped,
+                            text_ascent: _,
+                            text_descent: _,
                             bg,
                             hover_bg,
                             border,

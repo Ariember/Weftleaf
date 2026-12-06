@@ -945,6 +945,7 @@ pub enum ActiveOverlay {
     ConfirmDeleteDocument {
         relative_path: String,
     },
+    ExportPdf(crate::pdf_export::PdfExportDialogState),
 }
 
 #[derive(Debug, Clone)]

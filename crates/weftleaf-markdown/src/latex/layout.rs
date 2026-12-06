@@ -5,9 +5,8 @@
 //! drawing primitives (`ShapedLine`, GPU quads, and vector strokes).
 
 use gpui_kit::{
-    App, BorderStyle, Bounds, Corners, Edges, Font, FontFallbacks, FontFeatures, FontStyle,
-    FontWeight, Hsla, PathBuilder, Pixels, ShapedLine, SharedString, TextAlign, TextRun, Window,
-    point, px, quad, size,
+    App, BorderStyle, Bounds, Corners, Edges, FontWeight, Hsla, PathBuilder, Pixels, ShapedLine,
+    TextAlign, Window, point, px, quad, size,
 };
 
 use super::ast::{
@@ -15,6 +14,7 @@ use super::ast::{
     StyleOverride,
 };
 use super::symbols::{to_blackboard_bold, to_calligraphic};
+use crate::text_shaper::{FontSpec, GpuiTextShaper, TextShaper};
 use crate::theme::MathTheme;
 
 /// TeX math rendering style hierarchy (*The TeXbook* Chapter 17).
@@ -68,13 +68,9 @@ pub enum PathCmd {
 /// Low-level GPU draw primitive positioned relative to a [`MathBox`] baseline origin `(0, 0)`.
 /// Positive `y` goes downward (below baseline); negative `y` goes upward (above baseline).
 #[derive(Clone)]
-pub enum MathDrawOp {
-    /// Pre-shaped GPUI text run; `baseline_y` is the Y coordinate of the glyph baseline.
-    Glyph {
-        x: f32,
-        baseline_y: f32,
-        shaped: Box<ShapedLine>,
-    },
+pub enum MathDrawOp<L = Box<ShapedLine>> {
+    /// Pre-shaped text run; `baseline_y` is the Y coordinate of the glyph baseline.
+    Glyph { x: f32, baseline_y: f32, shaped: L },
     /// Crisp rectangle (fraction bar, overline, underline, `\boxed{...}` border).
     Rect {
         x: f32,
@@ -95,8 +91,8 @@ pub enum MathDrawOp {
 }
 
 /// Measured mathematical box with baseline-relative geometry and pre-shaped draw list.
-#[derive(Clone, Default)]
-pub struct MathBox {
+#[derive(Clone)]
+pub struct MathBox<L = Box<ShapedLine>> {
     /// Total horizontal advance width (px).
     pub width: f32,
     /// Height above the baseline (positive px).
@@ -106,16 +102,28 @@ pub struct MathBox {
     /// Optional trailing italic overhang to tighten superscript spacing.
     pub italic_correction: f32,
     /// Positioned draw operations relative to `(0.0, baseline = 0.0)`.
-    pub ops: Vec<MathDrawOp>,
+    pub ops: Vec<MathDrawOp<L>>,
 }
 
-impl MathBox {
+impl<L> Default for MathBox<L> {
+    fn default() -> Self {
+        Self {
+            width: 0.0,
+            ascent: 0.0,
+            descent: 0.0,
+            italic_correction: 0.0,
+            ops: Vec::new(),
+        }
+    }
+}
+
+impl<L> MathBox<L> {
     pub fn total_height(&self) -> f32 {
         self.ascent + self.descent
     }
 
     /// Translates every primitive in this box by `(dx, dy)` and pushes them into `out`.
-    fn append_translated(self, dx: f32, dy: f32, out: &mut Vec<MathDrawOp>) {
+    fn append_translated(self, dx: f32, dy: f32, out: &mut Vec<MathDrawOp<L>>) {
         for op in self.ops {
             match op {
                 MathDrawOp::Glyph {
@@ -263,24 +271,42 @@ pub fn layout_math(
     theme: &MathTheme,
     window: &Window,
 ) -> MathBox {
+    layout_math_with(node, base_font_size, style, theme, &GpuiTextShaper(window))
+}
+
+/// Backend-neutral TeX math layout shared between live GPUI preview and PDF export.
+pub fn layout_math_with<S: TextShaper + ?Sized>(
+    node: &MathNode,
+    base_font_size: f32,
+    style: MathStyle,
+    theme: &MathTheme,
+    shaper: &S,
+) -> MathBox<S::Line> {
     let ctx = LayoutCtx {
         base_font_size,
         theme,
-        window,
+        shaper,
         variant: MathFontVariant::Normal,
     };
     ctx.layout_node(node, style)
 }
 
-#[derive(Clone, Copy)]
-struct LayoutCtx<'a> {
+struct LayoutCtx<'a, S: TextShaper + ?Sized> {
     base_font_size: f32,
     theme: &'a MathTheme,
-    window: &'a Window,
+    shaper: &'a S,
     variant: MathFontVariant,
 }
 
-impl<'a> LayoutCtx<'a> {
+impl<S: TextShaper + ?Sized> Clone for LayoutCtx<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: TextShaper + ?Sized> Copy for LayoutCtx<'_, S> {}
+
+impl<'a, S: TextShaper + ?Sized> LayoutCtx<'a, S> {
     fn font_size(self, style: MathStyle) -> f32 {
         (self.base_font_size * style.font_scale()).max(9.5)
     }
@@ -289,20 +315,16 @@ impl<'a> LayoutCtx<'a> {
         self.font_size(style) * 0.28
     }
 
-    fn math_font(self, italic: bool, bold: bool) -> Font {
-        let (family, fallbacks, style, weight) = match self.variant {
+    fn math_font(self, italic: bool, bold: bool) -> FontSpec {
+        let (family, fallbacks, is_italic, weight) = match self.variant {
             MathFontVariant::Normal => (
                 self.theme.math_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
+                vec![
                     "Cambria".to_string(),
                     "Times New Roman".to_string(),
                     self.theme.text_font_family.to_string(),
-                ])),
-                if italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                },
+                ],
+                italic,
                 if bold {
                     FontWeight::BOLD
                 } else {
@@ -311,144 +333,118 @@ impl<'a> LayoutCtx<'a> {
             ),
             MathFontVariant::Roman => (
                 self.theme.math_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
+                vec![
                     "Cambria".to_string(),
                     "Times New Roman".to_string(),
                     self.theme.text_font_family.to_string(),
-                ])),
-                FontStyle::Normal,
+                ],
+                false,
                 FontWeight::NORMAL,
             ),
             MathFontVariant::Italic => (
                 self.theme.math_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
-                    "Cambria".to_string(),
-                    "Times New Roman".to_string(),
-                ])),
-                FontStyle::Italic,
+                vec!["Cambria".to_string(), "Times New Roman".to_string()],
+                true,
                 FontWeight::NORMAL,
             ),
             MathFontVariant::Bold => (
                 self.theme.math_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
+                vec![
                     "Cambria".to_string(),
                     "Times New Roman".to_string(),
                     self.theme.text_font_family.to_string(),
-                ])),
-                if italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                },
+                ],
+                italic,
                 FontWeight::BOLD,
             ),
             MathFontVariant::Blackboard | MathFontVariant::Calligraphic => (
                 self.theme.math_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
-                    "Segoe UI Symbol".to_string(),
-                    "Cambria".to_string(),
-                ])),
-                FontStyle::Normal,
+                vec!["Segoe UI Symbol".to_string(), "Cambria".to_string()],
+                false,
                 FontWeight::NORMAL,
             ),
             MathFontVariant::Sans => (
                 self.theme.text_font_family.clone(),
-                None,
-                FontStyle::Normal,
+                Vec::new(),
+                false,
                 FontWeight::NORMAL,
             ),
             MathFontVariant::Monospace => (
                 self.theme.mono_font_family.clone(),
-                None,
-                FontStyle::Normal,
+                Vec::new(),
+                false,
                 FontWeight::NORMAL,
             ),
         };
 
-        Font {
+        FontSpec {
             family,
-            features: FontFeatures::default(),
             fallbacks,
             weight,
-            style,
+            italic: is_italic,
         }
     }
 
-    fn text_font(self, is_operator_name: bool) -> Font {
+    fn text_font(self, is_operator_name: bool) -> FontSpec {
         let (family, fallbacks) = if is_operator_name {
             (
                 self.theme.math_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
+                vec![
                     "Cambria".to_string(),
                     "Times New Roman".to_string(),
                     self.theme.text_font_family.to_string(),
-                ])),
+                ],
             )
         } else {
             (
                 self.theme.text_font_family.clone(),
-                Some(FontFallbacks::from_fonts(vec![
+                vec![
                     "Segoe UI".to_string(),
                     self.theme.math_font_family.to_string(),
-                ])),
+                ],
             )
         };
-        Font {
+        FontSpec {
             family,
-            features: FontFeatures::default(),
             fallbacks,
             weight: if self.variant == MathFontVariant::Bold {
                 FontWeight::BOLD
             } else {
                 FontWeight::NORMAL
             },
-            style: FontStyle::Normal,
+            italic: false,
         }
     }
 
     fn shape_glyph(
         self,
         text: &str,
-        font: Font,
+        font: FontSpec,
         size_px: f32,
         color: Hsla,
         italic: bool,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         if text.is_empty() {
             return MathBox::default();
         }
-        let shared = SharedString::from(text.to_string());
-        let run = TextRun {
-            len: shared.len(),
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = self
-            .window
-            .text_system()
-            .shape_line(shared, px(size_px), &[run], None);
-        let width = f32::from(shaped.width);
-        let ascent = f32::from(shaped.ascent);
-        let descent = f32::from(shaped.descent);
+        let shaped = self.shaper.shape_single(text, font, size_px, color);
+        let m = self.shaper.metrics(&shaped);
         // Tight visual italic overhang for serif math variables (improves `f^2`, `x_1`, `p(`).
         let italic_correction = if italic { size_px * 0.06 } else { 0.0 };
         MathBox {
-            width,
-            ascent,
-            descent,
+            width: m.width,
+            ascent: m.ascent,
+            descent: m.descent,
             italic_correction,
             ops: vec![MathDrawOp::Glyph {
                 x: 0.0,
                 baseline_y: 0.0,
-                shaped: Box::new(shaped),
+                shaped,
             }],
         }
     }
 
-    fn layout_node(self, node: &MathNode, style: MathStyle) -> MathBox {
+    fn layout_node(self, node: &MathNode, style: MathStyle) -> MathBox<S::Line> {
         match node {
             MathNode::Row(items) => self.layout_row(items, style),
             MathNode::Ident(ident) => {
@@ -573,7 +569,7 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn layout_row(self, items: &[MathNode], initial_style: MathStyle) -> MathBox {
+    fn layout_row(self, items: &[MathNode], initial_style: MathStyle) -> MathBox<S::Line> {
         let mut style = initial_style;
         let mut x = 0.0f32;
         let mut ascent = 0.0f32;
@@ -637,7 +633,7 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn layout_big_op(self, symbol: &str, is_word: bool, style: MathStyle) -> MathBox {
+    fn layout_big_op(self, symbol: &str, is_word: bool, style: MathStyle) -> MathBox<S::Line> {
         if is_word {
             let fs = self.font_size(style);
             return self.shape_glyph(symbol, self.text_font(true), fs, self.theme.color, false);
@@ -683,7 +679,7 @@ impl<'a> LayoutCtx<'a> {
         sub: Option<&MathNode>,
         sup: Option<&MathNode>,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let base_box = self.layout_node(base, style);
         let script_style = style.script_style();
         let sub_box = sub.map(|n| self.layout_node(n, script_style));
@@ -762,11 +758,11 @@ impl<'a> LayoutCtx<'a> {
 
     fn stack_limits_above_below(
         self,
-        base: MathBox,
-        over: Option<MathBox>,
-        under: Option<MathBox>,
+        base: MathBox<S::Line>,
+        over: Option<MathBox<S::Line>>,
+        under: Option<MathBox<S::Line>>,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let em = self.font_size(style);
         let gap_over = em * 0.02;
         let gap_under = em * 0.05;
@@ -810,7 +806,7 @@ impl<'a> LayoutCtx<'a> {
         den: &MathNode,
         frac_style: FracStyle,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let child_style = match frac_style {
             FracStyle::Display => MathStyle::Display,
             FracStyle::Text => MathStyle::Script,
@@ -914,7 +910,12 @@ impl<'a> LayoutCtx<'a> {
         core
     }
 
-    fn layout_sqrt(self, index: Option<&MathNode>, body: &MathNode, style: MathStyle) -> MathBox {
+    fn layout_sqrt(
+        self,
+        index: Option<&MathNode>,
+        body: &MathNode,
+        style: MathStyle,
+    ) -> MathBox<S::Line> {
         let em = self.font_size(style);
         let body_box = self.layout_node(body, style);
         let stroke_w = (em * 0.06).clamp(1.0, 1.5);
@@ -987,7 +988,7 @@ impl<'a> LayoutCtx<'a> {
         right: Delimiter,
         body: &MathNode,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let body_box = self.layout_node(body, style);
         self.wrap_box_with_delimiters(left, right, body_box, style)
     }
@@ -996,9 +997,9 @@ impl<'a> LayoutCtx<'a> {
         self,
         left: Delimiter,
         right: Delimiter,
-        body: MathBox,
+        body: MathBox<S::Line>,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let em = self.font_size(style);
         let axis = self.axis_height(style);
         // Symmetric vertical span around the math axis (TeX delimiter sizing rule).
@@ -1051,7 +1052,7 @@ impl<'a> LayoutCtx<'a> {
         bot_y: f32,
         stroke_w: f32,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let em = self.font_size(style);
         let height = bot_y - top_y;
         let mid_y = (top_y + bot_y) * 0.5;
@@ -1377,7 +1378,7 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn layout_boxed(self, inner: &MathNode, style: MathStyle) -> MathBox {
+    fn layout_boxed(self, inner: &MathNode, style: MathStyle) -> MathBox<S::Line> {
         let em = self.font_size(style);
         let child = self.layout_node(inner, style);
         let pad_x = em * 0.42;
@@ -1416,7 +1417,7 @@ impl<'a> LayoutCtx<'a> {
         over: Option<&MathNode>,
         under: Option<&MathNode>,
         style: MathStyle,
-    ) -> MathBox {
+    ) -> MathBox<S::Line> {
         let base_box = self.layout_node(base, style);
         let script_style = style.script_style();
         let over_box = over.map(|n| self.layout_node(n, script_style));
@@ -1424,7 +1425,12 @@ impl<'a> LayoutCtx<'a> {
         self.stack_limits_above_below(base_box, over_box, under_box, style)
     }
 
-    fn layout_accent(self, kind: AccentKind, body: &MathNode, style: MathStyle) -> MathBox {
+    fn layout_accent(
+        self,
+        kind: AccentKind,
+        body: &MathNode,
+        style: MathStyle,
+    ) -> MathBox<S::Line> {
         let em = self.font_size(style);
         let child = self.layout_node(body, style);
         let w = child.width.max(em * 0.45);
@@ -1571,7 +1577,12 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    fn layout_matrix(self, kind: MatrixKind, rows: &[Vec<MathNode>], style: MathStyle) -> MathBox {
+    fn layout_matrix(
+        self,
+        kind: MatrixKind,
+        rows: &[Vec<MathNode>],
+        style: MathStyle,
+    ) -> MathBox<S::Line> {
         if rows.is_empty() {
             return MathBox::default();
         }
@@ -1582,7 +1593,7 @@ impl<'a> LayoutCtx<'a> {
         };
 
         let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut measured_rows: Vec<Vec<MathBox>> = Vec::with_capacity(rows.len());
+        let mut measured_rows: Vec<Vec<MathBox<S::Line>>> = Vec::with_capacity(rows.len());
         let mut col_widths = vec![0.0f32; max_cols];
         let mut row_ascents = Vec::with_capacity(rows.len());
         let mut row_descents = Vec::with_capacity(rows.len());

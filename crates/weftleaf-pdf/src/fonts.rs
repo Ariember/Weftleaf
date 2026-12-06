@@ -472,6 +472,11 @@ impl FontBook {
                         bytes
                     }
                 },
+                #[allow(unreachable_patterns)]
+                _ => self
+                    .database
+                    .with_face_data(id, |data, _| Arc::<[u8]>::from(data))
+                    .ok_or_else(|| PdfError::Invalid("failed to read font face data".into()))?,
             };
             check_permissions(&parse_face(&bytes, info.index)?)?;
             let font = FontRef::from_index(&bytes, info.index)

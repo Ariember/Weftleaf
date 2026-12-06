@@ -1472,6 +1472,20 @@ impl WeftleafApp {
                 .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
                 .disabled(true),
         );
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("导出为 PDF")
+                    .icon(sized_icon(WeftleafIcon::FileDown, 14.0))
+                    .disabled(!is_md)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_export_pdf_for_path(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
 
         // ── Group 3: Copy path submenu ──
         popup = popup.separator();
@@ -1852,11 +1866,19 @@ impl WeftleafApp {
                 .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
                 .disabled(true),
         );
-        popup = popup.item(
-            PopupMenuItem::new("导出为 PDF")
-                .icon(sized_icon(WeftleafIcon::FileDown, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("导出为 PDF")
+                    .icon(sized_icon(WeftleafIcon::FileDown, 14.0))
+                    .disabled(!state.can_export_pdf())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_export_pdf_for_tab(tab_id, window, cx);
+                        });
+                    }),
+            );
+        }
 
         // ── Section 5: Find & Replace ──
         popup = popup.separator();
@@ -2095,12 +2117,20 @@ impl WeftleafApp {
                 PopupMenuItem::new("增加笔记属性")
                     .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
                     .disabled(true),
-            )
-            .item(
+            );
+        {
+            let app = app.clone();
+            popup = popup.item(
                 PopupMenuItem::new("导出为 PDF")
                     .icon(sized_icon(WeftleafIcon::FileDown, 14.0))
-                    .disabled(true),
+                    .disabled(!state.can_export_pdf())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_export_pdf_for_active_note(window, cx);
+                        });
+                    }),
             );
+        }
 
         // ── Section 3: Find & Replace ──
         popup = popup.separator();
@@ -2963,6 +2993,10 @@ impl TabContextMenuState {
     pub(crate) fn can_delete(&self) -> bool {
         self.relative_path.is_some() && self.vault_root.is_some() && !self.is_memory_vault
     }
+
+    pub(crate) fn can_export_pdf(&self) -> bool {
+        self.is_note && self.relative_path.is_some()
+    }
 }
 
 /// Extracts the editable stem of any vault file (stripping `.md`/`.markdown`/`.canvas` or last extension).
@@ -3046,6 +3080,10 @@ impl NoteMoreMenuState {
 
     pub(crate) fn can_delete(&self) -> bool {
         !self.relative_path.is_empty() && self.vault_root.is_some() && !self.is_memory_vault
+    }
+
+    pub(crate) fn can_export_pdf(&self) -> bool {
+        !self.relative_path.is_empty()
     }
 }
 
@@ -3236,6 +3274,7 @@ mod tests {
         assert!(note_state.can_reveal_in_sidebar());
         assert!(note_state.can_rename());
         assert!(note_state.can_delete());
+        assert!(note_state.can_export_pdf());
 
         let memory_note = TabContextMenuState {
             is_memory_vault: true,
@@ -3243,6 +3282,7 @@ mod tests {
         };
         assert!(!memory_note.can_rename());
         assert!(!memory_note.can_delete());
+        assert!(memory_note.can_export_pdf());
 
         let readonly_pinned_note = TabContextMenuState {
             pinned: true,
@@ -3274,6 +3314,7 @@ mod tests {
         assert!(!empty_tab.can_reveal_in_sidebar());
         assert!(!empty_tab.can_rename());
         assert!(!empty_tab.can_delete());
+        assert!(!empty_tab.can_export_pdf());
 
         let exe_preview = TabContextMenuState {
             relative_path: Some("tools/demo.exe".to_string()),
@@ -3306,6 +3347,7 @@ mod tests {
         assert!(note.can_reveal_in_sidebar());
         assert!(note.can_rename());
         assert!(note.can_delete());
+        assert!(note.can_export_pdf());
 
         let mem_note = NoteMoreMenuState {
             is_memory_vault: true,

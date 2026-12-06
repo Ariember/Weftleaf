@@ -139,6 +139,17 @@ impl ImageCache {
         self.entries.get(key)
     }
 
+    /// Snapshots all currently loaded preview images as lightweight `Arc<Image>` handles.
+    pub fn snapshot_loaded_images(&self) -> HashMap<ImageKey, Arc<Image>> {
+        self.entries
+            .iter()
+            .filter_map(|(k, v)| match v {
+                CachedImageState::Loaded(loaded) => Some((k.clone(), Arc::clone(&loaded.image))),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Marks `key` as loading and returns the token the completion must present.
     pub fn begin_load(&mut self, key: ImageKey) -> u64 {
         self.remove_entry(&key);
@@ -630,7 +641,7 @@ impl WeftleafApp {
 
 /// Computes the top-level Obsidian-style inline filename title when helpful (always shown when
 /// frontmatter properties exist or when the body doesn't already begin with the exact same H1).
-fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<String> {
+pub(crate) fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<String> {
     let file_stem = note_file_stem(relative_path);
     if file_stem.is_empty() {
         return None;

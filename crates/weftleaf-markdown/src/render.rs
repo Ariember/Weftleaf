@@ -1683,7 +1683,7 @@ fn count_headings_in_block(block: &Block) -> usize {
     }
 }
 
-fn callout_icon(kind: CalloutKind) -> MdIcon {
+pub(crate) fn callout_icon(kind: CalloutKind) -> MdIcon {
     match kind {
         CalloutKind::Abstract => MdIcon::Abstract,
         CalloutKind::Tip => MdIcon::Tip,
@@ -1697,7 +1697,7 @@ fn callout_icon(kind: CalloutKind) -> MdIcon {
     }
 }
 
-fn extract_media_inlines(inlines: &[Inline]) -> Vec<(String, String, bool, bool)> {
+pub(crate) fn extract_media_inlines(inlines: &[Inline]) -> Vec<(String, String, bool, bool)> {
     let mut out = Vec::new();
     for item in inlines {
         match item {
@@ -1727,7 +1727,7 @@ fn extract_media_inlines(inlines: &[Inline]) -> Vec<(String, String, bool, bool)
     out
 }
 
-fn has_visible_non_media(inlines: &[Inline]) -> bool {
+pub(crate) fn has_visible_non_media(inlines: &[Inline]) -> bool {
     inlines.iter().any(|i| match i {
         Inline::Image { .. } | Inline::WikiEmbed { .. } => false,
         Inline::Text(s) => !s.trim().is_empty(),

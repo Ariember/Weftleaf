@@ -324,7 +324,10 @@ impl WeftleafApp {
 
         let is_centered_modal = matches!(
             overlay,
-            ActiveOverlay::Settings | ActiveOverlay::VaultManager
+            ActiveOverlay::Settings
+                | ActiveOverlay::VaultManager
+                | ActiveOverlay::RenameDocument { .. }
+                | ActiveOverlay::ConfirmDeleteDocument { .. }
         );
         // Re-key the entrance per overlay kind so switching surfaces replays it.
         let enter_key: &'static str = match overlay {
@@ -335,6 +338,8 @@ impl WeftleafApp {
             ActiveOverlay::VaultManager => "overlay-enter-vault-manager",
             ActiveOverlay::AmbiguousLink { .. } => "overlay-enter-ambiguous",
             ActiveOverlay::UnresolvedLink { .. } => "overlay-enter-unresolved",
+            ActiveOverlay::RenameDocument { .. } => "overlay-enter-rename",
+            ActiveOverlay::ConfirmDeleteDocument { .. } => "overlay-enter-confirm-delete",
         };
         let card = match overlay {
             ActiveOverlay::QuickOpen => self.render_quick_open_card(p, cx),
@@ -350,6 +355,20 @@ impl WeftleafApp {
                 raw_target,
                 suggested_path,
             } => self.render_unresolved_link_card(raw_target, suggested_path, p, cx),
+            ActiveOverlay::RenameDocument {
+                relative_path,
+                is_markdown,
+                error,
+            } => self.render_rename_document_card(
+                relative_path,
+                *is_markdown,
+                error.as_deref(),
+                p,
+                cx,
+            ),
+            ActiveOverlay::ConfirmDeleteDocument { relative_path } => {
+                self.render_confirm_delete_card(relative_path, p, cx)
+            }
         };
 
         let scrim_alpha = if is_centered_modal { 0.32 } else { 0.24 };
@@ -1131,6 +1150,199 @@ impl WeftleafApp {
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.close_active_overlay(window, cx);
                             })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_rename_document_card(
+        &self,
+        relative_path: &str,
+        is_markdown: bool,
+        error: Option<&str>,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let title = if is_markdown {
+            "重命名笔记"
+        } else {
+            "重命名文件"
+        };
+        let subtitle = if is_markdown {
+            "将同时更新文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
+        } else {
+            "将修改当前文件名称，保留原有目录与扩展名。"
+        };
+
+        div()
+            .id("rename-document-card")
+            .w(px(460.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(18.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.text_secondary)
+                            .child(subtitle),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.5))
+                            .text_color(p.text_secondary)
+                            .child(format!("当前路径：{relative_path}")),
+                    ),
+            )
+            .child(Input::new(&self.rename_modal_input))
+            .when_some(error, |el, msg| {
+                el.child(
+                    div()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_err)
+                        .child(msg.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("rename-doc-cancel")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-doc-confirm")
+                            .primary()
+                            .compact()
+                            .label("确认重命名")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.confirm_rename_dialog(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_confirm_delete_card(
+        &self,
+        relative_path: &str,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+        let display_name = crate::views::display_note_name(file_name);
+        let target_note = if cfg!(windows) {
+            "文件将移至系统回收站，可在回收站中恢复。"
+        } else {
+            "删除后将从本地磁盘移除该文件，并关闭对应的已打开标签页。"
+        };
+        let confirm_label = if cfg!(windows) {
+            "移至回收站"
+        } else {
+            "确认删除"
+        };
+
+        div()
+            .id("confirm-delete-document-card")
+            .w(px(460.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(18.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(format!("确认删除「{display_name}」？")),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.text_secondary)
+                            .child(target_note),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.5))
+                            .text_color(p.text_secondary)
+                            .child(format!("路径：{relative_path}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("delete-doc-cancel")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("delete-doc-confirm-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(radius::SM)
+                            .bg(p.status_err)
+                            .text_color(gpui_kit::rgb(0xffffff))
+                            .text_size(ui_rem(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.confirm_delete_document(window, cx);
+                            }))
+                            .child(confirm_label),
                     ),
             )
             .into_any_element()

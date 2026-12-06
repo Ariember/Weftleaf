@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{
-    InputEvent, InputHit, InputHitArea, TextDecoration, Textarea, TextareaState,
+    Input, InputEvent, InputHit, InputHitArea, InputState, TextDecoration, Textarea, TextareaState,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, HighlightStyle, Hsla,
@@ -21,7 +21,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, canvas, div, px, relative, rgb, rgba,
 };
-use weftleaf_core::SourceId;
+use weftleaf_core::{SourceId, VaultKind, validate_user_file_stem};
 use weftleaf_markdown::{
     BlockActivation, HorizontalScrollBox, LiveMathPreview, MarkdownTheme, MathView, SourceSpan,
     display_math_initial_cursor_offset, extract_live_math_preview, find_inline_math_cursor_offset,
@@ -41,6 +41,45 @@ struct PendingPointerDrag {
     press_pos: Point<Pixels>,
     anchor_offset: Option<usize>,
     dragging: bool,
+}
+
+/// Which pane currently hosts an active inline document-title editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineTitleSurface {
+    Source,
+    Preview,
+}
+
+/// Active inline editing session for the top-level document filename title (in Preview or Source mode).
+pub struct InlineTitleEdit {
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub original_stem: String,
+    pub surface: InlineTitleSurface,
+    pub input: Entity<InputState>,
+    pub error_hint: Option<String>,
+    pub submitting: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl InlineTitleEdit {
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.input.read(cx).is_composing()
+    }
+}
+
+/// Extracts the editable filename stem of a Markdown note (stripping `.md`/`.markdown`).
+pub(crate) fn note_file_stem(relative_path: &str) -> &str {
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".markdown") {
+        &file_name[..file_name.len() - ".markdown".len()]
+    } else if lower.ends_with(".md") {
+        &file_name[..file_name.len() - ".md".len()]
+    } else {
+        file_name
+    }
+    .trim()
 }
 
 /// Active inline source-editing session for a single top-level Markdown block in the preview pane.
@@ -96,16 +135,228 @@ impl WeftleafApp {
         self.inline_edit
             .as_ref()
             .is_some_and(|edit| edit.is_composing(cx))
+            || self
+                .inline_title_edit
+                .as_ref()
+                .is_some_and(|edit| edit.is_composing(cx))
     }
 
     pub(crate) fn is_any_editor_composing(&self, cx: &App) -> bool {
         self.editor.is_composing(cx) || self.is_inline_edit_composing(cx)
     }
 
-    /// Drops any active inline block editor without changing window focus (used before document
-    /// switches, overlays, reloads, or when focus moves to the main source editor).
+    /// Drops any active inline block editor or inline title editor without changing window focus
+    /// (used before document switches, overlays, reloads, or when focus moves to the main source editor).
     pub(crate) fn dismiss_inline_block_edit(&mut self) {
         self.inline_edit = None;
+        self.inline_title_edit = None;
+    }
+
+    /// Activates in-place editing of the big filename title in either Preview or Source mode.
+    pub(crate) fn activate_inline_title_edit(
+        &mut self,
+        surface: InlineTitleSurface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == VaultKind::Memory)
+        {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let source_id = session.source_id;
+        let relative_path = session.relative_path.clone();
+        let stem = note_file_stem(&relative_path).to_string();
+
+        // Already editing this document's title on this surface -> just re-focus.
+        if let Some(existing) = self.inline_title_edit.as_ref()
+            && existing.source_id == source_id
+            && existing.surface == surface
+        {
+            existing.input.update(cx, |state, cx| {
+                state.focus(window, cx);
+            });
+            return;
+        }
+
+        // Exit any active body block edit first.
+        self.inline_edit = None;
+        self.inline_title_edit = None;
+
+        let initial_len = stem.len();
+        let initial_stem = stem.clone();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入笔记标题…")
+                .default_value(initial_stem)
+        });
+        input.update(cx, |state, cx| {
+            state.set_selected_range(initial_len..initial_len, cx);
+            state.focus(window, cx);
+        });
+
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(edit) = view.inline_title_edit.as_mut()
+                        && edit.source_id == source_id
+                        && edit.surface == surface
+                    {
+                        let current = edit.input.read(cx).value().to_string();
+                        edit.error_hint = if current.trim().is_empty() {
+                            None
+                        } else {
+                            validate_user_file_stem(&current).err().map(str::to_string)
+                        };
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    view.commit_inline_title_edit(true, window, cx);
+                }
+                InputEvent::Blur => {
+                    view.commit_inline_title_edit(false, window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        self.inline_title_edit = Some(InlineTitleEdit {
+            source_id,
+            relative_path,
+            original_stem: stem,
+            surface,
+            input,
+            error_hint: None,
+            submitting: false,
+            _subscriptions: vec![sub],
+        });
+        cx.notify();
+    }
+
+    /// Cancels inline title editing without renaming and restores workspace focus.
+    pub(crate) fn cancel_inline_title_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.inline_title_edit.take() {
+            if edit.surface == InlineTitleSurface::Source {
+                self.editor.focus(window, cx);
+            } else {
+                self.restore_focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Commits an active inline title edit (renaming file + syncing primary H1 via daemon IPC).
+    pub(crate) fn commit_inline_title_edit(
+        &mut self,
+        from_enter: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.inline_title_edit.as_mut() else {
+            return;
+        };
+        if edit.submitting || edit.is_composing(cx) {
+            return;
+        }
+        let raw_value = edit.input.read(cx).value().to_string();
+        let trimmed = raw_value.trim();
+        let surface = edit.surface;
+
+        if trimmed.is_empty() || trimmed == edit.original_stem {
+            self.inline_title_edit = None;
+            if from_enter && surface == InlineTitleSurface::Source {
+                self.editor.focus(window, cx);
+            } else if from_enter {
+                self.restore_focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        match validate_user_file_stem(trimmed) {
+            Ok(clean_stem) => {
+                edit.submitting = true;
+                let rel = edit.relative_path.clone();
+                self.inline_title_edit = None;
+                let focus_editor = from_enter && surface == InlineTitleSurface::Source;
+                self.execute_rename_document(rel, clean_stem, focus_editor, window, cx);
+            }
+            Err(msg) => {
+                if from_enter {
+                    edit.error_hint = Some(msg.to_string());
+                    cx.notify();
+                } else {
+                    self.inline_title_edit = None;
+                    self.info_notice = Some(format!("重命名未生效：{msg}"));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Renders the borderless large-title inline editor when `surface` is currently editing `source_id`.
+    pub(crate) fn render_inline_title_editor(
+        &self,
+        source_id: SourceId,
+        surface: InlineTitleSurface,
+        font_family: SharedString,
+        font_size: f32,
+        text_color: Hsla,
+        mb_px: f32,
+    ) -> Option<AnyElement> {
+        let edit = self.inline_title_edit.as_ref()?;
+        if edit.source_id != source_id || edit.surface != surface {
+            return None;
+        }
+        let error_hint = edit.error_hint.clone();
+        let error_color = self.palette.status_err;
+
+        let input_el = Input::new(&edit.input)
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .font_family(font_family)
+            .text_size(px(font_size))
+            .font_weight(FontWeight::BOLD)
+            .line_height(relative(1.28))
+            .text_color(text_color);
+
+        let mut container = div()
+            .id(match surface {
+                InlineTitleSurface::Source => "weftleaf-source-title-editor",
+                InlineTitleSurface::Preview => "weftleaf-preview-title-editor",
+            })
+            .flex()
+            .flex_col()
+            .w_full()
+            .mb(px(mb_px))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(input_el);
+
+        if let Some(err) = error_hint {
+            container = container.child(
+                div()
+                    .mt(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(error_color)
+                    .child(err),
+            );
+        }
+
+        Some(container.into_any_element())
     }
 
     /// Exits inline block editing, restores the rendered preview block, flushes pending real-time
@@ -182,6 +433,7 @@ impl WeftleafApp {
 
         // Switching from another block: previous edits are already synced live into `self.editor`.
         self.inline_edit = None;
+        self.inline_title_edit = None;
 
         let cursor_offset = if let Some((latex, occurrence)) =
             activation.clicked_inline_math.as_ref()

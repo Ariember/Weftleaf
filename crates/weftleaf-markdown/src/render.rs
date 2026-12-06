@@ -67,6 +67,7 @@ pub type TagCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 pub type TaskToggleCallback = Rc<dyn Fn(SourceSpan, bool, &mut Window, &mut App) + 'static>;
 pub type BlockClickCallback = Rc<dyn Fn(u32, &mut Window, &mut App) + 'static>;
 pub type BlockActivateCallback = Rc<dyn Fn(BlockActivation, &mut Window, &mut App) + 'static>;
+pub type TitleActivateCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type BackgroundMouseDownCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type ImageRenderer = Rc<dyn Fn(ImageRenderRequest, &MarkdownTheme) -> AnyElement + 'static>;
 
@@ -76,6 +77,8 @@ pub struct MarkdownView<'a> {
     document: &'a MarkdownDocument,
     theme: MarkdownTheme,
     document_title: Option<String>,
+    document_title_element: Option<AnyElement>,
+    on_title_activate: Option<TitleActivateCallback>,
     show_frontmatter: bool,
     compact_padding: bool,
     mermaid_scope: u64,
@@ -105,6 +108,8 @@ impl<'a> MarkdownView<'a> {
             document,
             theme: theme.clone(),
             document_title: None,
+            document_title_element: None,
+            on_title_activate: None,
             show_frontmatter: true,
             compact_padding: false,
             mermaid_scope: 0,
@@ -131,6 +136,18 @@ impl<'a> MarkdownView<'a> {
         if !t.trim().is_empty() {
             self.document_title = Some(t);
         }
+        self
+    }
+
+    /// Replaces the rendered top-level note title with a custom element (e.g. inline title editor).
+    pub fn document_title_element(mut self, element: AnyElement) -> Self {
+        self.document_title_element = Some(element);
+        self
+    }
+
+    /// Invoked when the user clicks the rendered top-level note title to edit it inline.
+    pub fn on_title_activate(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_title_activate = Some(Rc::new(handler));
         self
     }
 
@@ -1382,19 +1399,30 @@ impl<'a> IntoElement for MarkdownView<'a> {
             .gap(px(2.0));
 
         // Optional top note title (matches Obsidian inline title above "笔记属性")
-        if let Some(title) = &self.document_title {
+        if let Some(title_el) = self.document_title_element.take() {
+            column = column.child(title_el);
+        } else if let Some(title) = &self.document_title {
             let title_scale = if self.compact_padding { 1.56 } else { 1.72 };
-            column = column.child(
-                div()
-                    .w_full()
-                    .mb(px(10.0))
-                    .font_family(t.body_font_family.clone())
-                    .text_size(px(t.base_font_size * title_scale))
-                    .line_height(relative(1.28))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(t.text_heading)
-                    .child(SharedString::from(title.clone())),
-            );
+            let mut title_div = div()
+                .id("md-document-title")
+                .w_full()
+                .mb(px(10.0))
+                .font_family(t.body_font_family.clone())
+                .text_size(px(t.base_font_size * title_scale))
+                .line_height(relative(1.28))
+                .font_weight(FontWeight::BOLD)
+                .text_color(t.text_heading)
+                .child(SharedString::from(title.clone()));
+            if let Some(on_title_activate) = self.on_title_activate.take() {
+                title_div = title_div.cursor_text().on_mouse_down(
+                    MouseButton::Left,
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_title_activate(window, cx);
+                    },
+                );
+            }
+            column = column.child(title_div);
         }
 
         // Frontmatter "笔记属性" panel (or inline source editor when active)

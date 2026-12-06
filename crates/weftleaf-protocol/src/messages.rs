@@ -3,21 +3,22 @@ use weftleaf_core::{
     ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
     ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
     CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonInstanceId, DaemonStatus,
-    DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    EnsureMemoryPartitionRequest, GetProjectContextRequest, GetProjectContextResponse, HealthInfo,
-    ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
-    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
-    MemoryStorageStatus, MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument,
-    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
-    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, ReadSourceRequest,
-    ReadSourceResponse, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
-    ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
-    RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
-    SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
-    UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    DeactivateRuleRequest, DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport,
+    DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
+    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
+    MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
+    ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse,
+    QuickOpenItem, QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
+    RecoveryDraftSummary, RenameDocumentRequest, RenameDocumentResponse, RequestId,
+    ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest,
+    RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
+    UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest,
+    VaultId, VaultKind, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -28,6 +29,7 @@ pub const CAPABILITY_DIAGNOSTICS: &str = "diagnostics";
 pub const CAPABILITY_VAULT: &str = "vault";
 pub const CAPABILITY_VAULT_MANAGE: &str = "vault_manage";
 pub const CAPABILITY_DOCUMENTS: &str = "documents";
+pub const CAPABILITY_DOCUMENT_MANAGE: &str = "document_manage";
 pub const CAPABILITY_RECOVERY: &str = "recovery";
 pub const CAPABILITY_CONFIG: &str = "config";
 pub const CAPABILITY_INDEX: &str = "index";
@@ -52,6 +54,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_VAULT,
     CAPABILITY_VAULT_MANAGE,
     CAPABILITY_DOCUMENTS,
+    CAPABILITY_DOCUMENT_MANAGE,
     CAPABILITY_RECOVERY,
     CAPABILITY_CONFIG,
     CAPABILITY_INDEX,
@@ -143,6 +146,8 @@ pub enum ServiceRequest {
     },
     CreateDocument(CreateDocumentRequest),
     SaveDocument(SaveDocumentRequest),
+    RenameDocument(RenameDocumentRequest),
+    DeleteDocument(DeleteDocumentRequest),
     SaveRecoveryDraft(RecoveryDraftRequest),
     CheckDocumentState {
         vault_id: VaultId,
@@ -272,6 +277,7 @@ impl ServiceRequest {
             | Self::SaveDocument(_)
             | Self::CheckDocumentState { .. }
             | Self::ReadLocalImage { .. } => CAPABILITY_DOCUMENTS,
+            Self::RenameDocument(_) | Self::DeleteDocument(_) => CAPABILITY_DOCUMENT_MANAGE,
             Self::SaveRecoveryDraft(_)
             | Self::ListRecoveries { .. }
             | Self::ResolveRecoveries { .. } => CAPABILITY_RECOVERY,
@@ -330,6 +336,8 @@ pub enum ServiceResponse {
     DocumentOpened(Box<OpenedDocument>),
     DocumentCreated(Box<OpenedDocument>),
     DocumentSaved(SaveDocumentOutcome),
+    DocumentRenamed(Box<RenameDocumentResponse>),
+    DocumentDeleted(DeleteDocumentResponse),
     RecoveryDraftSaved(RecoveryDraftSummary),
     DocumentStateChecked(DocumentExternalState),
     RecoveriesListed(Vec<RecoveryDraftSummary>),
@@ -441,6 +449,7 @@ mod tests {
 
     #[test]
     fn required_capabilities_are_advertised_by_current_daemon() {
+        use weftleaf_core::OperationId;
         let requests = [
             ServiceRequest::Health,
             ServiceRequest::GetStatus,
@@ -510,6 +519,20 @@ mod tests {
                 scope: MemoryScope::Global,
                 name: None,
             }),
+            ServiceRequest::RenameDocument(RenameDocumentRequest {
+                vault_id: VaultId::new(),
+                relative_path: "old.md".to_string(),
+                new_name: "new".to_string(),
+                sync_primary_heading: true,
+                expected_revision: None,
+                operation_id: OperationId::new(),
+            }),
+            ServiceRequest::DeleteDocument(DeleteDocumentRequest {
+                vault_id: VaultId::new(),
+                relative_path: "old.md".to_string(),
+                move_to_trash: true,
+                operation_id: OperationId::new(),
+            }),
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
@@ -543,6 +566,16 @@ mod tests {
         assert!(!requests[20].is_allowed_for_scoped_binding());
         assert!(!requests[21].is_allowed_for_scoped_binding());
         assert!(!requests[18].is_allowed_for_scoped_binding());
+        assert_eq!(
+            requests[22].required_capability(),
+            CAPABILITY_DOCUMENT_MANAGE
+        );
+        assert_eq!(
+            requests[23].required_capability(),
+            CAPABILITY_DOCUMENT_MANAGE
+        );
+        assert!(!requests[22].is_allowed_for_scoped_binding());
+        assert!(!requests[23].is_allowed_for_scoped_binding());
         for req in &requests {
             let cap = req.required_capability();
             assert!(

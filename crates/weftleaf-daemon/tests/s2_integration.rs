@@ -5,15 +5,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use weftleaf_core::{
-    BufferRevision, CreateDocumentRequest, DocumentWriteOptions, ErrorCode, FilePreviewCategory,
-    FilePreviewContent, GraphNodeKind, ImageDimensions, ImportFilesRequest, LinkKind,
-    LinkResolutionStatus, LocalImageFormat, LocateSourceRequest, LocateSourceResponse, OperationId,
-    QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SearchNotesRequest, SourceRange, VaultGraphRequest,
+    BufferRevision, CreateDocumentRequest, DeleteDocumentRequest, DocumentWriteOptions, ErrorCode,
+    FilePreviewCategory, FilePreviewContent, GraphNodeKind, ImageDimensions, ImportFilesRequest,
+    LinkKind, LinkResolutionStatus, LocalImageFormat, LocateSourceRequest, LocateSourceResponse,
+    OperationId, QuickOpenRequest, RecoveryDraftRequest, RenameDocumentRequest, ResolveLinkRequest,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SearchNotesRequest,
+    SourceRange, VaultGraphRequest,
 };
 use weftleaf_protocol::{
-    CAPABILITY_ATTACHMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT,
-    ClientKind, DAEMON_CAPABILITIES, ProfilePaths, try_connect_existing,
+    CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
+    CAPABILITY_IMPORT, ClientKind, DAEMON_CAPABILITIES, ProfilePaths, try_connect_existing,
 };
 
 struct DaemonProcessGuard(Option<Child>);
@@ -1135,6 +1136,103 @@ async fn daemon_import_files_copies_into_target_folder_and_indexes_markdown() {
                     .iter()
                     .any(|hit| hit.relative_path == "notes/拖拽导入测试.md")
             })
+            .unwrap_or(false)
+    });
+}
+
+#[tokio::test]
+async fn daemon_rename_and_delete_document_sync_heading_and_converge_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile_dir = tmp.path().join("profile");
+    let vault_dir = tmp.path().join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    assert!(conn.handshake.has_capability(CAPABILITY_DOCUMENT_MANAGE));
+
+    let vault = conn
+        .client
+        .open_vault(vault_dir.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    let created = conn
+        .client
+        .create_document(CreateDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "实验报告 副本.md".to_string(),
+            content: "# 实验报告 副本\n\n滤波器测量唯一检索词。\n".to_string(),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
+        })
+        .await
+        .unwrap();
+
+    // Rename via daemon IPC updates both filename and primary H1 heading.
+    let renamed = conn
+        .client
+        .rename_document(RenameDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: created.relative_path.clone(),
+            new_name: "滤波器实验定稿".to_string(),
+            sync_primary_heading: true,
+            expected_revision: Some(created.revision.clone()),
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.source_id, Some(created.source_id));
+    assert_eq!(renamed.new_relative_path, "滤波器实验定稿.md");
+    assert!(renamed.heading_updated);
+    assert_eq!(
+        renamed.updated_content.as_deref(),
+        Some("# 滤波器实验定稿\n\n滤波器测量唯一检索词。\n")
+    );
+    assert!(!vault_dir.join("实验报告 副本.md").exists());
+    assert!(vault_dir.join("滤波器实验定稿.md").is_file());
+
+    // Derived index converges to the renamed path and removes the old path.
+    wait_until!(Duration::from_secs(5), {
+        conn.client
+            .search_notes(SearchNotesRequest {
+                vault_id: vault.vault_id,
+                query: "滤波器测量唯一检索词".to_string(),
+                tag_filter: None,
+                limit: Some(10),
+                cursor: None,
+            })
+            .await
+            .map(|res| res.hits.len() == 1 && res.hits[0].relative_path == "滤波器实验定稿.md")
+            .unwrap_or(false)
+    });
+
+    // Delete via daemon IPC removes file and purges derived search index.
+    let deleted = conn
+        .client
+        .delete_document(DeleteDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "滤波器实验定稿.md".to_string(),
+            move_to_trash: false,
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted.source_id, Some(created.source_id));
+    assert!(!vault_dir.join("滤波器实验定稿.md").exists());
+
+    wait_until!(Duration::from_secs(5), {
+        conn.client
+            .search_notes(SearchNotesRequest {
+                vault_id: vault.vault_id,
+                query: "滤波器测量唯一检索词".to_string(),
+                tag_filter: None,
+                limit: Some(10),
+                cursor: None,
+            })
+            .await
+            .map(|res| res.hits.is_empty())
             .unwrap_or(false)
     });
 }

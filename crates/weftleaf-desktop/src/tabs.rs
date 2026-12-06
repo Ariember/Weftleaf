@@ -503,11 +503,12 @@ impl TabManager {
         (Some(next_id) != self.active_id).then_some(next_id)
     }
 
-    /// Propagates a title-synced filename rename across every open tab and its history.
+    /// Propagates a file rename across every open tab (notes, canvases, file previews) and history.
     pub fn rename_note(&mut self, old_path: &str, new_path: &str) {
         for tab in &mut self.tabs {
-            if let TabTarget::Note { relative_path } | TabTarget::Canvas { relative_path } =
-                &mut tab.target
+            if let TabTarget::Note { relative_path }
+            | TabTarget::Canvas { relative_path }
+            | TabTarget::FilePreview { relative_path } = &mut tab.target
                 && relative_path.eq_ignore_ascii_case(old_path)
             {
                 *relative_path = new_path.to_string();
@@ -522,8 +523,54 @@ impl TabManager {
             {
                 canvas.relative_path = new_path.to_string();
             }
+            if let Some(fp) = tab.file_preview.as_mut()
+                && fp.preview.relative_path.eq_ignore_ascii_case(old_path)
+            {
+                fp.preview.relative_path = new_path.to_string();
+            }
             tab.history.rename_note(old_path, new_path);
         }
+    }
+
+    /// Force-closes every tab (including pinned tabs) pointing to a deleted file path and purges
+    /// that path from remaining tabs' navigation histories. Returns `true` if the active tab was
+    /// closed.
+    pub fn close_tabs_for_path(&mut self, deleted_path: &str) -> bool {
+        let prev_active_idx = self.active_index();
+        let active_was_deleted = self.active().is_some_and(|tab| {
+            tab.target
+                .relative_path()
+                .is_some_and(|p| p.eq_ignore_ascii_case(deleted_path))
+        });
+
+        self.tabs.retain(|tab| {
+            !tab.target
+                .relative_path()
+                .is_some_and(|p| p.eq_ignore_ascii_case(deleted_path))
+        });
+
+        for tab in &mut self.tabs {
+            tab.history.remove_note(deleted_path);
+        }
+
+        if self
+            .last_non_graph_id
+            .is_some_and(|id| self.get(id).is_none())
+        {
+            self.last_non_graph_id = None;
+        }
+
+        if active_was_deleted {
+            self.active_id = if self.tabs.is_empty() {
+                None
+            } else {
+                let next_idx = prev_active_idx
+                    .unwrap_or(0)
+                    .min(self.tabs.len().saturating_sub(1));
+                Some(self.tabs[next_idx].id)
+            };
+        }
+        active_was_deleted
     }
 
     /// Propagates a committed save revision to any inactive tabs showing the same `SourceId`.
@@ -866,5 +913,34 @@ mod tests {
         mgr.rename_note("未命名.canvas", "架构白板.canvas");
         assert_eq!(mgr.get(tid).unwrap().title(), "架构白板");
         assert!(mgr.get(tid).unwrap().target.matches_path("架构白板.canvas"));
+    }
+
+    #[test]
+    fn close_tabs_for_path_removes_pinned_and_prunes_history() {
+        let mut mgr = TabManager::new();
+        let t1 = mgr.open_new_tab(
+            note("实验报告 副本.md"),
+            ViewMode::Preview,
+            MermaidDisplayMode::Diagram,
+            true,
+        );
+        mgr.toggle_pin(t1);
+        let t2 = mgr.open_new_tab(
+            note("保留笔记.md"),
+            ViewMode::Source,
+            MermaidDisplayMode::Diagram,
+            false,
+        );
+        mgr.get_mut(t2)
+            .unwrap()
+            .history
+            .push_visit(crate::view_models::NavTarget::Note(
+                "实验报告 副本.md".to_string(),
+            ));
+
+        assert!(mgr.close_tabs_for_path("实验报告 副本.md"));
+        assert_eq!(mgr.len(), 1);
+        assert_eq!(mgr.active_id(), Some(t2));
+        assert_eq!(mgr.get_mut(t2).unwrap().history.go_back(None), None);
     }
 }

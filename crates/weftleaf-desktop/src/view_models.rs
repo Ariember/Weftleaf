@@ -937,6 +937,14 @@ pub enum ActiveOverlay {
         raw_target: String,
         suggested_path: String,
     },
+    RenameDocument {
+        relative_path: String,
+        is_markdown: bool,
+        error: Option<String>,
+    },
+    ConfirmDeleteDocument {
+        relative_path: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1009,11 +1017,20 @@ impl NavigationHistory {
     pub fn rename_note(&mut self, old_path: &str, new_path: &str) {
         for slot in self.back.iter_mut().chain(self.forward.iter_mut()) {
             if let NavTarget::Note(path) = slot
-                && path == old_path
+                && path.eq_ignore_ascii_case(old_path)
             {
                 *path = new_path.to_string();
             }
         }
+    }
+
+    pub fn remove_note(&mut self, deleted_path: &str) {
+        self.back.retain(|slot| {
+            !matches!(slot, NavTarget::Note(path) if path.eq_ignore_ascii_case(deleted_path))
+        });
+        self.forward.retain(|slot| {
+            !matches!(slot, NavTarget::Note(path) if path.eq_ignore_ascii_case(deleted_path))
+        });
     }
 
     pub fn clear(&mut self) {

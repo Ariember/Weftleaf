@@ -573,6 +573,35 @@ impl StateDb {
         })
     }
 
+    /// Looks up an active `source_identity` record by `(vault_id, relative_path)` without creating one.
+    pub fn find_source_identity_by_path(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<Option<SourceIdentityRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT source_id, last_known_revision FROM source_identity
+                 WHERE vault_id = ?1 AND relative_path = ?2 AND status = 'active'",
+                params![vault_id.to_string(), relative_path],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some((sid_str, rev_str)) = row else {
+            return Ok(None);
+        };
+        let source_id = SourceId::from_str(&sid_str)?;
+        Ok(Some(SourceIdentityRecord {
+            source_id,
+            vault_id,
+            relative_path: relative_path.to_string(),
+            last_known_revision: rev_str.map(SourceRevision::parse).transpose()?,
+        }))
+    }
+
     pub fn update_source_revision(
         &self,
         source_id: SourceId,

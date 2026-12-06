@@ -8,25 +8,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use weftleaf_core::text::validate_document_size;
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DirectoryEntry,
-    DirectoryEntryKind, DirectoryListing, DocumentExternalState, ErrorCode,
-    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, ImportFilesRequest,
-    ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding, LocalImageAsset,
-    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
-    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
-    MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
-    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryAuthorKind,
-    MemoryId, MemoryKind, MemoryScope, MemoryTrustState, OpenedDocument, OpenedFilePreview,
-    OperationId, READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest, RecoveryDraftSummary,
-    RecoveryKind, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SkippedImportEntry, SourceId, SourceRevision, TextEncodingInfo, UserConfig,
-    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind,
-    VaultManifest, VaultStoragePort, VaultSummary, can_open_with_system, decode_preview_text_bytes,
-    decode_utf8_document, detect_image_format_from_bytes_and_path, detect_image_format_strict,
-    encode_utf8_document, extension_lower, extract_memory_header, format_file_size,
-    inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
-    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
-    validate_image_dimensions, validate_vault_kind_and_scope,
+    ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DeleteDocumentRequest,
+    DeleteDocumentResponse, DirectoryEntry, DirectoryEntryKind, DirectoryListing,
+    DocumentExternalState, DocumentReadMode, ErrorCode, FULL_INTERACTIVE_MAX_BYTES,
+    FilePreviewCategory, FilePreviewContent, ImportFilesRequest, ImportFilesResponse,
+    ImportedFileEntry, IndexState, LineEnding, LocalImageAsset, LocalImageFormat,
+    MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SOURCES,
+    MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MAX_MEMORY_SNAPSHOTS_PER_ENTRY,
+    MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES,
+    MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryAuthorKind, MemoryId, MemoryKind,
+    MemoryScope, MemoryTrustState, OpenedDocument, OpenedFilePreview, OperationId,
+    READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
+    RenameDocumentRequest, RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SourceId, SourceRevision,
+    TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION,
+    VAULT_MARKER_DIR, VaultId, VaultKind, VaultManifest, VaultStoragePort, VaultSummary,
+    can_open_with_system, decode_preview_text_bytes, decode_utf8_document,
+    detect_image_format_from_bytes_and_path, detect_image_format_strict, encode_utf8_document,
+    extension_lower, extract_memory_header, format_file_size, inspect_image_dimensions,
+    inspect_pdf_version, language_label_for_path, mime_hint_for_path, parse_delimited_table,
+    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
+    validate_user_file_stem, validate_vault_kind_and_scope,
 };
 
 use crate::config_store;
@@ -37,7 +39,8 @@ use crate::path_security::{
 };
 use crate::state_db::{StateDb, now_unix_ms};
 use crate::win_replace::{
-    ReplacementBackup, rename_file_no_overwrite, replace_existing_file_with_backup,
+    ReplacementBackup, move_file_to_trash, rename_file_no_overwrite,
+    replace_existing_file_with_backup,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 200;
@@ -1462,6 +1465,344 @@ impl VaultStoragePort for LocalVaultStorage {
             "document saved cleanly"
         );
         Ok(outcome)
+    }
+
+    fn rename_document(
+        &self,
+        req: RenameDocumentRequest,
+    ) -> Result<RenameDocumentResponse, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        if vault.kind == VaultKind::Memory {
+            return Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                "记忆库条目文件名由系统管理，不支持直接重命名",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let old_rel = validate_relative_path(&req.relative_path, false)?;
+        let old_abs = resolve_within_vault(&vault.root_path, &old_rel, true)?;
+        let meta = std::fs::symlink_metadata(&old_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取待重命名文件属性: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持重命名普通文件，不支持目录或符号链接",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let (dir_prefix, _old_stem, old_ext) = split_relative_dir_stem_ext(&old_rel);
+        let is_md = is_markdown_path(&old_rel);
+        let raw_trimmed = req.new_name.trim();
+        let stripped_name = if !old_ext.is_empty()
+            && raw_trimmed
+                .to_ascii_lowercase()
+                .ends_with(&old_ext.to_ascii_lowercase())
+        {
+            &raw_trimmed[..raw_trimmed.len() - old_ext.len()]
+        } else if is_md {
+            if raw_trimmed.to_ascii_lowercase().ends_with(".markdown") {
+                &raw_trimmed[..raw_trimmed.len() - ".markdown".len()]
+            } else if raw_trimmed.to_ascii_lowercase().ends_with(".md") {
+                &raw_trimmed[..raw_trimmed.len() - ".md".len()]
+            } else {
+                raw_trimmed
+            }
+        } else {
+            raw_trimmed
+        };
+
+        let clean_stem = validate_user_file_stem(stripped_name).map_err(|msg| {
+            CoreError::new(ErrorCode::InvalidPath, msg).with_operation_id(req.operation_id)
+        })?;
+
+        let new_rel = validate_relative_path(
+            &join_relative_dir_stem_ext(dir_prefix, &clean_stem, old_ext),
+            false,
+        )?;
+        let new_abs = resolve_within_vault(&vault.root_path, &new_rel, false)?;
+
+        let existing_identity = self
+            .state_db
+            .find_source_identity_by_path(req.vault_id, &old_rel)?;
+        let _source_lock_guard = existing_identity
+            .as_ref()
+            .map(|id| self.source_mutex(id.source_id));
+        let _locked = match _source_lock_guard.as_ref() {
+            Some(lock) => Some(lock.lock().map_err(|_| {
+                CoreError::new(ErrorCode::Internal, "source lock poisoned")
+                    .with_operation_id(req.operation_id)
+            })?),
+            None => None,
+        };
+
+        let path_changed = new_rel != old_rel;
+        let is_case_only_rename = path_changed && new_rel.eq_ignore_ascii_case(&old_rel);
+        if path_changed && !is_case_only_rename && new_abs.exists() {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                format!("目标位置已存在同名文件：{new_rel}"),
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true));
+        }
+
+        let need_read = (is_md && req.sync_primary_heading) || req.expected_revision.is_some();
+        let mut original_bytes: Option<Vec<u8>> = None;
+        let mut observed_revision: Option<SourceRevision> = None;
+        let mut candidate_bytes: Option<Vec<u8>> = None;
+        let mut updated_content: Option<String> = None;
+        let mut final_revision: Option<SourceRevision> = None;
+
+        if need_read {
+            let disk_bytes = std::fs::read(&old_abs).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::SourceUnreadable,
+                    format!("无法读取文件内容: {err}"),
+                )
+                .with_operation_id(req.operation_id)
+            })?;
+            let rev = SourceRevision::from_bytes(&disk_bytes);
+            if let Some(expected) = &req.expected_revision
+                && expected != &rev
+            {
+                return Err(CoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "文件已被外部修改，请先刷新后再重命名",
+                )
+                .with_operation_id(req.operation_id)
+                .with_recoverable(true));
+            }
+            observed_revision = Some(rev.clone());
+            final_revision = Some(rev);
+
+            if is_md
+                && req.sync_primary_heading
+                && validate_document_size(disk_bytes.len() as u64).is_ok()
+                && let Ok(decoded) = decode_utf8_document(&disk_bytes)
+                && matches!(decoded.read_mode, DocumentReadMode::Editable)
+                && let Some(replaced) = weftleaf_core::markdown::replace_primary_heading(
+                    &decoded.editor_text,
+                    &clean_stem,
+                )
+                && replaced != decoded.editor_text
+            {
+                let encoded = encode_utf8_document(&replaced, decoded.encoding, None)?;
+                final_revision = Some(SourceRevision::from_bytes(&encoded));
+                candidate_bytes = Some(encoded);
+                updated_content = Some(replaced);
+            }
+            original_bytes = Some(disk_bytes);
+        }
+
+        let heading_updated = candidate_bytes.is_some();
+        if !path_changed && !heading_updated {
+            return Ok(RenameDocumentResponse {
+                source_id: existing_identity.map(|id| id.source_id),
+                old_relative_path: old_rel,
+                new_relative_path: new_rel,
+                new_revision: final_revision,
+                updated_content: None,
+                heading_updated: false,
+            });
+        }
+
+        if path_changed {
+            rename_file_no_overwrite(&old_abs, &new_abs, is_case_only_rename).map_err(|err| {
+                let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    ErrorCode::RevisionConflict
+                } else {
+                    ErrorCode::PermissionDenied
+                };
+                CoreError::new(code, format!("重命名文件失败: {err}"))
+                    .with_operation_id(req.operation_id)
+                    .with_recoverable(true)
+            })?;
+        }
+
+        let target_abs = if path_changed { &new_abs } else { &old_abs };
+        if let Some(ref bytes) = candidate_bytes {
+            let parent = target_abs.parent().ok_or_else(|| {
+                CoreError::new(ErrorCode::InvalidPath, "目标文件缺少父目录")
+                    .with_operation_id(req.operation_id)
+            })?;
+            let tmp_path = parent.join(format!(".weftleaf-rename-{}.tmp", req.operation_id));
+            let bak_path = parent.join(format!(".weftleaf-rename-{}.bak", req.operation_id));
+
+            if let Err(err) = write_and_sync(&tmp_path, bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if path_changed {
+                    let _ = rename_file_no_overwrite(&new_abs, &old_abs, is_case_only_rename);
+                }
+                return Err(err
+                    .with_operation_id(req.operation_id)
+                    .with_recoverable(true));
+            }
+            if let Err(err) = replace_existing_file_with_backup(
+                target_abs,
+                &tmp_path,
+                &bak_path,
+                req.operation_id,
+            ) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if path_changed {
+                    let _ = rename_file_no_overwrite(&new_abs, &old_abs, is_case_only_rename);
+                }
+                return Err(err);
+            }
+            match ReplacementBackup::read(&bak_path) {
+                Ok((backup, _)) => {
+                    let _ = backup.remove();
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&bak_path);
+                }
+            }
+        }
+
+        let rev_for_db = final_revision
+            .clone()
+            .or_else(|| {
+                existing_identity
+                    .as_ref()
+                    .and_then(|i| i.last_known_revision.clone())
+            })
+            .unwrap_or_else(|| {
+                std::fs::read(target_abs)
+                    .map(|b| SourceRevision::from_bytes(&b))
+                    .unwrap_or_else(|_| SourceRevision::from_bytes(b""))
+            });
+
+        if let Some(ref identity) = existing_identity {
+            let db_res = if path_changed {
+                self.state_db.rename_source_path(
+                    req.vault_id,
+                    identity.source_id,
+                    &new_rel,
+                    &rev_for_db,
+                )
+            } else {
+                self.state_db
+                    .update_source_revision(identity.source_id, &rev_for_db)
+            };
+            if let Err(err) = db_res {
+                // Best-effort rollback of content and filename on state_db failure.
+                if let Some(orig) = original_bytes.as_deref()
+                    && heading_updated
+                {
+                    let _ = std::fs::write(target_abs, orig);
+                }
+                if path_changed {
+                    let _ = rename_file_no_overwrite(&new_abs, &old_abs, is_case_only_rename);
+                }
+                return Err(err.with_operation_id(req.operation_id));
+            }
+        }
+
+        info!(
+            vault_id = %req.vault_id,
+            from = %old_rel,
+            to = %new_rel,
+            heading_updated,
+            "renamed document"
+        );
+        Ok(RenameDocumentResponse {
+            source_id: existing_identity.map(|id| id.source_id),
+            old_relative_path: old_rel,
+            new_relative_path: new_rel,
+            new_revision: final_revision.or(observed_revision),
+            updated_content,
+            heading_updated,
+        })
+    }
+
+    fn delete_document(
+        &self,
+        req: DeleteDocumentRequest,
+    ) -> Result<DeleteDocumentResponse, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        if vault.kind == VaultKind::Memory {
+            return Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                "记忆库条目请通过记忆治理流程管理，不支持直接删除文件",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let rel = validate_relative_path(&req.relative_path, false)?;
+        let abs_path = resolve_within_vault(&vault.root_path, &rel, true)?;
+        let meta = std::fs::symlink_metadata(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取待删除文件属性: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持删除普通文件，不支持目录或符号链接",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let existing_identity = self
+            .state_db
+            .find_source_identity_by_path(req.vault_id, &rel)?;
+        let _source_lock_guard = existing_identity
+            .as_ref()
+            .map(|id| self.source_mutex(id.source_id));
+        let _locked = match _source_lock_guard.as_ref() {
+            Some(lock) => Some(lock.lock().map_err(|_| {
+                CoreError::new(ErrorCode::Internal, "source lock poisoned")
+                    .with_operation_id(req.operation_id)
+            })?),
+            None => None,
+        };
+
+        let moved_to_trash = if req.move_to_trash {
+            let clean_path = strip_verbatim_prefix(abs_path);
+            move_file_to_trash(&clean_path).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("移至系统回收站失败: {err}"),
+                )
+                .with_operation_id(req.operation_id)
+                .with_recoverable(true)
+            })?
+        } else {
+            std::fs::remove_file(&abs_path).map_err(|err| {
+                CoreError::new(ErrorCode::PermissionDenied, format!("删除文件失败: {err}"))
+                    .with_operation_id(req.operation_id)
+                    .with_recoverable(true)
+            })?;
+            false
+        };
+
+        let _ = self
+            .state_db
+            .mark_source_deleted_by_path(req.vault_id, &rel);
+        if let Some(ref identity) = existing_identity {
+            let _ = self.state_db.resolve_drafts_for_source(identity.source_id);
+        }
+
+        info!(
+            vault_id = %req.vault_id,
+            relative_path = %rel,
+            moved_to_trash,
+            "deleted document"
+        );
+        Ok(DeleteDocumentResponse {
+            source_id: existing_identity.map(|id| id.source_id),
+            relative_path: rel,
+            moved_to_trash,
+        })
     }
 
     fn save_recovery_draft(
@@ -4622,5 +4963,146 @@ mod tests {
         assert_eq!(res.skipped.len(), 1);
         assert_eq!(res.skipped[0].source_name, "linked_dir");
         assert!(!PathBuf::from(&vault.root_path).join("linked_dir").exists());
+    }
+
+    #[test]
+    fn rename_document_updates_filename_and_primary_h1_preserving_source_id_and_rejecting_collisions()
+     {
+        let (_tmp, storage, vault) = make_storage();
+        let created = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "信息论/旧标题.md".to_string(),
+                content: "---\ntags:\n  - 信息论\n---\n\n# 旧标题\n\n正文内容\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+        let sibling = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "信息论/已存在.md".to_string(),
+                content: "# 已存在\n".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+
+        // Collision must fail without modifying either file.
+        let collision = storage
+            .rename_document(RenameDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: created.relative_path.clone(),
+                new_name: "已存在".to_string(),
+                sync_primary_heading: true,
+                expected_revision: Some(created.revision.clone()),
+                operation_id: OperationId::new(),
+            })
+            .unwrap_err();
+        assert_eq!(collision.code, ErrorCode::RevisionConflict);
+        assert!(
+            PathBuf::from(&vault.root_path)
+                .join("信息论/旧标题.md")
+                .exists()
+        );
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&vault.root_path).join("信息论/已存在.md"))
+                .unwrap(),
+            "# 已存在\n"
+        );
+
+        // Clean rename updates filename AND primary H1 while preserving frontmatter and SourceId.
+        let renamed = storage
+            .rename_document(RenameDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: created.relative_path.clone(),
+                new_name: "香农熵与互信息".to_string(),
+                sync_primary_heading: true,
+                expected_revision: Some(created.revision.clone()),
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+        assert_eq!(renamed.source_id, Some(created.source_id));
+        assert_eq!(renamed.old_relative_path, "信息论/旧标题.md");
+        assert_eq!(renamed.new_relative_path, "信息论/香农熵与互信息.md");
+        assert!(renamed.heading_updated);
+        assert_eq!(
+            renamed.updated_content.as_deref(),
+            Some("---\ntags:\n  - 信息论\n---\n\n# 香农熵与互信息\n\n正文内容\n")
+        );
+        assert!(
+            !PathBuf::from(&vault.root_path)
+                .join("信息论/旧标题.md")
+                .exists()
+        );
+        let on_disk = std::fs::read_to_string(
+            PathBuf::from(&vault.root_path).join("信息论/香农熵与互信息.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            on_disk,
+            "---\ntags:\n  - 信息论\n---\n\n# 香农熵与互信息\n\n正文内容\n"
+        );
+        // SourceId remains stable at the new path.
+        let reopened = storage
+            .open_document(vault.vault_id, "信息论/香农熵与互信息.md")
+            .unwrap();
+        assert_eq!(reopened.source_id, created.source_id);
+
+        // Delete removes file cleanly and marks source_identity deleted.
+        let deleted = storage
+            .delete_document(DeleteDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: sibling.relative_path.clone(),
+                move_to_trash: false,
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+        assert_eq!(deleted.source_id, Some(sibling.source_id));
+        assert!(!deleted.moved_to_trash);
+        assert!(
+            !PathBuf::from(&vault.root_path)
+                .join("信息论/已存在.md")
+                .exists()
+        );
+        assert!(
+            storage
+                .open_document(vault.vault_id, "信息论/已存在.md")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rename_document_without_h1_renames_file_without_rewriting_body() {
+        let (_tmp, storage, vault) = make_storage();
+        let body = "    # 缩进代码块不是一级标题\n\n正文内容\n";
+        let created = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "实验报告 副本.md".to_string(),
+                content: body.to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+
+        let renamed = storage
+            .rename_document(RenameDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: created.relative_path,
+                new_name: "实验报告终版".to_string(),
+                sync_primary_heading: true,
+                expected_revision: None,
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+        assert_eq!(renamed.new_relative_path, "实验报告终版.md");
+        assert!(!renamed.heading_updated);
+        assert_eq!(renamed.updated_content, None);
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(&vault.root_path).join("实验报告终版.md"))
+                .unwrap(),
+            body
+        );
     }
 }

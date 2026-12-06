@@ -327,6 +327,89 @@ pub fn extract_primary_heading(markdown: &str) -> Option<String> {
     None
 }
 
+/// Replaces the document's primary H1 heading (`# Title` or Setext `Title\n===`) with `# {new_title}`,
+/// skipping any leading UTF-8 BOM, YAML frontmatter, and code blocks.
+///
+/// Preserves the BOM, frontmatter, and every other byte of the document untouched. Returns `None`
+/// if `new_title` is blank or if the document contains no non-empty level-1 heading.
+pub fn replace_primary_heading(markdown: &str, new_title: &str) -> Option<String> {
+    let clean_title: String = new_title
+        .trim()
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
+    let clean_title = clean_title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+
+    let bom_len = if markdown.starts_with('\u{FEFF}') {
+        '\u{FEFF}'.len_utf8()
+    } else {
+        0
+    };
+    let stripped = &markdown[bom_len..];
+    let line_index = LineIndex::new(stripped);
+    let (_, body_offset) = extract_frontmatter(stripped, 0, &line_index);
+    let body = &stripped[body_offset..];
+
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_TASKLISTS);
+
+    let mut in_h1 = false;
+    let mut h1_range: Option<std::ops::Range<usize>> = None;
+    let mut text = String::new();
+    for (event, range) in Parser::new_ext(body, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading {
+                level: HeadingLevel::H1,
+                ..
+            }) => {
+                in_h1 = true;
+                h1_range = Some(range);
+                text.clear();
+            }
+            Event::End(TagEnd::Heading(HeadingLevel::H1)) if in_h1 => {
+                if !text.trim().is_empty()
+                    && let Some(span) = h1_range
+                {
+                    let abs_start = bom_len + body_offset + span.start;
+                    let abs_end = bom_len + body_offset + span.end;
+                    let original = &markdown[abs_start..abs_end];
+                    let trailing_eol = if original.ends_with("\r\n") {
+                        "\r\n"
+                    } else if original.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    let mut out = String::with_capacity(
+                        markdown.len() - original.len() + clean_title.len() + 4,
+                    );
+                    out.push_str(&markdown[..abs_start]);
+                    out.push_str("# ");
+                    out.push_str(clean_title);
+                    out.push_str(trailing_eol);
+                    out.push_str(&markdown[abs_end..]);
+                    return Some(out);
+                }
+                in_h1 = false;
+                h1_range = None;
+            }
+            Event::Text(t) | Event::Code(t) if in_h1 => {
+                text.push_str(&t);
+            }
+            Event::SoftBreak | Event::HardBreak if in_h1 => {
+                text.push(' ');
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 const WINDOWS_RESERVED_FILENAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -1820,5 +1903,37 @@ mod tests {
         assert_eq!(sanitize_heading_for_filename("CON"), None);
         assert_eq!(sanitize_heading_for_filename("..."), None);
         assert_eq!(sanitize_heading_for_filename("???"), None);
+    }
+
+    #[test]
+    fn replaces_primary_h1_preserving_bom_frontmatter_crlf_and_body() {
+        assert_eq!(
+            replace_primary_heading("# 旧标题\n\n正文第一段\n## 二级标题\n", "新标题").as_deref(),
+            Some("# 新标题\n\n正文第一段\n## 二级标题\n")
+        );
+        // Preserves BOM, frontmatter, and CRLF line endings.
+        assert_eq!(
+            replace_primary_heading(
+                "\u{FEFF}---\r\ntags:\r\n  - 信息论\r\n---\r\n\r\n# 旧标题 ###\r\n\r\n正文",
+                "信息论-链式法则"
+            )
+            .as_deref(),
+            Some("\u{FEFF}---\r\ntags:\r\n  - 信息论\r\n---\r\n\r\n# 信息论-链式法则\r\n\r\n正文")
+        );
+        // Setext H1 heading is replaced cleanly without touching following paragraphs.
+        assert_eq!(
+            replace_primary_heading("旧 Setext 标题\n=====\n\n正文\n", "新标题").as_deref(),
+            Some("# 新标题\n\n正文\n")
+        );
+        // Ignores `#` inside fenced or indented code blocks and H2 headings.
+        assert_eq!(
+            replace_primary_heading(
+                "```bash\n# comment\n```\n\n    # indented code\n\n## H2\n",
+                "新标题"
+            ),
+            None
+        );
+        // Blank title returns None.
+        assert_eq!(replace_primary_heading("# 旧标题\n", "   "), None);
     }
 }

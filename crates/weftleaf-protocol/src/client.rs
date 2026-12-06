@@ -7,21 +7,22 @@ use weftleaf_core::{
     ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
     ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
     CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonStatus,
-    DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    EnsureMemoryPartitionRequest, ErrorCode, GetProjectContextRequest, GetProjectContextResponse,
-    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
-    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
-    MemoryStorageStatus, MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument,
-    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
-    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, ReadSourceRequest,
-    ReadSourceResponse, RecoveryDraftRequest, RecoveryDraftSummary, RequestId, ResolveLinkRequest,
-    ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
-    RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
-    SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
-    UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    DeactivateRuleRequest, DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport,
+    DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode,
+    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
+    MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
+    ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse,
+    QuickOpenItem, QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
+    RecoveryDraftSummary, RenameDocumentRequest, RenameDocumentResponse, RequestId,
+    ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest,
+    RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest, SearchMemoryResponse,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
+    UpdateClientBindingRequest, UpdateProjectRequest, UserConfig, VaultGraph, VaultGraphRequest,
+    VaultId, VaultKind, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -320,6 +321,38 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected DocumentSaved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn rename_document(
+        &mut self,
+        req: RenameDocumentRequest,
+    ) -> Result<RenameDocumentResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::RenameDocument(req))
+            .await?
+        {
+            ServiceResponse::DocumentRenamed(res) => Ok(*res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentRenamed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn delete_document(
+        &mut self,
+        req: DeleteDocumentRequest,
+    ) -> Result<DeleteDocumentResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::DeleteDocument(req))
+            .await?
+        {
+            ServiceResponse::DocumentDeleted(res) => Ok(res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentDeleted response, got {other:?}"),
             )),
         }
     }

@@ -17,7 +17,7 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent,
     Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowControlArea,
-    canvas, div, img, px, rgb,
+    canvas, div, img, px, relative, rgb,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
@@ -30,7 +30,7 @@ use weftleaf_core::{
     VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
     render_memory_markdown, strip_canvas_ext,
 };
-use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
+use weftleaf_markdown::{MarkdownScrollController, MarkdownTheme, MermaidDisplayMode};
 
 use crate::ai_bindings_ui::AiBindingsState;
 use crate::canvas_state::CanvasSession;
@@ -62,7 +62,7 @@ use crate::icons::{
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
 use crate::image_paste::PasteInsertTarget;
-use crate::inline_edit::InlineBlockEdit;
+use crate::inline_edit::{InlineBlockEdit, InlineTitleEdit, InlineTitleSurface, note_file_stem};
 use crate::memory_ui::{MemoryGovernanceState, WorkspaceDomain};
 use crate::outline::{
     RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
@@ -172,6 +172,7 @@ pub struct WeftleafApp {
     // Active editing session & preview/metadata state
     pub(crate) editor: EditorAdapter<Self>,
     pub(crate) inline_edit: Option<InlineBlockEdit>,
+    pub(crate) inline_title_edit: Option<InlineTitleEdit>,
     pub(crate) session: Option<EditorSession>,
     pub(crate) canvas_session: Option<CanvasSession>,
     pub(crate) canvas_ui: CanvasUiState,
@@ -209,6 +210,7 @@ pub struct WeftleafApp {
     pub(crate) search_loading: bool,
     pub(crate) command_input: Entity<InputState>,
     pub(crate) command_selected: usize,
+    pub(crate) rename_modal_input: Entity<InputState>,
 
     // Feedback, stale-locate banner, index & daemon status
     pub(crate) stale_locate_notice: Option<StaleLocateNotice>,
@@ -253,6 +255,7 @@ pub struct WeftleafApp {
     _sidebar_filter_task: Option<Task<()>>,
     _tags_task: Option<Task<()>>,
     pub(crate) _doc_task: Option<Task<()>>,
+    pub(crate) _file_op_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     pub(crate) _auto_save_task: Option<Task<()>>,
     pub(crate) _recovery_task: Option<Task<()>>,
@@ -318,6 +321,8 @@ impl WeftleafApp {
         });
         let command_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令名称或快捷键筛选…"));
+        let rename_modal_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的名称…"));
 
         let sidebar_filter_sub = cx.subscribe_in(
             &sidebar_filter_input,
@@ -464,6 +469,30 @@ impl WeftleafApp {
                 },
             );
 
+        let rename_modal_sub = cx.subscribe_in(
+            &rename_modal_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(ActiveOverlay::RenameDocument { error, .. }) =
+                        view.active_overlay.as_mut()
+                    {
+                        *error = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if matches!(
+                        view.active_overlay,
+                        Some(ActiveOverlay::RenameDocument { .. })
+                    ) {
+                        view.confirm_rename_dialog(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             view.palette = apply_theme(
                 view.theme_pref,
@@ -583,6 +612,7 @@ impl WeftleafApp {
             sidebar_drop_hover: None,
             editor,
             inline_edit: None,
+            inline_title_edit: None,
             session: None,
             canvas_session: None,
             canvas_ui,
@@ -618,6 +648,7 @@ impl WeftleafApp {
             search_loading: false,
             command_input,
             command_selected: 0,
+            rename_modal_input,
             stale_locate_notice: None,
             banner_error: None,
             info_notice: None,
@@ -652,6 +683,7 @@ impl WeftleafApp {
             _sidebar_filter_task: None,
             _tags_task: None,
             _doc_task: None,
+            _file_op_task: None,
             _save_task: None,
             _auto_save_task: None,
             _recovery_task: None,
@@ -679,6 +711,7 @@ impl WeftleafApp {
                 quick_open_sub,
                 search_sub,
                 command_sub,
+                rename_modal_sub,
                 appearance_sub,
                 activation_sub,
                 bounds_sub,
@@ -1763,6 +1796,77 @@ impl WeftleafApp {
         {
             self.persist_user_config(cx);
         }
+    }
+
+    pub(crate) fn remove_favorite_note(&mut self, rel: &str, cx: &mut Context<Self>) {
+        let Some(vault_root) = self.vault.as_ref().map(|v| v.root_path.clone()) else {
+            return;
+        };
+        if self.user_config.remove_favorite(&vault_root, rel) {
+            self.persist_user_config(cx);
+        }
+    }
+
+    /// Renders the Obsidian-style large filename title at the top of the Source editor pane,
+    /// matching Preview mode's big bold heading typography and supporting single-click inline rename.
+    fn render_source_document_title(
+        &self,
+        session: &EditorSession,
+        p: &WeftleafPalette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let zoom = self.user_config.ui_zoom;
+        let title_scale = if compact { 1.56 } else { 1.72 };
+        let title_font_size = self.user_config.preview_font_size * zoom * title_scale;
+        let title_font_family = resolve_text_font(&self.user_config, cx);
+        let title_color = MarkdownTheme::for_dark(p.is_dark).text_heading;
+        let is_memory_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == VaultKind::Memory);
+
+        let content: gpui_kit::AnyElement = if let Some(editor_el) = self
+            .render_inline_title_editor(
+                session.source_id,
+                InlineTitleSurface::Source,
+                title_font_family.clone(),
+                title_font_size,
+                title_color,
+                0.0,
+            ) {
+            editor_el
+        } else {
+            let stem = note_file_stem(&session.relative_path).to_string();
+            let mut title_div = div()
+                .id("weftleaf-source-document-title")
+                .w_full()
+                .font_family(title_font_family)
+                .text_size(px(title_font_size))
+                .line_height(relative(1.28))
+                .font_weight(FontWeight::BOLD)
+                .text_color(title_color)
+                .child(SharedString::from(stem));
+            if !is_memory_vault {
+                title_div = title_div.cursor_text().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.activate_inline_title_edit(InlineTitleSurface::Source, window, cx);
+                    }),
+                );
+            }
+            title_div.into_any_element()
+        };
+
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(14.0))
+            .pt(px(8.0))
+            .pb(px(10.0))
+            .child(content)
+            .into_any_element()
     }
 
     fn set_sort_order(&mut self, order: FileSortOrder, cx: &mut Context<Self>) {
@@ -3419,7 +3523,7 @@ impl WeftleafApp {
         self._save_task = Some(task);
     }
 
-    fn schedule_post_save_index_refresh(
+    pub(crate) fn schedule_post_save_index_refresh(
         &mut self,
         vault_id: VaultId,
         window: &mut Window,
@@ -6317,6 +6421,8 @@ impl Render for WeftleafApp {
                     view.graph.settings_open = false;
                     view.graph.active_color_picker = None;
                     cx.notify();
+                } else if view.inline_title_edit.is_some() {
+                    view.cancel_inline_title_edit(window, cx);
                 } else if view.inline_edit.is_some() {
                     view.close_inline_block_edit(window, cx);
                 } else if view.canvas_ui.inline_edit.is_some() {
@@ -6359,6 +6465,8 @@ impl Render for WeftleafApp {
                     view.graph.settings_open = false;
                     view.graph.active_color_picker = None;
                     cx.notify();
+                } else if view.inline_title_edit.is_some() {
+                    view.cancel_inline_title_edit(window, cx);
                 } else if view.inline_edit.is_some() {
                     view.close_inline_block_edit(window, cx);
                 } else if view.canvas_ui.inline_edit.is_some() {
@@ -6476,38 +6584,57 @@ impl Render for WeftleafApp {
                                             })
                                             .when(show_editor, |row| {
                                                 let weak_for_paste = cx.entity().downgrade();
+                                                let compact_title =
+                                                    self.view_mode == ViewMode::Split;
                                                 row.child(
                                                     div()
+                                                        .flex()
+                                                        .flex_col()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .min_h_0()
                                                         .h_full()
+                                                        .child(self.render_source_document_title(
+                                                            session,
+                                                            &p,
+                                                            compact_title,
+                                                            cx,
+                                                        ))
                                                         .child(
-                                                            self.editor
-                                                                .render_editor(
-                                                                    &p,
-                                                                    readonly,
-                                                                    editor_font_family,
-                                                                    editor_font_size,
-                                                                    self.user_config
-                                                                        .editor_line_height,
-                                                                )
-                                                                .on_paste(
-                                                                    move |clipboard, window, cx| {
-                                                                        weak_for_paste
-                                                                            .update(
-                                                                                cx,
-                                                                                |view, cx| {
-                                                                                    view.handle_editor_paste(
-                                                                                        clipboard,
-                                                                                        PasteInsertTarget::MainEditor,
-                                                                                        window,
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .min_h_0()
+                                                                .w_full()
+                                                                .child(
+                                                                    self.editor
+                                                                        .render_editor(
+                                                                            &p,
+                                                                            readonly,
+                                                                            editor_font_family,
+                                                                            editor_font_size,
+                                                                            self.user_config
+                                                                                .editor_line_height,
+                                                                        )
+                                                                        .on_paste(
+                                                                            move |clipboard,
+                                                                                  window,
+                                                                                  cx| {
+                                                                                weak_for_paste
+                                                                                    .update(
                                                                                         cx,
+                                                                                        |view, cx| {
+                                                                                            view.handle_editor_paste(
+                                                                                                clipboard,
+                                                                                                PasteInsertTarget::MainEditor,
+                                                                                                window,
+                                                                                                cx,
+                                                                                            )
+                                                                                        },
                                                                                     )
-                                                                                },
-                                                                            )
-                                                                            .unwrap_or(false)
-                                                                    },
+                                                                                    .unwrap_or(false)
+                                                                            },
+                                                                        ),
                                                                 ),
                                                         ),
                                                 )

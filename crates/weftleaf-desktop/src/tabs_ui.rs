@@ -14,7 +14,9 @@ use gpui_kit::{
     Window, WindowControlArea, div, hsla, px, transparent_black,
 };
 use weftleaf_core::{
-    CreateDocumentRequest, FilePreviewCategory, OperationId, is_markdown_path, strip_canvas_ext,
+    CreateDocumentRequest, DeleteDocumentRequest, FilePreviewCategory, OperationId,
+    RenameDocumentRequest, SaveDocumentOutcome, VaultKind, is_markdown_path, strip_canvas_ext,
+    validate_user_file_stem,
 };
 use weftleaf_markdown::MermaidDisplayMode;
 
@@ -25,8 +27,8 @@ use crate::tabs::{TabId, TabTarget};
 use crate::theme::radius;
 use crate::ui::Segmented;
 use crate::view_models::{
-    EditorSession, InspectorTab, NavigationHistory, PendingNavigation, SaveState, SidebarTab,
-    ViewMode, parent_dir,
+    ActiveOverlay, EditorSession, InspectorTab, NavigationHistory, PendingNavigation, SaveState,
+    SidebarTab, ViewMode, parent_dir,
 };
 use crate::views::{WeftleafApp, display_note_name};
 
@@ -903,6 +905,420 @@ impl WeftleafApp {
         self._doc_task = Some(task);
     }
 
+    /// Opens the centered rename modal pre-filled with the current file stem.
+    pub(crate) fn open_rename_dialog(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault.is_none()
+            || self
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.kind == VaultKind::Memory)
+        {
+            return;
+        }
+        self.dismiss_inline_block_edit();
+        self.vault_switcher_open = false;
+        let is_md = is_markdown_path(&relative_path);
+        let initial_stem = editable_file_stem(&relative_path);
+        let stem_len = initial_stem.len();
+        self.rename_modal_input.update(cx, |input, cx| {
+            input.set_value(initial_stem, window, cx);
+            input.set_selected_range(0..stem_len, cx);
+            input.focus(window, cx);
+        });
+        self.active_overlay = Some(ActiveOverlay::RenameDocument {
+            relative_path,
+            is_markdown: is_md,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Validates and submits the active `RenameDocument` modal.
+    pub(crate) fn confirm_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::RenameDocument {
+            relative_path,
+            is_markdown,
+            ..
+        }) = self.active_overlay.clone()
+        else {
+            return;
+        };
+
+        let raw_input = self.rename_modal_input.read(cx).value().to_string();
+        let trimmed = raw_input.trim();
+        let current_stem = editable_file_stem(&relative_path);
+        if trimmed == current_stem {
+            self.close_active_overlay(window, cx);
+            return;
+        }
+        let clean_stem = match validate_user_file_stem(trimmed) {
+            Ok(stem) => stem,
+            Err(msg) => {
+                self.active_overlay = Some(ActiveOverlay::RenameDocument {
+                    relative_path,
+                    is_markdown,
+                    error: Some(msg.to_string()),
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        self.active_overlay = None;
+        self.execute_rename_document(relative_path, clean_stem, false, window, cx);
+    }
+
+    /// Renames `relative_path` via `weftleafd` IPC, flushing any unsaved edits on that active
+    /// document first and updating both the filename and primary H1 heading for Markdown notes.
+    pub(crate) fn execute_rename_document(
+        &mut self,
+        relative_path: String,
+        new_name: String,
+        focus_editor_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == VaultKind::Memory)
+        {
+            self.info_notice = Some("记忆库条目不支持直接重命名".to_string());
+            cx.notify();
+            return;
+        }
+
+        // If renaming the currently active dirty Markdown note, flush it first (with title-sync
+        // disabled so save doesn't race with our explicit rename) and pass its resulting revision.
+        let mut pre_save: Option<(
+            weftleaf_core::SourceId,
+            weftleaf_core::BufferRevision,
+            Option<weftleaf_core::LineEnding>,
+            weftleaf_core::SaveDocumentRequest,
+        )> = None;
+        let mut expected_revision: Option<weftleaf_core::SourceRevision> = None;
+        if let Some(session) = self.session.as_mut()
+            && session.relative_path.eq_ignore_ascii_case(&relative_path)
+        {
+            if session.dirty && session.can_auto_save() {
+                let (buf_rev, req) = session.begin_save(|| self.editor.current_text(cx), false);
+                let saved_eol = req.options.line_ending_override;
+                pre_save = Some((session.source_id, buf_rev, saved_eol, (*req).clone()));
+                self._auto_save_task = None;
+            } else {
+                expected_revision = Some(session.base_revision.clone());
+            }
+        }
+
+        let is_md = is_markdown_path(&relative_path);
+        let client = self.service_client.clone();
+        self.banner_error = None;
+        self.info_notice = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let mut active_rev = expected_revision;
+            if let Some((target_source, saved_buf_rev, saved_eol, save_req)) = pre_save {
+                match client.save_document(save_req).await {
+                    Ok(SaveDocumentOutcome::Saved { new_revision, .. }) => {
+                        active_rev = Some(new_revision.clone());
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(session) = view.session.as_mut()
+                                && session.source_id == target_source
+                            {
+                                session.acknowledge_save(
+                                    new_revision.clone(),
+                                    saved_buf_rev,
+                                    saved_eol,
+                                );
+                                view.editor
+                                    .update_cached_revision(target_source, new_revision.clone());
+                                view.tabs
+                                    .sync_saved_source(target_source, &new_revision, None);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Ok(SaveDocumentOutcome::Conflict {
+                        expected_revision,
+                        observed_revision,
+                        recovery_ref,
+                        reason,
+                        ..
+                    }) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(session) = view.session.as_mut()
+                                && session.source_id == target_source
+                            {
+                                session.dirty = true;
+                                session.clear_pending_save();
+                                session.save_state = SaveState::Conflict {
+                                    expected_revision,
+                                    observed_revision,
+                                    recovery_ref,
+                                    reason,
+                                };
+                            }
+                            view.info_notice = Some(
+                                "保存时检测到外部冲突，已中止重命名，请先处理冲突".to_string(),
+                            );
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(SaveDocumentOutcome::CommittedWithConflict {
+                        new_revision,
+                        conflicting_backup_ref,
+                        ..
+                    }) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(session) = view.session.as_mut()
+                                && session.source_id == target_source
+                            {
+                                session.acknowledge_save(new_revision, saved_buf_rev, saved_eol);
+                                session.save_state = SaveState::CommittedWithConflict {
+                                    conflicting_backup_ref,
+                                };
+                            }
+                            view.info_notice = Some(
+                                "保存时存在外部写入冲突，已中止重命名，请先确认内容".to_string(),
+                            );
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(session) = view.session.as_mut()
+                                && session.source_id == target_source
+                            {
+                                session.clear_pending_save();
+                                session.save_state = SaveState::Error {
+                                    code: err.code,
+                                    message: err.message.clone(),
+                                    operation_id: err.operation_id,
+                                };
+                            }
+                            view.banner_error = Some(err);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let rename_res = client
+                .rename_document(RenameDocumentRequest {
+                    vault_id,
+                    relative_path: relative_path.clone(),
+                    new_name,
+                    sync_primary_heading: is_md,
+                    expected_revision: active_rev,
+                    operation_id: OperationId::new(),
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                match rename_res {
+                    Ok(res) => {
+                        let old_rel = res.old_relative_path.clone();
+                        let new_rel = res.new_relative_path.clone();
+
+                        // Update active session / canvas / file preview if matching.
+                        if let Some(session) = view.session.as_mut()
+                            && session.relative_path.eq_ignore_ascii_case(&old_rel)
+                        {
+                            session.relative_path = new_rel.clone();
+                            let sid = session.source_id;
+                            if let Some(ref rev) = res.new_revision {
+                                session.base_revision = rev.clone();
+                                if let Some(ref updated_text) = res.updated_content {
+                                    view.editor.reload_preserving_cursor(
+                                        sid,
+                                        rev.clone(),
+                                        updated_text,
+                                        window,
+                                        cx,
+                                    );
+                                    session.buffer_revision = weftleaf_core::BufferRevision::new(1);
+                                    session.dirty = false;
+                                    session.save_state = SaveState::Saved;
+                                } else {
+                                    view.editor.update_cached_revision(sid, rev.clone());
+                                }
+                            }
+                            let cloned = session.clone();
+                            view.sync_active_tab_document(&cloned);
+                        } else if let Some(sid) = res.source_id
+                            && let Some(ref rev) = res.new_revision
+                        {
+                            if let Some(ref updated_text) = res.updated_content {
+                                view.editor.reload_preserving_cursor(
+                                    sid,
+                                    rev.clone(),
+                                    updated_text,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                view.editor.update_cached_revision(sid, rev.clone());
+                            }
+                        }
+
+                        if let Some(canvas) = view.canvas_session.as_mut()
+                            && canvas.relative_path.eq_ignore_ascii_case(&old_rel)
+                        {
+                            canvas.relative_path = new_rel.clone();
+                            if let Some(ref rev) = res.new_revision {
+                                canvas.base_revision = rev.clone();
+                            }
+                        }
+                        if let Some(fp) = view.file_preview.as_mut()
+                            && fp.preview.relative_path.eq_ignore_ascii_case(&old_rel)
+                        {
+                            fp.preview.relative_path = new_rel.clone();
+                        }
+
+                        if let Some(sid) = res.source_id
+                            && let Some(ref rev) = res.new_revision
+                        {
+                            view.tabs.sync_saved_source(sid, rev, Some(&new_rel));
+                        }
+                        view.tabs.rename_note(&old_rel, &new_rel);
+                        view.history.rename_note(&old_rel, &new_rel);
+                        view.rename_favorite_note(&old_rel, &new_rel, cx);
+                        view.current_dir = parent_dir(&new_rel).to_string();
+
+                        view.refresh_browsed_directory(vault_id, parent_dir(&old_rel), window, cx);
+                        view.reveal_in_tree(&new_rel, true, window, cx);
+                        if !view.sidebar_filter_input.read(cx).value().trim().is_empty() {
+                            view.run_sidebar_filter(window, cx);
+                        }
+                        view.schedule_post_save_index_refresh(vault_id, window, cx);
+
+                        let display =
+                            display_note_name(new_rel.rsplit('/').next().unwrap_or(&new_rel));
+                        view.info_notice = Some(format!("已重命名：{display}"));
+                        if focus_editor_after {
+                            view.editor.focus(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._file_op_task = Some(task);
+    }
+
+    /// Opens the confirmation dialog before moving a vault file to the OS Recycle Bin.
+    pub(crate) fn open_delete_confirm_dialog(
+        &mut self,
+        relative_path: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault.is_none()
+            || self
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.kind == VaultKind::Memory)
+        {
+            return;
+        }
+        self.dismiss_inline_block_edit();
+        self.vault_switcher_open = false;
+        self.active_overlay = Some(ActiveOverlay::ConfirmDeleteDocument { relative_path });
+        cx.notify();
+    }
+
+    /// Confirms deletion from `ActiveOverlay::ConfirmDeleteDocument`, deleting via `weftleafd` IPC
+    /// and cleaning up open tabs, editor cache, favorites, navigation history, and sidebar tree.
+    pub(crate) fn confirm_delete_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::ConfirmDeleteDocument { relative_path }) =
+            self.active_overlay.take()
+        else {
+            return;
+        };
+        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+            return;
+        };
+        let client = self.service_client.clone();
+        self.banner_error = None;
+        self.info_notice = None;
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client
+                .delete_document(DeleteDocumentRequest {
+                    vault_id,
+                    relative_path: relative_path.clone(),
+                    move_to_trash: true,
+                    operation_id: OperationId::new(),
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(deleted) => {
+                        let rel = deleted.relative_path.clone();
+                        if let Some(sid) = deleted.source_id {
+                            view.editor.evict_document(sid);
+                        }
+                        view.remove_favorite_note(&rel, cx);
+                        view.history.remove_note(&rel);
+
+                        let active_matches_deleted = view
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.relative_path.eq_ignore_ascii_case(&rel))
+                            || view
+                                .canvas_session
+                                .as_ref()
+                                .is_some_and(|c| c.relative_path.eq_ignore_ascii_case(&rel))
+                            || view.file_preview.as_ref().is_some_and(|f| {
+                                f.preview.relative_path.eq_ignore_ascii_case(&rel)
+                            });
+
+                        let active_tab_closed = view.tabs.close_tabs_for_path(&rel);
+                        if active_tab_closed || active_matches_deleted {
+                            view.dismiss_inline_block_edit();
+                            view.load_active_tab_into_workspace(window, cx);
+                        }
+
+                        view.refresh_browsed_directory(vault_id, parent_dir(&rel), window, cx);
+                        if !view.sidebar_filter_input.read(cx).value().trim().is_empty() {
+                            view.run_sidebar_filter(window, cx);
+                        }
+                        view.schedule_post_save_index_refresh(vault_id, window, cx);
+
+                        let display = display_note_name(rel.rsplit('/').next().unwrap_or(&rel));
+                        view.info_notice = Some(if deleted.moved_to_trash {
+                            format!("已移至回收站：{display}")
+                        } else {
+                            format!("已删除：{display}")
+                        });
+                    }
+                    Err(err) => {
+                        view.banner_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._file_op_task = Some(task);
+    }
+
     pub(crate) fn copy_text_with_notice(
         &mut self,
         text: String,
@@ -950,6 +1366,12 @@ impl WeftleafApp {
         let is_favorited = app
             .upgrade()
             .is_some_and(|e| e.read(cx).is_path_favorited(&relative_path));
+        let is_memory_vault = app.upgrade().is_some_and(|e| {
+            e.read(cx)
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.kind == VaultKind::Memory)
+        });
         let has_vault_root = vault_root.is_some();
 
         // ── Group 1: Open targets ──
@@ -1062,7 +1484,7 @@ impl WeftleafApp {
         }
         {
             let app = app.clone();
-            let rel = relative_path;
+            let rel = relative_path.clone();
             popup = popup.item(
                 PopupMenuItem::new("在系统资源管理器中显示")
                     .icon(sized_icon(WeftleafIcon::ArrowUpRight, 14.0))
@@ -1076,19 +1498,38 @@ impl WeftleafApp {
         }
 
         // ── Group 6: Rename & Delete ──
-        popup
-            .separator()
-            .item(
+        let can_manage = has_vault_root && !is_memory_vault;
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
                 PopupMenuItem::new("重命名")
                     .icon(sized_icon(WeftleafIcon::PenLine, 14.0))
-                    .disabled(true),
-            )
-            .item(
+                    .disabled(!can_manage)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_rename_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let rel = relative_path;
+            popup = popup.item(
                 PopupMenuItem::new("删除")
                     .icon(sized_icon(WeftleafIcon::Trash2, 14.0))
                     .danger()
-                    .disabled(true),
-            )
+                    .disabled(!can_manage)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_delete_confirm_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
+        popup
     }
 
     /// Right-click context menu for a folder row in the sidebar file tree.
@@ -1186,7 +1627,9 @@ impl WeftleafApp {
                 tab.view_mode
             };
             let is_readonly = if is_active {
-                view.session.as_ref().is_some_and(EditorSession::is_readonly)
+                view.session
+                    .as_ref()
+                    .is_some_and(EditorSession::is_readonly)
             } else {
                 tab.session.as_ref().is_some_and(EditorSession::is_readonly)
             };
@@ -1206,6 +1649,10 @@ impl WeftleafApp {
                     relative_path,
                     vault_root: view.vault.as_ref().map(|v| v.root_path.clone()),
                     allow_system_open,
+                    is_memory_vault: view
+                        .vault
+                        .as_ref()
+                        .is_some_and(|v| v.kind == VaultKind::Memory),
                 },
             )
         };
@@ -1264,20 +1711,24 @@ impl WeftleafApp {
         {
             let app = app.clone();
             popup = popup.item(
-                PopupMenuItem::new(if state.pinned { "取消锁定" } else { "锁定" })
-                    .icon(sized_icon(
-                        if state.pinned {
-                            WeftleafIcon::PinOff
-                        } else {
-                            WeftleafIcon::Pin
-                        },
-                        14.0,
-                    ))
-                    .on_click(move |_, _, cx| {
-                        let _ = app.update(cx, |view, cx| {
-                            view.toggle_pin_tab(tab_id, cx);
-                        });
-                    }),
+                PopupMenuItem::new(if state.pinned {
+                    "取消锁定"
+                } else {
+                    "锁定"
+                })
+                .icon(sized_icon(
+                    if state.pinned {
+                        WeftleafIcon::PinOff
+                    } else {
+                        WeftleafIcon::Pin
+                    },
+                    14.0,
+                ))
+                .on_click(move |_, _, cx| {
+                    let _ = app.update(cx, |view, cx| {
+                        view.toggle_pin_tab(tab_id, cx);
+                    });
+                }),
             );
         }
         popup = popup.item(
@@ -1342,13 +1793,24 @@ impl WeftleafApp {
                 .disabled(true),
         );
 
-        // ── Section 4: Note Operations (unimplemented, disabled) ──
+        // ── Section 4: Note Operations ──
         popup = popup.separator();
-        popup = popup.item(
-            PopupMenuItem::new("重命名")
-                .icon(sized_icon(WeftleafIcon::PenLine, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel_rename = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("重命名")
+                    .icon(sized_icon(WeftleafIcon::PenLine, 14.0))
+                    .disabled(!state.can_rename())
+                    .on_click(move |_, window, cx| {
+                        if let Some(rel) = rel_rename.clone() {
+                            let _ = app.update(cx, |view, cx| {
+                                view.open_rename_dialog(rel, window, cx);
+                            });
+                        }
+                    }),
+            );
+        }
         popup = popup.item(
             PopupMenuItem::new("收藏")
                 .icon(sized_icon(WeftleafIcon::Bookmark, 14.0))
@@ -1482,14 +1944,25 @@ impl WeftleafApp {
             );
         }
 
-        // ── Section 9: Destructive Delete (unimplemented, disabled) ──
+        // ── Section 9: Destructive Delete ──
         popup = popup.separator();
-        popup = popup.item(
-            PopupMenuItem::new("删除文件")
-                .icon(sized_icon(WeftleafIcon::Trash2, 14.0))
-                .danger()
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel_delete = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("删除文件")
+                    .icon(sized_icon(WeftleafIcon::Trash2, 14.0))
+                    .danger()
+                    .disabled(!state.can_delete())
+                    .on_click(move |_, window, cx| {
+                        if let Some(rel) = rel_delete.clone() {
+                            let _ = app.update(cx, |view, cx| {
+                                view.open_delete_confirm_dialog(rel, window, cx);
+                            });
+                        }
+                    }),
+            );
+        }
 
         popup
     }
@@ -2181,6 +2654,7 @@ pub(crate) struct TabContextMenuState {
     pub relative_path: Option<String>,
     pub vault_root: Option<String>,
     pub allow_system_open: bool,
+    pub is_memory_vault: bool,
 }
 
 impl TabContextMenuState {
@@ -2210,6 +2684,33 @@ impl TabContextMenuState {
 
     pub(crate) fn can_reveal_in_sidebar(&self) -> bool {
         self.relative_path.is_some()
+    }
+
+    pub(crate) fn can_rename(&self) -> bool {
+        self.relative_path.is_some() && self.vault_root.is_some() && !self.is_memory_vault
+    }
+
+    pub(crate) fn can_delete(&self) -> bool {
+        self.relative_path.is_some() && self.vault_root.is_some() && !self.is_memory_vault
+    }
+}
+
+/// Extracts the editable stem of any vault file (stripping `.md`/`.markdown`/`.canvas` or last extension).
+pub(crate) fn editable_file_stem(relative_path: &str) -> String {
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".markdown") {
+        file_name[..file_name.len() - ".markdown".len()].to_string()
+    } else if lower.ends_with(".md") {
+        file_name[..file_name.len() - ".md".len()].to_string()
+    } else if lower.ends_with(".canvas") {
+        file_name[..file_name.len() - ".canvas".len()].to_string()
+    } else if let Some(dot) = file_name.rfind('.')
+        && dot > 0
+    {
+        file_name[..dot].to_string()
+    } else {
+        file_name.to_string()
     }
 }
 
@@ -2385,6 +2886,7 @@ mod tests {
             relative_path: Some("docs/guide.md".to_string()),
             vault_root: Some(r"C:\Vault".to_string()),
             allow_system_open: true,
+            is_memory_vault: false,
         };
         assert!(note_state.can_close());
         assert!(note_state.can_find());
@@ -2393,6 +2895,15 @@ mod tests {
         assert!(note_state.can_open_with_default_app());
         assert!(note_state.can_reveal_in_os());
         assert!(note_state.can_reveal_in_sidebar());
+        assert!(note_state.can_rename());
+        assert!(note_state.can_delete());
+
+        let memory_note = TabContextMenuState {
+            is_memory_vault: true,
+            ..note_state.clone()
+        };
+        assert!(!memory_note.can_rename());
+        assert!(!memory_note.can_delete());
 
         let readonly_pinned_note = TabContextMenuState {
             pinned: true,
@@ -2413,6 +2924,7 @@ mod tests {
             relative_path: None,
             vault_root: Some(r"C:\Vault".to_string()),
             allow_system_open: false,
+            is_memory_vault: false,
         };
         assert!(empty_tab.can_close());
         assert!(!empty_tab.can_find());
@@ -2421,6 +2933,8 @@ mod tests {
         assert!(!empty_tab.can_open_with_default_app());
         assert!(!empty_tab.can_reveal_in_os());
         assert!(!empty_tab.can_reveal_in_sidebar());
+        assert!(!empty_tab.can_rename());
+        assert!(!empty_tab.can_delete());
 
         let exe_preview = TabContextMenuState {
             relative_path: Some("tools/demo.exe".to_string()),

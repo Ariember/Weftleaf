@@ -18,7 +18,7 @@ use gpui_kit::{
     px, relative,
 };
 use weftleaf_core::{
-    BufferRevision, ImageDimensions, LinkKind, LocalImageFormat, SourceId, VaultId,
+    BufferRevision, ImageDimensions, LinkKind, LocalImageFormat, SourceId, VaultId, VaultKind,
     inspect_image_dimensions, is_image_path, validate_image_dimensions,
 };
 use weftleaf_markdown::{
@@ -26,6 +26,7 @@ use weftleaf_markdown::{
 };
 
 use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
+use crate::inline_edit::{InlineTitleSurface, note_file_stem};
 use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
 use crate::theme::{radius, resolve_mono_font, resolve_text_font};
 use crate::view_models::ViewMode;
@@ -527,6 +528,11 @@ impl WeftleafApp {
         let weak_block = cx.entity().downgrade();
         let weak_bg = cx.entity().downgrade();
         let weak_copy = cx.entity().downgrade();
+        let weak_title = cx.entity().downgrade();
+        let is_memory_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == VaultKind::Memory);
         let attachments = AttachmentContext {
             local: local_states,
             remote: remote_states,
@@ -538,6 +544,15 @@ impl WeftleafApp {
 
         let active_inline_editor =
             self.render_inline_block_editor(source_id, &md_theme, readonly, cx);
+        let title_scale = if compact { 1.56 } else { 1.72 };
+        let active_title_editor = self.render_inline_title_editor(
+            source_id,
+            InlineTitleSurface::Preview,
+            md_theme.body_font_family.clone(),
+            md_theme.base_font_size * title_scale,
+            md_theme.text_heading,
+            10.0,
+        );
 
         let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
             .compact_padding(compact)
@@ -577,6 +592,7 @@ impl WeftleafApp {
             .on_background_mouse_down(move |window, cx| {
                 let _ = weak_bg.update(cx, |this, cx| {
                     this.close_inline_block_edit(window, cx);
+                    this.commit_inline_title_edit(false, window, cx);
                 });
             })
             .on_copy_code(move |_code, _window, cx| {
@@ -595,41 +611,28 @@ impl WeftleafApp {
             };
         }
 
-        if let Some(title) = note_title {
+        if let Some(title_el) = active_title_editor {
+            view = view.document_title_element(title_el);
+        } else if let Some(title) = note_title {
             view = view.document_title(title);
+            if !is_memory_vault {
+                view = view.on_title_activate(move |window, cx| {
+                    let _ = weak_title.update(cx, |this, cx| {
+                        this.activate_inline_title_edit(InlineTitleSurface::Preview, window, cx);
+                    });
+                });
+            }
         }
 
         view.into_element()
     }
 }
 
-/// Computes the top-level Obsidian-style inline note title when helpful (always shown when
+/// Computes the top-level Obsidian-style inline filename title when helpful (always shown when
 /// frontmatter properties exist or when the body doesn't already begin with the exact same H1).
 fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<String> {
-    let file_stem = relative_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(relative_path)
-        .strip_suffix(".md")
-        .or_else(|| {
-            relative_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(relative_path)
-                .strip_suffix(".markdown")
-        })
-        .unwrap_or(relative_path)
-        .trim();
-
-    let candidate = doc
-        .frontmatter
-        .as_ref()
-        .and_then(|fm| fm.title.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(file_stem);
-
-    if candidate.is_empty() {
+    let file_stem = note_file_stem(relative_path);
+    if file_stem.is_empty() {
         return None;
     }
 
@@ -638,7 +641,7 @@ fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<
         .as_ref()
         .is_some_and(|fm| !fm.properties.is_empty());
     if has_properties {
-        return Some(candidate.to_string());
+        return Some(file_stem.to_string());
     }
 
     let first_h1_matches = matches!(
@@ -647,12 +650,12 @@ fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<
             level: 1,
             plain_text,
             ..
-        }) if plain_text.trim().eq_ignore_ascii_case(candidate)
+        }) if plain_text.trim().eq_ignore_ascii_case(file_stem)
     );
     if first_h1_matches {
         None
     } else {
-        Some(candidate.to_string())
+        Some(file_stem.to_string())
     }
 }
 

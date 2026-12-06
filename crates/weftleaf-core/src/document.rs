@@ -135,3 +135,115 @@ pub enum DocumentExternalState {
     },
     DeletedExternally,
 }
+
+fn default_true() -> bool {
+    true
+}
+
+/// Request to rename a file within a vault (optionally synchronizing the primary H1 heading for
+/// Markdown notes so filename and first heading stay consistent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameDocumentRequest {
+    pub vault_id: VaultId,
+    pub relative_path: String,
+    pub new_name: String,
+    #[serde(default = "default_true")]
+    pub sync_primary_heading: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<SourceRevision>,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameDocumentResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_revision: Option<SourceRevision>,
+    /// LF-normalized content after synchronizing the primary H1 heading (when updated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_content: Option<String>,
+    #[serde(default)]
+    pub heading_updated: bool,
+}
+
+/// Request to delete a file within a vault (moving to OS Recycle Bin when `move_to_trash` is true).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteDocumentRequest {
+    pub vault_id: VaultId,
+    pub relative_path: String,
+    #[serde(default = "default_true")]
+    pub move_to_trash: bool,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteDocumentResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    pub relative_path: String,
+    pub moved_to_trash: bool,
+}
+
+const MAX_USER_FILE_STEM_CHARS: usize = 120;
+
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Validates a user-entered file name stem (without directory separators) against Windows and
+/// cross-platform path safety rules. Returns the trimmed stem or a clear Chinese error message.
+pub fn validate_user_file_stem(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("名称不能为空");
+    }
+    if trimmed.chars().count() > MAX_USER_FILE_STEM_CHARS {
+        return Err("名称过长（最多 120 个字符）");
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("名称不能为 . 或 ..");
+    }
+    if trimmed.ends_with('.') {
+        return Err("名称不能以句点结尾");
+    }
+    if trimmed.chars().any(|ch| {
+        matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (ch as u32) < 0x20
+    }) {
+        return Err("名称不能包含 \\ / : * ? \" < > | 或控制字符");
+    }
+    let before_dot = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = before_dot.to_ascii_uppercase();
+    if WINDOWS_RESERVED_STEMS.contains(&upper.as_str()) {
+        return Err("名称不能使用 Windows 系统保留设备名");
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_user_file_stem_accepts_unicode_and_rejects_illegal_names() {
+        assert_eq!(
+            validate_user_file_stem("  实验报告 副本  ").unwrap(),
+            "实验报告 副本"
+        );
+        assert_eq!(
+            validate_user_file_stem("信息论-非平均互信息与链式法则").unwrap(),
+            "信息论-非平均互信息与链式法则"
+        );
+        assert!(validate_user_file_stem("   ").is_err());
+        assert!(validate_user_file_stem("a/b").is_err());
+        assert!(validate_user_file_stem("a\\b").is_err());
+        assert!(validate_user_file_stem("a:b").is_err());
+        assert!(validate_user_file_stem("note.").is_err());
+        assert!(validate_user_file_stem("..").is_err());
+        assert!(validate_user_file_stem("CON").is_err());
+        assert!(validate_user_file_stem("nul.txt").is_err());
+    }
+}

@@ -35,9 +35,10 @@ pub use config::{
     UserConfig, normalize_favorite_relative_path,
 };
 pub use document::{
-    CreateDocumentRequest, DocumentExternalState, DocumentReadMode, DocumentWriteOptions,
-    OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
-    SaveDocumentRequest,
+    CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse, DocumentExternalState,
+    DocumentReadMode, DocumentWriteOptions, OpenedDocument, RecoveryDraftRequest,
+    RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest, RenameDocumentResponse,
+    SaveDocumentOutcome, SaveDocumentRequest, validate_user_file_stem,
 };
 pub use error::{CoreError, ErrorCode};
 pub use file_preview::{

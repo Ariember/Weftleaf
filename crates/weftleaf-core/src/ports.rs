@@ -3,8 +3,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::config::{ConfigLoadOutcome, UserConfig};
 use crate::document::{
-    CreateDocumentRequest, DocumentExternalState, OpenedDocument, RecoveryDraftRequest,
-    RecoveryDraftSummary, SaveDocumentOutcome, SaveDocumentRequest,
+    CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse, DocumentExternalState,
+    OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary, RenameDocumentRequest,
+    RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest,
 };
 use crate::error::CoreError;
 use crate::file_preview::OpenedFilePreview;
@@ -61,6 +62,14 @@ pub trait VaultStoragePort: Send + Sync {
     ) -> Result<OpenedDocument, CoreError>;
     fn create_document(&self, req: CreateDocumentRequest) -> Result<OpenedDocument, CoreError>;
     fn save_document(&self, req: SaveDocumentRequest) -> Result<SaveDocumentOutcome, CoreError>;
+    fn rename_document(
+        &self,
+        req: RenameDocumentRequest,
+    ) -> Result<RenameDocumentResponse, CoreError>;
+    fn delete_document(
+        &self,
+        req: DeleteDocumentRequest,
+    ) -> Result<DeleteDocumentResponse, CoreError>;
     fn save_recovery_draft(
         &self,
         req: RecoveryDraftRequest,

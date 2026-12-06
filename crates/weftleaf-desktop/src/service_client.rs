@@ -7,25 +7,26 @@ use weftleaf_core::{
     ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome,
     ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
     CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonStatus,
-    DeactivateRuleRequest, DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
-    ErrorCode, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
-    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryScope, MemoryStorageStatus,
-    NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary,
-    PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
-    ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
+    DeactivateRuleRequest, DeleteDocumentRequest, DeleteDocumentResponse, DirectoryListing,
+    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryScope, MemoryStorageStatus, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
+    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, RenameDocumentRequest, RenameDocumentResponse, ResolveLinkRequest,
+    ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
+    RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
+    SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
     UpdateClientBindingRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
     VaultSummary,
 };
 use weftleaf_protocol::{
-    CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
-    CAPABILITY_IMPORT, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH,
-    CAPABILITY_UNIFIED_MEMORY_STORAGE, CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind,
-    ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
-    ensure_daemon,
+    CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
+    CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INDEX,
+    CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_UNIFIED_MEMORY_STORAGE, CAPABILITY_VAULT,
+    CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
+    ServiceRequest, ServiceResponse, ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
@@ -33,6 +34,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_VAULT,
     CAPABILITY_VAULT_MANAGE,
     CAPABILITY_DOCUMENTS,
+    CAPABILITY_DOCUMENT_MANAGE,
     CAPABILITY_INDEX,
     CAPABILITY_SEARCH,
     CAPABILITY_LINKS,
@@ -540,6 +542,26 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn rename_document(
+        &self,
+        req: RenameDocumentRequest,
+    ) -> Result<RenameDocumentResponse, CoreError> {
+        match self.await_call(ServiceRequest::RenameDocument(req)).await? {
+            ServiceResponse::DocumentRenamed(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentRenamed", other)),
+        }
+    }
+
+    pub async fn delete_document(
+        &self,
+        req: DeleteDocumentRequest,
+    ) -> Result<DeleteDocumentResponse, CoreError> {
+        match self.await_call(ServiceRequest::DeleteDocument(req)).await? {
+            ServiceResponse::DocumentDeleted(res) => Ok(res),
+            other => Err(protocol_mismatch("DocumentDeleted", other)),
+        }
+    }
+
     pub async fn save_recovery_draft(
         &self,
         req: RecoveryDraftRequest,
@@ -1027,6 +1049,7 @@ mod tests {
             missing_desktop_capabilities(&stale),
             vec![
                 CAPABILITY_VAULT_MANAGE,
+                CAPABILITY_DOCUMENT_MANAGE,
                 CAPABILITY_FILE_PREVIEW,
                 CAPABILITY_ATTACHMENTS,
                 CAPABILITY_IMPORT,

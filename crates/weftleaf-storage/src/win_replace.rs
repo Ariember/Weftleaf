@@ -251,6 +251,54 @@ pub fn rename_file_no_overwrite(
     }
 }
 
+/// Moves `path` to the OS Recycle Bin on Windows (preserving user recoverability via
+/// `SHFileOperationW` with `FO_DELETE | FOF_ALLOWUNDO`). On non-Windows platforms, falls back to
+/// `std::fs::remove_file` and returns `Ok(false)`.
+pub fn move_file_to_trash(path: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            SHFILEOPSTRUCTW, SHFileOperationW,
+        };
+
+        let mut wide: Vec<u16> = OsStr::new(path).encode_wide().collect();
+        // SHFileOperationW requires a double-NUL-terminated string list.
+        wide.push(0);
+        wide.push(0);
+
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: std::ptr::null_mut(),
+            wFunc: FO_DELETE,
+            pFrom: wide.as_ptr(),
+            pTo: std::ptr::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+            fAnyOperationsAborted: 0,
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: std::ptr::null(),
+        };
+
+        // SAFETY: `wide` is double-NUL-terminated and lives across the synchronous call.
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc == 0 && op.fAnyOperationsAborted == 0 {
+            Ok(true)
+        } else {
+            Err(io::Error::other(format!(
+                "SHFileOperationW(FO_DELETE) failed with code {rc} (aborted={})",
+                op.fAnyOperationsAborted
+            )))
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)?;
+        Ok(false)
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

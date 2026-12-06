@@ -1241,6 +1241,28 @@ fn dispatch_storage_request(
             };
             Ok(ServiceResponse::DocumentSaved(outcome))
         }
+        ServiceRequest::RenameDocument(rename_req) => {
+            let vault_id = rename_req.vault_id;
+            let res = storage.rename_document(rename_req)?;
+            if let Some(coord) = &state.indexer {
+                if !res
+                    .old_relative_path
+                    .eq_ignore_ascii_case(&res.new_relative_path)
+                {
+                    coord.enqueue_high_priority_path(vault_id, res.old_relative_path.clone());
+                }
+                coord.enqueue_high_priority_path(vault_id, res.new_relative_path.clone());
+            }
+            Ok(ServiceResponse::DocumentRenamed(Box::new(res)))
+        }
+        ServiceRequest::DeleteDocument(delete_req) => {
+            let vault_id = delete_req.vault_id;
+            let res = storage.delete_document(delete_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(vault_id, res.relative_path.clone());
+            }
+            Ok(ServiceResponse::DocumentDeleted(res))
+        }
         ServiceRequest::SaveRecoveryDraft(draft_req) => {
             let summary = storage.save_recovery_draft(draft_req)?;
             Ok(ServiceResponse::RecoveryDraftSaved(summary))

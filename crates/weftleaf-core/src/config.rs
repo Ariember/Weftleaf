@@ -465,6 +465,24 @@ impl UserConfig {
         true
     }
 
+    /// Removes `relative_path` from the favorites list of `vault_root` when a note is deleted.
+    pub fn remove_favorite(&mut self, vault_root: &str, relative_path: &str) -> bool {
+        let vault_key = vault_root.trim();
+        let Some(norm_rel) = normalize_favorite_relative_path(relative_path) else {
+            return false;
+        };
+        let Some(entries) = self.vault_favorites.get_mut(vault_key) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|item| !item.eq_ignore_ascii_case(&norm_rel));
+        let removed = entries.len() != before;
+        if entries.is_empty() {
+            self.vault_favorites.remove(vault_key);
+        }
+        removed
+    }
+
     /// Resets user-facing preferences to defaults while keeping workspace session state
     /// (`last_vault_path`, `memory_root_dir`, `window_width`, `window_height`, `update_last_checked_unix_secs`, `vault_favorites`).
     pub fn reset_preferences(&mut self) {

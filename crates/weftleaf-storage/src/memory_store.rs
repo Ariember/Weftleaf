@@ -3530,7 +3530,7 @@ mod tests {
                 code_root_path: code_root.to_string_lossy().into_owned(),
                 project_memory_vault_id: Some(vault.vault_id),
                 global_memory_vault_id: None,
-                attach_unified_global: false,
+                attach_unified_global: Some(false),
             })
             .unwrap();
         (project, memory_root)

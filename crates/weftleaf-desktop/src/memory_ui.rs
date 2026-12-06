@@ -158,13 +158,16 @@ impl WeftleafApp {
                         Ok(vault) => {
                             let root = vault.root_path.clone();
                             view.refresh_known_vaults(window, cx);
-                            view.request_open_vault(root, window, cx);
-                            view.info_notice = Some(
-                                "已打开统一记忆库「全局分区」（可在「设置 → AI 与记忆」修改统一存放位置与分区）"
-                                    .to_string(),
-                            );
+                            if view.workspace_domain == WorkspaceDomain::Memory {
+                                view.request_open_vault(root, window, cx);
+                                view.info_notice = Some(
+                                    "已打开统一记忆库「全局分区」（可在「设置 → AI 与记忆」修改统一存放位置与分区）"
+                                        .to_string(),
+                                );
+                            }
                         }
                         Err(err) => {
+                            view.info_notice = None;
                             view.banner_error = Some(err);
                         }
                     }
@@ -397,7 +400,7 @@ impl WeftleafApp {
 
     pub(crate) fn promote_active_memory_to_global(
         &mut self,
-        target_global_vault_id: VaultId,
+        target_global_vault_id: Option<VaultId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -422,17 +425,34 @@ impl WeftleafApp {
 
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let res = client
-                .promote_memory_to_global(PromoteMemoryToGlobalRequest {
-                    memory_id,
-                    expected_revision,
-                    target_global_vault_id,
-                })
-                .await;
-            let _ = this.update_in(cx, |view, _window, cx| {
+            let resolved_global = match target_global_vault_id {
+                Some(id) => Ok((id, false)),
+                None => client
+                    .ensure_memory_partition(EnsureMemoryPartitionRequest {
+                        scope: MemoryScope::Global,
+                        name: None,
+                    })
+                    .await
+                    .map(|vault| (vault.vault_id, true)),
+            };
+            let res = match resolved_global {
+                Ok((gvid, auto_created)) => client
+                    .promote_memory_to_global(PromoteMemoryToGlobalRequest {
+                        memory_id,
+                        expected_revision,
+                        target_global_vault_id: gvid,
+                    })
+                    .await
+                    .map(|promoted| (promoted, auto_created)),
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
-                    Ok(promoted) => {
+                    Ok((promoted, auto_created)) => {
+                        if auto_created {
+                            view.refresh_known_vaults(window, cx);
+                        }
                         view.info_notice = Some(format!(
                             "已提升至全局记忆库：{}",
                             promoted.global_entry.relative_path
@@ -721,7 +741,6 @@ impl WeftleafApp {
             }
 
             if d.entry.scope == MemoryScope::Project
-                && let Some(gvid) = global_target
                 && trust != MemoryTrustState::Archived
                 && trust != MemoryTrustState::Rejected
             {
@@ -737,7 +756,7 @@ impl WeftleafApp {
                     .outline()
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.promote_active_memory_to_global(gvid, window, cx);
+                        view.promote_active_memory_to_global(global_target, window, cx);
                     })),
                 );
             }

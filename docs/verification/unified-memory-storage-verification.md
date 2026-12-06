@@ -47,3 +47,8 @@
 
 - Windows 11 真机下「设置 → AI 与记忆」统一存放位置浏览选择器、切换目录后的实时刷新与分区卡片视觉排版。
 - 笔记库新建弹窗精简后的视觉对齐、记忆库域底部切换浮层交互、中文 IME 输入与 100%–200% 多档 DPI 缩放体验。
+
+## 4. 主分支合并复核（2026-12-06）
+
+- 已将 `kettu/session-8b80bc`（统一记忆库存放位置、全局/项目分区与四档 AI 写入策略）与 `kettu/session-959dc5`（20 项审计与实时保存修复）合入 `main`，替代早先的 `001c325`，并补回 `memory_ui.rs` 中「提升至全局」自动初始化全局分区与域切换防串域细节，以及将白板 `canvas_view.rs` 统一接入窗口关闭/退出未保存保护流程。
+- 合并后自动化复核：`cargo build -p weftleaf-cli --locked`、`cargo clippy -p weftleaf-core -p weftleaf-protocol -p weftleaf-storage -p weftleaf-daemon -p weftleaf-cli --all-targets --locked -- -D warnings` 零警告通过，本轮改动文件零 clippy 警告；`cargo test --workspace --locked` **282 通过，0 失败，2 ignored**。Windows 真机 GUI/IME/DPI 交互仍待真机人工复核。

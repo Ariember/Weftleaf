@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -62,7 +63,7 @@ use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::theme::{
     ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius, resolve_text_font, ui_rem,
 };
-use crate::ui::HoverFill;
+use crate::ui::{HoverFill, mix, motion};
 use crate::updater::UpdateState;
 use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
@@ -3557,7 +3558,13 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_bar(
+        &self,
+        left_sidebar_progress: f32,
+        right_sidebar_progress: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette;
         let has_vault = self.vault.is_some();
         let on_tags = self.sidebar_tab == SidebarTab::Tags;
@@ -3568,11 +3575,10 @@ impl WeftleafApp {
         };
 
         // ── Header segment above the ribbon + sidebar: toggle and sidebar tabs ──
-        let header_width = if self.sidebar_open {
-            RIBBON_WIDTH + SIDEBAR_WIDTH
-        } else {
-            RIBBON_WIDTH
-        };
+        let left_sidebar_width = SIDEBAR_WIDTH * left_sidebar_progress;
+        let left_sidebar_visible = left_sidebar_width >= 0.5;
+        let header_width = RIBBON_WIDTH + left_sidebar_width;
+        let header_tabs_opacity = ((left_sidebar_progress - 0.25) / 0.75).clamp(0.0, 1.0);
         let sidebar_header = div()
             .flex()
             .flex_row()
@@ -3580,6 +3586,7 @@ impl WeftleafApp {
             .items_center()
             .h_full()
             .w(px(header_width))
+            .overflow_hidden()
             .bg(p.sidebar_bg)
             .border_r_1()
             .border_b_1()
@@ -3603,66 +3610,92 @@ impl WeftleafApp {
                         .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx))),
                     ),
             )
-            .when(self.sidebar_open, |el| {
+            .when(left_sidebar_visible, |el| {
                 el.child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_none()
                         .items_center()
-                        .gap(px(4.0))
-                        .pl(px(8.0))
-                        .child(
-                            toolbar_icon_button("sb-tab-files", WeftleafIcon::Folder, "文件")
-                                .selected(!on_tags)
-                                .when(!on_tags, |b| b.text_color(p.icon_active))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.sidebar_tab = SidebarTab::Files;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            toolbar_icon_button(
-                                "sb-tab-search",
-                                WeftleafIcon::Search,
-                                "全库搜索 (Ctrl+Shift+F)",
-                            )
-                            .disabled(!has_vault)
-                            .on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.open_global_search(None, window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            toolbar_icon_button("sb-tab-tags", WeftleafIcon::Tags, tags_tip)
-                                .selected(on_tags)
-                                .when(on_tags, |b| b.text_color(p.icon_active))
-                                .disabled(!has_vault)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.sidebar_tab = SidebarTab::Tags;
-                                    if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
-                                        view.load_vault_tags(vid, window, cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
+                        .w(px(SIDEBAR_WIDTH))
                         .h_full()
-                        .window_control_area(WindowControlArea::Drag),
+                        .opacity(header_tabs_opacity)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .pl(px(8.0))
+                                .child(
+                                    toolbar_icon_button(
+                                        "sb-tab-files",
+                                        WeftleafIcon::Folder,
+                                        "文件",
+                                    )
+                                    .selected(!on_tags)
+                                    .when(!on_tags, |b| b.text_color(p.icon_active))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.sidebar_tab = SidebarTab::Files;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    toolbar_icon_button(
+                                        "sb-tab-search",
+                                        WeftleafIcon::Search,
+                                        "全库搜索 (Ctrl+Shift+F)",
+                                    )
+                                    .disabled(!has_vault)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_global_search(None, window, cx);
+                                    })),
+                                )
+                                .child(
+                                    toolbar_icon_button(
+                                        "sb-tab-tags",
+                                        WeftleafIcon::Tags,
+                                        tags_tip,
+                                    )
+                                    .selected(on_tags)
+                                    .when(on_tags, |b| b.text_color(p.icon_active))
+                                    .disabled(!has_vault)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.sidebar_tab = SidebarTab::Tags;
+                                        if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
+                                            view.load_vault_tags(vid, window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        ),
                 )
             });
 
-        let inspector_visible = self.is_inspector_visible();
-        let inspector_header = inspector_visible.then(|| {
+        let controls_width = Self::window_controls_width(window);
+        let right_sidebar_width = RIGHT_SIDEBAR_WIDTH * right_sidebar_progress;
+        let inspector_header_full_width = (RIGHT_SIDEBAR_WIDTH - controls_width).max(0.0);
+        let inspector_header_width = (right_sidebar_width - controls_width).max(0.0);
+        let inspector_header_visible = inspector_header_width >= 0.5;
+        let inspector_tabs_opacity = if inspector_header_full_width > 0.0 {
+            ((inspector_header_width / inspector_header_full_width - 0.15) / 0.85).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let inspector_header = inspector_header_visible.then(|| {
             let mut tab_strip = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .pl(px(8.0));
+                .pl(px(8.0))
+                .opacity(inspector_tabs_opacity);
 
             for &tab in InspectorTab::ALL {
                 let is_active = self.inspector_tab == tab;
@@ -3715,18 +3748,41 @@ impl WeftleafApp {
                 .flex_none()
                 .items_center()
                 .h_full()
-                .w(px(RIGHT_SIDEBAR_WIDTH))
+                .w(px(inspector_header_width))
+                .overflow_hidden()
                 .bg(p.sidebar_bg)
                 .border_l_1()
                 .border_b_1()
                 .border_color(p.border)
-                .child(tab_strip)
                 .child(
                     div()
-                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
                         .h_full()
-                        .window_control_area(WindowControlArea::Drag),
+                        .w(px(inspector_header_full_width))
+                        .child(tab_strip)
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        ),
                 )
+        });
+
+        let controls_bg = mix(p.tab_bar_bg(), p.sidebar_bg, right_sidebar_progress);
+        let window_controls_slot = (controls_width > 0.0).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .h_full()
+                .bg(controls_bg)
+                .border_b_1()
+                .border_color(p.border)
                 .child(self.render_window_controls(window))
         });
 
@@ -3739,6 +3795,7 @@ impl WeftleafApp {
             .child(sidebar_header)
             .child(self.render_workspace_tab_bar(window, cx))
             .when_some(inspector_header, |el, header| el.child(header))
+            .when_some(window_controls_slot, |el, controls| el.child(controls))
     }
 
     /// Leftmost vertical icon column (ribbon) with global actions.
@@ -5507,6 +5564,24 @@ impl Render for WeftleafApp {
             && self.session.is_some()
             && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
         let show_inspector = self.is_inspector_visible();
+        let left_sidebar_progress = transition(
+            "left-sidebar-open",
+            if self.sidebar_open { 1.0_f32 } else { 0.0_f32 },
+            motion::panel(),
+            window,
+            cx,
+        );
+        let right_sidebar_progress = transition(
+            "right-sidebar-open",
+            if show_inspector { 1.0_f32 } else { 0.0_f32 },
+            motion::panel(),
+            window,
+            cx,
+        );
+        let left_sidebar_width = SIDEBAR_WIDTH * left_sidebar_progress;
+        let left_sidebar_visible = left_sidebar_width >= 0.5;
+        let right_sidebar_width = RIGHT_SIDEBAR_WIDTH * right_sidebar_progress;
+        let right_sidebar_visible = right_sidebar_width >= 0.5;
 
         let graph_pane = if self.graph_open {
             Some(self.render_graph_workspace(window, cx))
@@ -5520,8 +5595,18 @@ impl Render for WeftleafApp {
         } else {
             None
         };
-        let inspector_pane = if show_inspector {
-            Some(self.render_right_sidebar(cx))
+        let inspector_pane = if right_sidebar_visible {
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .justify_start()
+                    .w(px(right_sidebar_width))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.render_right_sidebar(cx)),
+            )
         } else {
             None
         };
@@ -5691,7 +5776,12 @@ impl Render for WeftleafApp {
                     view.toggle_outline_search(window, cx);
                 }
             }))
-            .child(self.render_top_bar(window, cx))
+            .child(self.render_top_bar(
+                left_sidebar_progress,
+                right_sidebar_progress,
+                window,
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -5700,7 +5790,19 @@ impl Render for WeftleafApp {
                     .min_h_0()
                     .w_full()
                     .child(self.render_ribbon(window, cx))
-                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
+                    .when(left_sidebar_visible, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .justify_end()
+                                .w(px(left_sidebar_width))
+                                .h_full()
+                                .overflow_hidden()
+                                .child(self.render_sidebar(cx)),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

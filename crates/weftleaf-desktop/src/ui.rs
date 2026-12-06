@@ -94,6 +94,8 @@ pub mod motion {
     pub const ENTER: Duration = Duration::from_millis(220);
     /// Content swaps inside an already-open surface (settings sections).
     pub const SWAP: Duration = Duration::from_millis(180);
+    /// Collapsible side panels (left file sidebar and right inspector).
+    pub const PANEL: Duration = Duration::from_millis(220);
 
     /// Lightly damped spring for sliding thumbs and selection indicators.
     pub const SLIDE: Spring = Spring::new(Duration::from_millis(300))
@@ -103,6 +105,11 @@ pub mod motion {
     /// Value transition used for hover fills (GPUI's default ease-out curve).
     pub fn hover() -> Transition {
         Transition::new(HOVER)
+    }
+
+    /// Value transition used for collapsible side panels (width slide + reveal).
+    pub fn panel() -> Transition {
+        Transition::new(PANEL).ease(ease_out_quint())
     }
 
     /// Oneshot entrance animation for floating surfaces.

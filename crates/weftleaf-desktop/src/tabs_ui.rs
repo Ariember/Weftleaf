@@ -1334,6 +1334,16 @@ impl WeftleafApp {
 
     // ── Folder TabBar + Per-Tab Navigation Header ─────────────────────────────
 
+    /// Total horizontal width occupied by the integrated window controls (`—`, `❐`, `✕`).
+    pub(crate) fn window_controls_width(window: &Window) -> f32 {
+        if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
+            return 0.0;
+        }
+        let controls = window.window_controls();
+        let count = usize::from(controls.minimize) + usize::from(controls.maximize) + 1;
+        count as f32 * 46.0
+    }
+
     /// Renders native-feel Windows/Linux window controls (`—`, `❐`/`□`, `✕`) flush to
     /// the top-right corner, sitting right beside the right-sidebar toggle like Obsidian.
     pub(crate) fn render_window_controls(&self, window: &Window) -> impl IntoElement {
@@ -1436,7 +1446,7 @@ impl WeftleafApp {
     /// toggle, and integrated window controls (`—`, `❐`/`□`, `✕`).
     pub(crate) fn render_workspace_tab_bar(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
@@ -1487,7 +1497,6 @@ impl WeftleafApp {
             .items_center()
             .h_full()
             .pl(px(2.0))
-            .when(inspector_visible, |el| el.pr(px(6.0)))
             .child(
                 compact_icon_button(
                     "toggle-inspector-btn",
@@ -1505,15 +1514,12 @@ impl WeftleafApp {
                     view.toggle_inspector(cx);
                 })),
             )
-            .when(!inspector_visible, |el| {
-                el.child(
-                    div()
-                        .w(px(6.0))
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                )
-                .child(self.render_window_controls(window))
-            });
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            );
 
         if self.tabs.is_empty() {
             return div()

@@ -298,8 +298,7 @@ impl WeftleafApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入并开始搜索…"));
         let outline_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选标题…"));
-        let inspector_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
+        let inspector_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
         let quick_open_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入文件名、路径、标题或标签…"));
         let search_input = cx.new(|cx| {
@@ -900,6 +899,14 @@ impl WeftleafApp {
             inline.input.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
+            return;
+        }
+        if !self.graph_open
+            && self.active_overlay.is_none()
+            && self.canvas_session.is_some()
+            && let Some(canvas_edit) = &self.canvas_ui.inline_edit
+        {
+            canvas_edit.focus(window, cx);
             return;
         }
         let editor_mounted = !self.graph_open
@@ -3667,10 +3674,12 @@ impl WeftleafApp {
                                     )
                                     .selected(!on_tags)
                                     .when(!on_tags, |b| b.text_color(p.icon_active))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.sidebar_tab = SidebarTab::Files;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            view.sidebar_tab = SidebarTab::Files;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     toolbar_icon_button(
@@ -3679,9 +3688,11 @@ impl WeftleafApp {
                                         "全库搜索 (Ctrl+Shift+F)",
                                     )
                                     .disabled(!has_vault)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_global_search(None, window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.open_global_search(None, window, cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     toolbar_icon_button(
@@ -3692,13 +3703,17 @@ impl WeftleafApp {
                                     .selected(on_tags)
                                     .when(on_tags, |b| b.text_color(p.icon_active))
                                     .disabled(!has_vault)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.sidebar_tab = SidebarTab::Tags;
-                                        if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
-                                            view.load_vault_tags(vid, window, cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.sidebar_tab = SidebarTab::Tags;
+                                            if let Some(vid) =
+                                                view.vault.as_ref().map(|v| v.vault_id)
+                                            {
+                                                view.load_vault_tags(vid, window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         )
                         .child(
@@ -3733,10 +3748,7 @@ impl WeftleafApp {
                 let is_active = self.inspector_tab == tab;
                 let tooltip = match tab {
                     InspectorTab::Backlinks => {
-                        let count = self
-                            .note_metadata
-                            .as_ref()
-                            .map_or(0, |m| m.backlinks.len());
+                        let count = self.note_metadata.as_ref().map_or(0, |m| m.backlinks.len());
                         if count > 0 {
                             format!("{}（{}）", tab.label(), count)
                         } else {

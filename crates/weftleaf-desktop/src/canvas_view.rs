@@ -29,14 +29,14 @@ use gpui_kit::{
 };
 use weftleaf_core::{
     CANVAS_DEFAULT_FILENAME, CanvasColorPreset, CanvasDocument, CanvasEdge, CanvasNode,
-    CanvasNodeKind, CreateDocumentRequest, DocumentExternalState, DocumentWriteOptions, EdgeEnd,
-    EdgeSide, OperationId, QuickOpenItem, QuickOpenRequest, SaveDocumentOutcome,
-    SaveDocumentRequest, is_markdown_path, strip_canvas_ext,
+    CanvasNodeKind, CanvasPoint, CreateDocumentRequest, DocumentExternalState,
+    DocumentWriteOptions, EdgeEnd, EdgeSide, OperationId, QuickOpenItem, QuickOpenRequest,
+    SaveDocumentOutcome, SaveDocumentRequest, is_markdown_path, strip_canvas_ext,
 };
 
 use crate::canvas_state::{
-    CanvasCamera, CanvasDragMode, CanvasHit, CanvasSession, ResizeHandle, compute_edge_bezier,
-    eval_cubic_bezier,
+    CanvasCamera, CanvasDragMode, CanvasHit, CanvasSession, EdgeEndpointKind, ResizeHandle,
+    compute_edge_bezier, eval_cubic_bezier, resolve_edge_bezier,
 };
 use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
 use crate::tabs::TabTarget;
@@ -46,8 +46,8 @@ use crate::view_models::{ExternalChangeNotice, NavTarget, SaveState};
 use crate::views::{WeftleafApp, display_note_name};
 
 const MAX_LAZY_FILE_SNIPPETS: usize = 24;
-const DOUBLE_CLICK_MAX_MS: u128 = 360;
-const DOUBLE_CLICK_MAX_DIST: f32 = 7.0;
+const DOUBLE_CLICK_MAX_MS: u128 = 500;
+const DOUBLE_CLICK_MAX_DIST: f32 = 8.0;
 
 /// Active inline editor mounted over a canvas node or edge.
 pub enum CanvasInlineEdit {
@@ -89,6 +89,19 @@ impl CanvasInlineEdit {
             | Self::GroupLabel { node_id, .. }
             | Self::LinkUrl { node_id, .. } => Some(node_id.as_str()),
             Self::EdgeLabel { .. } => None,
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::TextNode { input, .. } => {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+            Self::GroupLabel { input, .. }
+            | Self::LinkUrl { input, .. }
+            | Self::EdgeLabel { input, .. } => {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
         }
     }
 }
@@ -560,7 +573,9 @@ impl WeftleafApp {
             cx.notify();
             return;
         }
-        self.commit_canvas_inline_edit_without_focus_restore(cx);
+        // Sync any in-progress inline edit text into `canvas.doc` without closing the active
+        // inline editor so debounced auto-save never interrupts typing.
+        self.sync_canvas_inline_edit_to_doc(cx);
 
         let Some(canvas) = self.canvas_session.as_mut() else {
             return;
@@ -831,6 +846,11 @@ impl WeftleafApp {
         {
             return;
         }
+        if !matches!(node.kind, CanvasNodeKind::File { .. })
+            && let Some(canvas) = self.canvas_session.as_mut()
+        {
+            canvas.select_single_node(node_id.clone());
+        }
         match node.kind {
             CanvasNodeKind::Text { text } => {
                 let len = text.len();
@@ -955,8 +975,8 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    fn commit_canvas_inline_edit_without_focus_restore(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(edit) = self.canvas_ui.inline_edit.take() else {
+    fn sync_canvas_inline_edit_to_doc(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = self.canvas_ui.inline_edit.as_ref() else {
             return false;
         };
         let mut mutated = false;
@@ -964,22 +984,28 @@ impl WeftleafApp {
             match edit {
                 CanvasInlineEdit::TextNode { node_id, input, .. } => {
                     let val = input.read(cx).value().to_string();
-                    mutated = canvas.update_node_text(&node_id, val);
+                    mutated = canvas.update_node_text(node_id, val);
                 }
                 CanvasInlineEdit::GroupLabel { node_id, input, .. } => {
                     let val = input.read(cx).value().to_string();
-                    mutated = canvas.update_group_label(&node_id, val);
+                    mutated = canvas.update_group_label(node_id, val);
                 }
                 CanvasInlineEdit::LinkUrl { node_id, input, .. } => {
                     let val = input.read(cx).value().to_string();
-                    mutated = canvas.update_link_url(&node_id, val);
+                    mutated = canvas.update_link_url(node_id, val);
                 }
                 CanvasInlineEdit::EdgeLabel { edge_id, input, .. } => {
                     let val = input.read(cx).value().to_string();
-                    mutated = canvas.update_edge_label(&edge_id, val);
+                    mutated = canvas.update_edge_label(edge_id, val);
                 }
             }
         }
+        mutated
+    }
+
+    fn commit_canvas_inline_edit_without_focus_restore(&mut self, cx: &mut Context<Self>) -> bool {
+        let mutated = self.sync_canvas_inline_edit_to_doc(cx);
+        self.canvas_ui.inline_edit = None;
         mutated
     }
 
@@ -1225,12 +1251,16 @@ impl WeftleafApp {
             CanvasDragMode::Pan { .. } => CursorStyle::ClosedHand,
             CanvasDragMode::MoveNodes { .. } => CursorStyle::ClosedHand,
             CanvasDragMode::ResizeNode { handle, .. } => handle_cursor(*handle),
-            CanvasDragMode::ConnectEdge { .. } => CursorStyle::Crosshair,
+            CanvasDragMode::ConnectEdge { .. } | CanvasDragMode::ReconnectEdge { .. } => {
+                CursorStyle::Crosshair
+            }
             CanvasDragMode::Marquee { .. } => CursorStyle::Crosshair,
             CanvasDragMode::None => {
                 if let Some(h) = canvas_state.hovered_handle {
                     handle_cursor(h)
-                } else if canvas_state.hovered_port.is_some() {
+                } else if canvas_state.hovered_port.is_some()
+                    || canvas_state.hovered_edge_endpoint.is_some()
+                {
                     CursorStyle::Crosshair
                 } else if canvas_state.hovered_node.is_some() || canvas_state.hovered_edge.is_some()
                 {
@@ -1257,6 +1287,7 @@ impl WeftleafApp {
             hovered_node: canvas_state.hovered_node.clone(),
             hovered_port: canvas_state.hovered_port.clone(),
             hovered_edge: canvas_state.hovered_edge.clone(),
+            hovered_edge_endpoint: canvas_state.hovered_edge_endpoint.clone(),
             drag: canvas_state.drag.clone(),
             file_snippets: canvas_state.file_snippets.clone(),
             editing_node_id,
@@ -1308,10 +1339,11 @@ impl WeftleafApp {
                     let (sx, sy) = view.canvas_ui.local_coords(event.position);
                     let (vw, vh) = view.canvas_ui.viewport_size();
                     let now = Instant::now();
-                    let is_double = view.canvas_ui.last_click.is_some_and(|(t, lx, ly)| {
-                        now.duration_since(t).as_millis() <= DOUBLE_CLICK_MAX_MS
-                            && (sx - lx).hypot(sy - ly) <= DOUBLE_CLICK_MAX_DIST
-                    });
+                    let is_double = event.click_count == 2
+                        || view.canvas_ui.last_click.is_some_and(|(t, lx, ly)| {
+                            now.duration_since(t).as_millis() <= DOUBLE_CLICK_MAX_MS
+                                && (sx - lx).hypot(sy - ly) <= DOUBLE_CLICK_MAX_DIST
+                        });
                     if is_double {
                         view.canvas_ui.last_click = None;
                         let hit = view
@@ -1328,15 +1360,25 @@ impl WeftleafApp {
                                     let new_id = canvas.add_text_card(wx, wy);
                                     view.after_canvas_mutated(window, cx);
                                     view.start_canvas_inline_edit_node(new_id, window, cx);
+                                    // Prevent `weftleaf-root`'s `track_focus` mouse-down bubble
+                                    // listener from stealing focus back from the new inline editor.
+                                    window.prevent_default();
+                                    cx.stop_propagation();
                                 }
                             }
                             CanvasHit::Node(node_id) => {
                                 view.start_canvas_inline_edit_node(node_id, window, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
                             }
                             CanvasHit::Edge(edge_id) => {
                                 view.start_canvas_inline_edit_edge(edge_id, window, cx);
+                                window.prevent_default();
+                                cx.stop_propagation();
                             }
-                            CanvasHit::ResizeHandle(_, _) | CanvasHit::Port(_, _) => {}
+                            CanvasHit::ResizeHandle(_, _)
+                            | CanvasHit::EdgeEndpoint(_, _)
+                            | CanvasHit::Port(_, _) => {}
                         }
                         return;
                     }
@@ -2136,7 +2178,10 @@ impl WeftleafApp {
                         .border_color(p.accent)
                         .shadow(elevation::floating(&p))
                         .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
                         .on_mouse_move(|_, _, cx| cx.stop_propagation())
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(
@@ -2212,11 +2257,7 @@ impl WeftleafApp {
             }
             CanvasInlineEdit::EdgeLabel { edge_id, input, .. } => {
                 let edge = canvas.doc.edge(edge_id)?;
-                let (fs, ts) = canvas.doc.resolve_edge_sides(edge)?;
-                let fn_ = canvas.doc.node(&edge.from_node)?;
-                let tn_ = canvas.doc.node(&edge.to_node)?;
-                let (p0, c1, c2, p3) =
-                    compute_edge_bezier(fn_.anchor_point(fs), fs, tn_.anchor_point(ts), ts);
+                let (p0, c1, c2, p3) = resolve_edge_bezier(&canvas.doc, edge)?;
                 let mid = eval_cubic_bezier(p0, c1, c2, p3, 0.5);
                 let (mx, my) = canvas.camera.world_to_screen(mid.0, mid.1, vw, vh);
                 let left = (mx - 120.0).clamp(16.0, (vw - 260.0).max(16.0));
@@ -2258,7 +2299,10 @@ impl WeftleafApp {
             .border_1()
             .border_color(p.accent)
             .shadow(elevation::floating(&p))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -2504,6 +2548,7 @@ struct CanvasPaintSnapshot {
     hovered_node: Option<String>,
     hovered_port: Option<(String, EdgeSide)>,
     hovered_edge: Option<String>,
+    hovered_edge_endpoint: Option<(String, EdgeEndpointKind)>,
     drag: CanvasDragMode,
     file_snippets: std::collections::HashMap<String, String>,
     editing_node_id: Option<String>,
@@ -2540,7 +2585,18 @@ fn paint_canvas_scene(
         }
 
         // 3. Pass 2: Edges (cubic Bézier + arrowheads + centered label pill)
+        let reconnecting_edge_id = match &snap.drag {
+            CanvasDragMode::ReconnectEdge {
+                edge_id,
+                moved: true,
+                ..
+            } => Some(edge_id.as_str()),
+            _ => None,
+        };
         for edge in &snap.doc.edges {
+            if reconnecting_edge_id == Some(edge.id.as_str()) {
+                continue;
+            }
             let is_sel = snap.selected_edge.as_deref() == Some(edge.id.as_str());
             let is_hov = snap.hovered_edge.as_deref() == Some(edge.id.as_str());
             paint_canvas_edge(
@@ -2629,13 +2685,49 @@ fn paint_canvas_scene(
             }
         }
 
-        // 7. Pass 6: Live edge-wiring preview
+        // 6b. Pass 5b: Selected edge draggable endpoint handles
+        if let Some(edge_id) = &snap.selected_edge
+            && !matches!(
+                snap.drag,
+                CanvasDragMode::ConnectEdge { .. }
+                    | CanvasDragMode::ReconnectEdge { moved: true, .. }
+            )
+            && let Some(edge) = snap.doc.edge(edge_id)
+            && let Some(ep) = snap.doc.resolve_edge_endpoints(edge)
+        {
+            for (kind, pos) in [
+                (EdgeEndpointKind::From, ep.from_pos),
+                (EdgeEndpointKind::To, ep.to_pos),
+            ] {
+                let (esx, esy) = cam.world_to_screen(pos.0, pos.1, vw, vh);
+                let is_ep_hov = snap
+                    .hovered_edge_endpoint
+                    .as_ref()
+                    .is_some_and(|(id, k)| id == &edge.id && *k == kind);
+                let r = if is_ep_hov { 6.2 } else { 4.8 };
+                let hb = Bounds::new(
+                    point(px(ox + esx - r), px(oy + esy - r)),
+                    size(px(r * 2.0), px(r * 2.0)),
+                );
+                window.paint_quad(quad(
+                    hb,
+                    Corners::all(px(r)),
+                    if is_ep_hov { p.accent } else { p.surface },
+                    Edges::all(px(1.8)),
+                    p.accent,
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+
+        // 7. Pass 6: Live edge-wiring & endpoint-reconnecting preview
         if let CanvasDragMode::ConnectEdge {
             from_node,
             from_side,
             cursor_wx,
             cursor_wy,
             snap_target,
+            ..
         } = &snap.drag
             && let Some(src) = snap.doc.node(from_node)
         {
@@ -2645,13 +2737,7 @@ fn paint_canvas_scene(
             {
                 (dst.anchor_point(*tside), *tside)
             } else {
-                let opp = match from_side {
-                    EdgeSide::Top => EdgeSide::Bottom,
-                    EdgeSide::Right => EdgeSide::Left,
-                    EdgeSide::Bottom => EdgeSide::Top,
-                    EdgeSide::Left => EdgeSide::Right,
-                };
-                ((*cursor_wx, *cursor_wy), opp)
+                ((*cursor_wx, *cursor_wy), from_side.opposite())
             };
             let (p0, c1, c2, p3) = compute_edge_bezier(p0_w, *from_side, p3_w, to_side);
             let to_px = |pt: (f64, f64)| -> Point<Pixels> {
@@ -2691,6 +2777,103 @@ fn paint_canvas_scene(
                     p.accent,
                     BorderStyle::Solid,
                 ));
+            }
+        } else if let CanvasDragMode::ReconnectEdge {
+            edge_id,
+            end,
+            cursor_wx,
+            cursor_wy,
+            snap_target,
+            moved: true,
+            ..
+        } = &snap.drag
+            && let Some(orig_edge) = snap.doc.edge(edge_id)
+        {
+            let mut preview_edge = orig_edge.clone();
+            let live_pt = CanvasPoint {
+                x: *cursor_wx,
+                y: *cursor_wy,
+            };
+            match (end, snap_target) {
+                (EdgeEndpointKind::To, Some((tid, tside))) => {
+                    preview_edge.to_node = Some(tid.clone());
+                    preview_edge.to_side = Some(*tside);
+                    preview_edge.to_point = None;
+                }
+                (EdgeEndpointKind::To, None) => {
+                    preview_edge.to_node = None;
+                    preview_edge.to_side = None;
+                    preview_edge.to_point = Some(live_pt);
+                }
+                (EdgeEndpointKind::From, Some((fid, fside))) => {
+                    preview_edge.from_node = Some(fid.clone());
+                    preview_edge.from_side = Some(*fside);
+                    preview_edge.from_point = None;
+                }
+                (EdgeEndpointKind::From, None) => {
+                    preview_edge.from_node = None;
+                    preview_edge.from_side = None;
+                    preview_edge.from_point = Some(live_pt);
+                }
+            }
+            if let Some((p0, c1, c2, p3)) = resolve_edge_bezier(&snap.doc, &preview_edge) {
+                let to_scr =
+                    |pt: (f64, f64)| -> (f32, f32) { cam.world_to_screen(pt.0, pt.1, vw, vh) };
+                let s0 = to_scr(p0);
+                let sc1 = to_scr(c1);
+                let sc2 = to_scr(c2);
+                let s3 = to_scr(p3);
+                let mut pb = PathBuilder::stroke(px(2.4));
+                pb.move_to(point(px(ox + s0.0), px(oy + s0.1)));
+                pb.cubic_bezier_to(
+                    point(px(ox + s3.0), px(oy + s3.1)),
+                    point(px(ox + sc1.0), px(oy + sc1.1)),
+                    point(px(ox + sc2.0), px(oy + sc2.1)),
+                );
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, p.accent);
+                }
+                if preview_edge.effective_to_end() == EdgeEnd::Arrow {
+                    paint_arrowhead(
+                        ox + s3.0,
+                        oy + s3.1,
+                        s3.0 - sc2.0,
+                        s3.1 - sc2.1,
+                        9.5,
+                        p.accent,
+                        window,
+                    );
+                }
+                if preview_edge.effective_from_end() == EdgeEnd::Arrow {
+                    paint_arrowhead(
+                        ox + s0.0,
+                        oy + s0.1,
+                        s0.0 - sc1.0,
+                        s0.1 - sc1.1,
+                        9.5,
+                        p.accent,
+                        window,
+                    );
+                }
+                if snap_target.is_some() {
+                    let (rx, ry) = match end {
+                        EdgeEndpointKind::To => s3,
+                        EdgeEndpointKind::From => s0,
+                    };
+                    let r = 8.0_f32;
+                    let ring = Bounds::new(
+                        point(px(ox + rx - r), px(oy + ry - r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    );
+                    window.paint_quad(quad(
+                        ring,
+                        Corners::all(px(r)),
+                        p.accent.opacity(0.22),
+                        Edges::all(px(2.0)),
+                        p.accent,
+                        BorderStyle::Solid,
+                    ));
+                }
             }
         }
 
@@ -3328,17 +3511,9 @@ fn paint_canvas_edge(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some((from_side, to_side)) = doc.resolve_edge_sides(edge) else {
+    let Some((p0, c1, c2, p3)) = resolve_edge_bezier(doc, edge) else {
         return;
     };
-    let (Some(from_node), Some(to_node)) = (doc.node(&edge.from_node), doc.node(&edge.to_node))
-    else {
-        return;
-    };
-
-    let p0_w = from_node.anchor_point(from_side);
-    let p3_w = to_node.anchor_point(to_side);
-    let (p0, c1, c2, p3) = compute_edge_bezier(p0_w, from_side, p3_w, to_side);
 
     let to_scr = |pt: (f64, f64)| -> (f32, f32) { cam.world_to_screen(pt.0, pt.1, vw, vh) };
     let s0 = to_scr(p0);

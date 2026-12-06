@@ -44,3 +44,33 @@
 | --- | --- | --- |
 | 静态构建、严格 Lint 与单元自动化测试 | **已验证** | `fmt`、`clippy -D warnings`、`--locked` 单测（core 37 + desktop 89）全部通过 |
 | Windows 真机窗口渲染、鼠标平移/缩放/拖拽/连线手感、中文 IME 内联编辑与 100%–200% DPI 缩放 | **未验证** | 本轮未启动交互式桌面窗口执行人工键鼠与 IME 实机验证，待真机人工交互复核 |
+
+## 补充修复：双击直接聚焦编辑与悬空自由端点连线（2026-12-06）
+
+### 改动说明
+
+1. **双击直接进入可输入编辑态（`canvas_view.rs`、`views.rs`）**：
+   - 修复 `weftleaf-canvas-surface` 双击回调未调用 `window.prevent_default()` 与 `cx.stop_propagation()` 导致事件冒泡到 `weftleaf-root`（`.track_focus(&self.focus_handle)`）并立刻抢回焦点的根因；同时为内联文本/标签编辑容器补齐 `prevent_default()`，避免点击边框/内边距失焦。
+   - 双击判定结合 GPUI 原生 `event.click_count == 2` 与 500ms/8px 回退窗口，兼容 Windows 系统双击间隔。
+   - `save_active_canvas` 改为仅将编辑中内容同步写入 `canvas.doc`（`sync_canvas_inline_edit_to_doc`）而不关闭活跃内联编辑器，避免防抖自动保存在输入过程中打断编辑；`WeftleafApp::restore_focus` 在白板内联编辑活跃时优先聚焦当前白板输入框。
+2. **连线支持悬空自由端点与保留卡片吸附（`canvas.rs`、`canvas_state.rs`、`canvas_view.rs`）**：
+   - `weftleaf-core::canvas` 新增 `CanvasPoint`、`ResolvedEdgeEndpoints`、`EdgeSide::opposite()`，将 `CanvasEdge` 的 `from_node`/`to_node` 扩展为可选并新增 `fromPoint`/`toPoint`；标准节点到节点连线序列化保持 100% JSON Canvas 1.0 格式零额外字段，悬空连线无损序列化与反序列化且纳入 `content_bounds()`。
+   - 拖拽卡片端口至另一卡片时继续保留原有吸附与高亮环；拖到空白处松手（移动距离 `>= 12px`，避免误触端口生成零长度短线）自动创建悬空连线并选中。
+   - 选中任意连线后在起止端点绘制可拖拽手柄（`CanvasHit::EdgeEndpoint` / `CanvasDragMode::ReconnectEdge`），支持随时拖动端点调整悬空指向、将悬空端重新吸附连接到目标卡片或把已连接端拖离为悬空状态，且支持撤销/重做、标签编辑、颜色、箭头切换、复制与删除联动清理。
+
+### 本轮验证命令及结果
+
+| 命令 | 结果 | 摘要 |
+| --- | --- | --- |
+| `rustfmt --edition 2024 --check`（本次修改的 5 个 `.rs` 文件） | 通过 | 零格式差异 |
+| `cargo clippy --no-deps -p weftleaf-core -p weftleaf-desktop --all-targets --locked`（检查修改文件） | 通过 | 本次修改的全部文件零 warning / 零 error（注：`weftleaf-markdown/src/render.rs` 与 `weftleaf-desktop/src/inline_edit.rs` 存在未触碰文件的既有 clippy 告警） |
+| `cargo test -p weftleaf-core --locked` | 通过 | **40/40 通过**（含新增 `round_trips_dangling_edge_with_free_to_point` 单测） |
+| `cargo test -p weftleaf-desktop --locked` | 通过 | **113/113 通过**（1 项联网单测忽略；含新增悬空连线创建、误触阈值防护、卡片吸附保持、端点拖拽重连与脱离、删除清理与撤销恢复 2 项完整状态机单测） |
+
+### Windows 真机验证状态（补充）
+
+| 验证项 | 状态 | 说明 |
+| --- | --- | --- |
+| 静态构建、修改文件 Lint 与单元自动化测试 | **已验证** | `rustfmt --check`、修改文件零 clippy 告警、`weftleaf-core` 40/40、`weftleaf-desktop` 113/113 全部通过 |
+| Windows 真机双击卡片/空白画布直接输入（含中文 IME）、悬空连线拖拽与端点重连吸附手感 | **未验证** | 本轮未启动交互式桌面窗口执行人工键鼠与 IME 实机验证，待真机人工交互复核 |
+

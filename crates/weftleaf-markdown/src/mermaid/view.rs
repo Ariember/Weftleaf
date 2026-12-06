@@ -22,6 +22,7 @@ use super::canvas::{MermaidCanvas, paint_mermaid_canvas};
 use super::layout::layout_mermaid;
 use super::parser::parse_mermaid;
 use crate::code_block::{CodeClickCallback, CodeCopyCallback};
+use crate::hscroll::HorizontalScrollBox;
 use crate::icons::MdIcon;
 use crate::syntax::highlight_code;
 use crate::theme::{MarkdownTheme, MermaidTheme, radius};
@@ -260,22 +261,24 @@ impl RenderOnce for MermaidDiagramView {
             (s.result.clone(), Rc::clone(&s.fit_cache))
         };
         match res {
-            Ok((diagram, natural_canvas)) => div()
-                .id(self.id)
-                .flex()
-                .flex_row()
-                .w_full()
-                .p(px(12.0))
-                .child(MermaidCanvasElement {
+            Ok((diagram, natural_canvas)) => HorizontalScrollBox::new(
+                self.id,
+                MermaidCanvasElement {
                     source_hash,
                     diagram,
                     theme: self.theme,
                     natural_canvas,
-                    auto_fit: scale_pct == 100,
+                    auto_fit: false,
                     shared_fit_cache: fit_cache,
                     active_canvas: Rc::new(RefCell::new(None)),
-                })
-                .into_any_element(),
+                },
+                is_dark,
+            )
+            .center_when_fits(true)
+            .pad_x(px(12.0))
+            .pad_top(px(12.0))
+            .pad_bottom(px(16.0))
+            .into_any_element(),
             Err(err) => div()
                 .id(self.id)
                 .p(px(16.0))
@@ -463,34 +466,27 @@ impl RenderOnce for MermaidBlockView {
                 diagram: Arc::clone(diag),
                 theme: t.mermaid.clone(),
                 natural_canvas,
-                auto_fit: true,
+                auto_fit: false,
                 shared_fit_cache: fit_cache,
                 active_canvas: Rc::new(RefCell::new(None)),
             };
 
-            let hover_bg = t.surface_subtle;
-            let mut container = div()
-                .id(self.id.clone())
-                .w_full()
+            let mut scroll_box = HorizontalScrollBox::new(self.id.clone(), canvas_el, t.is_dark)
+                .center_when_fits(true)
                 .my(px(8.0))
-                .py(px(6.0))
-                .rounded(radius::MD)
-                .child(canvas_el);
+                .pad_x(px(8.0))
+                .pad_top(px(6.0))
+                .pad_bottom(px(14.0))
+                .rounded(radius::MD);
 
             if let Some(click_cb) = self.on_click {
-                container = container
+                scroll_box = scroll_box
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        click_cb(window, cx);
-                    });
+                    .hover_bg(t.surface_subtle)
+                    .on_click(click_cb);
             }
 
-            return container;
+            return scroll_box.into_any_element();
         }
 
         let line_count = self
@@ -812,12 +808,9 @@ impl RenderOnce for MermaidBlockView {
         }
 
         card = card.child(
-            div()
-                .id(scroll_id)
-                .w_full()
-                .overflow_x_scroll()
+            HorizontalScrollBox::new(scroll_id, code_rows, t.is_dark)
                 .bg(t.code_bg)
-                .child(code_rows),
+                .pad_bottom(px(6.0)),
         );
 
         if let Some(click_cb) = self.on_click {
@@ -831,7 +824,7 @@ impl RenderOnce for MermaidBlockView {
                 });
         }
 
-        card
+        card.into_any_element()
     }
 }
 

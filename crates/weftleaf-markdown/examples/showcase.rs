@@ -125,6 +125,14 @@ $$
 > $$
 > \boxed{H(X \mid Y) = -\sum_{y \in \mathcal{Y}} p(y) \sum_{x \in \mathcal{X}} p(x \mid y) \log_2 p(x \mid y)}
 > $$
+
+## 4. 超长单行公式（块内横向滑动）
+
+一阶 RC 低通滤波器的连续时间传递函数、幅频响应、相频响应及单位冲激响应分别为：
+
+$$
+H(s) = \frac{1}{1 + sRC} = \frac{\omega_c}{s + \omega_c}, \quad H(j2\pi f) = \frac{1}{1 + j(f/f_c)}, \quad |H(f)| = \frac{1}{\sqrt{1 + (f/f_c)^2}}, \quad \angle H(f) = -\arctan(f/f_c), \quad h(t) = \omega_c e^{-\omega_c t} u(t)
+$$
 "#,
     },
     SampleDoc {
@@ -209,6 +217,13 @@ LIMIT 20;
 | LaTeX 公式 | 纯 Rust TeX 盒子引擎 | 0 | < 1 MiB |
 | 代码高亮 | 状态机词法高亮 | 0 | < 1 MiB |
 
+### 宽表格横向滚动示例
+
+| 滤波器类型 | 阶数 | 传递函数 | 截止频率 | 阻带滚降 | 相移范围 | 通带波纹 | 典型应用场景 |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| 一阶 RC 低通 | 1 | $H(s) = \frac{1}{1 + sRC} = \frac{\omega_c}{s + \omega_c}$ | $f_c = \frac{1}{2\pi RC}$ | $-20\text{ dB/dec}$ | $0^\circ \sim -90^\circ$ | 无 | 传感器抗混叠、简单去噪 |
+| 二阶巴特沃斯 | 2 | $H(s) = \frac{\omega_c^2}{s^2 + \sqrt{2}\omega_c s + \omega_c^2}$ | $f_c = \frac{\omega_c}{2\pi}$ | $-40\text{ dB/dec}$ | $0^\circ \sim -180^\circ$ | 最大平坦 | 音频分频、测量仪器 |
+
 - [x] 设计并实现独立可迁移 crate `weftleaf-markdown`
 - [x] 原生 GPUI LaTeX 行内/块级公式排版与基线对齐
 - [x] 20+ 语言代码高亮卡片与一键复制
@@ -229,6 +244,11 @@ tags: [Mermaid, 流程图, 零WebView, GPUI]
 ```mermaid
 flowchart LR
   Editor --> Daemon --> IndexSQLite
+```
+
+```mermaid
+flowchart LR
+  Input["Markdown 原文"] --> Parse["pulldown-cmark 解析"] --> Ast["Block / Inline AST"] --> Math["TeX 盒子排版"] --> Flow["CJK 内联流与表格测宽"] --> Scroll["HorizontalScrollBox 横向滚动"] --> Gpu["GPUI 原生矢量渲染"]
 ```
 
 ```mermaid

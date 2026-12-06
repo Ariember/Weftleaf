@@ -262,6 +262,15 @@ impl<V: 'static> EditorAdapter<V> {
         });
     }
 
+    /// Opens the editor's built-in Find (`replace_mode = false`) or Find & Replace
+    /// (`replace_mode = true`) bar and focuses the active editor.
+    pub fn open_search(&self, replace_mode: bool, window: &mut Window, cx: &mut App) {
+        self.active_state().update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.open_search(replace_mode, cx);
+        });
+    }
+
     /// Returns true iff the active editor text area itself (not a nested search input) has focus.
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
         self.active_state()
@@ -369,6 +378,76 @@ impl<V: 'static> EditorAdapter<V> {
         true
     }
 
+    /// Wraps the current selection with `prefix`/`suffix` (or unwraps if already wrapped),
+    /// or inserts `prefix + placeholder + suffix` at the caret and selects `placeholder`.
+    pub fn wrap_selection_or_insert(
+        &self,
+        prefix: &str,
+        suffix: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let state_entity = self.active_state();
+        let (replace_range, replacement, next_selection) = {
+            let state = state_entity.read(cx);
+            let text = state.value();
+            let range = state.selected_range();
+            compute_wrap_edit(&text, range, prefix, suffix, placeholder)
+        };
+        state_entity.update(cx, |state, cx| {
+            state.set_selected_range(replace_range, cx);
+            state.replace(replacement, window, cx);
+            state.set_selected_range(next_selection, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    /// Toggles `prefix` at the beginning of the current line (e.g. `# `, `- [ ] `, `> `).
+    pub fn toggle_line_prefix(&self, prefix: &str, window: &mut Window, cx: &mut App) {
+        let state_entity = self.active_state();
+        let (replace_range, replacement, next_selection) = {
+            let state = state_entity.read(cx);
+            let text = state.value();
+            let range = state.selected_range();
+            compute_line_prefix_edit(&text, range, prefix)
+        };
+        state_entity.update(cx, |state, cx| {
+            state.set_selected_range(replace_range, cx);
+            state.replace(replacement, window, cx);
+            state.set_selected_range(next_selection, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    /// Inserts a Markdown snippet at the active selection and positions the caret cleanly.
+    pub fn insert_markdown_snippet(
+        &self,
+        snippet: &str,
+        select_subrange: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let state_entity = self.active_state();
+        let start = {
+            let state = state_entity.read(cx);
+            let text = state.value();
+            clamp_to_char_boundary(&text, state.selected_range().start)
+        };
+        let owned = snippet.to_string();
+        let next_sel = match select_subrange {
+            Some(rel) if rel.start <= rel.end && rel.end <= owned.len() => {
+                (start + rel.start)..(start + rel.end)
+            }
+            _ => (start + owned.len())..(start + owned.len()),
+        };
+        state_entity.update(cx, |state, cx| {
+            state.replace(owned, window, cx);
+            state.set_selected_range(next_sel, cx);
+            state.focus(window, cx);
+        });
+    }
+
     pub fn is_composing(&self, cx: &App) -> bool {
         self.active_state().read(cx).is_composing()
     }
@@ -421,5 +500,131 @@ impl<V: 'static> EditorAdapter<V> {
             .text_color(palette.text_primary)
             .text_size(px(font_size))
             .line_height(relative(line_height))
+    }
+}
+
+fn clamp_to_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn compute_wrap_edit(
+    text: &str,
+    raw_range: std::ops::Range<usize>,
+    prefix: &str,
+    suffix: &str,
+    placeholder: &str,
+) -> (std::ops::Range<usize>, String, std::ops::Range<usize>) {
+    let start = clamp_to_char_boundary(text, raw_range.start);
+    let end = clamp_to_char_boundary(text, raw_range.end).max(start);
+    let selected = &text[start..end];
+
+    if !selected.is_empty() {
+        // Case 1: selection itself includes prefix & suffix -> unwrap.
+        if selected.len() >= prefix.len() + suffix.len()
+            && selected.starts_with(prefix)
+            && selected.ends_with(suffix)
+        {
+            let inner = &selected[prefix.len()..selected.len() - suffix.len()];
+            let next = start..(start + inner.len());
+            return (start..end, inner.to_string(), next);
+        }
+        // Case 2: surrounding text immediately outside selection matches prefix & suffix -> unwrap.
+        if start >= prefix.len()
+            && end + suffix.len() <= text.len()
+            && text.is_char_boundary(start - prefix.len())
+            && text.is_char_boundary(end + suffix.len())
+            && &text[start - prefix.len()..start] == prefix
+            && &text[end..end + suffix.len()] == suffix
+        {
+            let outer_start = start - prefix.len();
+            let outer_end = end + suffix.len();
+            let next = outer_start..(outer_start + selected.len());
+            return (outer_start..outer_end, selected.to_string(), next);
+        }
+        let wrapped = format!("{prefix}{selected}{suffix}");
+        let next = (start + prefix.len())..(start + prefix.len() + selected.len());
+        (start..end, wrapped, next)
+    } else {
+        let inserted = format!("{prefix}{placeholder}{suffix}");
+        let next = (start + prefix.len())..(start + prefix.len() + placeholder.len());
+        (start..end, inserted, next)
+    }
+}
+
+fn compute_line_prefix_edit(
+    text: &str,
+    raw_range: std::ops::Range<usize>,
+    prefix: &str,
+) -> (std::ops::Range<usize>, String, std::ops::Range<usize>) {
+    let start = clamp_to_char_boundary(text, raw_range.start);
+    let end = clamp_to_char_boundary(text, raw_range.end).max(start);
+    let line_start = text[..start].rfind('\n').map_or(0, |idx| idx + 1);
+    let rest = &text[line_start..];
+    if rest.starts_with(prefix) {
+        let remove_end = line_start + prefix.len();
+        let next_pos = end.saturating_sub(prefix.len()).max(line_start);
+        (line_start..remove_end, String::new(), next_pos..next_pos)
+    } else {
+        let next_pos = end + prefix.len();
+        (
+            line_start..line_start,
+            prefix.to_string(),
+            next_pos..next_pos,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_edit_handles_cjk_toggle_and_placeholder() {
+        let text = "你好世界";
+        // Wrap "世界"
+        let start = "你好".len();
+        let end = text.len();
+        let (r, rep, sel) = compute_wrap_edit(text, start..end, "**", "**", "粗体");
+        assert_eq!(r, start..end);
+        assert_eq!(rep, "**世界**");
+        assert_eq!(sel, (start + 2)..(start + 2 + "世界".len()));
+
+        // Unwrap when surrounding already has ** **
+        let wrapped_doc = "你好**世界**";
+        let inner_start = "你好**".len();
+        let inner_end = inner_start + "世界".len();
+        let (r2, rep2, sel2) =
+            compute_wrap_edit(wrapped_doc, inner_start..inner_end, "**", "**", "粗体");
+        assert_eq!(r2, "你好".len()..wrapped_doc.len());
+        assert_eq!(rep2, "世界");
+        assert_eq!(sel2, "你好".len()..("你好".len() + "世界".len()));
+
+        // Empty selection inserts placeholder selected
+        let (r3, rep3, sel3) = compute_wrap_edit("abc", 1..1, "`", "`", "code");
+        assert_eq!(r3, 1..1);
+        assert_eq!(rep3, "`code`");
+        assert_eq!(sel3, 2..6);
+    }
+
+    #[test]
+    fn line_prefix_edit_toggles_prefix_at_line_start() {
+        let text = "第一行\n第二行";
+        let cursor = text.len();
+        let (r, rep, sel) = compute_line_prefix_edit(text, cursor..cursor, "## ");
+        assert_eq!(r, "第一行\n".len().."第一行\n".len());
+        assert_eq!(rep, "## ");
+        assert_eq!(sel, (cursor + 3)..(cursor + 3));
+
+        let prefixed = "第一行\n## 第二行";
+        let (r2, rep2, sel2) =
+            compute_line_prefix_edit(prefixed, prefixed.len()..prefixed.len(), "## ");
+        let line_start = "第一行\n".len();
+        assert_eq!(r2, line_start..(line_start + 3));
+        assert_eq!(rep2, "");
+        assert_eq!(sel2, (prefixed.len() - 3)..(prefixed.len() - 3));
     }
 }

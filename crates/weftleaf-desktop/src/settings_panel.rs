@@ -14,22 +14,29 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, Keystroke, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb,
 };
 use weftleaf_core::{
     AUTO_SAVE_DELAY_MS_MIN, AutoUpdateMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
     EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN,
     IndexState, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX,
-    PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, UI_ZOOM_MAX,
-    UI_ZOOM_MIN, UpdateDownloadSource, UserConfig, format_relative_check_time,
-    format_transfer_bytes,
+    PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN,
+    SHORTCUT_MAX_BINDINGS_PER_COMMAND, ShortcutSettings, UI_ZOOM_MAX, UI_ZOOM_MIN,
+    UpdateDownloadSource, UserConfig, format_keystroke_compact, format_keystroke_display,
+    format_relative_check_time, format_transfer_bytes,
 };
 use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView};
+
+use crate::commands::{
+    SHORTCUT_COMMANDS, ShortcutCommandMeta, apply_keybindings, detect_shortcut_conflicts,
+    find_command_meta, keystroke_from_gpui,
+};
 
 use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
@@ -42,7 +49,7 @@ use crate::theme::{
 };
 use crate::ui::{HoverFill, Segmented, SpringHighlight, elevation, mix, motion};
 use crate::updater::{GITHUB_RELEASES_PAGE_URL, UpdateState, current_app_version, now_unix_secs};
-use crate::view_models::{SettingsSection, ViewMode};
+use crate::view_models::{ActiveOverlay, SettingsSection, ViewMode};
 use crate::views::{WeftleafApp, app_logo, kbd_hint};
 
 const AUTO_SAVE_SLIDER_MAX_MS: f32 = 5_000.0;
@@ -194,11 +201,40 @@ impl SelectItem for UpdateSourceOption {
     }
 }
 
-/// Interactive state for the settings panel (all continuous sliders, update selects, and drill-downs).
+/// Filter tab selected inside Settings → 快捷键.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShortcutFilterMode {
+    #[default]
+    All,
+    Assigned,
+    Unassigned,
+    Custom,
+    Conflicts,
+}
+
+impl ShortcutFilterMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Assigned => "已分配",
+            Self::Unassigned => "未分配",
+            Self::Custom => "自定义",
+            Self::Conflicts => "冲突",
+        }
+    }
+}
+
+/// Interactive state for the settings panel (all continuous sliders, update selects, shortcuts editor, and drill-downs).
 pub struct SettingsViewState {
     pub active_font_picker: Option<FontSlot>,
     pub active_release_notes: bool,
     pub font_search_input: Entity<InputState>,
+    pub shortcut_search_input: Entity<InputState>,
+    pub shortcut_filter_mode: ShortcutFilterMode,
+    pub shortcut_recording_command: Option<&'static str>,
+    pub shortcut_hotkey_filter_listening: bool,
+    pub shortcut_hotkey_filter_chord: Option<String>,
+    pub shortcut_feedback_error: Option<String>,
     pub select_update_mode: Entity<SelectState<SearchableVec<UpdateModeOption>>>,
     pub select_update_source: Entity<SelectState<SearchableVec<UpdateSourceOption>>>,
     pub slider_font_size: Entity<SliderState>,
@@ -218,6 +254,8 @@ impl SettingsViewState {
     pub fn new(initial: &UserConfig, window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
         let font_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索已安装的系统字体…"));
+        let shortcut_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键或命令…"));
 
         let initial_update_mode = AutoUpdateMode::from_config_str(&initial.update_auto_mode);
         let initial_mode_idx = AutoUpdateMode::ALL
@@ -371,6 +409,14 @@ impl SettingsViewState {
 
         subs.push(
             cx.subscribe_in(&font_search_input, window, |_view, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
+
+        subs.push(
+            cx.subscribe_in(&shortcut_search_input, window, |_view, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
@@ -541,6 +587,12 @@ impl SettingsViewState {
             active_font_picker: None,
             active_release_notes: false,
             font_search_input,
+            shortcut_search_input,
+            shortcut_filter_mode: ShortcutFilterMode::All,
+            shortcut_recording_command: None,
+            shortcut_hotkey_filter_listening: false,
+            shortcut_hotkey_filter_chord: None,
+            shortcut_feedback_error: None,
             select_update_mode,
             select_update_source,
             slider_font_size,
@@ -598,59 +650,81 @@ impl SettingsViewState {
             );
         });
     }
+
+    pub fn cancel_shortcut_listening(&mut self) {
+        self.shortcut_recording_command = None;
+        self.shortcut_hotkey_filter_listening = false;
+        self.shortcut_feedback_error = None;
+    }
 }
 
-struct ShortcutGroup {
-    title: &'static str,
-    subtitle: &'static str,
-    items: &'static [(&'static str, &'static str)],
-}
-
-const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
-    ShortcutGroup {
-        title: "全局与导航",
-        subtitle: "快速跳转、搜索与面板切换",
-        items: &[
-            ("Ctrl + ,", "打开 / 关闭设置面板"),
-            ("Ctrl + P / K", "快速打开笔记或标题"),
-            ("Ctrl + Shift + F", "全库全文搜索"),
-            ("Ctrl + Shift + P", "命令面板"),
-            ("Alt + ← / →", "导航历史后退 / 前进"),
-            ("Ctrl + T", "新建空白标签页"),
-            ("Ctrl + W", "关闭当前标签页"),
-            ("Ctrl + Tab / Shift + Tab", "切换下一个 / 上一个标签页"),
-            ("Esc", "关闭当前浮层或返回上一级"),
-        ],
-    },
-    ShortcutGroup {
-        title: "笔记与文件",
-        subtitle: "新建、保存与切换本地笔记目录",
-        items: &[
-            ("Ctrl + N", "新建 Markdown 笔记"),
-            ("Ctrl + S", "保存当前笔记"),
-            ("Ctrl + O", "打开 / 切换笔记目录"),
-        ],
-    },
-    ShortcutGroup {
-        title: "视图与布局",
-        subtitle: "切换工作区视图模式与辅助面板",
-        items: &[
-            ("Ctrl + B", "折叠 / 展开左侧栏"),
-            ("Ctrl + Shift + V", "切换 源码 / 分栏 / 预览 视图"),
-            ("Ctrl + Shift + O", "切换右侧大纲预览栏"),
-            ("Ctrl + G", "打开 / 切换关系图谱"),
-            ("Ctrl + 滚轮", "快速调整字体大小（需在外观中开启）"),
-        ],
-    },
-    ShortcutGroup {
-        title: "编辑器原生",
-        subtitle: "在源码编辑区获得焦点时生效",
-        items: &[
-            ("Ctrl + F", "当前文档内查找（编辑器原生）"),
-            ("Ctrl + Z / Y", "撤销 / 重做（编辑器原生）"),
-        ],
-    },
+const FIXED_BUILTIN_SHORTCUTS: &[(&str, &str)] = &[
+    ("Esc", "关闭当前浮层、取消快捷键录制或退出行内编辑"),
+    ("Ctrl + F", "当前文档内查找（编辑器原生）"),
+    ("Ctrl + Z / Y / Shift + Z", "撤销 / 重做（编辑器原生）"),
+    ("Ctrl + 滚轮", "快速调整字体大小（需在外观中开启）"),
 ];
+
+/// Filters the full shortcut catalog by tab mode, text search query, and optional pressed-hotkey filter.
+pub(crate) fn filter_shortcut_commands(
+    settings: &ShortcutSettings,
+    conflicts: &std::collections::HashMap<String, Vec<&'static str>>,
+    mode: ShortcutFilterMode,
+    text_query: &str,
+    hotkey_filter: Option<&str>,
+) -> Vec<&'static ShortcutCommandMeta> {
+    let q = text_query.trim().to_lowercase();
+    let terms: Vec<&str> = q.split_whitespace().collect();
+
+    SHORTCUT_COMMANDS
+        .iter()
+        .filter(|cmd| {
+            let effective = settings.effective_bindings(cmd.id, cmd.default_bindings);
+            let mode_ok = match mode {
+                ShortcutFilterMode::All => true,
+                ShortcutFilterMode::Assigned => !effective.is_empty(),
+                ShortcutFilterMode::Unassigned => effective.is_empty(),
+                ShortcutFilterMode::Custom => settings.is_customized(cmd.id, cmd.default_bindings),
+                ShortcutFilterMode::Conflicts => {
+                    effective.iter().any(|chord| conflicts.contains_key(chord))
+                }
+            };
+            if !mode_ok {
+                return false;
+            }
+            if let Some(target_chord) = hotkey_filter
+                && !effective.iter().any(|c| c == target_chord)
+            {
+                return false;
+            }
+            if terms.is_empty() {
+                return true;
+            }
+            let display_keys: String = effective
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {} {}",
+                        c,
+                        format_keystroke_compact(c),
+                        format_keystroke_display(c)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let haystack = format!(
+                "{} {} {} {} {}",
+                cmd.label,
+                cmd.category.label(),
+                cmd.id,
+                cmd.keywords,
+                display_keys
+            )
+            .to_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        })
+        .collect()
+}
 
 impl WeftleafApp {
     pub(crate) fn open_font_picker(
@@ -729,7 +803,7 @@ impl WeftleafApp {
                 SettingsSection::Editor => self.render_settings_editor(p, cx),
                 SettingsSection::FilesAndLinks => self.render_settings_files_and_links(p, cx),
                 SettingsSection::AiAndMemory => self.render_settings_ai_and_memory(p, cx),
-                SettingsSection::Shortcuts => self.render_settings_shortcuts(p),
+                SettingsSection::Shortcuts => self.render_settings_shortcuts(p, cx),
             };
             (body, section.index())
         };
@@ -970,19 +1044,51 @@ impl WeftleafApp {
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let daemon_dot_color = if self.daemon_error.is_some() {
-            p.status_err
-        } else if self.daemon_status.is_none() {
-            p.status_warn
-        } else {
-            p.status_ok
-        };
-        let daemon_short = if self.daemon_error.is_some() {
-            "后台服务已断开"
-        } else if self.daemon_status.is_none() {
-            "正在连接后台…"
-        } else {
-            "后台服务运行中"
+        let missing_caps = self.missing_daemon_capabilities();
+        let (index_state, pending_index_jobs) = self
+            .index_status
+            .as_ref()
+            .map(|st| (Some(st.state), st.pending_jobs))
+            .unwrap_or_else(|| {
+                self.daemon_status
+                    .as_ref()
+                    .map(|st| (Some(st.index_state), st.pending_index_jobs))
+                    .unwrap_or((None, 0))
+            });
+        let daemon_state = resolve_daemon_indicator_state(
+            self.daemon_error.is_some(),
+            self.daemon_status.is_some(),
+            self.index_rebuilding,
+            !missing_caps.is_empty(),
+            index_state,
+            pending_index_jobs,
+        );
+        let daemon_dot_color = daemon_state.dot_color(p);
+        let daemon_tooltip: SharedString = match daemon_state {
+            DaemonIndicatorState::Normal => "后台服务正常（点击刷新）".into(),
+            DaemonIndicatorState::Pending => {
+                let reason = if self.daemon_status.is_none() {
+                    "正在连接"
+                } else if self.index_rebuilding {
+                    "正在重建索引"
+                } else if !missing_caps.is_empty() {
+                    "需要重启后台服务以匹配当前版本"
+                } else if matches!(index_state, Some(IndexState::Indexing))
+                    || pending_index_jobs > 0
+                {
+                    "正在更新索引"
+                } else {
+                    "索引待更新"
+                };
+                format!("后台服务待处理：{reason}（点击刷新）").into()
+            }
+            DaemonIndicatorState::Fault => {
+                if let Some(err) = &self.daemon_error {
+                    format!("后台服务故障：{}（点击重试）", err.message).into()
+                } else {
+                    "后台服务故障：索引服务不可用（点击重试）".into()
+                }
+            }
         };
 
         let highlight_offset_y = nav_item_offset_y(active);
@@ -1029,6 +1135,7 @@ impl WeftleafApp {
                     view.settings_section = sec;
                     view.settings.active_font_picker = None;
                     view.settings.active_release_notes = false;
+                    view.settings.cancel_shortcut_listening();
                     view.settings_reset_confirm = false;
                     match sec {
                         SettingsSection::FilesAndLinks => {
@@ -1041,12 +1148,7 @@ impl WeftleafApp {
                             view.refresh_ai_bindings_data(cx);
                         }
                         SettingsSection::About => {
-                            if view.diagnostics_report.is_none() && !view.diagnostics_loading {
-                                view.refresh_diagnostics(cx);
-                            }
-                            if view.vault.is_some() {
-                                view.refresh_daemon_status(cx);
-                            }
+                            view.refresh_daemon_status(cx);
                         }
                         _ => {}
                     }
@@ -1122,31 +1224,52 @@ impl WeftleafApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .flex_none()
-                    .gap(px(4.0))
-                    .px(px(18.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(16.0))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .child(
                         div()
+                            .id("settings-nav-daemon-status")
                             .flex()
                             .flex_row()
+                            .flex_none()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(div().size(px(7.0)).rounded_full().bg(daemon_dot_color))
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(daemon_tooltip.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.refresh_daemon_status(cx);
+                            }))
                             .child(
                                 div()
+                                    .flex_none()
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(daemon_dot_color),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_size(ui_rem(11.5))
                                     .text_color(p.text_secondary)
-                                    .child(daemon_short),
+                                    .child("后台服务"),
                             ),
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(ui_rem(11.0))
-                            .text_color(p.text_secondary)
+                            .text_color(p.text_secondary.opacity(0.85))
                             .child(format!("笺织 v{}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
@@ -1859,7 +1982,7 @@ impl WeftleafApp {
                     ),
                     setting_row(
                         "显示左侧文件栏",
-                        "展开或折叠文件树与标签导航面板（快捷键 Ctrl+B）。",
+                        "展开或折叠文件树与收藏导航面板（快捷键 Ctrl+B）。",
                         sidebar_switch,
                         p,
                     ),
@@ -2391,42 +2514,888 @@ impl WeftleafApp {
         stack.into_any_element()
     }
 
-    fn render_settings_shortcuts(&self, p: WeftleafPalette) -> AnyElement {
-        let mut stack = div().flex().flex_col().gap(px(24.0));
+    pub(crate) fn set_shortcuts_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.user_config.shortcuts.enabled == enabled {
+            return;
+        }
+        self.user_config.shortcuts.enabled = enabled;
+        apply_keybindings(&self.user_config.shortcuts, cx);
+        self.persist_user_config(cx);
+        cx.notify();
+    }
 
-        for group in SHORTCUT_GROUPS {
-            let rows: Vec<AnyElement> = group
-                .items
-                .iter()
-                .map(|(keys, label)| {
+    pub(crate) fn start_recording_shortcut(
+        &mut self,
+        command_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.shortcut_hotkey_filter_listening = false;
+        self.settings.shortcut_feedback_error = None;
+        if self.settings.shortcut_recording_command == Some(command_id) {
+            self.settings.shortcut_recording_command = None;
+        } else {
+            self.settings.shortcut_recording_command = Some(command_id);
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_hotkey_filter_listening(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.shortcut_recording_command = None;
+        self.settings.shortcut_feedback_error = None;
+        if self.settings.shortcut_hotkey_filter_listening {
+            self.settings.shortcut_hotkey_filter_listening = false;
+        } else {
+            self.settings.shortcut_hotkey_filter_listening = true;
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_shortcut_hotkey_filter(&mut self, cx: &mut Context<Self>) {
+        self.settings.shortcut_hotkey_filter_listening = false;
+        self.settings.shortcut_hotkey_filter_chord = None;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_shortcut_binding(
+        &mut self,
+        command_id: &'static str,
+        chord: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = find_command_meta(command_id) else {
+            return;
+        };
+        self.user_config
+            .shortcuts
+            .remove_binding(meta.id, meta.default_bindings, chord);
+        self.settings.shortcut_feedback_error = None;
+        apply_keybindings(&self.user_config.shortcuts, cx);
+        self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_single_shortcut(
+        &mut self,
+        command_id: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_config.shortcuts.reset_command(command_id);
+        self.settings.shortcut_feedback_error = None;
+        apply_keybindings(&self.user_config.shortcuts, cx);
+        self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.user_config.shortcuts.reset_all_overrides();
+        self.settings.cancel_shortcut_listening();
+        apply_keybindings(&self.user_config.shortcuts, cx);
+        self.persist_user_config(cx);
+        self.info_notice = Some("已恢复全部快捷键为默认设置".to_string());
+        cx.notify();
+    }
+
+    /// Global keystroke interceptor hook invoked before GPUI action dispatch.
+    /// Returns `true` when the keystroke was consumed by shortcut recording or hotkey-filter listening.
+    pub(crate) fn handle_shortcut_keystroke_intercept(
+        &mut self,
+        keystroke: &Keystroke,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let in_shortcuts_settings = matches!(self.active_overlay, Some(ActiveOverlay::Settings))
+            && self.settings_section == SettingsSection::Shortcuts
+            && self.settings.active_font_picker.is_none()
+            && !self.settings.active_release_notes;
+        if !in_shortcuts_settings {
+            return false;
+        }
+        if self.settings.shortcut_recording_command.is_none()
+            && !self.settings.shortcut_hotkey_filter_listening
+        {
+            return false;
+        }
+
+        // Ignore lone modifier presses so the user can hold Ctrl/Alt/Shift before pressing the key.
+        if keystroke.is_modifier_key() {
+            return true;
+        }
+
+        // Bare Escape cancels recording or hotkey-filter listening without closing the modal.
+        if keystroke.key.eq_ignore_ascii_case("escape")
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+        {
+            self.settings.cancel_shortcut_listening();
+            cx.notify();
+            return true;
+        }
+
+        let Some(canonical) = keystroke_from_gpui(keystroke) else {
+            self.settings.shortcut_feedback_error = Some("无法识别该按键组合，请重试".to_string());
+            cx.notify();
+            return true;
+        };
+
+        if self.settings.shortcut_hotkey_filter_listening {
+            self.settings.shortcut_hotkey_filter_listening = false;
+            self.settings.shortcut_hotkey_filter_chord = Some(canonical);
+            self.settings.shortcut_feedback_error = None;
+            cx.notify();
+            return true;
+        }
+
+        if let Some(cmd_id) = self.settings.shortcut_recording_command {
+            let Some(meta) = find_command_meta(cmd_id) else {
+                self.settings.shortcut_recording_command = None;
+                cx.notify();
+                return true;
+            };
+            match self
+                .user_config
+                .shortcuts
+                .add_binding(meta.id, meta.default_bindings, &canonical)
+            {
+                Ok(_) => {
+                    self.settings.shortcut_recording_command = None;
+                    self.settings.shortcut_feedback_error = None;
+                    apply_keybindings(&self.user_config.shortcuts, cx);
+                    self.persist_user_config(cx);
+                }
+                Err(msg) => {
+                    self.settings.shortcut_feedback_error = Some(msg.to_string());
+                }
+            }
+            cx.notify();
+            return true;
+        }
+
+        false
+    }
+
+    fn render_settings_shortcuts(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
+        let shortcuts = &self.user_config.shortcuts;
+        let shortcuts_enabled = shortcuts.enabled;
+        let conflicts = detect_shortcut_conflicts(shortcuts);
+
+        let total_count = SHORTCUT_COMMANDS.len();
+        let mut assigned_count = 0usize;
+        let mut unassigned_count = 0usize;
+        let mut custom_count = 0usize;
+        let mut conflict_cmd_count = 0usize;
+        for cmd in SHORTCUT_COMMANDS {
+            let eff = shortcuts.effective_bindings(cmd.id, cmd.default_bindings);
+            if eff.is_empty() {
+                unassigned_count += 1;
+            } else {
+                assigned_count += 1;
+            }
+            if shortcuts.is_customized(cmd.id, cmd.default_bindings) {
+                custom_count += 1;
+            }
+            if eff.iter().any(|c| conflicts.contains_key(c)) {
+                conflict_cmd_count += 1;
+            }
+        }
+
+        // 1. Global Shortcuts Master Switch & Summary Card
+        let global_switch = Switch::new("set-shortcuts-enabled")
+            .checked(shortcuts_enabled)
+            .color(p.accent)
+            .accessibility_label("启用全局快捷键")
+            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                view.set_shortcuts_enabled(*checked, cx);
+            }));
+
+        let mut master_rows: Vec<AnyElement> = vec![setting_row(
+            "启用快捷键功能",
+            "默认开启。关闭后将暂停所有可配置快捷键（保留正常文字输入、编辑器基础编辑键与 Esc 关闭浮层）",
+            global_switch,
+            p,
+        )];
+
+        if !shortcuts_enabled {
+            master_rows.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .mx(px(20.0))
+                    .my(px(10.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(radius::SM)
+                    .bg(p.status_warn_bg)
+                    .border_1()
+                    .border_color(p.status_warn_border)
+                    .child(
+                        sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
+                            .text_color(p.status_warn),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.status_warn)
+                            .child("全局快捷键已关闭，以下快捷键配置已保留但暂不生效，可随时重新开启。"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let stats_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pill_badge(
+                        format!("已分配 {assigned_count} / {total_count}"),
+                        p.accent_soft,
+                        p.accent,
+                    ))
+                    .child(pill_badge(
+                        format!("未分配 {unassigned_count}"),
+                        p.hover_bg,
+                        p.text_secondary,
+                    ))
+                    .when(custom_count > 0, |el| {
+                        el.child(pill_badge(
+                            format!("已自定义 {custom_count}"),
+                            p.hover_bg,
+                            p.text_primary,
+                        ))
+                    })
+                    .when(conflict_cmd_count > 0, |el| {
+                        el.child(pill_badge(
+                            format!("存在冲突 {conflict_cmd_count}"),
+                            p.status_err_bg,
+                            p.status_err,
+                        ))
+                    }),
+            )
+            .child(
+                labeled_icon_button(
+                    "reset-all-shortcuts-btn",
+                    WeftleafIcon::RotateCcw,
+                    "恢复全部默认",
+                    14.0,
+                    false,
+                )
+                .xsmall()
+                .outline()
+                .disabled(shortcuts.overrides.is_empty())
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.reset_all_shortcuts(cx);
+                })),
+            )
+            .into_any_element();
+        master_rows.push(stats_row);
+
+        let master_card =
+            settings_section_card("全局开关", Some("一键启用或关闭应用快捷键"), p, master_rows);
+
+        // 2. Search Bar + Hotkey Filter Button + Filter Pills (Obsidian-style)
+        let hotkey_filter_listening = self.settings.shortcut_hotkey_filter_listening;
+        let hotkey_filter_chord = self.settings.shortcut_hotkey_filter_chord.clone();
+
+        let search_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(radius::MD)
+            .bg(p.surface)
+            .border_1()
+            .border_color(if hotkey_filter_listening {
+                p.accent
+            } else {
+                p.border_subtle
+            })
+            .child(sized_icon(WeftleafIcon::Search, icon_size::BADGE).text_color(p.icon))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.settings.shortcut_search_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .cleanable(true)
+                        .small(),
+                ),
+            )
+            .when_some(hotkey_filter_chord.clone(), |el, chord| {
+                el.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .px(px(20.0))
-                        .py(px(12.0))
+                        .gap(px(4.0))
+                        .pl(px(8.0))
+                        .pr(px(4.0))
+                        .py(px(2.0))
+                        .rounded(radius::SM)
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent.opacity(0.4))
                         .child(
                             div()
-                                .text_size(ui_rem(13.0))
-                                .text_color(p.text_primary)
-                                .child(*label),
+                                .text_size(ui_rem(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child(format_keystroke_display(&chord)),
                         )
-                        .child(kbd_hint(keys, p))
-                        .into_any_element()
-                })
-                .collect();
+                        .child(
+                            status_bar_icon_button(
+                                "clear-hotkey-filter-btn",
+                                WeftleafIcon::Close,
+                                "清除按键筛选",
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.clear_shortcut_hotkey_filter(cx);
+                            })),
+                        ),
+                )
+            })
+            .when(hotkey_filter_listening, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(radius::SM)
+                        .bg(p.accent)
+                        .text_size(ui_rem(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .child("按下快捷键筛选… (Esc 取消)"),
+                )
+            })
+            .child(
+                compact_icon_button(
+                    "toggle-hotkey-filter-btn",
+                    WeftleafIcon::Keyboard,
+                    if hotkey_filter_listening {
+                        "取消按快捷键筛选"
+                    } else {
+                        "按快捷键筛选"
+                    },
+                )
+                .when(
+                    hotkey_filter_listening || hotkey_filter_chord.is_some(),
+                    |b| b.text_color(p.accent),
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_hotkey_filter_listening(window, cx);
+                })),
+            );
 
-            stack = stack.child(settings_section_card(
-                group.title,
-                Some(group.subtitle),
-                p,
-                rows,
-            ));
+        let active_filter = self.settings.shortcut_filter_mode;
+        let mut filter_tabs: Vec<(ShortcutFilterMode, usize, bool)> = vec![
+            (ShortcutFilterMode::All, total_count, false),
+            (ShortcutFilterMode::Assigned, assigned_count, false),
+            (ShortcutFilterMode::Unassigned, unassigned_count, false),
+            (ShortcutFilterMode::Custom, custom_count, false),
+        ];
+        if conflict_cmd_count > 0 || active_filter == ShortcutFilterMode::Conflicts {
+            filter_tabs.push((ShortcutFilterMode::Conflicts, conflict_cmd_count, true));
         }
 
-        stack.into_any_element()
+        let filter_pills_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .children(filter_tabs.into_iter().map(|(mode, count, is_danger)| {
+                let selected = active_filter == mode;
+                let pill_bg = if selected {
+                    if is_danger { p.status_err } else { p.accent }
+                } else if is_danger {
+                    p.status_err_bg
+                } else {
+                    p.surface
+                };
+                let pill_fg = if selected {
+                    rgb(0xFFFFFF).into()
+                } else if is_danger {
+                    p.status_err
+                } else {
+                    p.text_secondary
+                };
+                let pill_border = if selected {
+                    pill_bg
+                } else if is_danger {
+                    p.status_err_border
+                } else {
+                    p.border_subtle
+                };
+                div()
+                    .id(("shortcut-filter-pill", mode as usize))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .text_size(ui_rem(12.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(pill_fg)
+                    .when(!selected, |el| {
+                        let hover_bg = if is_danger {
+                            p.status_err_bg
+                        } else {
+                            p.hover_bg
+                        };
+                        el.hover(move |s| s.bg(hover_bg))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.settings.shortcut_filter_mode = mode;
+                        cx.notify();
+                    }))
+                    .child(mode.label())
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.0))
+                            .opacity(if selected { 0.88 } else { 0.72 })
+                            .child(count.to_string()),
+                    )
+            }));
+
+        // 3. Filtered Command List Card
+        let text_query = self
+            .settings
+            .shortcut_search_input
+            .read(cx)
+            .value()
+            .to_string();
+        let filtered = filter_shortcut_commands(
+            shortcuts,
+            &conflicts,
+            active_filter,
+            &text_query,
+            hotkey_filter_chord.as_deref(),
+        );
+        let recording_cmd = self.settings.shortcut_recording_command;
+        let has_active_query = !text_query.trim().is_empty()
+            || hotkey_filter_chord.is_some()
+            || active_filter != ShortcutFilterMode::All;
+
+        let list_card: AnyElement = if filtered.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .py(px(36.0))
+                .px(px(20.0))
+                .rounded(radius::LG)
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .shadow(elevation::raised(&p))
+                .child(
+                    div()
+                        .text_size(ui_rem(13.0))
+                        .text_color(p.text_secondary)
+                        .child("没有匹配的快捷键命令"),
+                )
+                .when(has_active_query, |el| {
+                    el.child(
+                        Button::new("clear-shortcut-filters-btn")
+                            .xsmall()
+                            .outline()
+                            .label("重置筛选条件")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.settings.shortcut_filter_mode = ShortcutFilterMode::All;
+                                view.settings.shortcut_hotkey_filter_chord = None;
+                                view.settings.shortcut_hotkey_filter_listening = false;
+                                view.settings.shortcut_search_input.update(cx, |s, cx| {
+                                    s.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element()
+        } else {
+            let mut card_children: Vec<AnyElement> = Vec::with_capacity(filtered.len() * 2);
+            for (idx, cmd) in filtered.iter().enumerate() {
+                if idx > 0 {
+                    card_children.push(
+                        div()
+                            .mx(px(18.0))
+                            .h(px(1.0))
+                            .flex_none()
+                            .bg(p.border_subtle)
+                            .into_any_element(),
+                    );
+                }
+
+                let cmd_id = cmd.id;
+                let effective = shortcuts.effective_bindings(cmd.id, cmd.default_bindings);
+                let is_customized = shortcuts.is_customized(cmd.id, cmd.default_bindings);
+                let is_recording = recording_cmd == Some(cmd_id);
+                let can_add_more = effective.len() < SHORTCUT_MAX_BINDINGS_PER_COMMAND;
+
+                // Right-side binding pills & action controls
+                let mut right_controls = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .flex_none();
+
+                if is_recording {
+                    right_controls = right_controls
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(radius::SM)
+                                .bg(p.accent_soft)
+                                .border_1()
+                                .border_color(p.accent)
+                                .text_size(ui_rem(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child("请按下快捷键… (Esc 取消)"),
+                        )
+                        .child(
+                            status_bar_icon_button(
+                                ("shortcut-cancel-rec", idx),
+                                WeftleafIcon::Close,
+                                "取消录制",
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.settings.cancel_shortcut_listening();
+                                cx.notify();
+                            })),
+                        );
+                } else {
+                    if effective.is_empty() {
+                        right_controls = right_controls.child(
+                            div()
+                                .id(("shortcut-empty-pill", idx))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(radius::SM)
+                                .bg(p.canvas)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .text_size(ui_rem(11.5))
+                                .text_color(p.text_secondary.opacity(0.75))
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(p.accent).text_color(p.accent))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.start_recording_shortcut(cmd_id, window, cx);
+                                }))
+                                .child("未设置"),
+                        );
+                    } else {
+                        for (b_idx, chord) in effective.iter().enumerate() {
+                            let conflict_names: Vec<&'static str> = conflicts
+                                .get(chord)
+                                .map(|ids| {
+                                    ids.iter()
+                                        .copied()
+                                        .filter(|other_id| *other_id != cmd_id)
+                                        .filter_map(|other_id| {
+                                            find_command_meta(other_id).map(|m| m.label)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let has_conflict = !conflict_names.is_empty();
+                            let remove_tooltip: SharedString = if has_conflict {
+                                format!(
+                                    "与「{}」冲突 · 点击移除此快捷键",
+                                    conflict_names.join("、")
+                                )
+                                .into()
+                            } else {
+                                "移除此快捷键".into()
+                            };
+
+                            let pill_bg = if has_conflict {
+                                p.status_err_bg
+                            } else {
+                                p.canvas
+                            };
+                            let pill_border = if has_conflict {
+                                p.status_err_border
+                            } else {
+                                p.border
+                            };
+                            let pill_fg = if has_conflict {
+                                p.status_err
+                            } else {
+                                p.text_primary
+                            };
+                            let chord_for_remove = chord.clone();
+
+                            right_controls = right_controls.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .pl(px(8.0))
+                                    .pr(px(3.0))
+                                    .py(px(2.0))
+                                    .rounded(radius::SM)
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pill_border)
+                                    .when(!shortcuts_enabled, |el| el.opacity(0.55))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pill_fg)
+                                            .child(format_keystroke_display(chord)),
+                                    )
+                                    .child(
+                                        status_bar_icon_button(
+                                            ("shortcut-rm", idx * 8 + b_idx),
+                                            WeftleafIcon::Close,
+                                            remove_tooltip,
+                                        )
+                                        .size(px(18.0))
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
+                                                view.remove_shortcut_binding(
+                                                    cmd_id,
+                                                    &chord_for_remove,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            );
+                        }
+                    }
+
+                    if is_customized {
+                        right_controls = right_controls.child(
+                            status_bar_icon_button(
+                                ("shortcut-reset", idx),
+                                WeftleafIcon::RotateCcw,
+                                "恢复默认快捷键",
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.reset_single_shortcut(cmd_id, cx);
+                                },
+                            )),
+                        );
+                    }
+
+                    if can_add_more {
+                        right_controls = right_controls.child(
+                            status_bar_icon_button(
+                                ("shortcut-add", idx),
+                                WeftleafIcon::Plus,
+                                "自定义 / 添加快捷键",
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.start_recording_shortcut(cmd_id, window, cx);
+                                },
+                            )),
+                        );
+                    }
+                }
+
+                let row = div()
+                    .id(("shortcut-row", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .px(px(18.0))
+                    .py(px(10.0))
+                    .when(is_recording, |el| el.bg(p.accent_soft.opacity(0.35)))
+                    .when(!is_recording, |el| {
+                        el.hover(move |s| s.bg(p.hover_bg.opacity(0.45)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(radius::XS)
+                                    .bg(p.canvas)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .text_size(ui_rem(10.5))
+                                    .text_color(p.text_secondary)
+                                    .child(cmd.category.label()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(ui_rem(13.0))
+                                    .text_color(p.text_primary)
+                                    .child(cmd.label),
+                            ),
+                    )
+                    .child(right_controls);
+
+                card_children.push(row.into_any_element());
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .rounded(radius::LG)
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .shadow(elevation::raised(&p))
+                .overflow_hidden()
+                .children(card_children)
+                .into_any_element()
+        };
+
+        // 4. Built-in non-configurable reference card
+        let fixed_rows: Vec<AnyElement> = FIXED_BUILTIN_SHORTCUTS
+            .iter()
+            .map(|(keys, label)| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .px(px(20.0))
+                    .py(px(11.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.5))
+                            .text_color(p.text_secondary)
+                            .child(*label),
+                    )
+                    .child(kbd_hint(*keys, p))
+                    .into_any_element()
+            })
+            .collect();
+        let fixed_card = settings_section_card(
+            "内置固定按键",
+            Some("系统与编辑器原生保留，不受快捷键全局开关影响"),
+            p,
+            fixed_rows,
+        );
+
+        let mut stack = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(master_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(search_bar)
+                    .child(filter_pills_row),
+            );
+
+        if let Some(err_msg) = &self.settings.shortcut_feedback_error {
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(radius::SM)
+                    .bg(p.status_err_bg)
+                    .border_1()
+                    .border_color(p.status_err_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(
+                                sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
+                                    .text_color(p.status_err),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.0))
+                                    .text_color(p.status_err)
+                                    .child(err_msg.clone()),
+                            ),
+                    )
+                    .child(
+                        status_bar_icon_button(
+                            "dismiss-shortcut-err-btn",
+                            WeftleafIcon::Close,
+                            "关闭提示",
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.settings.shortcut_feedback_error = None;
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+
+        stack.child(list_card).child(fixed_card).into_any_element()
     }
 
     fn render_settings_about(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
@@ -2469,9 +3438,7 @@ impl WeftleafApp {
                         div()
                             .text_size(ui_rem(12.0))
                             .text_color(p.text_secondary)
-                            .child(
-                                "Windows 优先的本地 Markdown 笔记与 AI 上下文工具 · GPUI 原生自绘，Markdown 原文为唯一编辑事实",
-                            ),
+                            .child("本地 Markdown 笔记与 AI 上下文工具"),
                     ),
             )
             .into_any_element();
@@ -2511,138 +3478,6 @@ impl WeftleafApp {
                 view.refresh_daemon_status(cx);
             }),
         );
-
-        let diag_header_actions = labeled_icon_button(
-            "set-refresh-diag",
-            WeftleafIcon::RefreshCw,
-            "刷新诊断",
-            icon_size::BUTTON_LABEL,
-            self.diagnostics_loading,
-        )
-        .small()
-        .ghost()
-        .on_click(cx.listener(|view, _, _, cx| {
-            view.refresh_daemon_status(cx);
-            view.refresh_diagnostics(cx);
-        }));
-
-        let conn_status = if let Some(err) = &self.daemon_error {
-            pill_badge(
-                format!("已断开 ({})", err.code),
-                p.status_err_bg,
-                p.status_err,
-            )
-        } else if self.daemon_status.is_some() {
-            pill_badge("已连接 weftleafd", p.accent_soft, p.status_ok)
-        } else {
-            pill_badge("连接中…", p.status_warn_bg, p.status_warn)
-        };
-
-        let mut diag_rows: Vec<AnyElement> = Vec::new();
-        if let Some(diag) = &self.diagnostics_report {
-            let proc_summary = diag
-                .daemon_status
-                .as_ref()
-                .map(|st| {
-                    let tray_suffix = if st.tray_active {
-                        " · 托盘常驻"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "PID {} · 运行 {} · {} 个活跃客户端 · 空闲退出 {}{}",
-                        st.pid,
-                        format_uptime(st.uptime_secs),
-                        st.active_clients,
-                        format_idle_secs(st.idle_shutdown_secs),
-                        tray_suffix
-                    )
-                })
-                .unwrap_or_else(|| "暂无进程状态".to_string());
-
-            let schema_summary = format!(
-                "state.sqlite v{} · index.sqlite {}",
-                diag.state_db_schema_version
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-                diag.index_db_schema_version
-                    .map(|v| format!("v{v}"))
-                    .unwrap_or_else(|| "不可用".to_string())
-            );
-
-            let version_summary = format!(
-                "v{} · Protocol v{} · {}/{} · {} 项能力",
-                diag.app_version,
-                diag.protocol_version,
-                diag.platform,
-                diag.arch,
-                self.daemon_capabilities.len()
-            );
-
-            let warnings_text = if diag.recoverable_warnings.is_empty() {
-                "无告警".to_string()
-            } else {
-                diag.recoverable_warnings.join("；")
-            };
-
-            diag_rows.push(kv_row("进程与会话", proc_summary, None, p, cx));
-            diag_rows.push(kv_row("版本与协议", version_summary, None, p, cx));
-            diag_rows.push(kv_row("数据库 Schema", schema_summary, None, p, cx));
-            diag_rows.push(kv_row("可恢复告警", warnings_text, None, p, cx));
-            diag_rows.push(kv_row(
-                "Profile 目录",
-                diag.profile_dir.clone(),
-                Some(("copy-profile-dir", diag.profile_dir.clone(), "Profile 目录")),
-                p,
-                cx,
-            ));
-            diag_rows.push(kv_row(
-                "IPC Named Pipe",
-                diag.pipe_name.clone(),
-                Some(("copy-pipe-name", diag.pipe_name.clone(), "Named Pipe 路径")),
-                p,
-                cx,
-            ));
-        } else {
-            if let Some(err) = &self.diagnostics_error {
-                diag_rows.push(
-                    div()
-                        .px(px(20.0))
-                        .py(px(13.0))
-                        .text_size(ui_rem(12.0))
-                        .text_color(p.status_err)
-                        .child(format!("获取诊断信息失败：{} ({})", err.message, err.code))
-                        .into_any_element(),
-                );
-            } else {
-                diag_rows.push(
-                    div()
-                        .px(px(20.0))
-                        .py(px(13.0))
-                        .text_size(ui_rem(12.0))
-                        .text_color(p.text_secondary)
-                        .child("正在通过本地 IPC 获取实时运行诊断…")
-                        .into_any_element(),
-                );
-            }
-
-            let profile_display = self.service_client.profile_display().to_string();
-            let pipe_name = self.service_client.pipe_name().to_string();
-            diag_rows.push(kv_row(
-                "Profile 目录",
-                profile_display.clone(),
-                Some(("copy-profile-dir", profile_display, "Profile 目录")),
-                p,
-                cx,
-            ));
-            diag_rows.push(kv_row(
-                "IPC Named Pipe",
-                pipe_name.clone(),
-                Some(("copy-pipe-name", pipe_name, "Named Pipe 路径")),
-                p,
-                cx,
-            ));
-        }
 
         let reset_control: AnyElement = if self.settings_reset_confirm {
             div()
@@ -2695,54 +3530,30 @@ impl WeftleafApp {
             .child(settings_section_card("应用", None, p, vec![about_card]))
             .child(self.render_update_section_card(p, cx))
             .child(settings_section_card(
-                "语言",
-                None,
-                p,
-                vec![setting_row(
-                    "界面语言",
-                    "当前内置简体中文，配置结构已预留多语言扩展。",
-                    pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
-                    p,
-                )],
-            ))
-            .child(settings_section_card(
                 "后台服务",
                 None,
                 p,
                 vec![
                     setting_row(
-                        "后台服务状态",
-                        "桌面端与命令行统一通过本地受保护 Named Pipe 与单实例 weftleafd 通信。",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(conn_status)
-                            .child(diag_header_actions),
-                        p,
-                    ),
-                    setting_row(
                         "关闭界面后驻留系统托盘",
-                        "关闭主窗口时退出界面释放显存，仅保留轻量后台 weftleafd 在托盘运行 AI 记忆服务；右键托盘图标可重新打开主界面或彻底退出全部进程。",
+                        "关闭主窗口后保留轻量后台在托盘运行，右键托盘图标可重新打开界面或彻底退出。",
                         close_to_tray_switch,
                         p,
                     ),
                     setting_row(
                         "无客户端空闲自动退出",
-                        "未启用托盘常驻时，所有窗口与命令行断开后等待该时长自动退出 weftleafd（0 为不自动退出，默认 1 分钟）；启用托盘常驻后将保持运行直至从托盘退出。",
+                        "未启用托盘常驻时，关闭全部窗口后等待该时长自动退出后台服务（0 为不自动退出，默认 1 分钟）。",
                         idle_slider,
                         p,
                     ),
                     setting_row(
                         "彻底退出应用与后台服务",
-                        "立即保存当前笔记并停止 weftleafd 后台服务与托盘图标。",
+                        "立即保存当前笔记并停止后台服务与托盘图标。",
                         full_quit_btn,
                         p,
                     ),
                 ],
             ))
-            .child(settings_section_card("运行时诊断", None, p, diag_rows))
             .child(settings_section_card(
                 "配置维护",
                 None,
@@ -3723,58 +4534,46 @@ fn slider_with_reset(
         )
 }
 
-fn kv_row(
-    label: &'static str,
-    value: String,
-    copy_spec: Option<(&'static str, String, &'static str)>,
-    p: WeftleafPalette,
-    cx: &Context<WeftleafApp>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(20.0))
-        .py(px(11.0))
-        .child(
-            div()
-                .flex_none()
-                .w(px(116.0))
-                .text_size(ui_rem(12.0))
-                .text_color(p.text_secondary)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(ui_rem(12.0))
-                        .text_color(p.text_primary)
-                        .child(value),
-                )
-                .when_some(copy_spec, |el, (id, text, name)| {
-                    el.child(
-                        status_bar_icon_button(id, WeftleafIcon::Copy, format!("复制{name}"))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                view.info_notice = Some(format!("已复制{name}到剪贴板"));
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
-        .into_any_element()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonIndicatorState {
+    /// Service is connected and ready (green).
+    Normal,
+    /// Service is connecting, indexing, or awaiting attention (yellow).
+    Pending,
+    /// Service is disconnected or in an error state (red).
+    Fault,
+}
+
+impl DaemonIndicatorState {
+    pub(crate) fn dot_color(self, p: WeftleafPalette) -> gpui_kit::Hsla {
+        match self {
+            Self::Normal => p.status_ok,
+            Self::Pending => p.status_warn,
+            Self::Fault => p.status_err,
+        }
+    }
+}
+
+pub(crate) fn resolve_daemon_indicator_state(
+    has_daemon_error: bool,
+    has_daemon_status: bool,
+    index_rebuilding: bool,
+    has_missing_caps: bool,
+    index_state: Option<IndexState>,
+    pending_index_jobs: u64,
+) -> DaemonIndicatorState {
+    if has_daemon_error || matches!(index_state, Some(IndexState::Unavailable)) {
+        DaemonIndicatorState::Fault
+    } else if !has_daemon_status
+        || index_rebuilding
+        || has_missing_caps
+        || matches!(index_state, Some(IndexState::Indexing | IndexState::Stale))
+        || pending_index_jobs > 0
+    {
+        DaemonIndicatorState::Pending
+    } else {
+        DaemonIndicatorState::Normal
+    }
 }
 
 /// Builds a sliding [`Segmented`] control from `(label, selected, on_click)`
@@ -3841,24 +4640,6 @@ pub(crate) fn format_delay_ms(ms: u64) -> String {
     }
 }
 
-pub(crate) fn format_uptime(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs} 秒")
-    } else if secs < 3600 {
-        let mins = secs / 60;
-        let rem = secs % 60;
-        if rem == 0 {
-            format!("{mins} 分钟")
-        } else {
-            format!("{mins} 分 {rem} 秒")
-        }
-    } else {
-        let hours = secs / 3600;
-        let mins = (secs % 3600) / 60;
-        format!("{hours} 小时 {mins} 分")
-    }
-}
-
 pub(crate) fn format_idle_secs(secs: u64) -> String {
     match secs {
         0 => "已关闭".to_string(),
@@ -3873,13 +4654,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_uptime_delay_and_idle_timeout_human_readably() {
-        assert_eq!(format_uptime(0), "0 秒");
-        assert_eq!(format_uptime(45), "45 秒");
-        assert_eq!(format_uptime(120), "2 分钟");
-        assert_eq!(format_uptime(125), "2 分 5 秒");
-        assert_eq!(format_uptime(3665), "1 小时 1 分");
-
+    fn formats_delay_and_idle_timeout_human_readably() {
         assert_eq!(format_idle_secs(0), "已关闭");
         assert_eq!(format_idle_secs(30), "30 秒");
         assert_eq!(format_idle_secs(60), "1 分钟");
@@ -3890,6 +4665,61 @@ mod tests {
         assert_eq!(format_delay_ms(1000), "1 秒");
         assert_eq!(format_delay_ms(1500), "1.5 秒");
         assert_eq!(format_delay_ms(3000), "3 秒");
+    }
+
+    #[test]
+    fn daemon_indicator_maps_normal_pending_and_fault_states() {
+        let p = WeftleafPalette::light();
+
+        let normal =
+            resolve_daemon_indicator_state(false, true, false, false, Some(IndexState::Ready), 0);
+        assert_eq!(normal, DaemonIndicatorState::Normal);
+        assert_eq!(normal.dot_color(p), p.status_ok);
+
+        let connecting = resolve_daemon_indicator_state(false, false, false, false, None, 0);
+        assert_eq!(connecting, DaemonIndicatorState::Pending);
+        assert_eq!(connecting.dot_color(p), p.status_warn);
+
+        let rebuilding =
+            resolve_daemon_indicator_state(false, true, true, false, Some(IndexState::Ready), 0);
+        assert_eq!(rebuilding, DaemonIndicatorState::Pending);
+
+        let outdated =
+            resolve_daemon_indicator_state(false, true, false, true, Some(IndexState::Ready), 0);
+        assert_eq!(outdated, DaemonIndicatorState::Pending);
+
+        let indexing = resolve_daemon_indicator_state(
+            false,
+            true,
+            false,
+            false,
+            Some(IndexState::Indexing),
+            0,
+        );
+        assert_eq!(indexing, DaemonIndicatorState::Pending);
+
+        let stale =
+            resolve_daemon_indicator_state(false, true, false, false, Some(IndexState::Stale), 0);
+        assert_eq!(stale, DaemonIndicatorState::Pending);
+
+        let pending_jobs =
+            resolve_daemon_indicator_state(false, true, false, false, Some(IndexState::Ready), 3);
+        assert_eq!(pending_jobs, DaemonIndicatorState::Pending);
+
+        let disconnected = resolve_daemon_indicator_state(true, false, false, false, None, 0);
+        assert_eq!(disconnected, DaemonIndicatorState::Fault);
+        assert_eq!(disconnected.dot_color(p), p.status_err);
+
+        let index_unavailable = resolve_daemon_indicator_state(
+            false,
+            true,
+            false,
+            false,
+            Some(IndexState::Unavailable),
+            0,
+        );
+        assert_eq!(index_unavailable, DaemonIndicatorState::Fault);
+        assert_eq!(index_unavailable.dot_color(p), p.status_err);
     }
 
     #[test]
@@ -3928,15 +4758,79 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_groups_are_non_empty_and_cover_all_bindings() {
-        let total: usize = SHORTCUT_GROUPS.iter().map(|g| g.items.len()).sum();
-        assert_eq!(SHORTCUT_GROUPS.len(), 4);
-        assert_eq!(total, 19);
-        for group in SHORTCUT_GROUPS {
-            assert!(!group.title.is_empty());
-            assert!(!group.subtitle.is_empty());
-            assert!(!group.items.is_empty());
-        }
+    fn shortcut_filters_cover_all_assigned_unassigned_custom_conflicts_and_search() {
+        let mut settings = ShortcutSettings::default();
+        let conflicts = detect_shortcut_conflicts(&settings);
+
+        let all =
+            filter_shortcut_commands(&settings, &conflicts, ShortcutFilterMode::All, "", None);
+        let assigned = filter_shortcut_commands(
+            &settings,
+            &conflicts,
+            ShortcutFilterMode::Assigned,
+            "",
+            None,
+        );
+        let unassigned = filter_shortcut_commands(
+            &settings,
+            &conflicts,
+            ShortcutFilterMode::Unassigned,
+            "",
+            None,
+        );
+        let custom =
+            filter_shortcut_commands(&settings, &conflicts, ShortcutFilterMode::Custom, "", None);
+
+        assert_eq!(all.len(), SHORTCUT_COMMANDS.len());
+        assert_eq!(assigned.len() + unassigned.len(), all.len());
+        assert_eq!(assigned.len(), 17);
+        assert!(unassigned.len() >= 40);
+        assert!(custom.is_empty());
+
+        // Customize one unassigned command to conflict with Ctrl+S
+        settings
+            .add_binding("insert_bold", &[], "ctrl-s")
+            .expect("ctrl-s should bind");
+        let conflicts_after = detect_shortcut_conflicts(&settings);
+        let custom_after = filter_shortcut_commands(
+            &settings,
+            &conflicts_after,
+            ShortcutFilterMode::Custom,
+            "",
+            None,
+        );
+        assert_eq!(custom_after.len(), 1);
+        assert_eq!(custom_after[0].id, "insert_bold");
+
+        let conflicting = filter_shortcut_commands(
+            &settings,
+            &conflicts_after,
+            ShortcutFilterMode::Conflicts,
+            "",
+            None,
+        );
+        assert_eq!(conflicting.len(), 2);
+
+        // Hotkey filter matches exact chord
+        let by_chord = filter_shortcut_commands(
+            &settings,
+            &conflicts_after,
+            ShortcutFilterMode::All,
+            "",
+            Some("ctrl-s"),
+        );
+        assert_eq!(by_chord.len(), 2);
+
+        // Text query matches Chinese label and keystroke
+        let by_text = filter_shortcut_commands(
+            &settings,
+            &conflicts_after,
+            ShortcutFilterMode::All,
+            "粗体",
+            None,
+        );
+        assert_eq!(by_text.len(), 1);
+        assert_eq!(by_text[0].id, "insert_bold");
     }
 
     #[test]

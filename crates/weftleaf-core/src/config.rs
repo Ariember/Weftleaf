@@ -1,5 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
+use crate::shortcuts::ShortcutSettings;
 use crate::update::{AutoUpdateMode, UpdateDownloadSource};
 
 pub const UI_FONT_SIZE_MIN: f32 = 12.0;
@@ -36,6 +39,16 @@ pub const GRAPH_LINK_FORCE_MAX: f32 = 1.0;
 pub const GRAPH_LINK_DISTANCE_MIN: f32 = 30.0;
 pub const GRAPH_LINK_DISTANCE_MAX: f32 = 500.0;
 pub const GRAPH_MAX_COLOR_GROUPS: usize = 24;
+pub const MAX_FAVORITE_VAULTS: usize = 64;
+pub const MAX_FAVORITES_PER_VAULT: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FavoriteToggleOutcome {
+    Added,
+    Removed,
+    LimitReached,
+    InvalidPath,
+}
 
 pub const DEFAULT_GRAPH_GROUP_COLOR: &str = "#7C5CFA";
 
@@ -214,6 +227,11 @@ pub struct UserConfig {
     pub sidebar_open: bool,
     #[serde(default)]
     pub graph: GraphSettings,
+    #[serde(default)]
+    pub shortcuts: ShortcutSettings,
+    /// Ordered per-vault favorite relative paths, keyed by canonical vault root path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_favorites: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for UserConfig {
@@ -255,6 +273,8 @@ impl Default for UserConfig {
             window_height: None,
             sidebar_open: true,
             graph: GraphSettings::default(),
+            shortcuts: ShortcutSettings::default(),
+            vault_favorites: BTreeMap::new(),
         }
     }
 }
@@ -356,6 +376,8 @@ impl UserConfig {
             self.window_height = None;
         }
         self.graph.sanitize();
+        self.shortcuts.sanitize();
+        sanitize_vault_favorites(&mut self.vault_favorites);
     }
 
     pub fn sanitized(&self) -> Self {
@@ -364,22 +386,157 @@ impl UserConfig {
         copy
     }
 
+    /// Returns the ordered favorite relative paths recorded for `vault_root`.
+    pub fn favorites_for_vault(&self, vault_root: &str) -> &[String] {
+        self.vault_favorites
+            .get(vault_root.trim())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns whether `relative_path` is currently favorited under `vault_root`.
+    pub fn is_favorite(&self, vault_root: &str, relative_path: &str) -> bool {
+        let Some(norm_rel) = normalize_favorite_relative_path(relative_path) else {
+            return false;
+        };
+        self.favorites_for_vault(vault_root)
+            .iter()
+            .any(|item| item == &norm_rel)
+    }
+
+    /// Toggles `relative_path` in the favorites list of `vault_root` without removing the note itself.
+    pub fn toggle_favorite(
+        &mut self,
+        vault_root: &str,
+        relative_path: &str,
+    ) -> FavoriteToggleOutcome {
+        let vault_key = vault_root.trim();
+        if vault_key.is_empty() {
+            return FavoriteToggleOutcome::InvalidPath;
+        }
+        let Some(norm_rel) = normalize_favorite_relative_path(relative_path) else {
+            return FavoriteToggleOutcome::InvalidPath;
+        };
+        if let Some(entries) = self.vault_favorites.get_mut(vault_key) {
+            if let Some(pos) = entries.iter().position(|item| item == &norm_rel) {
+                entries.remove(pos);
+                if entries.is_empty() {
+                    self.vault_favorites.remove(vault_key);
+                }
+                return FavoriteToggleOutcome::Removed;
+            }
+            if entries.len() >= MAX_FAVORITES_PER_VAULT {
+                return FavoriteToggleOutcome::LimitReached;
+            }
+            entries.push(norm_rel);
+            return FavoriteToggleOutcome::Added;
+        }
+        if self.vault_favorites.len() >= MAX_FAVORITE_VAULTS {
+            return FavoriteToggleOutcome::LimitReached;
+        }
+        self.vault_favorites
+            .insert(vault_key.to_string(), vec![norm_rel]);
+        FavoriteToggleOutcome::Added
+    }
+
+    /// Updates a favorited path in place when a note is renamed (e.g. title sync).
+    pub fn rename_favorite(&mut self, vault_root: &str, old_path: &str, new_path: &str) -> bool {
+        let vault_key = vault_root.trim();
+        let (Some(old_norm), Some(new_norm)) = (
+            normalize_favorite_relative_path(old_path),
+            normalize_favorite_relative_path(new_path),
+        ) else {
+            return false;
+        };
+        if old_norm == new_norm {
+            return false;
+        }
+        let Some(entries) = self.vault_favorites.get_mut(vault_key) else {
+            return false;
+        };
+        let Some(pos) = entries.iter().position(|item| item == &old_norm) else {
+            return false;
+        };
+        if entries.iter().any(|item| item == &new_norm) {
+            entries.remove(pos);
+        } else {
+            entries[pos] = new_norm;
+        }
+        true
+    }
+
     /// Resets user-facing preferences to defaults while keeping workspace session state
-    /// (`last_vault_path`, `memory_root_dir`, `window_width`, `window_height`, `update_last_checked_unix_secs`).
+    /// (`last_vault_path`, `memory_root_dir`, `window_width`, `window_height`, `update_last_checked_unix_secs`, `vault_favorites`).
     pub fn reset_preferences(&mut self) {
         let last_vault_path = self.last_vault_path.clone();
         let memory_root_dir = self.memory_root_dir.clone();
         let window_width = self.window_width;
         let window_height = self.window_height;
         let update_last_checked_unix_secs = self.update_last_checked_unix_secs;
+        let vault_favorites = self.vault_favorites.clone();
         *self = Self {
             last_vault_path,
             memory_root_dir,
             window_width,
             window_height,
             update_last_checked_unix_secs,
+            vault_favorites,
             ..Self::default()
         };
+    }
+}
+
+pub fn normalize_favorite_relative_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    if s.is_empty()
+        || s.starts_with('/')
+        || s.chars().any(|c| c.is_control())
+        || (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn sanitize_vault_favorites(favorites: &mut BTreeMap<String, Vec<String>>) {
+    let existing = std::mem::take(favorites);
+    for (raw_vault, raw_paths) in existing {
+        if favorites.len() >= MAX_FAVORITE_VAULTS {
+            break;
+        }
+        let vault_key = raw_vault.trim();
+        if vault_key.is_empty() {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut cleaned = Vec::new();
+        for raw_path in raw_paths {
+            if cleaned.len() >= MAX_FAVORITES_PER_VAULT {
+                break;
+            }
+            if let Some(norm) = normalize_favorite_relative_path(&raw_path)
+                && seen.insert(norm.clone())
+            {
+                cleaned.push(norm);
+            }
+        }
+        if !cleaned.is_empty() {
+            favorites.insert(vault_key.to_string(), cleaned);
+        }
     }
 }
 
@@ -547,5 +704,57 @@ mod tests {
         assert_eq!(cfg.graph.link_distance, GRAPH_LINK_DISTANCE_MIN);
         assert_eq!(cfg.graph.color_groups[0].color, "#10B981");
         assert_eq!(cfg.graph.color_groups[1].color, DEFAULT_GRAPH_GROUP_COLOR);
+    }
+
+    #[test]
+    fn vault_favorites_toggle_rename_sanitize_and_survive_reset() {
+        let mut cfg = UserConfig::default();
+        let vault = r"E:\Notes\信息论";
+
+        assert!(!cfg.is_favorite(vault, "信息论/信息熵.md"));
+        assert_eq!(
+            cfg.toggle_favorite(vault, "信息论\\信息熵.md"),
+            FavoriteToggleOutcome::Added
+        );
+        assert!(cfg.is_favorite(vault, "信息论/信息熵.md"));
+        assert_eq!(
+            cfg.toggle_favorite(vault, "../escape.md"),
+            FavoriteToggleOutcome::InvalidPath
+        );
+        assert_eq!(
+            cfg.toggle_favorite(vault, "C:/Windows/win.ini"),
+            FavoriteToggleOutcome::InvalidPath
+        );
+
+        assert!(cfg.rename_favorite(vault, "信息论/信息熵.md", "信息论/香农熵.md"));
+        assert!(!cfg.is_favorite(vault, "信息论/信息熵.md"));
+        assert!(cfg.is_favorite(vault, "信息论/香农熵.md"));
+
+        cfg.reset_preferences();
+        assert_eq!(
+            cfg.favorites_for_vault(vault),
+            &["信息论/香农熵.md".to_string()]
+        );
+
+        assert_eq!(
+            cfg.toggle_favorite(vault, "信息论/香农熵.md"),
+            FavoriteToggleOutcome::Removed
+        );
+        assert!(cfg.vault_favorites.is_empty());
+
+        cfg.vault_favorites.insert(
+            "  E:/Vault  ".to_string(),
+            vec![
+                "./a.md".to_string(),
+                "a.md".to_string(),
+                "../bad.md".to_string(),
+                "dir\\笔记.md".to_string(),
+            ],
+        );
+        cfg.sanitize();
+        assert_eq!(
+            cfg.favorites_for_vault("E:/Vault"),
+            &["a.md".to_string(), "dir/笔记.md".to_string()]
+        );
     }
 }

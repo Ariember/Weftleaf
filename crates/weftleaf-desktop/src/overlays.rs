@@ -8,8 +8,9 @@ use gpui_kit::{
     AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use weftleaf_core::{ResolvedLinkTarget, SearchHit};
+use weftleaf_core::{ResolvedLinkTarget, SearchHit, ShortcutSettings};
 
+use crate::commands::effective_shortcut_label_compact;
 use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::ui::{HoverFill, elevation, motion};
 use crate::vault_manager::VaultManagerPage;
@@ -40,6 +41,7 @@ pub enum PaletteCommandId {
     ToggleMermaidMode,
     CycleTheme,
     OpenSettings,
+    OpenShortcutsSettings,
     OpenAiMemoryBindings,
     CheckForUpdates,
     TriggerIndexScan,
@@ -50,183 +52,192 @@ pub enum PaletteCommandId {
 
 pub struct PaletteCommandEntry {
     pub id: PaletteCommandId,
+    pub shortcut_id: &'static str,
     pub label: &'static str,
-    pub shortcut: &'static str,
     pub keywords: &'static str,
 }
 
 pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     PaletteCommandEntry {
         id: PaletteCommandId::QuickOpen,
+        shortcut_id: "quick_open",
         label: "快速打开笔记或标题",
-        shortcut: "Ctrl+P / Ctrl+K",
         keywords: "quick open file note jump search 快速打开 跳转 搜索",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::GlobalSearch,
+        shortcut_id: "global_search",
         label: "全库全文搜索",
-        shortcut: "Ctrl+Shift+F",
         keywords: "search find fts 全库 搜索 检索",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::NewNote,
+        shortcut_id: "new_document",
         label: "新建 Markdown 笔记",
-        shortcut: "Ctrl+N",
         keywords: "new note create 新建 笔记",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::NewCanvas,
+        shortcut_id: "new_canvas",
         label: "新建空白白板 (.canvas)",
-        shortcut: "",
         keywords: "new canvas board whiteboard infinite 新建 白板 画布 无限",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::NewTab,
+        shortcut_id: "new_tab",
         label: "新建空白标签页",
-        shortcut: "Ctrl+T",
         keywords: "new tab open 新建 空白 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CloseTab,
+        shortcut_id: "close_tab",
         label: "关闭当前标签页",
-        shortcut: "Ctrl+W",
         keywords: "close tab 关闭 当前 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CloseOtherTabs,
+        shortcut_id: "close_other_tabs",
         label: "关闭其他标签页",
-        shortcut: "",
         keywords: "close other tabs 关闭 其他 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::TogglePinTab,
+        shortcut_id: "toggle_pin_tab",
         label: "锁定 / 取消锁定当前标签页",
-        shortcut: "",
         keywords: "pin unpin lock tab 锁定 固定 取消锁定 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::NextTab,
+        shortcut_id: "next_tab",
         label: "切换到下一个标签页",
-        shortcut: "Ctrl+Tab",
         keywords: "next tab switch 下一个 切换 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::PrevTab,
+        shortcut_id: "prev_tab",
         label: "切换到上一个标签页",
-        shortcut: "Ctrl+Shift+Tab",
         keywords: "prev previous tab switch 上一个 切换 标签页",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::SaveNote,
+        shortcut_id: "save_document",
         label: "保存当前笔记",
-        shortcut: "Ctrl+S",
         keywords: "save write 保存",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::OpenVault,
+        shortcut_id: "open_vault",
         label: "打开笔记目录",
-        shortcut: "Ctrl+O",
         keywords: "open vault folder directory 打开 目录 笔记库",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ManageVaults,
+        shortcut_id: "manage_vaults",
         label: "管理笔记库 / 切换仓库",
-        shortcut: "",
         keywords: "vault switcher manage create local vault 笔记库 仓库 管理 切换 新建",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleSidebar,
+        shortcut_id: "toggle_sidebar",
         label: "切换侧栏",
-        shortcut: "Ctrl+B",
         keywords: "sidebar toggle files tags 侧栏 导航",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleInspector,
+        shortcut_id: "toggle_inspector",
         label: "切换大纲预览面板",
-        shortcut: "Ctrl+Shift+O",
         keywords: "inspector outline toc 大纲 目录 预览 右侧",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleGraph,
+        shortcut_id: "toggle_graph",
         label: "打开 / 切换关系图谱",
-        shortcut: "Ctrl+G",
         keywords: "graph network relation links 关系 图谱 网络 链接",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModeSource,
+        shortcut_id: "mode_source",
         label: "视图：源码",
-        shortcut: "",
         keywords: "source edit mode 源码 编辑",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModeSplit,
+        shortcut_id: "mode_split",
         label: "视图：分栏",
-        shortcut: "Ctrl+Shift+V",
         keywords: "split preview mode 分栏 预览",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModePreview,
+        shortcut_id: "mode_preview",
         label: "视图：预览",
-        shortcut: "",
         keywords: "preview readonly markdown 预览 只读",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ToggleMermaidMode,
+        shortcut_id: "toggle_mermaid_mode",
         label: "切换 Mermaid 图表 / 源码显示",
-        shortcut: "",
         keywords: "mermaid diagram source chart code 图表 源码 流程图 时序图 切换",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CycleTheme,
+        shortcut_id: "cycle_theme",
         label: "切换主题",
-        shortcut: "",
         keywords: "theme light dark system 主题 深色 浅色",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::OpenSettings,
+        shortcut_id: "open_settings",
         label: "打开管理面板 / 软件设置",
-        shortcut: "Ctrl+,",
         keywords: "settings config preferences options management 管理面板 设置 偏好 配置 诊断",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::OpenShortcutsSettings,
+        shortcut_id: "open_shortcuts_settings",
+        label: "自定义快捷键与全局开关",
+        keywords: "shortcuts hotkeys keybindings 快捷键 热键 自定义 开关",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::OpenAiMemoryBindings,
+        shortcut_id: "open_ai_memory_bindings",
         label: "配置 AI 记忆绑定与 MCP 客户端",
-        shortcut: "",
         keywords: "ai mcp codex binding project agents memory 记忆 绑定 客户端 配置 复制",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CheckForUpdates,
+        shortcut_id: "check_for_updates",
         label: "检查软件更新",
-        shortcut: "",
         keywords: "update upgrade release version check 更新 升级 检查 版本",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::TriggerIndexScan,
+        shortcut_id: "trigger_index_scan",
         label: "增量扫描当前库",
-        shortcut: "",
         keywords: "index scan rescan 增量 扫描 索引",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::RebuildIndex,
+        shortcut_id: "rebuild_index",
         label: "重建索引",
-        shortcut: "",
         keywords: "index rebuild fts 重建 索引",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::RefreshDaemon,
+        shortcut_id: "refresh_daemon",
         label: "重新连接后台服务",
-        shortcut: "",
         keywords: "daemon status reconnect 后台 状态 重连",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::QuitAll,
+        shortcut_id: "quit_all",
         label: "完全退出 Weftleaf（停止后台服务）",
-        shortcut: "",
         keywords: "quit exit stop daemon tray 退出 关闭 停止 后台 托盘",
     },
 ];
 
-pub fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCommandEntry> {
+pub fn filter_palette_commands_with_shortcuts(
+    query: &str,
+    shortcuts: &ShortcutSettings,
+) -> Vec<&'static PaletteCommandEntry> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return PALETTE_COMMANDS.iter().collect();
@@ -235,10 +246,17 @@ pub fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCommandEntry>
     PALETTE_COMMANDS
         .iter()
         .filter(|cmd| {
-            let hay = format!("{} {} {}", cmd.label, cmd.shortcut, cmd.keywords).to_lowercase();
+            let active_shortcut =
+                effective_shortcut_label_compact(shortcuts, cmd.shortcut_id).unwrap_or_default();
+            let hay = format!("{} {} {}", cmd.label, active_shortcut, cmd.keywords).to_lowercase();
             parts.iter().all(|part| hay.contains(part))
         })
         .collect()
+}
+
+#[cfg(test)]
+pub fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCommandEntry> {
+    filter_palette_commands_with_shortcuts(query, &ShortcutSettings::default())
 }
 
 impl WeftleafApp {
@@ -284,6 +302,7 @@ impl WeftleafApp {
             }
             PaletteCommandId::CycleTheme => self.cycle_theme(window, cx),
             PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),
+            PaletteCommandId::OpenShortcutsSettings => self.open_settings_shortcuts(window, cx),
             PaletteCommandId::OpenAiMemoryBindings => self.open_settings_ai_bindings(window, cx),
             PaletteCommandId::CheckForUpdates => {
                 self.open_settings_about_updates(window, cx);
@@ -810,7 +829,7 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let query = self.command_input.read(cx).value().to_string();
-        let filtered = filter_palette_commands(&query);
+        let filtered = filter_palette_commands_with_shortcuts(&query, &self.user_config.shortcuts);
 
         let mut list = div()
             .id("cmd-palette-list")
@@ -834,6 +853,8 @@ impl WeftleafApp {
         } else {
             for (idx, cmd) in filtered.into_iter().enumerate() {
                 let cmd_id = cmd.id;
+                let shortcut_badge =
+                    effective_shortcut_label_compact(&self.user_config.shortcuts, cmd.shortcut_id);
                 list = list.child(HoverFill::new(
                     ("cmd-item-fill", idx),
                     div()
@@ -855,7 +876,7 @@ impl WeftleafApp {
                                 .text_color(p.text_primary)
                                 .child(cmd.label),
                         )
-                        .when(!cmd.shortcut.is_empty(), |el| {
+                        .when_some(shortcut_badge, |el, badge| {
                             el.child(
                                 div()
                                     .px(px(6.0))
@@ -866,7 +887,7 @@ impl WeftleafApp {
                                     .border_color(p.border_subtle)
                                     .text_size(ui_rem(11.0))
                                     .text_color(p.text_secondary)
-                                    .child(cmd.shortcut),
+                                    .child(badge),
                             )
                         }),
                     if idx == selected_idx {
@@ -908,7 +929,9 @@ impl WeftleafApp {
                 };
                 if let Some(delta) = delta {
                     let q = view.command_input.read(cx).value().to_string();
-                    let count = filter_palette_commands(&q).len();
+                    let count =
+                        filter_palette_commands_with_shortcuts(&q, &view.user_config.shortcuts)
+                            .len();
                     view.command_selected =
                         step_selection_index(view.command_selected, count, delta);
                     cx.stop_propagation();

@@ -9,6 +9,7 @@ pub mod markdown;
 pub mod memory;
 pub mod model;
 pub mod ports;
+pub mod shortcuts;
 pub mod status;
 pub mod text;
 pub mod tokenizer;
@@ -17,20 +18,21 @@ pub mod vault;
 
 pub use canvas::{
     CANVAS_DEFAULT_FILENAME, CanvasColorPreset, CanvasDocument, CanvasEdge, CanvasNode,
-    CanvasNodeKind, EdgeEnd, EdgeSide, GroupBackgroundStyle, MAX_CANVAS_EDGES, MAX_CANVAS_NODES,
-    generate_canvas_id, is_canvas_path, strip_canvas_ext,
+    CanvasNodeKind, CanvasPoint, EdgeEnd, EdgeSide, GroupBackgroundStyle, MAX_CANVAS_EDGES,
+    MAX_CANVAS_NODES, ResolvedEdgeEndpoints, generate_canvas_id, is_canvas_path, strip_canvas_ext,
 };
 pub use config::{
     AUTO_SAVE_DELAY_MS_MAX, AUTO_SAVE_DELAY_MS_MIN, ConfigLoadOutcome, DEFAULT_GRAPH_GROUP_COLOR,
     EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN,
-    EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, GRAPH_CENTER_FORCE_MAX, GRAPH_CENTER_FORCE_MIN,
-    GRAPH_LINK_DISTANCE_MAX, GRAPH_LINK_DISTANCE_MIN, GRAPH_LINK_FORCE_MAX, GRAPH_LINK_FORCE_MIN,
-    GRAPH_LINK_THICKNESS_MAX, GRAPH_LINK_THICKNESS_MIN, GRAPH_MAX_COLOR_GROUPS,
-    GRAPH_NODE_SIZE_MAX, GRAPH_NODE_SIZE_MIN, GRAPH_REPEL_FORCE_MAX, GRAPH_REPEL_FORCE_MIN,
-    GRAPH_TEXT_OPACITY_MAX, GRAPH_TEXT_OPACITY_MIN, GraphColorGroup, GraphSettings,
-    PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX, PREVIEW_LINE_HEIGHT_MIN,
-    PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_ZOOM_MAX,
-    UI_ZOOM_MIN, UserConfig,
+    EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN, FavoriteToggleOutcome, GRAPH_CENTER_FORCE_MAX,
+    GRAPH_CENTER_FORCE_MIN, GRAPH_LINK_DISTANCE_MAX, GRAPH_LINK_DISTANCE_MIN, GRAPH_LINK_FORCE_MAX,
+    GRAPH_LINK_FORCE_MIN, GRAPH_LINK_THICKNESS_MAX, GRAPH_LINK_THICKNESS_MIN,
+    GRAPH_MAX_COLOR_GROUPS, GRAPH_NODE_SIZE_MAX, GRAPH_NODE_SIZE_MIN, GRAPH_REPEL_FORCE_MAX,
+    GRAPH_REPEL_FORCE_MIN, GRAPH_TEXT_OPACITY_MAX, GRAPH_TEXT_OPACITY_MIN, GraphColorGroup,
+    GraphSettings, MAX_FAVORITE_VAULTS, MAX_FAVORITES_PER_VAULT, PREVIEW_FONT_SIZE_MAX,
+    PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX, PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX,
+    PREVIEW_MAX_WIDTH_MIN, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN, UI_ZOOM_MAX, UI_ZOOM_MIN,
+    UserConfig, normalize_favorite_relative_path,
 };
 pub use document::{
     CreateDocumentRequest, DocumentExternalState, DocumentReadMode, DocumentWriteOptions,
@@ -90,6 +92,11 @@ pub use model::{
     ProjectId, RequestId, RuleId, SnapshotId, SourceId, SourceRevision, TextEncodingInfo, VaultId,
 };
 pub use ports::{VaultIndexPort, VaultMemoryPort, VaultStoragePort};
+pub use shortcuts::{
+    ParsedKeystroke, SHORTCUT_MAX_BINDINGS_PER_COMMAND, SHORTCUT_MAX_OVERRIDE_ENTRIES,
+    ShortcutSettings, canonicalize_keystroke, format_keystroke_compact, format_keystroke_display,
+    is_function_key_name, is_safe_assignable_keystroke, parse_keystroke,
+};
 pub use status::{DaemonStatus, DiagnosticsReport, HealthInfo};
 pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,

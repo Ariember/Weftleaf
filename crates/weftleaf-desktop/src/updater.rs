@@ -1607,7 +1607,6 @@ impl WeftleafApp {
             .sync_from_config(&self.user_config, window, cx);
         window.focus(&self.focus_handle, cx);
         self.refresh_daemon_status(cx);
-        self.refresh_diagnostics(cx);
         cx.notify();
     }
 

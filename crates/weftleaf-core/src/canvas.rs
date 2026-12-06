@@ -125,6 +125,63 @@ impl EdgeSide {
             Self::Left => (-1.0, 0.0),
         }
     }
+
+    /// Opposite cardinal side (used for natural S-curve tangents on dangling edge ends).
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Right => Self::Left,
+            Self::Bottom => Self::Top,
+            Self::Left => Self::Right,
+        }
+    }
+}
+
+/// Free world-space coordinate used by unattached (dangling) edge endpoints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl CanvasPoint {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self {
+            x: if x.is_finite() { x.round() } else { 0.0 },
+            y: if y.is_finite() { y.round() } else { 0.0 },
+        }
+    }
+
+    pub const fn as_tuple(self) -> (f64, f64) {
+        (self.x, self.y)
+    }
+}
+
+impl Serialize for CanvasPoint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("x", &round_coord(self.x))?;
+        map.serialize_entry("y", &round_coord(self.y))?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CanvasPoint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let mut obj = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let take_num = |map: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
+            map.remove(key)
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+        };
+        let x = take_num(&mut obj, "x").ok_or_else(|| D::Error::missing_field("x"))?;
+        let y = take_num(&mut obj, "y").ok_or_else(|| D::Error::missing_field("y"))?;
+        Ok(Self { x, y })
+    }
 }
 
 /// Shape drawn at the start or end of a canvas edge.
@@ -456,20 +513,27 @@ impl CanvasNode {
     }
 }
 
-/// Directed (or undirected) connection between two nodes on a canvas.
+/// Directed (or undirected) connection between two nodes or free world-space endpoints.
+///
+/// Standard node-to-node edges serialize strictly as JSON Canvas 1.0 (`fromNode`/`toNode`).
+/// Dangling/free endpoints omit the unattached `*Node` field and serialize `fromPoint`/`toPoint`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanvasEdge {
     pub id: String,
-    #[serde(rename = "fromNode")]
-    pub from_node: String,
+    #[serde(default, rename = "fromNode", skip_serializing_if = "Option::is_none")]
+    pub from_node: Option<String>,
     #[serde(default, rename = "fromSide", skip_serializing_if = "Option::is_none")]
     pub from_side: Option<EdgeSide>,
+    #[serde(default, rename = "fromPoint", skip_serializing_if = "Option::is_none")]
+    pub from_point: Option<CanvasPoint>,
     #[serde(default, rename = "fromEnd", skip_serializing_if = "Option::is_none")]
     pub from_end: Option<EdgeEnd>,
-    #[serde(rename = "toNode")]
-    pub to_node: String,
+    #[serde(default, rename = "toNode", skip_serializing_if = "Option::is_none")]
+    pub to_node: Option<String>,
     #[serde(default, rename = "toSide", skip_serializing_if = "Option::is_none")]
     pub to_side: Option<EdgeSide>,
+    #[serde(default, rename = "toPoint", skip_serializing_if = "Option::is_none")]
+    pub to_point: Option<CanvasPoint>,
     #[serde(default, rename = "toEnd", skip_serializing_if = "Option::is_none")]
     pub to_end: Option<EdgeEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -489,16 +553,45 @@ impl CanvasEdge {
     ) -> Self {
         Self {
             id: generate_canvas_id(),
-            from_node: from_node.into(),
+            from_node: Some(from_node.into()),
             from_side: Some(from_side),
+            from_point: None,
             from_end: None,
-            to_node: to_node.into(),
+            to_node: Some(to_node.into()),
             to_side: Some(to_side),
+            to_point: None,
             to_end: Some(EdgeEnd::Arrow),
             color: None,
             label: None,
             extra: BTreeMap::new(),
         }
+    }
+
+    /// Creates an edge starting from a node port and pointing to a free world-space coordinate.
+    pub fn new_to_point(
+        from_node: impl Into<String>,
+        from_side: EdgeSide,
+        to_point: CanvasPoint,
+    ) -> Self {
+        Self {
+            id: generate_canvas_id(),
+            from_node: Some(from_node.into()),
+            from_side: Some(from_side),
+            from_point: None,
+            from_end: None,
+            to_node: None,
+            to_side: None,
+            to_point: Some(to_point),
+            to_end: Some(EdgeEnd::Arrow),
+            color: None,
+            label: None,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` when either end of this edge is attached to `node_id`.
+    pub fn is_attached_to(&self, node_id: &str) -> bool {
+        self.from_node.as_deref() == Some(node_id) || self.to_node.as_deref() == Some(node_id)
     }
 
     /// Effective start marker per JSON Canvas 1.0 (defaults to `None`).
@@ -510,6 +603,15 @@ impl CanvasEdge {
     pub fn effective_to_end(&self) -> EdgeEnd {
         self.to_end.unwrap_or(EdgeEnd::Arrow)
     }
+}
+
+/// Resolved world-space anchor positions and side tangents for an edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedEdgeEndpoints {
+    pub from_pos: (f64, f64),
+    pub from_side: EdgeSide,
+    pub to_pos: (f64, f64),
+    pub to_side: EdgeSide,
 }
 
 /// Root JSON Canvas 1.0 document.
@@ -605,15 +707,30 @@ impl CanvasDocument {
         self.edges.iter_mut().find(|e| e.id == id)
     }
 
-    /// Resolves `(from_side, to_side)` for an edge, automatically choosing the closest
-    /// facing sides if either side was omitted in the `.canvas` file.
-    pub fn resolve_edge_sides(&self, edge: &CanvasEdge) -> Option<(EdgeSide, EdgeSide)> {
-        let from = self.node(&edge.from_node)?;
-        let to = self.node(&edge.to_node)?;
-        let (fx, fy) = from.center();
-        let (tx, ty) = to.center();
-        let dx = tx - fx;
-        let dy = ty - fy;
+    /// Resolves world-space endpoints and tangent sides for both node-to-node and dangling edges.
+    pub fn resolve_edge_endpoints(&self, edge: &CanvasEdge) -> Option<ResolvedEdgeEndpoints> {
+        let from_node = match &edge.from_node {
+            Some(id) => Some(self.node(id)?),
+            None => None,
+        };
+        let to_node = match &edge.to_node {
+            Some(id) => Some(self.node(id)?),
+            None => None,
+        };
+
+        let from_ref = match (from_node, edge.from_point) {
+            (Some(node), _) => node.center(),
+            (None, Some(pt)) => pt.as_tuple(),
+            (None, None) => return None,
+        };
+        let to_ref = match (to_node, edge.to_point) {
+            (Some(node), _) => node.center(),
+            (None, Some(pt)) => pt.as_tuple(),
+            (None, None) => return None,
+        };
+
+        let dx = to_ref.0 - from_ref.0;
+        let dy = to_ref.1 - from_ref.1;
         let (auto_from, auto_to) = if dx.abs() >= dy.abs() {
             if dx >= 0.0 {
                 (EdgeSide::Right, EdgeSide::Left)
@@ -625,26 +742,83 @@ impl CanvasDocument {
         } else {
             (EdgeSide::Top, EdgeSide::Bottom)
         };
-        Some((
-            edge.from_side.unwrap_or(auto_from),
-            edge.to_side.unwrap_or(auto_to),
-        ))
+
+        let (from_side, to_side) = match (from_node.is_some(), to_node.is_some()) {
+            (true, true) | (false, false) => (
+                edge.from_side.unwrap_or(auto_from),
+                edge.to_side.unwrap_or(auto_to),
+            ),
+            (true, false) => {
+                let fs = edge.from_side.unwrap_or(auto_from);
+                let ts = edge.to_side.unwrap_or_else(|| fs.opposite());
+                (fs, ts)
+            }
+            (false, true) => {
+                let ts = edge.to_side.unwrap_or(auto_to);
+                let fs = edge.from_side.unwrap_or_else(|| ts.opposite());
+                (fs, ts)
+            }
+        };
+
+        let from_pos = match from_node {
+            Some(node) => node.anchor_point(from_side),
+            None => edge.from_point?.as_tuple(),
+        };
+        let to_pos = match to_node {
+            Some(node) => node.anchor_point(to_side),
+            None => edge.to_point?.as_tuple(),
+        };
+
+        Some(ResolvedEdgeEndpoints {
+            from_pos,
+            from_side,
+            to_pos,
+            to_side,
+        })
     }
 
-    /// Computes bounding box `(min_x, min_y, max_x, max_y)` of all nodes.
+    /// Resolves `(from_side, to_side)` for an edge, automatically choosing the closest
+    /// facing sides if either side was omitted in the `.canvas` file.
+    pub fn resolve_edge_sides(&self, edge: &CanvasEdge) -> Option<(EdgeSide, EdgeSide)> {
+        let resolved = self.resolve_edge_endpoints(edge)?;
+        Some((resolved.from_side, resolved.to_side))
+    }
+
+    /// Computes bounding box `(min_x, min_y, max_x, max_y)` of all nodes and free edge points.
     pub fn content_bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        let first = self.nodes.first()?;
-        let mut min_x = first.x;
-        let mut min_y = first.y;
-        let mut max_x = first.x + first.width;
-        let mut max_y = first.y + first.height;
-        for n in &self.nodes[1..] {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for n in &self.nodes {
             min_x = min_x.min(n.x);
             min_y = min_y.min(n.y);
             max_x = max_x.max(n.x + n.width);
             max_y = max_y.max(n.y + n.height);
         }
-        Some((min_x, min_y, max_x, max_y))
+        for e in &self.edges {
+            if e.from_node.is_none()
+                && let Some(pt) = e.from_point
+            {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            if e.to_node.is_none()
+                && let Some(pt) = e.to_point
+            {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+        }
+        if min_x.is_finite() {
+            Some((min_x, min_y, max_x, max_y))
+        } else {
+            None
+        }
     }
 }
 
@@ -766,11 +940,13 @@ mod tests {
         doc.nodes.push(b);
         let edge = CanvasEdge {
             id: "e1".into(),
-            from_node: "a".into(),
+            from_node: Some("a".into()),
             from_side: None,
+            from_point: None,
             from_end: None,
-            to_node: "b".into(),
+            to_node: Some("b".into()),
             to_side: None,
+            to_point: None,
             to_end: None,
             color: None,
             label: None,
@@ -780,6 +956,36 @@ mod tests {
             doc.resolve_edge_sides(&edge),
             Some((EdgeSide::Right, EdgeSide::Left))
         );
+    }
+
+    #[test]
+    fn round_trips_dangling_edge_with_free_to_point() {
+        let mut doc = CanvasDocument::empty();
+        let mut a = CanvasNode::new_text(0.0, 0.0, 200.0, 100.0, "A");
+        a.id = "a".into();
+        doc.nodes.push(a);
+
+        let edge = CanvasEdge::new_to_point("a", EdgeSide::Bottom, CanvasPoint::new(260.4, 219.6));
+        let edge_id = edge.id.clone();
+        doc.edges.push(edge);
+
+        let serialized = doc.to_json_pretty().expect("serialize");
+        assert!(serialized.contains("\"toPoint\""));
+        assert!(!serialized.contains("\"toNode\""));
+        assert!(serialized.contains("\"x\": 260"));
+        assert!(serialized.contains("\"y\": 220"));
+
+        let reparsed = CanvasDocument::parse(&serialized).expect("reparse");
+        assert_eq!(doc, reparsed);
+
+        let resolved = reparsed
+            .resolve_edge_endpoints(reparsed.edge(&edge_id).unwrap())
+            .expect("resolved dangling edge");
+        assert_eq!(resolved.from_pos, (100.0, 100.0));
+        assert_eq!(resolved.from_side, EdgeSide::Bottom);
+        assert_eq!(resolved.to_pos, (260.0, 220.0));
+        assert_eq!(resolved.to_side, EdgeSide::Top);
+        assert_eq!(reparsed.content_bounds(), Some((0.0, 0.0, 260.0, 220.0)));
     }
 
     #[test]

@@ -7,18 +7,18 @@ use weftleaf_core::{
     ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome,
     ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
     CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonStatus,
-    DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest, ImportFilesResponse,
-    IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest, LocalImageAsset,
-    LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry, MemoryEntryDetail,
-    MemoryEntrySummary, MemoryScope, MemoryStorageStatus, NoteMetadata, OpenedDocument,
-    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
-    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
-    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
-    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
-    UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary,
+    DeactivateRuleRequest, DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
+    ErrorCode, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
+    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryScope, MemoryStorageStatus,
+    NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary,
+    PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
+    ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
+    UpdateClientBindingRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
@@ -220,13 +220,6 @@ impl ServiceClientHandle {
             return err_rx;
         }
         reply_rx
-    }
-
-    pub async fn get_diagnostics(&self) -> Result<DiagnosticsReport, CoreError> {
-        match self.await_call(ServiceRequest::GetDiagnostics).await? {
-            ServiceResponse::Diagnostics(diag) => Ok(*diag),
-            other => Err(protocol_mismatch("Diagnostics", other)),
-        }
     }
 
     pub async fn open_vault(&self, root_path: String) -> Result<VaultSummary, CoreError> {

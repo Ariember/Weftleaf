@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use weftleaf_core::SourceId;
 use weftleaf_markdown::{
-    BlockActivation, LiveMathPreview, MarkdownTheme, MathView, SourceSpan,
+    BlockActivation, HorizontalScrollBox, LiveMathPreview, MarkdownTheme, MathView, SourceSpan,
     display_math_initial_cursor_offset, extract_live_math_preview, find_inline_math_cursor_offset,
 };
 
@@ -194,8 +194,7 @@ impl WeftleafApp {
         };
 
         let initial = raw_slice.to_string();
-        let initial_decorations =
-            build_inline_source_decorations(raw_slice, self.palette.is_dark);
+        let initial_decorations = build_inline_source_decorations(raw_slice, self.palette.is_dark);
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
                 .auto_grow(1, INLINE_EDITOR_MAX_ROWS)
@@ -226,17 +225,17 @@ impl WeftleafApp {
             view.on_inline_block_observed(source_id, entity, cx);
         });
 
-        let pointer_drag = Rc::new(RefCell::new(
-            if activation.clicked_inline_math.is_none() {
-                activation.click_position.map(|press_pos| PendingPointerDrag {
+        let pointer_drag = Rc::new(RefCell::new(if activation.clicked_inline_math.is_none() {
+            activation
+                .click_position
+                .map(|press_pos| PendingPointerDrag {
                     press_pos,
                     anchor_offset: None,
                     dragging: true,
                 })
-            } else {
-                None
-            },
-        ));
+        } else {
+            None
+        }));
 
         self.inline_edit = Some(InlineBlockEdit {
             source_id,
@@ -576,37 +575,42 @@ impl WeftleafApp {
                         if drag_state.borrow().as_ref().is_some_and(|d| d.dragging) {
                             let drag_move = Rc::clone(&drag_state);
                             let input_move = input_for_drag.clone();
-                            window.on_mouse_event(move |event: &MouseMoveEvent, _phase, _window, cx| {
-                                let anchor = {
-                                    let mut guard = drag_move.borrow_mut();
-                                    let Some(d) = guard.as_mut() else {
-                                        return;
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, _phase, _window, cx| {
+                                    let anchor = {
+                                        let mut guard = drag_move.borrow_mut();
+                                        let Some(d) = guard.as_mut() else {
+                                            return;
+                                        };
+                                        if !d.dragging {
+                                            return;
+                                        }
+                                        if event.pressed_button != Some(MouseButton::Left) {
+                                            *guard = None;
+                                            return;
+                                        }
+                                        d.anchor_offset
                                     };
-                                    if !d.dragging {
-                                        return;
-                                    }
-                                    if event.pressed_button != Some(MouseButton::Left) {
-                                        *guard = None;
-                                        return;
-                                    }
-                                    d.anchor_offset
-                                };
-                                let head = resolve_pointer_offset(
-                                    input_move.read(cx),
-                                    event.position,
-                                    bottom_y,
-                                );
-                                let anchor = anchor.unwrap_or(head);
-                                let (range, reversed) = ordered_selection(anchor, head);
-                                input_move.update(cx, |state, cx| {
-                                    state.set_selected_range_with_direction(range, reversed, cx);
-                                });
-                            });
+                                    let head = resolve_pointer_offset(
+                                        input_move.read(cx),
+                                        event.position,
+                                        bottom_y,
+                                    );
+                                    let anchor = anchor.unwrap_or(head);
+                                    let (range, reversed) = ordered_selection(anchor, head);
+                                    input_move.update(cx, |state, cx| {
+                                        state
+                                            .set_selected_range_with_direction(range, reversed, cx);
+                                    });
+                                },
+                            );
 
                             let drag_up = Rc::clone(&drag_state);
-                            window.on_mouse_event(move |_event: &MouseUpEvent, _phase, _window, _cx| {
-                                *drag_up.borrow_mut() = None;
-                            });
+                            window.on_mouse_event(
+                                move |_event: &MouseUpEvent, _phase, _window, _cx| {
+                                    *drag_up.borrow_mut() = None;
+                                },
+                            );
                         }
                     },
                 )
@@ -627,27 +631,18 @@ impl WeftleafApp {
                     } else {
                         MathView::display(&latex, md_theme.math.clone()).into_any_element()
                     };
-                    div()
-                        .id("md-inline-math-live-display")
-                        .w_full()
-                        .mt(px(6.0))
-                        .py(px(10.0))
-                        .overflow_x_scroll()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
+                    HorizontalScrollBox::new("md-inline-math-live-display", body, md_theme.is_dark)
+                        .center_when_fits(true)
+                        .pad_x(px(12.0))
+                        .pad_top(px(10.0))
+                        .pad_bottom(px(14.0))
+                        .rounded(radius::MD)
+                        .on_mouse_down(Rc::new(move |_, window, cx| {
                             input_for_refocus.update(cx, |state, cx| {
                                 state.focus(window, cx);
                             });
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_center()
-                                .min_w_full()
-                                .px(px(12.0))
-                                .child(body),
-                        )
+                        }))
+                        .into_any_element()
                 }
                 LiveMathPreview::Inline(latex) => {
                     let body = if latex.trim().is_empty() {
@@ -664,25 +659,11 @@ impl WeftleafApp {
                         )
                         .into_any_element()
                     };
-                    div()
-                        .id("md-inline-math-live-inline")
+                    let row = div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .w_full()
-                        .mt(px(6.0))
-                        .rounded(radius::SM)
-                        .bg(md_theme.surface_subtle)
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .overflow_x_scroll()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            input_for_refocus.update(cx, |state, cx| {
-                                state.focus(window, cx);
-                            });
-                        })
                         .child(
                             div()
                                 .flex_none()
@@ -694,10 +675,22 @@ impl WeftleafApp {
                                 .text_color(md_theme.text_muted)
                                 .child("公式预览"),
                         )
-                        .child(body)
+                        .child(div().flex_shrink_0().child(body));
+                    HorizontalScrollBox::new("md-inline-math-live-inline", row, md_theme.is_dark)
+                        .pad_x(px(10.0))
+                        .pad_top(px(6.0))
+                        .pad_bottom(px(12.0))
+                        .rounded(radius::SM)
+                        .bg(md_theme.surface_subtle)
+                        .on_mouse_down(Rc::new(move |_, window, cx| {
+                            input_for_refocus.update(cx, |state, cx| {
+                                state.focus(window, cx);
+                            });
+                        }))
+                        .into_any_element()
                 }
             };
-            container = container.child(math_panel);
+            container = container.child(div().w_full().mt(px(6.0)).child(math_panel));
         }
 
         Some((edit.span, edit.is_table_cell, container.into_any_element()))
@@ -932,7 +925,11 @@ fn build_inline_source_decorations(text: &str, is_dark: bool) -> Vec<TextDecorat
 
         if let Some((fence_ch, fence_len, is_math_fence)) = code_fence {
             if is_closing_code_fence(line, fence_ch, fence_len) {
-                push_decoration(&mut out, line_start..content_end, fg_style(colors.md_syntax));
+                push_decoration(
+                    &mut out,
+                    line_start..content_end,
+                    fg_style(colors.md_syntax),
+                );
                 code_fence = None;
             } else if is_math_fence {
                 highlight_latex_body(text, line_start, content_end, &colors, &mut out);
@@ -949,7 +946,11 @@ fn build_inline_source_decorations(text: &str, is_dark: bool) -> Vec<TextDecorat
                 highlight_latex_body(text, line_start, content_end, &colors, &mut out);
             }
         } else if let Some((fence_ch, fence_len, is_math_fence)) = parse_opening_code_fence(line) {
-            push_decoration(&mut out, line_start..content_end, fg_style(colors.md_syntax));
+            push_decoration(
+                &mut out,
+                line_start..content_end,
+                fg_style(colors.md_syntax),
+            );
             code_fence = Some((fence_ch, fence_len, is_math_fence));
         } else if line.trim() == "$$" {
             if let Some(rel) = line.find("$$") {
@@ -958,9 +959,14 @@ fn build_inline_source_decorations(text: &str, is_dark: bool) -> Vec<TextDecorat
             }
             in_display_math = true;
         } else if is_horizontal_rule(line) || is_table_separator_row(line) {
-            push_decoration(&mut out, line_start..content_end, fg_style(colors.md_syntax));
+            push_decoration(
+                &mut out,
+                line_start..content_end,
+                fg_style(colors.md_syntax),
+            );
         } else {
-            let inline_start = highlight_line_prefixes(text, line_start, content_end, &colors, &mut out);
+            let inline_start =
+                highlight_line_prefixes(text, line_start, content_end, &colors, &mut out);
             let is_table_row = line.trim_start().starts_with('|');
             highlight_inline_markdown_and_latex(
                 text,
@@ -1199,7 +1205,8 @@ fn highlight_inline_markdown_and_latex(
         if b == b'`' {
             let tick_len = bytes[i..end].iter().take_while(|&&c| c == b'`').count();
             let content_start = i + tick_len;
-            if let Some(close_start) = find_matching_backticks(bytes, content_start, end, tick_len) {
+            if let Some(close_start) = find_matching_backticks(bytes, content_start, end, tick_len)
+            {
                 push_decoration(out, i..content_start, fg_style(colors.md_syntax));
                 push_decoration(
                     out,
@@ -1277,7 +1284,11 @@ fn highlight_inline_markdown_and_latex(
                     out,
                 );
                 // Gray out `](url)`
-                push_decoration(out, close_bracket..close_paren + 1, fg_style(colors.md_syntax));
+                push_decoration(
+                    out,
+                    close_bracket..close_paren + 1,
+                    fg_style(colors.md_syntax),
+                );
                 i = close_paren + 1;
                 continue;
             }
@@ -1336,7 +1347,12 @@ fn highlight_inline_markdown_and_latex(
     }
 }
 
-fn find_matching_backticks(bytes: &[u8], mut i: usize, end: usize, tick_len: usize) -> Option<usize> {
+fn find_matching_backticks(
+    bytes: &[u8],
+    mut i: usize,
+    end: usize,
+    tick_len: usize,
+) -> Option<usize> {
     while i < end {
         if bytes[i] == b'`' {
             let run = bytes[i..end].iter().take_while(|&&c| c == b'`').count();
@@ -1563,8 +1579,20 @@ fn highlight_latex_body(
         // Operators & punctuation
         if matches!(
             b,
-            b'=' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b',' | b';' | b'&' | b'!' | b'|'
-                | b':' | b'\'' | b'~'
+            b'=' | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'<'
+                | b'>'
+                | b','
+                | b';'
+                | b'&'
+                | b'!'
+                | b'|'
+                | b':'
+                | b'\''
+                | b'~'
         ) {
             push_decoration(out, i..i + 1, fg_style(colors.latex_operator));
             i += 1;
@@ -1647,9 +1675,11 @@ mod tests {
         let decs = build_inline_source_decorations(text, false);
 
         // Blockquote marker `>` is gray
-        assert!(decs.iter().any(|d| {
-            &text[d.range.clone()] == ">" && d.style.color == Some(colors.md_syntax)
-        }));
+        assert!(
+            decs.iter().any(|d| {
+                &text[d.range.clone()] == ">" && d.style.color == Some(colors.md_syntax)
+            })
+        );
         // Both `$` delimiters are purple
         assert_eq!(
             decs.iter()
@@ -1678,7 +1708,10 @@ mod tests {
             );
         }
         // Soft background tint covers the inline formula body
-        assert!(decs.iter().any(|d| d.style.background_color == Some(colors.latex_bg)));
+        assert!(
+            decs.iter()
+                .any(|d| d.style.background_color == Some(colors.latex_bg))
+        );
     }
 
     #[test]

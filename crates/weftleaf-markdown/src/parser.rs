@@ -2254,9 +2254,7 @@ $$
 
         match &doc.blocks[3] {
             Block::CodeBlock {
-                language,
-                indented,
-                ..
+                language, indented, ..
             } => {
                 assert!(!*indented);
                 assert!(language.is_none());
@@ -2266,14 +2264,34 @@ $$
 
         match &doc.blocks[4] {
             Block::CodeBlock {
-                language,
-                indented,
-                ..
+                language, indented, ..
             } => {
                 assert!(!*indented);
                 assert_eq!(language.as_deref(), Some("rust"));
             }
             other => panic!("expected rust fenced CodeBlock, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_long_single_line_rc_filter_display_math_as_single_block() {
+        let formula = r"H(s) = \frac{1}{1 + sRC} = \frac{\omega_c}{s + \omega_c}, \quad H(j2\pi f) = \frac{1}{1 + j(f/f_c)}, \quad |H(f)| = \frac{1}{\sqrt{1 + (f/f_c)^2}}, \quad \angle H(f) = -\arctan(f/f_c), \quad h(t) = \omega_c e^{-\omega_c t} u(t)";
+        let md_inline_delim = format!(
+            "一阶 RC 低通滤波器的连续时间传递函数、幅频响应、相频响应及单位冲激响应分别为：\n\n$${formula}$$\n"
+        );
+        let doc_a = MarkdownDocument::parse(&md_inline_delim);
+        assert_eq!(doc_a.blocks.len(), 2);
+        assert!(matches!(&doc_a.blocks[1], Block::DisplayMath { latex, .. } if latex == formula));
+
+        let md_fenced_delim = format!(
+            "一阶 RC 低通滤波器的连续时间传递函数、幅频响应、相频响应及单位冲激响应分别为：\n\n$$\n{formula}\n$$\n"
+        );
+        let doc_b = MarkdownDocument::parse(&md_fenced_delim);
+        assert_eq!(doc_b.blocks.len(), 2);
+        assert!(matches!(&doc_b.blocks[1], Block::DisplayMath { latex, .. } if latex == formula));
+
+        // Verify the LaTeX AST keeps the formula as one horizontal Row (never splits vertically).
+        let ast = crate::latex::parse_latex(formula);
+        assert!(matches!(ast, crate::latex::MathNode::Row(ref items) if items.len() > 10));
     }
 }

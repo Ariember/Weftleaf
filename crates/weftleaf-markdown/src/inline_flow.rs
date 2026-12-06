@@ -128,6 +128,168 @@ pub struct InlineFlowPrepaintState {
     targets: Vec<HitTarget>,
 }
 
+/// Intrinsic horizontal width metrics for a sequence of inline spans (used by Markdown tables
+/// to compute readable column widths without crushing unbreakable formulas or code pills).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InlineWidthMetrics {
+    /// Widest single-line extent across explicit hard-break lines if never wrapped.
+    pub single_line_width: f32,
+    /// Widest single unbreakable inline atom (`$...$` math, code/tag/footnote pill, or word).
+    pub min_unbreakable_width: f32,
+}
+
+/// Measures the single-line natural width and widest unbreakable atom of `inlines` using the exact
+/// same font fallback chain and LaTeX box layout engine as [`InlineFlowElement`].
+pub fn measure_inline_widths(
+    inlines: &[Inline],
+    theme: &MarkdownTheme,
+    font_size: f32,
+    base_color: Hsla,
+    base_weight: FontWeight,
+    window: &Window,
+) -> InlineWidthMetrics {
+    let helper = InlineFlowElement::new(
+        "inline-measure",
+        inlines,
+        theme,
+        font_size,
+        base_color,
+        base_weight,
+        None,
+    );
+
+    let mut max_line_w = 0.0f32;
+    let mut cur_line_w = 0.0f32;
+    let mut min_unbreakable = 0.0f32;
+
+    for (atom_idx, atom) in helper.atoms.iter().enumerate() {
+        let next_is_punct = matches!(
+            helper.atoms.get(atom_idx + 1),
+            Some(FlowAtom::Text {
+                no_line_start: true,
+                ..
+            })
+        );
+        match atom {
+            FlowAtom::HardBreak => {
+                max_line_w = max_line_w.max(cur_line_w);
+                cur_line_w = 0.0;
+            }
+            FlowAtom::Text { text, style, .. } => {
+                if text.is_empty() {
+                    continue;
+                }
+                let fs = (font_size * style.scale).max(10.0);
+                let run = TextRun {
+                    len: text.len(),
+                    font: helper.body_font(style.weight, style.italic),
+                    color: style.color,
+                    background_color: style.background,
+                    underline: style.underline,
+                    strikethrough: style.strikethrough,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(text.clone()),
+                    px(fs),
+                    &[run],
+                    None,
+                );
+                let w = f32::from(shaped.width);
+                cur_line_w += w;
+                if !text.chars().all(|c| c == ' ') {
+                    min_unbreakable = min_unbreakable.max(w);
+                }
+            }
+            FlowAtom::CodePill { text, scale } => {
+                let fs = (font_size * 0.87 * *scale).max(11.0);
+                let shared = SharedString::from(text.clone());
+                let run = TextRun {
+                    len: shared.len(),
+                    font: helper.mono_font(),
+                    color: theme.inline_code_text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(shared, px(fs), &[run], None);
+                let total_w = f32::from(shaped.width) + 5.5 * 2.0 + 2.0 * 2.0;
+                cur_line_w += total_w;
+                min_unbreakable = min_unbreakable.max(total_w);
+            }
+            FlowAtom::TagPill { tag } => {
+                let fs = (font_size * 0.82).max(11.5);
+                let shared = SharedString::from(format!("#{tag}"));
+                let run = TextRun {
+                    len: shared.len(),
+                    font: helper.body_font(FontWeight::MEDIUM, false),
+                    color: theme.tag_text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(shared, px(fs), &[run], None);
+                let total_w = f32::from(shaped.width) + 8.0 * 2.0 + 2.5 * 2.0;
+                cur_line_w += total_w;
+                min_unbreakable = min_unbreakable.max(total_w);
+            }
+            FlowAtom::FootnoteBadge { label } => {
+                let fs = (font_size * 0.72).max(10.0);
+                let shared = SharedString::from(label.clone());
+                let run = TextRun {
+                    len: shared.len(),
+                    font: helper.body_font(FontWeight::SEMIBOLD, false),
+                    color: theme.link,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(shared, px(fs), &[run], None);
+                let total_w = f32::from(shaped.width) + 4.0 * 2.0 + 1.5 * 2.0;
+                cur_line_w += total_w;
+                min_unbreakable = min_unbreakable.max(total_w);
+            }
+            FlowAtom::RawHtmlPill { raw } => {
+                let fs = (font_size * 0.82).max(11.0);
+                let shared = SharedString::from(raw.clone());
+                let run = TextRun {
+                    len: shared.len(),
+                    font: helper.mono_font(),
+                    color: theme.text_secondary,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(shared, px(fs), &[run], None);
+                let total_w = f32::from(shaped.width) + 5.0 * 2.0 + 2.0 * 2.0;
+                cur_line_w += total_w;
+                min_unbreakable = min_unbreakable.max(total_w);
+            }
+            FlowAtom::Math { latex, scale } => {
+                let ast = parse_latex(latex);
+                let math_fs = (font_size * theme.math.inline_scale * *scale).max(11.0);
+                let mbox = layout_math(&ast, math_fs, MathStyle::Text, &theme.math, window);
+                let right_margin = if next_is_punct { 0.5 } else { 2.0 };
+                let total_w = mbox.width + 2.0 + right_margin;
+                cur_line_w += total_w;
+                min_unbreakable = min_unbreakable.max(total_w);
+            }
+        }
+    }
+
+    InlineWidthMetrics {
+        single_line_width: max_line_w.max(cur_line_w),
+        min_unbreakable_width: min_unbreakable,
+    }
+}
+
 /// Custom GPUI [`Element`] implementing true inline text + pill + LaTeX math flow with CJK wrapping.
 pub struct InlineFlowElement {
     id: ElementId,

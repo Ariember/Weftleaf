@@ -20,15 +20,15 @@ use gpui_kit::{
     canvas, div, img, px, rgb,
 };
 use weftleaf_core::{
-    CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
-    DocumentExternalState, DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
-    FavoriteToggleOutcome, FilePreviewCategory, IndexGeneration, IndexState, IndexStatus,
-    LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse,
-    MemoryKind, NoteMetadata, OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN,
-    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
-    SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision, TagSummary, UserConfig,
-    VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
-    render_memory_markdown, strip_canvas_ext,
+    CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
+    DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, FavoriteToggleOutcome,
+    FilePreviewCategory, IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind,
+    LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, MemoryKind, NoteMetadata,
+    OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SearchHit, SearchNotesRequest,
+    SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId, VaultKind,
+    VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path, render_memory_markdown,
+    strip_canvas_ext,
 };
 use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
@@ -177,9 +177,6 @@ pub struct WeftleafApp {
     pub(crate) settings_section: SettingsSection,
     pub(crate) settings: SettingsViewState,
     pub(crate) settings_reset_confirm: bool,
-    pub(crate) diagnostics_report: Option<DiagnosticsReport>,
-    pub(crate) diagnostics_loading: bool,
-    pub(crate) diagnostics_error: Option<CoreError>,
     pub(crate) quick_open_input: Entity<InputState>,
     pub(crate) quick_open_items: Vec<QuickOpenItem>,
     pub(crate) quick_open_selected: usize,
@@ -220,7 +217,6 @@ pub struct WeftleafApp {
 
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
-    latest_diagnostics_seq: u64,
     pub(crate) latest_open_seq: u64,
     latest_sidebar_filter_seq: u64,
     latest_quick_open_seq: u64,
@@ -232,7 +228,6 @@ pub struct WeftleafApp {
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
     _status_task: Option<Task<()>>,
-    _diagnostics_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
     pub(crate) _vault_list_task: Option<Task<()>>,
@@ -579,9 +574,6 @@ impl WeftleafApp {
             settings_section: SettingsSection::default(),
             settings,
             settings_reset_confirm: false,
-            diagnostics_report: None,
-            diagnostics_loading: false,
-            diagnostics_error: None,
             quick_open_input,
             quick_open_items: Vec::new(),
             quick_open_selected: 0,
@@ -616,7 +608,6 @@ impl WeftleafApp {
             update_installer_launched: false,
             verified_update_installer: None,
             latest_status_seq: 0,
-            latest_diagnostics_seq: 0,
             latest_open_seq: 0,
             latest_sidebar_filter_seq: 0,
             latest_quick_open_seq: 0,
@@ -626,7 +617,6 @@ impl WeftleafApp {
             latest_ai_bindings_seq: 0,
             _graph_task: None,
             _status_task: None,
-            _diagnostics_task: None,
             _startup_task: None,
             _vault_task: None,
             _vault_list_task: None,
@@ -669,9 +659,6 @@ impl WeftleafApp {
         };
 
         app.refresh_daemon_status(cx);
-        if open_settings_on_start {
-            app.refresh_diagnostics(cx);
-        }
         app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
         window.focus(&app.focus_handle, cx);
@@ -858,36 +845,6 @@ impl WeftleafApp {
         self._config_save_task = Some(task);
     }
 
-    pub(crate) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.latest_diagnostics_seq = self.latest_diagnostics_seq.saturating_add(1);
-        let seq = self.latest_diagnostics_seq;
-        self.diagnostics_loading = true;
-        self.diagnostics_error = None;
-        cx.notify();
-
-        let client = self.service_client.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let res = client.get_diagnostics().await;
-            let _ = this.update(cx, |view, cx| {
-                if seq != view.latest_diagnostics_seq {
-                    return;
-                }
-                view.diagnostics_loading = false;
-                match res {
-                    Ok(report) => {
-                        view.diagnostics_report = Some(report);
-                        view.diagnostics_error = None;
-                    }
-                    Err(err) => {
-                        view.diagnostics_error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._diagnostics_task = Some(task);
-    }
-
     /// Keeps focus inside `WeftleafApp` so global shortcuts (`Ctrl+P`, `Ctrl+K`,
     /// `Ctrl+Shift+F`, `Esc`, etc.) continue to dispatch even when no text editor
     /// is mounted (empty state, preview-only mode, graph view, or file preview).
@@ -900,6 +857,14 @@ impl WeftleafApp {
             inline.input.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
+            return;
+        }
+        if !self.graph_open
+            && self.active_overlay.is_none()
+            && self.canvas_session.is_some()
+            && let Some(canvas_edit) = &self.canvas_ui.inline_edit
+        {
+            canvas_edit.focus(window, cx);
             return;
         }
         let editor_mounted = !self.graph_open
@@ -927,7 +892,6 @@ impl WeftleafApp {
         self.settings_reset_confirm = false;
         window.focus(&self.focus_handle, cx);
         self.refresh_daemon_status(cx);
-        self.refresh_diagnostics(cx);
         if self.vault.is_some() {
             self.refresh_index_status(window, cx);
         }
@@ -4808,7 +4772,7 @@ impl WeftleafApp {
         level
     }
 
-    fn missing_daemon_capabilities(&self) -> Vec<&'static str> {
+    pub(crate) fn missing_daemon_capabilities(&self) -> Vec<&'static str> {
         if self.daemon_status.is_none() {
             return Vec::new();
         }

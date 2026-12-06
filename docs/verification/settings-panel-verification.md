@@ -88,3 +88,25 @@
 | `cargo test -p weftleaf-desktop --locked` | 通过（74 passed, 0 failed, 1 ignored） |
 
 - **Windows 真机交互状态（未验证）**：尚未在可见桌面会话中人工实测鼠标滚轮/触控板滚动管理面板、遮罩点击关闭、管理面板内 `Select` 下拉框滚动及笔记库切换浮层滚动，待真机人工复核。
+
+## 「关于」页面精简与左下角单行状态栏优化（2026-12-06）
+
+### 改动内容
+
+- **精简「设置 → 关于」界面**（`crates/weftleaf-desktop/src/settings_panel.rs`、`view_models.rs`、`views.rs`、`updater.rs`、`service_client.rs`）：
+  - 移除面向开发的「运行时诊断」整块卡片（PID/运行时长/活跃客户端、Protocol/能力数、SQLite Schema、可恢复告警、Profile 目录与 IPC Named Pipe）及桌面端不再使用的 `diagnostics_report`/`refresh_diagnostics` 请求状态（保留 `weftleaf-cli` 与 `weftleafd` 侧诊断接口不受影响）。
+  - 移除不可切换的只读「语言」卡片，以及「后台服务」卡片中与左下角重复且含 `Named Pipe`/`weftleafd`/`刷新诊断` 的状态行。
+  - 精简「应用」副标题与「后台服务」其余 3 项设置文案，去掉内部架构与进程名术语，保留应用版本、软件更新、托盘驻留、空闲退出、彻底退出全部进程与恢复默认设置。
+- **左下角单行「后台服务」状态与版本号**（`crates/weftleaf-desktop/src/settings_panel.rs`）：
+  - 将设置侧栏左下角状态指示与 `笺织 v<version>` 合并为单行左右对齐展示。
+  - 文本固定为「后台服务」（去除「运行中」等动态长文案），圆点颜色按三态区分：绿色（`status_ok`）表示正常、黄色（`status_warn`）表示待处理（连接中/重建索引/索引更新中或待更新/后台版本待重启）、红色（`status_err`）表示故障（断连或索引服务不可用），悬停展示详细说明并支持点击刷新。
+
+### 验证记录
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test --locked -p weftleaf-desktop` | 通过（112 passed, 0 failed, 1 ignored；含新增 `daemon_indicator_maps_normal_pending_and_fault_states` 单测） |
+| `cargo clippy --locked -p weftleaf-desktop --all-targets --no-deps -- -D warnings` | 本次修改的 5 个文件零警告（未改动的 `inline_edit.rs` 存在既有 4 处 `collapsible_if`） |
+| `rustfmt --edition 2024 --check`（改动文件） | 新增与改动片段格式无差异 |
+
+- **Windows 真机视觉与 DPI 状态（未验证）**：本次未在可见桌面会话实机启动截图核验「关于」页精简布局、左下角单行间距与三态圆点颜色表现，待人工真机复核。

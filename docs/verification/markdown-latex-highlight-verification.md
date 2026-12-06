@@ -58,3 +58,28 @@
 | Windows 11 `weftleaf.exe` 桌面端集成实机 `PrintWindow` 截图（`1543×1022`，浅色预览模式 + 暗色分栏模式，连接独立临时 profile 最新 `weftleafd.exe`） | **已验证** | 验证三栏工作台内居中阅读栏、浅/深色自适应、分栏紧凑缩放与中文无乱码，干净启动并退出 |
 | 真实鼠标点击双链/标签/外部链接/代码块一键复制/长公式横向滚动与 100%–200% 多档 DPI 人工体验 | **未验证** | 自动化截屏不替代真实键鼠点击、滚动手感与多档 DPI 人工复核，需在真机窗口交互确认 |
 | 复杂长文档（千行级含大量公式与代码块）滚动帧率与多进程 GPU/内存基准 | **未验证** | 本轮未运行长文档专项性能采样，未宣称未测量的性能数字 |
+
+## 宽内容块横向滚动改造验证（2026-12-06）
+
+### 改动摘要
+
+- 新增通用横向滚动容器 `crates/weftleaf-markdown/src/hscroll.rs`（`HorizontalScrollBox`）：基于已锁定的 `gpui_kit::component::scroll::{Scrollbar, ScrollableMask}`，窄内容保持居中/撑满且不显示滚动条，超宽内容贴左完整保留在同一横轴（不再出现 `justify_center()` 左侧裁切或纵向折断），超宽时在块底部常显圆角胶囊横向滚动条，支持拖动/点击滚动条轨道、触控板横滑、横向滚轮与 `Shift + 鼠标滚轮`，同时放行普通竖向滚轮以免劫持文档上下滚动；拖动滚动条阻止事件冒泡，不误触发行内编辑。
+- **块级公式与实时预览**：`Block::DisplayMath`（`render.rs`）及行内编辑时的 `LiveMathPreview::{Display, Inline}`（`crates/weftleaf-desktop/src/inline_edit.rs`）统一接入 `HorizontalScrollBox`，单行长公式始终保持同行并支持块内左右滑动。
+- **Mermaid 图表与源码**：`MermaidBlockView`（图表态与源码态）及 `MermaidDiagramView` / `.mmd` 文件预览关闭强行压扁的 `auto_fit`（保持 `1.0x` 原生清晰度）并接入 `HorizontalScrollBox`。
+- **Markdown 表格**：新增 `crates/weftleaf-markdown/src/table.rs`（`MarkdownTableView`）与 `inline_flow::measure_inline_widths`，按真实整形文本与内联公式宽度缓存计算每列合理宽度（普通说明文字在合理列宽自然换行，内联公式/代码胶囊等不可折断元素与多列表格不再被挤成窄列纵向截断），窄表按比例铺满、宽表块内左右滑动，完整保留单元格就地编辑与右键「编辑表格源码」。
+- **代码块**：`CodeBlockView` 与缩进代码块同步接入 `HorizontalScrollBox`，并补充 `examples/showcase.rs` 中的超长单行公式、宽 Mermaid 流程图与含公式 8 列宽表示例。
+
+### 实际执行的命令及结果
+
+| 命令 | 结果 | 摘要 |
+| --- | --- | --- |
+| `rustfmt --edition 2024 --check <全部改动文件>` | 通过 | 11 个新增/改动 Rust 文件格式零差异 |
+| `cargo clippy -p weftleaf-markdown --all-targets --locked -- -D warnings` | 通过 | `weftleaf-markdown`（lib/test/showcase）零 warning / 零 error（`weftleaf-desktop` 仅存 4 处既有 `inline_edit.rs` `collapsible_if`，改动行零告警） |
+| `cargo test --locked -p weftleaf-markdown -p weftleaf-desktop --all-targets` | 通过 | `weftleaf-markdown` **38/38 通过**（含新增单行超长 RC 滤波器公式解析与 AST 单行测试、表格列宽下限/长文上限/不可折断公式防压缩 3 项单测）；`weftleaf-desktop` **111/111 通过**（1 项联网单测 ignored） |
+| `cargo tree -p weftleaf-markdown --locked --depth 1` | 通过 | 仍仅依赖 `gpui-kit 0.12.0` 与 `pulldown-cmark 0.13.6`，`Cargo.lock` 零变更 |
+
+### 真机与交互验证状态
+
+| 验证项 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 真机 GPU 渲染视觉、超长公式 / 宽 Mermaid / 宽表格横向滚动条拖动与 `Shift+滚轮` / 触控板横滑手感、拖动滚动条不误触行内编辑、中文 IME 与 100%–200% 多档 DPI | **未验证** | 本轮未启动真实桌面窗口交互验证，需在 Windows 真机窗口中实测确认 |

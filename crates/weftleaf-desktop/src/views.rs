@@ -15,8 +15,8 @@ use gpui_kit::{
     ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent,
     Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, img, px,
-    rgb,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowControlArea,
+    canvas, div, img, px, rgb,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
@@ -3486,7 +3486,7 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let has_vault = self.vault.is_some();
         let on_tags = self.sidebar_tab == SidebarTab::Tags;
@@ -3576,6 +3576,12 @@ impl WeftleafApp {
                                 })),
                         ),
                 )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
             });
 
         div()
@@ -3585,7 +3591,7 @@ impl WeftleafApp {
             .h(px(42.0))
             .bg(p.tab_bar_bg())
             .child(sidebar_header)
-            .child(self.render_workspace_tab_bar(cx))
+            .child(self.render_workspace_tab_bar(window, cx))
     }
 
     /// Leftmost vertical icon column (ribbon) with global actions.
@@ -5538,7 +5544,7 @@ impl Render for WeftleafApp {
                     view.toggle_outline_search(window, cx);
                 }
             }))
-            .child(self.render_top_bar(cx))
+            .child(self.render_top_bar(window, cx))
             .child(
                 div()
                     .flex()

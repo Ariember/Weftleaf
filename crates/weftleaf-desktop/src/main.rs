@@ -204,7 +204,8 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Weftleaf · 笺织".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: Some(gpui_kit::point(px(9.0), px(13.0))),
                 }),
                 focus: true,
                 show: true,

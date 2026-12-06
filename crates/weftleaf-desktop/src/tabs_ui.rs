@@ -6,12 +6,12 @@ use std::path::{Component, Path, PathBuf};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, div, px, transparent_black,
+    Window, WindowControlArea, div, hsla, px, transparent_black,
 };
 use weftleaf_core::{
     CreateDocumentRequest, FilePreviewCategory, OperationId, is_markdown_path, strip_canvas_ext,
@@ -1334,27 +1334,148 @@ impl WeftleafApp {
 
     // ── Folder TabBar + Per-Tab Navigation Header ─────────────────────────────
 
+    /// Renders native-feel Windows/Linux window controls (`—`, `❐`/`□`, `✕`) flush to
+    /// the top-right corner, sitting right beside the right-sidebar toggle like Obsidian.
+    fn render_window_controls(&self, window: &Window) -> impl IntoElement {
+        if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
+            return div().into_any_element();
+        }
+
+        let p = self.palette;
+        let is_windows = cfg!(target_os = "windows");
+        let is_linux = cfg!(target_os = "linux");
+        let controls = window.window_controls();
+        let is_maximized = window.is_maximized();
+        let hover_bg = p.hover_bg;
+        let active_bg = p.hover_bg.blend(hsla(0.0, 0.0, 0.0, 0.06));
+        let close_hover_bg = hsla(5.0 / 360.0, 0.75, 0.44, 1.0);
+        let close_active_bg = hsla(5.0 / 360.0, 0.78, 0.38, 1.0);
+        let close_hover_fg = hsla(0.0, 0.0, 1.0, 1.0);
+
+        let make_control =
+            |id: &'static str, icon: IconName, area: WindowControlArea, is_close: bool| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.0))
+                    .h_full()
+                    .text_color(p.icon)
+                    .hover(move |s| {
+                        if is_close {
+                            s.bg(close_hover_bg).text_color(close_hover_fg)
+                        } else {
+                            s.bg(hover_bg).text_color(p.text_primary)
+                        }
+                    })
+                    .active(move |s| {
+                        if is_close {
+                            s.bg(close_active_bg).text_color(close_hover_fg)
+                        } else {
+                            s.bg(active_bg).text_color(p.text_primary)
+                        }
+                    })
+                    .when(is_windows, |el| el.window_control_area(area))
+                    .when(is_linux, |el| {
+                        el.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            match area {
+                                WindowControlArea::Min => window.minimize_window(),
+                                WindowControlArea::Max => window.zoom_window(),
+                                WindowControlArea::Close => window.remove_window(),
+                                WindowControlArea::Drag => {}
+                            }
+                        })
+                    })
+                    .child(Icon::new(icon).with_size(px(14.0)))
+            };
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .when(controls.minimize, |el| {
+                el.child(make_control(
+                    "window-control-minimize",
+                    IconName::WindowMinimize,
+                    WindowControlArea::Min,
+                    false,
+                ))
+            })
+            .when(controls.maximize, |el| {
+                el.child(make_control(
+                    "window-control-maximize",
+                    if is_maximized {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    },
+                    WindowControlArea::Max,
+                    false,
+                ))
+            })
+            .child(make_control(
+                "window-control-close",
+                IconName::WindowClose,
+                WindowControlArea::Close,
+                true,
+            ))
+            .into_any_element()
+    }
+
     /// Renders the right segment of the top bar: Obsidian/Chrome-style folder tab strip,
-    /// `+` new-tab button, all-tabs dropdown menu, and right inspector toggle.
-    pub(crate) fn render_workspace_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `+` new-tab button, draggable empty strip, all-tabs dropdown menu, right inspector
+    /// toggle, and integrated window controls (`—`, `❐`/`□`, `✕`).
+    pub(crate) fn render_workspace_tab_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette;
         let tab_bar_bg = p.tab_bar_bg();
         let active_id = self.tabs.active_id();
         let active_index = self.tabs.active_index();
         let app_weak = cx.entity().downgrade();
 
-        let new_tab_btn = div()
+        let new_tab_and_drag = div()
             .flex()
-            .flex_none()
+            .flex_row()
+            .flex_1()
             .items_center()
             .h_full()
-            .pb(px(4.0))
-            .pl(px(4.0))
             .child(
-                compact_icon_button("tab-bar-new-tab", WeftleafIcon::Plus, "新建标签页 (Ctrl+T)")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.request_new_empty_tab(window, cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h_full()
+                    .pb(px(4.0))
+                    .pl(px(4.0))
+                    .child(
+                        compact_icon_button(
+                            "tab-bar-new-tab",
+                            WeftleafIcon::Plus,
+                            "新建标签页 (Ctrl+T)",
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.request_new_empty_tab(window, cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(28.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
             );
 
         let right_controls = div()
@@ -1363,8 +1484,7 @@ impl WeftleafApp {
             .flex_none()
             .items_center()
             .h_full()
-            .pr(px(8.0))
-            .gap(px(2.0))
+            .pl(px(2.0))
             .child(
                 compact_icon_button(
                     "toggle-inspector-btn",
@@ -1384,7 +1504,14 @@ impl WeftleafApp {
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.toggle_inspector(cx);
                 })),
-            );
+            )
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(self.render_window_controls(window));
 
         if self.tabs.is_empty() {
             return div()
@@ -1395,7 +1522,6 @@ impl WeftleafApp {
                 .min_w_0()
                 .h_full()
                 .items_center()
-                .justify_between()
                 .bg(tab_bar_bg)
                 .border_b_1()
                 .border_color(p.border)
@@ -1409,6 +1535,12 @@ impl WeftleafApp {
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.request_new_empty_tab(window, cx);
                     })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
                 )
                 .child(right_controls)
                 .into_any_element();
@@ -1554,8 +1686,7 @@ impl WeftleafApp {
             .max_width(px(210.0))
             .track_scroll(&self.tab_bar_scroll)
             .menu(true)
-            .last_empty_space(new_tab_btn)
-            .suffix(right_controls)
+            .last_empty_space(new_tab_and_drag)
             .children(tab_elements)
             .on_click(cx.listener(move |view, ix: &usize, window, cx| {
                 if let Some(&tab_id) = tab_ids.get(*ix) {
@@ -1592,6 +1723,7 @@ impl WeftleafApp {
                     .bg(p.border),
             )
             .child(bar)
+            .child(right_controls)
             .into_any_element()
     }
 

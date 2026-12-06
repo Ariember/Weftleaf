@@ -1,0 +1,18 @@
+[package]
+name = "weftleaf-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native PDF export with shaped text and embedded font subsets"
+
+[dependencies]
+flate2.workspace = true
+fontdb.workspace = true
+harfrust.workspace = true
+roxmltree.workspace = true
+skrifa.workspace = true
+svgtypes.workspace = true
+ttf-parser.workspace = true
+unicode-bidi.workspace = true
+unicode-segmentation.workspace = true
+zune-jpeg.workspace = true

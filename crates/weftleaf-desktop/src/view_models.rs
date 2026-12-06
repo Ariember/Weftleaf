@@ -893,7 +893,7 @@ impl SettingsSection {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::About => "版本信息、软件更新、界面语言、后台服务诊断与恢复默认配置",
+            Self::About => "版本信息、软件更新、后台服务与恢复默认配置",
             Self::Appearance => "主题配色、颜色模式与字体排版设置",
             Self::Interface => "工作区默认视图、侧栏布局与整体缩放比例",
             Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",

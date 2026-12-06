@@ -17,8 +17,8 @@ pub mod vault;
 
 pub use canvas::{
     CANVAS_DEFAULT_FILENAME, CanvasColorPreset, CanvasDocument, CanvasEdge, CanvasNode,
-    CanvasNodeKind, EdgeEnd, EdgeSide, GroupBackgroundStyle, MAX_CANVAS_EDGES, MAX_CANVAS_NODES,
-    generate_canvas_id, is_canvas_path, strip_canvas_ext,
+    CanvasNodeKind, CanvasPoint, EdgeEnd, EdgeSide, GroupBackgroundStyle, MAX_CANVAS_EDGES,
+    MAX_CANVAS_NODES, ResolvedEdgeEndpoints, generate_canvas_id, is_canvas_path, strip_canvas_ext,
 };
 pub use config::{
     AUTO_SAVE_DELAY_MS_MAX, AUTO_SAVE_DELAY_MS_MIN, ConfigLoadOutcome, DEFAULT_GRAPH_GROUP_COLOR,

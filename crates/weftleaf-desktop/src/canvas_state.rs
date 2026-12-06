@@ -7,9 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use weftleaf_core::{
-    BufferRevision, CanvasDocument, CanvasEdge, CanvasNode, CanvasNodeKind, DocumentReadMode,
-    EdgeEnd, EdgeSide, OpenedDocument, OperationId, SourceId, SourceRevision, TextEncodingInfo,
-    VaultId, generate_canvas_id,
+    BufferRevision, CanvasDocument, CanvasEdge, CanvasNode, CanvasNodeKind, CanvasPoint,
+    DocumentReadMode, EdgeEnd, EdgeSide, OpenedDocument, OperationId, SourceId, SourceRevision,
+    TextEncodingInfo, VaultId, generate_canvas_id,
 };
 
 use crate::view_models::{ExternalChangeNotice, SaveState};
@@ -118,6 +118,13 @@ impl ResizeHandle {
     }
 }
 
+/// Which endpoint of a canvas edge is hovered or being reconnected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EdgeEndpointKind {
+    From,
+    To,
+}
+
 /// Active pointer gesture inside the canvas viewport.
 #[derive(Debug, Clone, Default)]
 pub enum CanvasDragMode {
@@ -152,9 +159,24 @@ pub enum CanvasDragMode {
     ConnectEdge {
         from_node: String,
         from_side: EdgeSide,
+        start_sx: f32,
+        start_sy: f32,
+        cursor_sx: f32,
+        cursor_sy: f32,
         cursor_wx: f64,
         cursor_wy: f64,
         snap_target: Option<(String, EdgeSide)>,
+    },
+    ReconnectEdge {
+        edge_id: String,
+        end: EdgeEndpointKind,
+        start_sx: f32,
+        start_sy: f32,
+        cursor_wx: f64,
+        cursor_wy: f64,
+        snap_target: Option<(String, EdgeSide)>,
+        snapshot_before: CanvasDocument,
+        moved: bool,
     },
     Marquee {
         start_sx: f32,
@@ -170,6 +192,7 @@ pub enum CanvasDragMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CanvasHit {
     ResizeHandle(String, ResizeHandle),
+    EdgeEndpoint(String, EdgeEndpointKind),
     Port(String, EdgeSide),
     Node(String),
     Edge(String),
@@ -195,6 +218,17 @@ pub fn compute_edge_bezier(
     let c1 = (p0.0 + fnx * offset, p0.1 + fny * offset);
     let c2 = (p3.0 + tnx * offset, p3.1 + tny * offset);
     (p0, c1, c2, p3)
+}
+
+/// Resolves cubic Bézier control points for any valid attached or dangling edge.
+pub fn resolve_edge_bezier(doc: &CanvasDocument, edge: &CanvasEdge) -> Option<CubicBezierPoints> {
+    let ep = doc.resolve_edge_endpoints(edge)?;
+    Some(compute_edge_bezier(
+        ep.from_pos,
+        ep.from_side,
+        ep.to_pos,
+        ep.to_side,
+    ))
 }
 
 /// Evaluates a cubic Bézier curve at parameter `t` in `[0.0, 1.0]`.
@@ -259,6 +293,7 @@ pub struct CanvasSession {
     pub hovered_node: Option<String>,
     pub hovered_port: Option<(String, EdgeSide)>,
     pub hovered_edge: Option<String>,
+    pub hovered_edge_endpoint: Option<(String, EdgeEndpointKind)>,
     pub hovered_handle: Option<ResizeHandle>,
     pub drag: CanvasDragMode,
 
@@ -294,6 +329,7 @@ impl CanvasSession {
             hovered_node: None,
             hovered_port: None,
             hovered_edge: None,
+            hovered_edge_endpoint: None,
             hovered_handle: None,
             drag: CanvasDragMode::None,
             file_snippets: HashMap::new(),
@@ -639,9 +675,10 @@ impl CanvasSession {
             let before = self.doc.clone();
             let doomed = self.selected_nodes.clone();
             self.doc.nodes.retain(|n| !doomed.contains(&n.id));
-            self.doc
-                .edges
-                .retain(|e| !doomed.contains(&e.from_node) && !doomed.contains(&e.to_node));
+            self.doc.edges.retain(|e| {
+                !e.from_node.as_deref().is_some_and(|id| doomed.contains(id))
+                    && !e.to_node.as_deref().is_some_and(|id| doomed.contains(id))
+            });
             self.selected_nodes.clear();
             self.selected_edge = None;
             self.record_mutation(before);
@@ -680,14 +717,46 @@ impl CanvasSession {
         }
         let mut new_edges = Vec::new();
         for edge in &self.doc.edges {
-            if let (Some(new_from), Some(new_to)) =
-                (id_map.get(&edge.from_node), id_map.get(&edge.to_node))
-            {
-                let mut cloned = edge.clone();
-                cloned.id = generate_canvas_id();
-                cloned.from_node = new_from.clone();
-                cloned.to_node = new_to.clone();
-                new_edges.push(cloned);
+            match (&edge.from_node, &edge.to_node) {
+                (Some(from_id), Some(to_id)) => {
+                    if let (Some(new_from), Some(new_to)) = (id_map.get(from_id), id_map.get(to_id))
+                    {
+                        let mut cloned = edge.clone();
+                        cloned.id = generate_canvas_id();
+                        cloned.from_node = Some(new_from.clone());
+                        cloned.to_node = Some(new_to.clone());
+                        new_edges.push(cloned);
+                    }
+                }
+                (Some(from_id), None) => {
+                    if let Some(new_from) = id_map.get(from_id) {
+                        let mut cloned = edge.clone();
+                        cloned.id = generate_canvas_id();
+                        cloned.from_node = Some(new_from.clone());
+                        if let Some(pt) = cloned.to_point {
+                            cloned.to_point = Some(CanvasPoint::new(
+                                self.snap(pt.x + 40.0),
+                                self.snap(pt.y + 40.0),
+                            ));
+                        }
+                        new_edges.push(cloned);
+                    }
+                }
+                (None, Some(to_id)) => {
+                    if let Some(new_to) = id_map.get(to_id) {
+                        let mut cloned = edge.clone();
+                        cloned.id = generate_canvas_id();
+                        cloned.to_node = Some(new_to.clone());
+                        if let Some(pt) = cloned.from_point {
+                            cloned.from_point = Some(CanvasPoint::new(
+                                self.snap(pt.x + 40.0),
+                                self.snap(pt.y + 40.0),
+                            ));
+                        }
+                        new_edges.push(cloned);
+                    }
+                }
+                (None, None) => {}
             }
         }
         self.selected_nodes = new_nodes.iter().map(|n| n.id.clone()).collect();
@@ -753,8 +822,8 @@ impl CanvasSession {
         }
         // Avoid exact duplicate edge between identical ports.
         if self.doc.edges.iter().any(|e| {
-            e.from_node == from_node
-                && e.to_node == to_node
+            e.from_node.as_deref() == Some(from_node.as_str())
+                && e.to_node.as_deref() == Some(to_node.as_str())
                 && e.from_side == Some(from_side)
                 && e.to_side == Some(to_side)
         }) {
@@ -762,6 +831,25 @@ impl CanvasSession {
         }
         let before = self.doc.clone();
         let edge = CanvasEdge::new(from_node, from_side, to_node, to_side);
+        let id = edge.id.clone();
+        self.doc.edges.push(edge);
+        self.select_edge(id.clone());
+        self.record_mutation(before);
+        Some(id)
+    }
+
+    /// Adds a dangling edge starting from a node port and pointing to a free world coordinate.
+    pub fn add_free_edge(
+        &mut self,
+        from_node: String,
+        from_side: EdgeSide,
+        to_wx: f64,
+        to_wy: f64,
+    ) -> Option<String> {
+        self.doc.node(&from_node)?;
+        let to_point = CanvasPoint::new(self.snap(to_wx), self.snap(to_wy));
+        let before = self.doc.clone();
+        let edge = CanvasEdge::new_to_point(from_node, from_side, to_point);
         let id = edge.id.clone();
         self.doc.edges.push(edge);
         self.select_edge(id.clone());
@@ -791,6 +879,24 @@ impl CanvasSession {
                 let dy = sy - hsy;
                 if dx * dx + dy * dy <= 7.5 * 7.5 {
                     return CanvasHit::ResizeHandle(node.id.clone(), handle);
+                }
+            }
+        }
+
+        // 1b. Selected edge draggable endpoint handles (to-end prioritized so arrowhead tip is easy to grab).
+        if let Some(edge_id) = &self.selected_edge
+            && let Some(edge) = self.doc.edge(edge_id)
+            && let Some(ep) = self.doc.resolve_edge_endpoints(edge)
+        {
+            for (kind, pos) in [
+                (EdgeEndpointKind::To, ep.to_pos),
+                (EdgeEndpointKind::From, ep.from_pos),
+            ] {
+                let (esx, esy) = self.camera.world_to_screen(pos.0, pos.1, vw, vh);
+                let dx = sx - esx;
+                let dy = sy - esy;
+                if dx * dx + dy * dy <= 9.0 * 9.0 {
+                    return CanvasHit::EdgeEndpoint(edge.id.clone(), kind);
                 }
             }
         }
@@ -834,20 +940,12 @@ impl CanvasSession {
             }
         }
 
-        // 4. Edges (screen-space tolerance ~8px).
+        // 4. Edges (screen-space tolerance ~8px, covering both node-to-node and dangling edges).
         let edge_tol_sq = 8.5_f64 * 8.5_f64;
         for edge in self.doc.edges.iter().rev() {
-            let Some((from_side, to_side)) = self.doc.resolve_edge_sides(edge) else {
+            let Some((p0, c1, c2, p3)) = resolve_edge_bezier(&self.doc, edge) else {
                 continue;
             };
-            let (Some(from_node), Some(to_node)) =
-                (self.doc.node(&edge.from_node), self.doc.node(&edge.to_node))
-            else {
-                continue;
-            };
-            let p0 = from_node.anchor_point(from_side);
-            let p3 = to_node.anchor_point(to_side);
-            let (p0, c1, c2, p3) = compute_edge_bezier(p0, from_side, p3, to_side);
             let to_scr = |pt: (f64, f64)| -> (f64, f64) {
                 let (x, y) = self.camera.world_to_screen(pt.0, pt.1, vw, vh);
                 (x as f64, y as f64)
@@ -885,7 +983,7 @@ impl CanvasSession {
     /// Finds the nearest snap port on any node other than `exclude_node` within screen radius.
     pub fn find_snap_port(
         &self,
-        exclude_node: &str,
+        exclude_node: Option<&str>,
         sx: f32,
         sy: f32,
         vw: f32,
@@ -896,7 +994,7 @@ impl CanvasSession {
         let (wx, wy) = self.camera.screen_to_world(sx, sy, vw, vh);
 
         for node in self.doc.nodes.iter().rev() {
-            if node.id == exclude_node {
+            if exclude_node == Some(node.id.as_str()) {
                 continue;
             }
             let inside = node.contains_point(wx, wy);
@@ -954,10 +1052,28 @@ impl CanvasSession {
                     };
                 }
             }
+            CanvasHit::EdgeEndpoint(edge_id, end) if !self.is_readonly() => {
+                self.select_edge(edge_id.clone());
+                self.drag = CanvasDragMode::ReconnectEdge {
+                    edge_id,
+                    end,
+                    start_sx: sx,
+                    start_sy: sy,
+                    cursor_wx: wx,
+                    cursor_wy: wy,
+                    snap_target: None,
+                    snapshot_before: self.doc.clone(),
+                    moved: false,
+                };
+            }
             CanvasHit::Port(from_node, from_side) if !self.is_readonly() => {
                 self.drag = CanvasDragMode::ConnectEdge {
                     from_node,
                     from_side,
+                    start_sx: sx,
+                    start_sy: sy,
+                    cursor_sx: sx,
+                    cursor_sy: sy,
                     cursor_wx: wx,
                     cursor_wy: wy,
                     snap_target: None,
@@ -1006,7 +1122,10 @@ impl CanvasSession {
                 self.select_edge(edge_id);
                 self.drag = CanvasDragMode::None;
             }
-            CanvasHit::Background | CanvasHit::ResizeHandle(_, _) | CanvasHit::Port(_, _) => {
+            CanvasHit::Background
+            | CanvasHit::ResizeHandle(_, _)
+            | CanvasHit::EdgeEndpoint(_, _)
+            | CanvasHit::Port(_, _) => {
                 if shift {
                     let base_selection = self.selected_nodes.clone();
                     self.drag = CanvasDragMode::Marquee {
@@ -1046,14 +1165,43 @@ impl CanvasSession {
         let (wx, wy) = self.camera.screen_to_world(sx, sy, vw, vh);
         if let CanvasDragMode::ConnectEdge { from_node, .. } = &self.drag {
             let from_clone = from_node.clone();
-            let snap = self.find_snap_port(&from_clone, sx, sy, vw, vh);
+            let snap = self.find_snap_port(Some(&from_clone), sx, sy, vw, vh);
             if let CanvasDragMode::ConnectEdge {
+                cursor_sx,
+                cursor_sy,
                 cursor_wx,
                 cursor_wy,
                 snap_target,
                 ..
             } = &mut self.drag
             {
+                *cursor_sx = sx;
+                *cursor_sy = sy;
+                *cursor_wx = wx;
+                *cursor_wy = wy;
+                *snap_target = snap;
+            }
+            return true;
+        }
+        if let CanvasDragMode::ReconnectEdge { edge_id, end, .. } = &self.drag {
+            let other_node = self.doc.edge(edge_id).and_then(|edge| match end {
+                EdgeEndpointKind::To => edge.from_node.clone(),
+                EdgeEndpointKind::From => edge.to_node.clone(),
+            });
+            let snap = self.find_snap_port(other_node.as_deref(), sx, sy, vw, vh);
+            if let CanvasDragMode::ReconnectEdge {
+                start_sx,
+                start_sy,
+                cursor_wx,
+                cursor_wy,
+                snap_target,
+                moved,
+                ..
+            } = &mut self.drag
+            {
+                if (sx - *start_sx).hypot(sy - *start_sy) >= 3.0 {
+                    *moved = true;
+                }
                 *cursor_wx = wx;
                 *cursor_wy = wy;
                 *snap_target = snap;
@@ -1169,7 +1317,7 @@ impl CanvasSession {
                 }
                 true
             }
-            CanvasDragMode::ConnectEdge { .. } => true,
+            CanvasDragMode::ConnectEdge { .. } | CanvasDragMode::ReconnectEdge { .. } => true,
             CanvasDragMode::Marquee {
                 start_sx,
                 start_sy,
@@ -1206,6 +1354,7 @@ impl CanvasSession {
                 let prev_node = self.hovered_node.clone();
                 let prev_port = self.hovered_port.clone();
                 let prev_edge = self.hovered_edge.clone();
+                let prev_edge_ep = self.hovered_edge_endpoint.clone();
                 let prev_handle = self.hovered_handle;
                 match self.hit_test(sx, sy, vw, vh) {
                     CanvasHit::ResizeHandle(id, h) => {
@@ -1213,35 +1362,48 @@ impl CanvasSession {
                         self.hovered_handle = Some(h);
                         self.hovered_port = None;
                         self.hovered_edge = None;
+                        self.hovered_edge_endpoint = None;
+                    }
+                    CanvasHit::EdgeEndpoint(id, end) => {
+                        self.hovered_node = None;
+                        self.hovered_handle = None;
+                        self.hovered_port = None;
+                        self.hovered_edge = Some(id.clone());
+                        self.hovered_edge_endpoint = Some((id, end));
                     }
                     CanvasHit::Port(id, side) => {
                         self.hovered_node = Some(id.clone());
                         self.hovered_port = Some((id, side));
                         self.hovered_handle = None;
                         self.hovered_edge = None;
+                        self.hovered_edge_endpoint = None;
                     }
                     CanvasHit::Node(id) => {
                         self.hovered_node = Some(id);
                         self.hovered_port = None;
                         self.hovered_handle = None;
                         self.hovered_edge = None;
+                        self.hovered_edge_endpoint = None;
                     }
                     CanvasHit::Edge(id) => {
                         self.hovered_node = None;
                         self.hovered_port = None;
                         self.hovered_handle = None;
                         self.hovered_edge = Some(id);
+                        self.hovered_edge_endpoint = None;
                     }
                     CanvasHit::Background => {
                         self.hovered_node = None;
                         self.hovered_port = None;
                         self.hovered_handle = None;
                         self.hovered_edge = None;
+                        self.hovered_edge_endpoint = None;
                     }
                 }
                 self.hovered_node != prev_node
                     || self.hovered_port != prev_port
                     || self.hovered_edge != prev_edge
+                    || self.hovered_edge_endpoint != prev_edge_ep
                     || self.hovered_handle != prev_handle
             }
         }
@@ -1271,12 +1433,69 @@ impl CanvasSession {
             CanvasDragMode::ConnectEdge {
                 from_node,
                 from_side,
+                start_sx,
+                start_sy,
+                cursor_sx,
+                cursor_sy,
+                cursor_wx,
+                cursor_wy,
                 snap_target,
-                ..
             } => {
                 if let Some((to_node, to_side)) = snap_target {
                     self.add_edge(from_node, from_side, to_node, to_side)
                         .is_some()
+                } else if (cursor_sx - start_sx).hypot(cursor_sy - start_sy) >= 12.0 {
+                    self.add_free_edge(from_node, from_side, cursor_wx, cursor_wy)
+                        .is_some()
+                } else {
+                    false
+                }
+            }
+            CanvasDragMode::ReconnectEdge {
+                edge_id,
+                end,
+                cursor_wx,
+                cursor_wy,
+                snap_target,
+                snapshot_before,
+                moved,
+                ..
+            } => {
+                if !moved {
+                    return false;
+                }
+                let free_pt = CanvasPoint::new(self.snap(cursor_wx), self.snap(cursor_wy));
+                if let Some(edge) = self.doc.edge_mut(&edge_id) {
+                    match (end, snap_target) {
+                        (EdgeEndpointKind::To, Some((node_id, side))) => {
+                            if edge.from_node.as_deref() != Some(node_id.as_str()) {
+                                edge.to_node = Some(node_id);
+                                edge.to_side = Some(side);
+                                edge.to_point = None;
+                            }
+                        }
+                        (EdgeEndpointKind::To, None) => {
+                            edge.to_node = None;
+                            edge.to_side = None;
+                            edge.to_point = Some(free_pt);
+                        }
+                        (EdgeEndpointKind::From, Some((node_id, side))) => {
+                            if edge.to_node.as_deref() != Some(node_id.as_str()) {
+                                edge.from_node = Some(node_id);
+                                edge.from_side = Some(side);
+                                edge.from_point = None;
+                            }
+                        }
+                        (EdgeEndpointKind::From, None) => {
+                            edge.from_node = None;
+                            edge.from_side = None;
+                            edge.from_point = Some(free_pt);
+                        }
+                    }
+                }
+                if self.doc != snapshot_before {
+                    self.record_mutation(snapshot_before);
+                    true
                 } else {
                     false
                 }
@@ -1294,6 +1513,9 @@ impl CanvasSession {
                 snapshot_before, ..
             }
             | CanvasDragMode::ResizeNode {
+                snapshot_before, ..
+            }
+            | CanvasDragMode::ReconnectEdge {
                 snapshot_before, ..
             } => {
                 self.doc = snapshot_before;
@@ -1335,13 +1557,8 @@ impl CanvasSession {
         }
         if let Some(edge_id) = &self.selected_edge
             && let Some(edge) = self.doc.edge(edge_id)
-            && let Some((from_side, to_side)) = self.doc.resolve_edge_sides(edge)
-            && let (Some(fn_), Some(tn_)) =
-                (self.doc.node(&edge.from_node), self.doc.node(&edge.to_node))
+            && let Some((p0, c1, c2, p3)) = resolve_edge_bezier(&self.doc, edge)
         {
-            let p0 = fn_.anchor_point(from_side);
-            let p3 = tn_.anchor_point(to_side);
-            let (p0, c1, c2, p3) = compute_edge_bezier(p0, from_side, p3, to_side);
             let mid = eval_cubic_bezier(p0, c1, c2, p3, 0.5);
             let (mx, my) = self.camera.world_to_screen(mid.0, mid.1, vw, vh);
             return Some((mx - 40.0, my - 14.0, mx + 40.0, my + 14.0));
@@ -1481,5 +1698,117 @@ mod tests {
         assert_eq!(get(&s), (EdgeEnd::Arrow, EdgeEnd::None));
         s.cycle_selected_edge_arrows();
         assert_eq!(get(&s), (EdgeEnd::None, EdgeEnd::Arrow));
+    }
+
+    #[test]
+    fn port_drag_creates_dangling_edge_and_can_reconnect_to_card_with_snap() {
+        let mut s = test_session(CanvasDocument::empty());
+        let a = s.add_text_card(-200.0, 0.0);
+        let b = s.add_text_card(240.0, 0.0);
+        s.select_single_node(a.clone());
+
+        let node_a = s.doc.node(&a).unwrap().clone();
+        let (awx, awy) = node_a.anchor_point(EdgeSide::Bottom);
+        let (asx, asy) = s.camera.world_to_screen(awx, awy, 1200.0, 800.0);
+        // Bottom port dot sits 10px outward (+Y).
+        let (port_sx, port_sy) = (asx, asy + 10.0);
+        assert_eq!(
+            s.hit_test(port_sx, port_sy, 1200.0, 800.0),
+            CanvasHit::Port(a.clone(), EdgeSide::Bottom)
+        );
+
+        // 1. Clicking port without dragging past threshold should NOT create a stub edge.
+        s.on_left_mouse_down(port_sx, port_sy, 1200.0, 800.0, false, false);
+        s.on_mouse_move(port_sx + 4.0, port_sy + 4.0, 1200.0, 800.0);
+        assert!(!s.on_mouse_up());
+        assert!(s.doc.edges.is_empty());
+
+        // 2. Dragging port to empty space creates a dangling edge.
+        s.on_left_mouse_down(port_sx, port_sy, 1200.0, 800.0, false, false);
+        s.on_mouse_move(port_sx + 120.0, port_sy + 140.0, 1200.0, 800.0);
+        assert!(s.on_mouse_up());
+        assert_eq!(s.doc.edges.len(), 1);
+        let eid = s.doc.edges[0].id.clone();
+        assert_eq!(s.selected_edge.as_deref(), Some(eid.as_str()));
+        assert_eq!(s.doc.edges[0].from_node.as_deref(), Some(a.as_str()));
+        assert_eq!(s.doc.edges[0].to_node, None);
+        assert!(s.doc.edges[0].to_point.is_some());
+        assert!(s.selection_screen_bounds(1200.0, 800.0).is_some());
+
+        // 3. Dragging the dangling To endpoint onto card B snaps and attaches it to card B.
+        let ep = s.doc.resolve_edge_endpoints(&s.doc.edges[0]).unwrap();
+        let (tip_sx, tip_sy) = s
+            .camera
+            .world_to_screen(ep.to_pos.0, ep.to_pos.1, 1200.0, 800.0);
+        assert_eq!(
+            s.hit_test(tip_sx, tip_sy, 1200.0, 800.0),
+            CanvasHit::EdgeEndpoint(eid.clone(), EdgeEndpointKind::To)
+        );
+        let node_b = s.doc.node(&b).unwrap().clone();
+        let (bwx, bwy) = node_b.anchor_point(EdgeSide::Left);
+        let (bsx, bsy) = s.camera.world_to_screen(bwx, bwy, 1200.0, 800.0);
+        s.on_left_mouse_down(tip_sx, tip_sy, 1200.0, 800.0, false, false);
+        s.on_mouse_move(bsx - 6.0, bsy, 1200.0, 800.0);
+        assert!(s.on_mouse_up());
+        let edge = s.doc.edge(&eid).unwrap();
+        assert_eq!(edge.to_node.as_deref(), Some(b.as_str()));
+        assert_eq!(edge.to_side, Some(EdgeSide::Left));
+        assert_eq!(edge.to_point, None);
+
+        // 4. Clicking an attached endpoint without dragging must NOT detach it.
+        let ep2 = s.doc.resolve_edge_endpoints(edge).unwrap();
+        let (att_sx, att_sy) = s
+            .camera
+            .world_to_screen(ep2.to_pos.0, ep2.to_pos.1, 1200.0, 800.0);
+        s.on_left_mouse_down(att_sx, att_sy, 1200.0, 800.0, false, false);
+        assert!(!s.on_mouse_up());
+        assert_eq!(
+            s.doc.edge(&eid).unwrap().to_node.as_deref(),
+            Some(b.as_str())
+        );
+
+        // 5. Dragging an attached endpoint back to empty space detaches it into a dangling edge.
+        s.on_left_mouse_down(att_sx, att_sy, 1200.0, 800.0, false, false);
+        s.on_mouse_move(att_sx, att_sy + 180.0, 1200.0, 800.0);
+        assert!(s.on_mouse_up());
+        let detached = s.doc.edge(&eid).unwrap();
+        assert_eq!(detached.to_node, None);
+        assert!(detached.to_point.is_some());
+
+        // 6. Deleting source card A cleans up the dangling edge; undo restores both.
+        s.select_single_node(a);
+        assert!(s.delete_selection());
+        assert!(s.doc.edges.is_empty());
+        assert!(s.undo());
+        assert_eq!(s.doc.edges.len(), 1);
+    }
+
+    #[test]
+    fn port_drag_still_snaps_directly_to_target_card() {
+        let mut s = test_session(CanvasDocument::empty());
+        let a = s.add_text_card(-200.0, 0.0);
+        let b = s.add_text_card(200.0, 0.0);
+        s.select_single_node(a.clone());
+
+        let node_a = s.doc.node(&a).unwrap().clone();
+        let (awx, awy) = node_a.anchor_point(EdgeSide::Right);
+        let (asx, asy) = s.camera.world_to_screen(awx, awy, 1200.0, 800.0);
+        let (port_sx, port_sy) = (asx + 10.0, asy);
+
+        let node_b = s.doc.node(&b).unwrap().clone();
+        let (bwx, bwy) = node_b.anchor_point(EdgeSide::Left);
+        let (bsx, bsy) = s.camera.world_to_screen(bwx, bwy, 1200.0, 800.0);
+
+        s.on_left_mouse_down(port_sx, port_sy, 1200.0, 800.0, false, false);
+        s.on_mouse_move(bsx - 8.0, bsy + 4.0, 1200.0, 800.0);
+        assert!(s.on_mouse_up());
+
+        assert_eq!(s.doc.edges.len(), 1);
+        let edge = &s.doc.edges[0];
+        assert_eq!(edge.from_node.as_deref(), Some(a.as_str()));
+        assert_eq!(edge.from_side, Some(EdgeSide::Right));
+        assert_eq!(edge.to_node.as_deref(), Some(b.as_str()));
+        assert_eq!(edge.to_side, Some(EdgeSide::Left));
+        assert_eq!(edge.to_point, None);
     }
 }

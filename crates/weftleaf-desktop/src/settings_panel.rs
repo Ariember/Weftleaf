@@ -14,11 +14,12 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnimationExt as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb,
 };
 use weftleaf_core::{
@@ -970,19 +971,51 @@ impl WeftleafApp {
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let daemon_dot_color = if self.daemon_error.is_some() {
-            p.status_err
-        } else if self.daemon_status.is_none() {
-            p.status_warn
-        } else {
-            p.status_ok
-        };
-        let daemon_short = if self.daemon_error.is_some() {
-            "后台服务已断开"
-        } else if self.daemon_status.is_none() {
-            "正在连接后台…"
-        } else {
-            "后台服务运行中"
+        let missing_caps = self.missing_daemon_capabilities();
+        let (index_state, pending_index_jobs) = self
+            .index_status
+            .as_ref()
+            .map(|st| (Some(st.state), st.pending_jobs))
+            .unwrap_or_else(|| {
+                self.daemon_status
+                    .as_ref()
+                    .map(|st| (Some(st.index_state), st.pending_index_jobs))
+                    .unwrap_or((None, 0))
+            });
+        let daemon_state = resolve_daemon_indicator_state(
+            self.daemon_error.is_some(),
+            self.daemon_status.is_some(),
+            self.index_rebuilding,
+            !missing_caps.is_empty(),
+            index_state,
+            pending_index_jobs,
+        );
+        let daemon_dot_color = daemon_state.dot_color(p);
+        let daemon_tooltip: SharedString = match daemon_state {
+            DaemonIndicatorState::Normal => "后台服务正常（点击刷新）".into(),
+            DaemonIndicatorState::Pending => {
+                let reason = if self.daemon_status.is_none() {
+                    "正在连接"
+                } else if self.index_rebuilding {
+                    "正在重建索引"
+                } else if !missing_caps.is_empty() {
+                    "需要重启后台服务以匹配当前版本"
+                } else if matches!(index_state, Some(IndexState::Indexing))
+                    || pending_index_jobs > 0
+                {
+                    "正在更新索引"
+                } else {
+                    "索引待更新"
+                };
+                format!("后台服务待处理：{reason}（点击刷新）").into()
+            }
+            DaemonIndicatorState::Fault => {
+                if let Some(err) = &self.daemon_error {
+                    format!("后台服务故障：{}（点击重试）", err.message).into()
+                } else {
+                    "后台服务故障：索引服务不可用（点击重试）".into()
+                }
+            }
         };
 
         let highlight_offset_y = nav_item_offset_y(active);
@@ -1041,12 +1074,7 @@ impl WeftleafApp {
                             view.refresh_ai_bindings_data(cx);
                         }
                         SettingsSection::About => {
-                            if view.diagnostics_report.is_none() && !view.diagnostics_loading {
-                                view.refresh_diagnostics(cx);
-                            }
-                            if view.vault.is_some() {
-                                view.refresh_daemon_status(cx);
-                            }
+                            view.refresh_daemon_status(cx);
                         }
                         _ => {}
                     }
@@ -1122,31 +1150,52 @@ impl WeftleafApp {
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .flex_none()
-                    .gap(px(4.0))
-                    .px(px(18.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(16.0))
                     .py(px(12.0))
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .child(
                         div()
+                            .id("settings-nav-daemon-status")
                             .flex()
                             .flex_row()
+                            .flex_none()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(div().size(px(7.0)).rounded_full().bg(daemon_dot_color))
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(daemon_tooltip.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.refresh_daemon_status(cx);
+                            }))
                             .child(
                                 div()
+                                    .flex_none()
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(daemon_dot_color),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_size(ui_rem(11.5))
                                     .text_color(p.text_secondary)
-                                    .child(daemon_short),
+                                    .child("后台服务"),
                             ),
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(ui_rem(11.0))
-                            .text_color(p.text_secondary)
+                            .text_color(p.text_secondary.opacity(0.85))
                             .child(format!("笺织 v{}", env!("CARGO_PKG_VERSION"))),
                     ),
             )
@@ -2469,9 +2518,7 @@ impl WeftleafApp {
                         div()
                             .text_size(ui_rem(12.0))
                             .text_color(p.text_secondary)
-                            .child(
-                                "Windows 优先的本地 Markdown 笔记与 AI 上下文工具 · GPUI 原生自绘，Markdown 原文为唯一编辑事实",
-                            ),
+                            .child("本地 Markdown 笔记与 AI 上下文工具"),
                     ),
             )
             .into_any_element();
@@ -2511,138 +2558,6 @@ impl WeftleafApp {
                 view.refresh_daemon_status(cx);
             }),
         );
-
-        let diag_header_actions = labeled_icon_button(
-            "set-refresh-diag",
-            WeftleafIcon::RefreshCw,
-            "刷新诊断",
-            icon_size::BUTTON_LABEL,
-            self.diagnostics_loading,
-        )
-        .small()
-        .ghost()
-        .on_click(cx.listener(|view, _, _, cx| {
-            view.refresh_daemon_status(cx);
-            view.refresh_diagnostics(cx);
-        }));
-
-        let conn_status = if let Some(err) = &self.daemon_error {
-            pill_badge(
-                format!("已断开 ({})", err.code),
-                p.status_err_bg,
-                p.status_err,
-            )
-        } else if self.daemon_status.is_some() {
-            pill_badge("已连接 weftleafd", p.accent_soft, p.status_ok)
-        } else {
-            pill_badge("连接中…", p.status_warn_bg, p.status_warn)
-        };
-
-        let mut diag_rows: Vec<AnyElement> = Vec::new();
-        if let Some(diag) = &self.diagnostics_report {
-            let proc_summary = diag
-                .daemon_status
-                .as_ref()
-                .map(|st| {
-                    let tray_suffix = if st.tray_active {
-                        " · 托盘常驻"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "PID {} · 运行 {} · {} 个活跃客户端 · 空闲退出 {}{}",
-                        st.pid,
-                        format_uptime(st.uptime_secs),
-                        st.active_clients,
-                        format_idle_secs(st.idle_shutdown_secs),
-                        tray_suffix
-                    )
-                })
-                .unwrap_or_else(|| "暂无进程状态".to_string());
-
-            let schema_summary = format!(
-                "state.sqlite v{} · index.sqlite {}",
-                diag.state_db_schema_version
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-                diag.index_db_schema_version
-                    .map(|v| format!("v{v}"))
-                    .unwrap_or_else(|| "不可用".to_string())
-            );
-
-            let version_summary = format!(
-                "v{} · Protocol v{} · {}/{} · {} 项能力",
-                diag.app_version,
-                diag.protocol_version,
-                diag.platform,
-                diag.arch,
-                self.daemon_capabilities.len()
-            );
-
-            let warnings_text = if diag.recoverable_warnings.is_empty() {
-                "无告警".to_string()
-            } else {
-                diag.recoverable_warnings.join("；")
-            };
-
-            diag_rows.push(kv_row("进程与会话", proc_summary, None, p, cx));
-            diag_rows.push(kv_row("版本与协议", version_summary, None, p, cx));
-            diag_rows.push(kv_row("数据库 Schema", schema_summary, None, p, cx));
-            diag_rows.push(kv_row("可恢复告警", warnings_text, None, p, cx));
-            diag_rows.push(kv_row(
-                "Profile 目录",
-                diag.profile_dir.clone(),
-                Some(("copy-profile-dir", diag.profile_dir.clone(), "Profile 目录")),
-                p,
-                cx,
-            ));
-            diag_rows.push(kv_row(
-                "IPC Named Pipe",
-                diag.pipe_name.clone(),
-                Some(("copy-pipe-name", diag.pipe_name.clone(), "Named Pipe 路径")),
-                p,
-                cx,
-            ));
-        } else {
-            if let Some(err) = &self.diagnostics_error {
-                diag_rows.push(
-                    div()
-                        .px(px(20.0))
-                        .py(px(13.0))
-                        .text_size(ui_rem(12.0))
-                        .text_color(p.status_err)
-                        .child(format!("获取诊断信息失败：{} ({})", err.message, err.code))
-                        .into_any_element(),
-                );
-            } else {
-                diag_rows.push(
-                    div()
-                        .px(px(20.0))
-                        .py(px(13.0))
-                        .text_size(ui_rem(12.0))
-                        .text_color(p.text_secondary)
-                        .child("正在通过本地 IPC 获取实时运行诊断…")
-                        .into_any_element(),
-                );
-            }
-
-            let profile_display = self.service_client.profile_display().to_string();
-            let pipe_name = self.service_client.pipe_name().to_string();
-            diag_rows.push(kv_row(
-                "Profile 目录",
-                profile_display.clone(),
-                Some(("copy-profile-dir", profile_display, "Profile 目录")),
-                p,
-                cx,
-            ));
-            diag_rows.push(kv_row(
-                "IPC Named Pipe",
-                pipe_name.clone(),
-                Some(("copy-pipe-name", pipe_name, "Named Pipe 路径")),
-                p,
-                cx,
-            ));
-        }
 
         let reset_control: AnyElement = if self.settings_reset_confirm {
             div()
@@ -2695,54 +2610,30 @@ impl WeftleafApp {
             .child(settings_section_card("应用", None, p, vec![about_card]))
             .child(self.render_update_section_card(p, cx))
             .child(settings_section_card(
-                "语言",
-                None,
-                p,
-                vec![setting_row(
-                    "界面语言",
-                    "当前内置简体中文，配置结构已预留多语言扩展。",
-                    pill_badge("简体中文 (zh-CN)", p.accent_soft, p.accent),
-                    p,
-                )],
-            ))
-            .child(settings_section_card(
                 "后台服务",
                 None,
                 p,
                 vec![
                     setting_row(
-                        "后台服务状态",
-                        "桌面端与命令行统一通过本地受保护 Named Pipe 与单实例 weftleafd 通信。",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(conn_status)
-                            .child(diag_header_actions),
-                        p,
-                    ),
-                    setting_row(
                         "关闭界面后驻留系统托盘",
-                        "关闭主窗口时退出界面释放显存，仅保留轻量后台 weftleafd 在托盘运行 AI 记忆服务；右键托盘图标可重新打开主界面或彻底退出全部进程。",
+                        "关闭主窗口后保留轻量后台在托盘运行，右键托盘图标可重新打开界面或彻底退出。",
                         close_to_tray_switch,
                         p,
                     ),
                     setting_row(
                         "无客户端空闲自动退出",
-                        "未启用托盘常驻时，所有窗口与命令行断开后等待该时长自动退出 weftleafd（0 为不自动退出，默认 1 分钟）；启用托盘常驻后将保持运行直至从托盘退出。",
+                        "未启用托盘常驻时，关闭全部窗口后等待该时长自动退出后台服务（0 为不自动退出，默认 1 分钟）。",
                         idle_slider,
                         p,
                     ),
                     setting_row(
                         "彻底退出应用与后台服务",
-                        "立即保存当前笔记并停止 weftleafd 后台服务与托盘图标。",
+                        "立即保存当前笔记并停止后台服务与托盘图标。",
                         full_quit_btn,
                         p,
                     ),
                 ],
             ))
-            .child(settings_section_card("运行时诊断", None, p, diag_rows))
             .child(settings_section_card(
                 "配置维护",
                 None,
@@ -3723,58 +3614,46 @@ fn slider_with_reset(
         )
 }
 
-fn kv_row(
-    label: &'static str,
-    value: String,
-    copy_spec: Option<(&'static str, String, &'static str)>,
-    p: WeftleafPalette,
-    cx: &Context<WeftleafApp>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(20.0))
-        .py(px(11.0))
-        .child(
-            div()
-                .flex_none()
-                .w(px(116.0))
-                .text_size(ui_rem(12.0))
-                .text_color(p.text_secondary)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(ui_rem(12.0))
-                        .text_color(p.text_primary)
-                        .child(value),
-                )
-                .when_some(copy_spec, |el, (id, text, name)| {
-                    el.child(
-                        status_bar_icon_button(id, WeftleafIcon::Copy, format!("复制{name}"))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                view.info_notice = Some(format!("已复制{name}到剪贴板"));
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
-        .into_any_element()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonIndicatorState {
+    /// Service is connected and ready (green).
+    Normal,
+    /// Service is connecting, indexing, or awaiting attention (yellow).
+    Pending,
+    /// Service is disconnected or in an error state (red).
+    Fault,
+}
+
+impl DaemonIndicatorState {
+    pub(crate) fn dot_color(self, p: WeftleafPalette) -> gpui_kit::Hsla {
+        match self {
+            Self::Normal => p.status_ok,
+            Self::Pending => p.status_warn,
+            Self::Fault => p.status_err,
+        }
+    }
+}
+
+pub(crate) fn resolve_daemon_indicator_state(
+    has_daemon_error: bool,
+    has_daemon_status: bool,
+    index_rebuilding: bool,
+    has_missing_caps: bool,
+    index_state: Option<IndexState>,
+    pending_index_jobs: u64,
+) -> DaemonIndicatorState {
+    if has_daemon_error || matches!(index_state, Some(IndexState::Unavailable)) {
+        DaemonIndicatorState::Fault
+    } else if !has_daemon_status
+        || index_rebuilding
+        || has_missing_caps
+        || matches!(index_state, Some(IndexState::Indexing | IndexState::Stale))
+        || pending_index_jobs > 0
+    {
+        DaemonIndicatorState::Pending
+    } else {
+        DaemonIndicatorState::Normal
+    }
 }
 
 /// Builds a sliding [`Segmented`] control from `(label, selected, on_click)`
@@ -3841,24 +3720,6 @@ pub(crate) fn format_delay_ms(ms: u64) -> String {
     }
 }
 
-pub(crate) fn format_uptime(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs} 秒")
-    } else if secs < 3600 {
-        let mins = secs / 60;
-        let rem = secs % 60;
-        if rem == 0 {
-            format!("{mins} 分钟")
-        } else {
-            format!("{mins} 分 {rem} 秒")
-        }
-    } else {
-        let hours = secs / 3600;
-        let mins = (secs % 3600) / 60;
-        format!("{hours} 小时 {mins} 分")
-    }
-}
-
 pub(crate) fn format_idle_secs(secs: u64) -> String {
     match secs {
         0 => "已关闭".to_string(),
@@ -3873,13 +3734,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_uptime_delay_and_idle_timeout_human_readably() {
-        assert_eq!(format_uptime(0), "0 秒");
-        assert_eq!(format_uptime(45), "45 秒");
-        assert_eq!(format_uptime(120), "2 分钟");
-        assert_eq!(format_uptime(125), "2 分 5 秒");
-        assert_eq!(format_uptime(3665), "1 小时 1 分");
-
+    fn formats_delay_and_idle_timeout_human_readably() {
         assert_eq!(format_idle_secs(0), "已关闭");
         assert_eq!(format_idle_secs(30), "30 秒");
         assert_eq!(format_idle_secs(60), "1 分钟");
@@ -3890,6 +3745,61 @@ mod tests {
         assert_eq!(format_delay_ms(1000), "1 秒");
         assert_eq!(format_delay_ms(1500), "1.5 秒");
         assert_eq!(format_delay_ms(3000), "3 秒");
+    }
+
+    #[test]
+    fn daemon_indicator_maps_normal_pending_and_fault_states() {
+        let p = WeftleafPalette::light();
+
+        let normal =
+            resolve_daemon_indicator_state(false, true, false, false, Some(IndexState::Ready), 0);
+        assert_eq!(normal, DaemonIndicatorState::Normal);
+        assert_eq!(normal.dot_color(p), p.status_ok);
+
+        let connecting = resolve_daemon_indicator_state(false, false, false, false, None, 0);
+        assert_eq!(connecting, DaemonIndicatorState::Pending);
+        assert_eq!(connecting.dot_color(p), p.status_warn);
+
+        let rebuilding =
+            resolve_daemon_indicator_state(false, true, true, false, Some(IndexState::Ready), 0);
+        assert_eq!(rebuilding, DaemonIndicatorState::Pending);
+
+        let outdated =
+            resolve_daemon_indicator_state(false, true, false, true, Some(IndexState::Ready), 0);
+        assert_eq!(outdated, DaemonIndicatorState::Pending);
+
+        let indexing = resolve_daemon_indicator_state(
+            false,
+            true,
+            false,
+            false,
+            Some(IndexState::Indexing),
+            0,
+        );
+        assert_eq!(indexing, DaemonIndicatorState::Pending);
+
+        let stale =
+            resolve_daemon_indicator_state(false, true, false, false, Some(IndexState::Stale), 0);
+        assert_eq!(stale, DaemonIndicatorState::Pending);
+
+        let pending_jobs =
+            resolve_daemon_indicator_state(false, true, false, false, Some(IndexState::Ready), 3);
+        assert_eq!(pending_jobs, DaemonIndicatorState::Pending);
+
+        let disconnected = resolve_daemon_indicator_state(true, false, false, false, None, 0);
+        assert_eq!(disconnected, DaemonIndicatorState::Fault);
+        assert_eq!(disconnected.dot_color(p), p.status_err);
+
+        let index_unavailable = resolve_daemon_indicator_state(
+            false,
+            true,
+            false,
+            false,
+            Some(IndexState::Unavailable),
+            0,
+        );
+        assert_eq!(index_unavailable, DaemonIndicatorState::Fault);
+        assert_eq!(index_unavailable.dot_color(p), p.status_err);
     }
 
     #[test]

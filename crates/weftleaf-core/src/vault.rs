@@ -183,6 +183,16 @@ pub struct CreateVaultRequest {
     pub memory_scope: Option<MemoryScope>,
 }
 
+/// Request to ensure (reuse or auto-create) a managed AI memory vault under the unified
+/// memory storage root (`UserConfig::memory_root_dir` or `<profile_dir>/memories`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureManagedMemoryVaultRequest {
+    pub scope: MemoryScope,
+    /// Project display name used for naming the managed folder when `scope == MemoryScope::Project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSummary {
     pub vault_id: VaultId,

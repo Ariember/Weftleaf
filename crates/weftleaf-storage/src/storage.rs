@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DirectoryEntry,
-    DirectoryEntryKind, DirectoryListing, DocumentExternalState, ErrorCode,
-    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, ImportFilesRequest,
-    ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding, LocalImageAsset,
-    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
-    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
+    DirectoryEntryKind, DirectoryListing, DocumentExternalState, EnsureManagedMemoryVaultRequest,
+    ErrorCode, FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent,
+    ImportFilesRequest, ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding,
+    LocalImageAsset, LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH,
+    MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
     MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
     MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryAuthorKind,
     MemoryId, MemoryKind, MemoryScope, MemoryTrustState, OpenedDocument, OpenedFilePreview,
@@ -31,7 +31,8 @@ use weftleaf_core::{
 use crate::config_store;
 use crate::path_security::{
     canonicalize_vault_root, is_reparse_or_symlink, path_is_within_root, resolve_within_vault,
-    strip_verbatim_prefix, validate_relative_path, validate_vault_name,
+    sanitize_managed_folder_name, strip_verbatim_prefix, validate_relative_path,
+    validate_vault_name,
 };
 use crate::state_db::{StateDb, now_unix_ms};
 use crate::win_replace::{rename_file_no_overwrite, replace_existing_file_with_backup};
@@ -65,6 +66,58 @@ impl LocalVaultStorage {
 
     pub fn state_db(&self) -> Arc<StateDb> {
         Arc::clone(&self.state_db)
+    }
+
+    pub fn default_managed_memory_root(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("memories")
+    }
+
+    fn resolve_managed_memory_root(&self) -> Result<PathBuf, CoreError> {
+        let configured = self
+            .load_user_config()
+            .ok()
+            .and_then(|loaded| loaded.config.memory_root_dir);
+        if let Some(raw) = configured {
+            if raw.contains('\0') {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    "统一记忆库根目录包含非法空字符",
+                ));
+            }
+            let path = PathBuf::from(&raw);
+            if !path.is_absolute() {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    format!("统一记忆库根目录必须是绝对路径：`{raw}`"),
+                ));
+            }
+            Ok(path)
+        } else {
+            Ok(self.default_managed_memory_root())
+        }
+    }
+
+    fn open_vault_with_kind_and_name(
+        &self,
+        root_path: &Path,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+        display_name_override: Option<&str>,
+    ) -> Result<VaultSummary, CoreError> {
+        validate_vault_kind_and_scope(kind, memory_scope)?;
+        let canonical = canonicalize_vault_root(root_path)?;
+        let mut summary = self.state_db.upsert_vault_with_kind_and_name(
+            &canonical,
+            kind,
+            memory_scope,
+            display_name_override,
+        )?;
+        Self::ensure_vault_marker(&canonical, &summary)?;
+        summary.has_marker = true;
+        Ok(summary)
     }
 
     #[cfg(test)]
@@ -367,14 +420,7 @@ impl VaultStoragePort for LocalVaultStorage {
         kind: VaultKind,
         memory_scope: Option<MemoryScope>,
     ) -> Result<VaultSummary, CoreError> {
-        validate_vault_kind_and_scope(kind, memory_scope)?;
-        let canonical = canonicalize_vault_root(root_path)?;
-        let mut summary = self
-            .state_db
-            .upsert_vault_with_kind(&canonical, kind, memory_scope)?;
-        Self::ensure_vault_marker(&canonical, &summary)?;
-        summary.has_marker = true;
-        Ok(summary)
+        self.open_vault_with_kind_and_name(root_path, kind, memory_scope, None)
     }
 
     fn create_vault(&self, req: &CreateVaultRequest) -> Result<VaultSummary, CoreError> {
@@ -403,6 +449,123 @@ impl VaultStoragePort for LocalVaultStorage {
                 // Clean up newly created empty folder if overlap check failed.
                 let _ = std::fs::remove_dir(&target);
                 Err(err)
+            }
+        }
+    }
+
+    fn ensure_managed_memory_vault(
+        &self,
+        req: &EnsureManagedMemoryVaultRequest,
+    ) -> Result<VaultSummary, CoreError> {
+        let managed_root = self.resolve_managed_memory_root()?;
+        match req.scope {
+            MemoryScope::Global => {
+                // Reuse an existing active & available Global memory vault if already registered.
+                if let Some(existing) = self.state_db.list_vaults()?.into_iter().find(|v| {
+                    v.available
+                        && v.kind == VaultKind::Memory
+                        && v.memory_scope == Some(MemoryScope::Global)
+                }) {
+                    return Ok(existing);
+                }
+
+                self.state_db.validate_managed_memory_root(&managed_root)?;
+                std::fs::create_dir_all(&managed_root).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "无法创建统一记忆库根目录 `{}`: {err}",
+                            managed_root.display()
+                        ),
+                    )
+                })?;
+                let canonical_root = canonicalize_vault_root(&managed_root)?;
+                let target = canonical_root.join("global");
+                let created_dir = !target.exists() && target.symlink_metadata().is_err();
+                if created_dir {
+                    std::fs::create_dir(&target).map_err(|err| {
+                        CoreError::new(
+                            ErrorCode::PermissionDenied,
+                            format!("无法创建全局记忆库目录 `{}`: {err}", target.display()),
+                        )
+                    })?;
+                }
+                match self.open_vault_with_kind_and_name(
+                    &target,
+                    VaultKind::Memory,
+                    Some(MemoryScope::Global),
+                    Some("全局记忆库"),
+                ) {
+                    Ok(summary) => Ok(summary),
+                    Err(err) => {
+                        if created_dir {
+                            let _ = std::fs::remove_dir(&target);
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            MemoryScope::Project => {
+                let display_name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CoreError::new(
+                            ErrorCode::InvalidPath,
+                            "自动创建项目记忆库需要提供非空项目名称",
+                        )
+                    })?;
+
+                let projects_dir = managed_root.join("projects");
+                self.state_db.validate_managed_memory_root(&managed_root)?;
+                std::fs::create_dir_all(&projects_dir).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!(
+                            "无法创建统一项目记忆库目录 `{}`: {err}",
+                            projects_dir.display()
+                        ),
+                    )
+                })?;
+                let canonical_projects = canonicalize_vault_root(&projects_dir)?;
+                let base_slug = sanitize_managed_folder_name(display_name, "project");
+                let mut target = canonical_projects.join(&base_slug);
+                if target.exists() || target.symlink_metadata().is_ok() {
+                    let mut chosen = None;
+                    for suffix in 2..=99 {
+                        let candidate = canonical_projects.join(format!("{base_slug}-{suffix}"));
+                        if !candidate.exists() && candidate.symlink_metadata().is_err() {
+                            chosen = Some(candidate);
+                            break;
+                        }
+                    }
+                    target = chosen.unwrap_or_else(|| {
+                        let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                        canonical_projects.join(format!("{base_slug}-{short}"))
+                    });
+                }
+
+                std::fs::create_dir(&target).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("无法创建项目记忆库目录 `{}`: {err}", target.display()),
+                    )
+                })?;
+
+                match self.open_vault_with_kind_and_name(
+                    &target,
+                    VaultKind::Memory,
+                    Some(MemoryScope::Project),
+                    Some(display_name),
+                ) {
+                    Ok(summary) => Ok(summary),
+                    Err(err) => {
+                        let _ = std::fs::remove_dir(&target);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -2135,7 +2298,30 @@ impl VaultStoragePort for LocalVaultStorage {
     }
 
     fn save_user_config(&self, config: &UserConfig) -> Result<(), CoreError> {
-        config_store::save_config(&self.config_path, config)
+        let clean = config.sanitized();
+        let prev_root = self
+            .load_user_config()
+            .ok()
+            .and_then(|loaded| loaded.config.memory_root_dir);
+        if clean.memory_root_dir != prev_root
+            && let Some(ref custom_root) = clean.memory_root_dir
+        {
+            if custom_root.contains('\0') {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    "统一记忆库根目录包含非法空字符",
+                ));
+            }
+            let path = Path::new(custom_root);
+            if !path.is_absolute() {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    format!("统一记忆库根目录必须是绝对路径：`{custom_root}`"),
+                ));
+            }
+            self.state_db.validate_managed_memory_root(path)?;
+        }
+        config_store::save_config(&self.config_path, &clean)
     }
 }
 
@@ -3967,5 +4153,93 @@ mod tests {
         assert_eq!(res.skipped.len(), 1);
         assert_eq!(res.skipped[0].source_name, "linked_dir");
         assert!(!PathBuf::from(&vault.root_path).join("linked_dir").exists());
+    }
+
+    #[test]
+    fn ensure_managed_memory_vault_creates_reuses_and_isolates_from_notes() {
+        let (tmp, storage, notes_vault) = make_storage();
+
+        // 1. Default managed root (<profile>/memories/global) auto-creates & is idempotent.
+        let g1 = storage
+            .ensure_managed_memory_vault(&EnsureManagedMemoryVaultRequest {
+                scope: MemoryScope::Global,
+                name: None,
+            })
+            .unwrap();
+        assert_eq!(g1.kind, VaultKind::Memory);
+        assert_eq!(g1.memory_scope, Some(MemoryScope::Global));
+        assert_eq!(g1.display_name, "全局记忆库");
+        assert!(g1.has_marker);
+        assert!(PathBuf::from(&g1.root_path).ends_with("global"));
+
+        let g2 = storage
+            .ensure_managed_memory_vault(&EnsureManagedMemoryVaultRequest {
+                scope: MemoryScope::Global,
+                name: None,
+            })
+            .unwrap();
+        assert_eq!(g1.vault_id, g2.vault_id);
+        assert_eq!(g1.root_path, g2.root_path);
+
+        // 2. Project scope creates unique dedicated folders (including Unicode & suffix dedup).
+        let p1 = storage
+            .ensure_managed_memory_vault(&EnsureManagedMemoryVaultRequest {
+                scope: MemoryScope::Project,
+                name: Some("笺织/核心".to_string()),
+            })
+            .unwrap();
+        assert_eq!(p1.kind, VaultKind::Memory);
+        assert_eq!(p1.memory_scope, Some(MemoryScope::Project));
+        assert_eq!(p1.display_name, "笺织/核心");
+        assert!(PathBuf::from(&p1.root_path).ends_with("笺织-核心"));
+
+        let p2 = storage
+            .ensure_managed_memory_vault(&EnsureManagedMemoryVaultRequest {
+                scope: MemoryScope::Project,
+                name: Some("笺织/核心".to_string()),
+            })
+            .unwrap();
+        assert_ne!(p1.vault_id, p2.vault_id);
+        assert!(PathBuf::from(&p2.root_path).ends_with("笺织-核心-2"));
+
+        // 3. Rejects saving a custom memory_root_dir overlapping Notes vault or inside Memory vault,
+        //    and leaves zero stray folders inside the Notes vault.
+        let mut bad_notes_cfg = storage.load_user_config().unwrap().config;
+        bad_notes_cfg.memory_root_dir = Some(notes_vault.root_path.clone());
+        let notes_overlap_err = storage.save_user_config(&bad_notes_cfg).unwrap_err();
+        assert_eq!(notes_overlap_err.code, ErrorCode::InvalidPath);
+        assert!(
+            !PathBuf::from(&notes_vault.root_path)
+                .join("projects")
+                .exists()
+        );
+
+        let mut bad_rel_cfg = storage.load_user_config().unwrap().config;
+        bad_rel_cfg.memory_root_dir = Some("relative/memories".to_string());
+        let rel_err = storage.save_user_config(&bad_rel_cfg).unwrap_err();
+        assert_eq!(rel_err.code, ErrorCode::InvalidPath);
+
+        let mut bad_mem_cfg = storage.load_user_config().unwrap().config;
+        bad_mem_cfg.memory_root_dir = Some(g1.root_path.clone());
+        let mem_nested_err = storage.save_user_config(&bad_mem_cfg).unwrap_err();
+        assert_eq!(mem_nested_err.code, ErrorCode::InvalidPath);
+
+        // 4. Custom managed memory root creates new project vaults under the custom root.
+        let custom_root = tmp.path().join("custom_memory_hub");
+        let mut custom_cfg = storage.load_user_config().unwrap().config;
+        custom_cfg.memory_root_dir = Some(custom_root.to_string_lossy().into_owned());
+        storage.save_user_config(&custom_cfg).unwrap();
+
+        let p3 = storage
+            .ensure_managed_memory_vault(&EnsureManagedMemoryVaultRequest {
+                scope: MemoryScope::Project,
+                name: Some("Alpha".to_string()),
+            })
+            .unwrap();
+        assert!(
+            PathBuf::from(&p3.root_path)
+                .starts_with(canonicalize_vault_root(&custom_root).unwrap())
+        );
+        assert!(PathBuf::from(&p3.root_path).ends_with("Alpha"));
     }
 }

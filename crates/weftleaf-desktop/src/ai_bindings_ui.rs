@@ -26,17 +26,16 @@ use gpui_kit::{
 };
 use weftleaf_core::{
     ALL_MEMORY_TOOLS, BindingId, BindingStatus, ClientBindingSummary, CreateClientBindingRequest,
-    CreateProjectRequest, DEFAULT_READ_ONLY_MEMORY_TOOLS, MemoryAuditEntry, MemoryScope, ProjectId,
-    ProjectSummary, UpdateClientBindingRequest, VaultId, VaultKind, VaultSummary,
-    format_codex_mcp_add_command, format_codex_mcp_toml_snippet, format_generic_mcp_json_snippet,
-    format_thin_agents_md_snippet,
+    CreateProjectRequest, DEFAULT_READ_ONLY_MEMORY_TOOLS, EnsureManagedMemoryVaultRequest,
+    MemoryAuditEntry, MemoryScope, ProjectId, ProjectSummary, UpdateClientBindingRequest, VaultId,
+    VaultKind, VaultSummary, format_codex_mcp_add_command, format_codex_mcp_toml_snippet,
+    format_generic_mcp_json_snippet, format_thin_agents_md_snippet,
 };
 use weftleaf_protocol::ProfilePaths;
 
 use crate::icons::{WeftleafIcon, labeled_icon_button};
 use crate::settings_panel::{pill_badge, settings_section_card};
 use crate::theme::{WeftleafPalette, radius, ui_rem};
-use crate::vault_manager::VaultManagerPage;
 use crate::view_models::{ActiveOverlay, SettingsSection};
 use crate::views::WeftleafApp;
 
@@ -51,6 +50,8 @@ pub struct AiBindingsState {
     pub copied_notice: Option<String>,
     pub project_name_input: Entity<InputState>,
     pub project_code_root_input: Entity<InputState>,
+    pub auto_create_project_vault: bool,
+    pub auto_create_global_vault: bool,
     pub selected_project_vault_id: Option<VaultId>,
     pub selected_global_vault_id: Option<VaultId>,
     pub selected_binding_project_id: Option<ProjectId>,
@@ -82,6 +83,8 @@ impl AiBindingsState {
             copied_notice: None,
             project_name_input,
             project_code_root_input,
+            auto_create_project_vault: true,
+            auto_create_global_vault: true,
             selected_project_vault_id: None,
             selected_global_vault_id: None,
             selected_binding_project_id: None,
@@ -123,6 +126,12 @@ impl AiBindingsState {
             && !global_vaults.contains(&gid)
         {
             self.selected_global_vault_id = None;
+        }
+        if self.auto_create_global_vault
+            && self.selected_global_vault_id.is_none()
+            && let Some(first_global) = global_vaults.first().copied()
+        {
+            self.selected_global_vault_id = Some(first_global);
         }
 
         if self
@@ -285,6 +294,110 @@ impl WeftleafApp {
         self._picker_task = Some(task);
     }
 
+    pub(crate) fn prompt_managed_memory_root_dir(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择统一 AI 记忆库存储根目录".into()),
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let dir_str = dir.to_string_lossy().into_owned();
+                let _ = this.update_in(cx, |view, _window, cx| {
+                    view.apply_managed_memory_root_dir(Some(dir_str), cx);
+                });
+            }
+        });
+        self._picker_task = Some(task);
+    }
+
+    pub(crate) fn apply_managed_memory_root_dir(
+        &mut self,
+        next_root: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_bindings.busy {
+            return;
+        }
+        let mut candidate = self.user_config.clone();
+        candidate.memory_root_dir = next_root.clone();
+        candidate.sanitize();
+        let normalized_next = candidate.memory_root_dir.clone();
+
+        self.ai_bindings.busy = true;
+        self.ai_bindings.error_message = None;
+        cx.notify();
+
+        let client = self.service_client.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.save_user_config(candidate).await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_bindings.busy = false;
+                match res {
+                    Ok(()) => {
+                        view.user_config.memory_root_dir = normalized_next.clone();
+                        view.ai_bindings.copied_notice = Some(match normalized_next {
+                            Some(path) => format!("已更新统一记忆库根目录：{path}"),
+                            None => "已恢复默认统一记忆库根目录（Profile/memories）".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        view.ai_bindings.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._ai_bindings_task = Some(task);
+    }
+
+    pub(crate) fn init_managed_global_memory_from_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_bindings.busy {
+            return;
+        }
+        self.ai_bindings.busy = true;
+        self.ai_bindings.error_message = None;
+        cx.notify();
+
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client
+                .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
+                    scope: MemoryScope::Global,
+                    name: None,
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.ai_bindings.busy = false;
+                match res {
+                    Ok(vault) => {
+                        view.ai_bindings.selected_global_vault_id = Some(vault.vault_id);
+                        view.ai_bindings.auto_create_global_vault = true;
+                        view.ai_bindings.copied_notice =
+                            Some(format!("统一托管全局记忆库已就绪：{}", vault.root_path));
+                        view.refresh_known_vaults(window, cx);
+                    }
+                    Err(err) => {
+                        view.ai_bindings.error_message = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._ai_bindings_task = Some(task);
+    }
+
     pub(crate) fn submit_create_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai_bindings.busy {
             return;
@@ -303,36 +416,76 @@ impl WeftleafApp {
             .value()
             .trim()
             .to_string();
-        let Some(project_memory_vault_id) = self.ai_bindings.selected_project_vault_id else {
-            self.ai_bindings.error_message =
-                Some("请先创建一个「项目记忆库」，再绑定代码项目。".to_string());
-            cx.notify();
-            return;
-        };
         if name.is_empty() || code_root_path.is_empty() {
             self.ai_bindings.error_message = Some("请填写项目名称和代码根目录路径。".to_string());
             cx.notify();
             return;
         }
 
-        let global_memory_vault_id = self.ai_bindings.selected_global_vault_id;
+        let auto_create_project = self.ai_bindings.auto_create_project_vault
+            || self.ai_bindings.selected_project_vault_id.is_none();
+        let explicit_project_vault_id = self.ai_bindings.selected_project_vault_id;
+        let auto_create_global = self.ai_bindings.auto_create_global_vault;
+        let explicit_global_vault_id = self.ai_bindings.selected_global_vault_id;
+
         self.ai_bindings.busy = true;
         self.ai_bindings.error_message = None;
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let res = client
-                .create_project(CreateProjectRequest {
-                    name,
-                    code_root_path,
-                    project_memory_vault_id,
-                    global_memory_vault_id,
-                })
-                .await;
+            let pmv_res = if auto_create_project {
+                client
+                    .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
+                        scope: MemoryScope::Project,
+                        name: Some(name.clone()),
+                    })
+                    .await
+                    .map(|v| (v.vault_id, true))
+            } else if let Some(vid) = explicit_project_vault_id {
+                Ok((vid, false))
+            } else {
+                client
+                    .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
+                        scope: MemoryScope::Project,
+                        name: Some(name.clone()),
+                    })
+                    .await
+                    .map(|v| (v.vault_id, true))
+            };
+
+            let res = match pmv_res {
+                Ok((project_memory_vault_id, created_project_vault)) => {
+                    let gmv_res = match explicit_global_vault_id {
+                        Some(gid) => Ok(Some(gid)),
+                        None if auto_create_global => client
+                            .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
+                                scope: MemoryScope::Global,
+                                name: None,
+                            })
+                            .await
+                            .map(|v| Some(v.vault_id)),
+                        None => Ok(None),
+                    };
+                    match gmv_res {
+                        Ok(global_memory_vault_id) => client
+                            .create_project(CreateProjectRequest {
+                                name,
+                                code_root_path,
+                                project_memory_vault_id,
+                                global_memory_vault_id,
+                            })
+                            .await
+                            .map(|project| (project, created_project_vault)),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
             let _ = this.update_in(cx, |view, window, cx| {
                 view.ai_bindings.busy = false;
                 match res {
-                    Ok(project) => {
+                    Ok((project, created_project_vault)) => {
                         view.ai_bindings.selected_binding_project_id = Some(project.project_id);
                         view.ai_bindings
                             .project_name_input
@@ -340,7 +493,15 @@ impl WeftleafApp {
                         view.ai_bindings
                             .project_code_root_input
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        view.info_notice = Some(format!("已创建记忆项目「{}」", project.name));
+                        view.info_notice = Some(if created_project_vault {
+                            format!(
+                                "已创建记忆项目「{}」并自动初始化托管项目记忆库",
+                                project.name
+                            )
+                        } else {
+                            format!("已创建记忆项目「{}」", project.name)
+                        });
+                        view.refresh_known_vaults(window, cx);
                         view.refresh_ai_bindings_data(cx);
                     }
                     Err(err) => {
@@ -609,6 +770,127 @@ impl WeftleafApp {
             );
         }
 
+        // ── Card 0: Unified Managed Memory Root ──────────────────────────────
+        let managed_root = self.effective_managed_memory_root();
+        let managed_root_str = managed_root.to_string_lossy().into_owned();
+        let is_custom_root = self.user_config.memory_root_dir.is_some();
+        let managed_root_exists = managed_root.exists();
+        let has_global_vault = !global_mem_vaults.is_empty();
+        let reveal_root = managed_root.clone();
+
+        let mut storage_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        if !has_global_vault {
+            storage_actions = storage_actions.child(
+                Button::new("init-managed-global-mem-btn")
+                    .xsmall()
+                    .primary()
+                    .disabled(self.ai_bindings.busy)
+                    .label("初始化全局记忆库")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.init_managed_global_memory_from_settings(window, cx);
+                    })),
+            );
+        }
+        if managed_root_exists {
+            storage_actions = storage_actions.child(
+                labeled_icon_button(
+                    "reveal-managed-mem-root-btn",
+                    WeftleafIcon::FolderSearch,
+                    "打开目录",
+                    14.0,
+                    false,
+                )
+                .xsmall()
+                .ghost()
+                .on_click(move |_, _, cx| {
+                    cx.reveal_path(&reveal_root);
+                }),
+            );
+        }
+        storage_actions = storage_actions.child(
+            labeled_icon_button(
+                "change-managed-mem-root-btn",
+                WeftleafIcon::FolderOpen,
+                "更改目录",
+                14.0,
+                false,
+            )
+            .xsmall()
+            .outline()
+            .disabled(self.ai_bindings.busy)
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.prompt_managed_memory_root_dir(window, cx);
+            })),
+        );
+        if is_custom_root {
+            storage_actions = storage_actions.child(
+                Button::new("reset-managed-mem-root-btn")
+                    .xsmall()
+                    .ghost()
+                    .disabled(self.ai_bindings.busy)
+                    .label("恢复默认")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.apply_managed_memory_root_dir(None, cx);
+                    })),
+            );
+        }
+
+        let managed_storage_row = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(managed_root_str),
+                            )
+                            .child(if is_custom_root {
+                                pill_badge("自定义路径", p.accent_soft, p.accent)
+                            } else {
+                                pill_badge("默认托管", p.hover_bg, p.text_secondary)
+                            }),
+                    )
+                    .child(storage_actions),
+            )
+            .child(
+                div()
+                    .text_size(ui_rem(11.5))
+                    .text_color(p.text_secondary)
+                    .child("全局记忆库自动维护在 global/，各项目专属记忆库自动创建于 projects/<项目名>/；更改路径仅影响后续新建的托管记忆库，不会移动或删除已有文件。"),
+            )
+            .into_any_element();
+
+        root = root.child(settings_section_card(
+            "统一记忆库存储位置",
+            Some("点击记忆库域或绑定项目时自动在此目录下创建并维护 AI 记忆库"),
+            p,
+            vec![managed_storage_row],
+        ));
+
         // ── Card 1: Projects ─────────────────────────────────────────────────
         let mut project_rows: Vec<AnyElement> = Vec::new();
 
@@ -844,37 +1126,6 @@ impl WeftleafApp {
                 .child("新建代码项目绑定"),
         );
 
-        if project_mem_vaults.is_empty() {
-            return container
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .text_size(ui_rem(12.0))
-                                .text_color(p.text_secondary)
-                                .child("尚未注册任何「项目记忆库」，请先创建一个专属项目记忆库。"),
-                        )
-                        .child(
-                            Button::new("goto-create-project-vault-btn")
-                                .xsmall()
-                                .primary()
-                                .label("去新建项目记忆库")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.vault_manager.create_kind = VaultKind::Memory;
-                                    view.vault_manager.create_memory_scope =
-                                        Some(MemoryScope::Project);
-                                    view.open_vault_manager(VaultManagerPage::Create, window, cx);
-                                })),
-                        ),
-                )
-                .into_any_element();
-        }
-
         // Row: Project Name + Code Root + Browse
         container = container.child(
             div()
@@ -910,7 +1161,7 @@ impl WeftleafApp {
                 ),
         );
 
-        // Project memory vault selector pills
+        // Project memory vault selector pills (auto-create managed vault by default)
         let mut pm_pills = div()
             .flex()
             .flex_row()
@@ -922,10 +1173,31 @@ impl WeftleafApp {
                     .text_size(ui_rem(11.5))
                     .text_color(p.text_secondary)
                     .child("项目记忆库："),
-            );
+            )
+            .child({
+                let selected = self.ai_bindings.auto_create_project_vault
+                    || self.ai_bindings.selected_project_vault_id.is_none();
+                div()
+                    .id("select-proj-vault-auto")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(radius::SM)
+                    .cursor_pointer()
+                    .text_size(ui_rem(11.5))
+                    .bg(if selected { p.accent_soft } else { p.surface })
+                    .border_1()
+                    .border_color(if selected { p.accent } else { p.border })
+                    .text_color(if selected { p.accent } else { p.text_primary })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.ai_bindings.auto_create_project_vault = true;
+                        cx.notify();
+                    }))
+                    .child("自动创建（统一托管）")
+            });
         for (idx, v) in project_mem_vaults.iter().enumerate() {
             let vid = v.vault_id;
-            let selected = self.ai_bindings.selected_project_vault_id == Some(vid);
+            let selected = !self.ai_bindings.auto_create_project_vault
+                && self.ai_bindings.selected_project_vault_id == Some(vid);
             pm_pills = pm_pills.child(
                 div()
                     .id(("select-proj-vault", idx))
@@ -939,6 +1211,7 @@ impl WeftleafApp {
                     .border_color(if selected { p.accent } else { p.border })
                     .text_color(if selected { p.accent } else { p.text_primary })
                     .on_click(cx.listener(move |view, _, _, cx| {
+                        view.ai_bindings.auto_create_project_vault = false;
                         view.ai_bindings.selected_project_vault_id = Some(vid);
                         cx.notify();
                     }))
@@ -961,7 +1234,8 @@ impl WeftleafApp {
                     .child("全局记忆库（只读）："),
             )
             .child({
-                let selected = self.ai_bindings.selected_global_vault_id.is_none();
+                let selected = !self.ai_bindings.auto_create_global_vault
+                    && self.ai_bindings.selected_global_vault_id.is_none();
                 div()
                     .id("select-global-vault-none")
                     .px(px(10.0))
@@ -974,17 +1248,17 @@ impl WeftleafApp {
                     .border_color(if selected { p.accent } else { p.border })
                     .text_color(if selected { p.accent } else { p.text_primary })
                     .on_click(cx.listener(|view, _, _, cx| {
+                        view.ai_bindings.auto_create_global_vault = false;
                         view.ai_bindings.selected_global_vault_id = None;
                         cx.notify();
                     }))
                     .child("不挂载")
             });
-        for (idx, v) in global_mem_vaults.iter().enumerate() {
-            let vid = v.vault_id;
-            let selected = self.ai_bindings.selected_global_vault_id == Some(vid);
+        if global_mem_vaults.is_empty() {
+            let selected = self.ai_bindings.auto_create_global_vault;
             gm_pills = gm_pills.child(
                 div()
-                    .id(("select-global-vault", idx))
+                    .id("select-global-vault-auto")
                     .px(px(10.0))
                     .py(px(4.0))
                     .rounded(radius::SM)
@@ -994,12 +1268,37 @@ impl WeftleafApp {
                     .border_1()
                     .border_color(if selected { p.accent } else { p.border })
                     .text_color(if selected { p.accent } else { p.text_primary })
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.ai_bindings.selected_global_vault_id = Some(vid);
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.ai_bindings.auto_create_global_vault = true;
+                        view.ai_bindings.selected_global_vault_id = None;
                         cx.notify();
                     }))
-                    .child(v.display_name.clone()),
+                    .child("自动创建并挂载全局记忆库"),
             );
+        } else {
+            for (idx, v) in global_mem_vaults.iter().enumerate() {
+                let vid = v.vault_id;
+                let selected = self.ai_bindings.selected_global_vault_id == Some(vid);
+                gm_pills = gm_pills.child(
+                    div()
+                        .id(("select-global-vault", idx))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
+                        .text_size(ui_rem(11.5))
+                        .bg(if selected { p.accent_soft } else { p.surface })
+                        .border_1()
+                        .border_color(if selected { p.accent } else { p.border })
+                        .text_color(if selected { p.accent } else { p.text_primary })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.ai_bindings.auto_create_global_vault = true;
+                            view.ai_bindings.selected_global_vault_id = Some(vid);
+                            cx.notify();
+                        }))
+                        .child(v.display_name.clone()),
+                );
+            }
         }
         container = container.child(gm_pills);
 

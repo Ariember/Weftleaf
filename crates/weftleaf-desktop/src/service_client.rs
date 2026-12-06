@@ -7,29 +7,30 @@ use weftleaf_core::{
     ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome, CoreError,
     CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest, CreateVaultRequest,
     CreatedClientBinding, DaemonStatus, DeactivateRuleRequest, DiagnosticsReport, DirectoryListing,
-    DocumentExternalState, ErrorCode, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
-    IndexStatus, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryScope,
-    NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary,
-    PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink,
-    ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
-    UpdateClientBindingRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    DocumentExternalState, EnsureManagedMemoryVaultRequest, ErrorCode, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryScope, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
+    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
+    RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
+    SearchNotesResponse, SourceId, SourceRevision, TagSummary, UpdateClientBindingRequest,
+    UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENTS, CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH,
-    CAPABILITY_IMPORT, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_VAULT,
-    CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
-    ServiceRequest, ServiceResponse, ensure_daemon,
+    CAPABILITY_IMPORT, CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_MANAGED_MEMORY,
+    CAPABILITY_SEARCH, CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient,
+    HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
 pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_VAULT,
     CAPABILITY_VAULT_MANAGE,
+    CAPABILITY_MANAGED_MEMORY,
     CAPABILITY_DOCUMENTS,
     CAPABILITY_INDEX,
     CAPABILITY_SEARCH,
@@ -431,6 +432,19 @@ impl ServiceClientHandle {
         match self.await_call(ServiceRequest::CreateVault(req)).await? {
             ServiceResponse::VaultCreated(vault) => Ok(vault),
             other => Err(protocol_mismatch("VaultCreated", other)),
+        }
+    }
+
+    pub async fn ensure_managed_memory_vault(
+        &self,
+        req: EnsureManagedMemoryVaultRequest,
+    ) -> Result<VaultSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::EnsureManagedMemoryVault(req))
+            .await?
+        {
+            ServiceResponse::ManagedMemoryVaultEnsured(vault) => Ok(vault),
+            other => Err(protocol_mismatch("ManagedMemoryVaultEnsured", other)),
         }
     }
 
@@ -927,6 +941,7 @@ mod tests {
             missing_desktop_capabilities(&stale),
             vec![
                 CAPABILITY_VAULT_MANAGE,
+                CAPABILITY_MANAGED_MEMORY,
                 CAPABILITY_FILE_PREVIEW,
                 CAPABILITY_ATTACHMENTS,
                 CAPABILITY_IMPORT,

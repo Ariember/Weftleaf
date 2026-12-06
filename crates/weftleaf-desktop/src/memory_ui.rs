@@ -3,6 +3,8 @@
 //! Keeps memory governance strictly mediated through `weftleafd` IPC with exact BLAKE3 revision
 //! checks and sequence-guarded async updates (dropping stale responses on fast tab/doc switching).
 
+use std::path::PathBuf;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -11,9 +13,9 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 use weftleaf_core::{
-    ActivateRuleRequest, DeactivateRuleRequest, MemoryEntryDetail, MemoryScope, MemoryTrustState,
-    PromoteMemoryToGlobalRequest, ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest,
-    RuleId, SnapshotId, SourceId, VaultId, VaultKind,
+    ActivateRuleRequest, DeactivateRuleRequest, EnsureManagedMemoryVaultRequest, MemoryEntryDetail,
+    MemoryScope, MemoryTrustState, PromoteMemoryToGlobalRequest, ReviewMemoryAction,
+    ReviewMemoryRequest, RollbackMemoryRequest, RuleId, SnapshotId, SourceId, VaultId, VaultKind,
 };
 
 use crate::icons::{WeftleafIcon, labeled_icon_button};
@@ -97,6 +99,22 @@ pub fn vault_domain_badge(kind: VaultKind, scope: Option<MemoryScope>) -> &'stat
 }
 
 impl WeftleafApp {
+    /// Returns the effective unified root directory for auto-managed AI memory vaults
+    /// (`UserConfig::memory_root_dir` when set, otherwise `<profile_dir>/memories`).
+    pub(crate) fn effective_managed_memory_root(&self) -> PathBuf {
+        if let Some(custom) = self
+            .user_config
+            .memory_root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            PathBuf::from(custom)
+        } else {
+            self.service_client.profile_dir().join("memories")
+        }
+    }
+
     /// Switches the leftmost top domain between `Notes` and `Memory` (ADR-010).
     pub(crate) fn switch_workspace_domain(
         &mut self,
@@ -125,19 +143,48 @@ impl WeftleafApp {
             return;
         }
 
-        // Otherwise open Vault Manager pre-set to create a vault of the chosen domain.
-        self.vault_manager.create_kind = domain.vault_kind();
-        self.vault_manager.create_memory_scope = match domain {
-            WorkspaceDomain::Notes => None,
-            WorkspaceDomain::Memory => Some(MemoryScope::Project),
-        };
+        // For the Memory domain, auto-initialize & open the unified managed Global memory vault
+        // instead of forcing the user to manually pick a folder first.
+        if domain == WorkspaceDomain::Memory {
+            self.banner_error = None;
+            self.info_notice = Some("正在统一托管目录自动初始化全局记忆库…".to_string());
+            cx.notify();
+
+            let client = self.service_client.clone();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let res = client
+                    .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
+                        scope: MemoryScope::Global,
+                        name: None,
+                    })
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| match res {
+                    Ok(vault) => {
+                        let root_path = vault.root_path.clone();
+                        view.refresh_known_vaults(window, cx);
+                        if view.workspace_domain == WorkspaceDomain::Memory {
+                            view.request_open_vault(root_path.clone(), window, cx);
+                            view.info_notice =
+                                Some(format!("已自动初始化并打开统一托管全局记忆库：{root_path}"));
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.info_notice = None;
+                        view.banner_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            });
+            self._vault_manage_task = Some(task);
+            return;
+        }
+
+        // For the Notes domain, open Vault Manager so the user can open or create a notes folder.
+        self.vault_manager.create_kind = VaultKind::Notes;
+        self.vault_manager.create_memory_scope = None;
         self.open_vault_manager(VaultManagerPage::Home, window, cx);
-        self.info_notice = Some(match domain {
-            WorkspaceDomain::Notes => "当前尚未注册普通笔记库，可在此新建或打开目录".to_string(),
-            WorkspaceDomain::Memory => {
-                "当前尚未注册记忆库，可新建「项目记忆库」或「全局记忆库」".to_string()
-            }
-        });
+        self.info_notice = Some("当前尚未注册普通笔记库，可在此新建或打开目录".to_string());
         cx.notify();
     }
 
@@ -356,7 +403,7 @@ impl WeftleafApp {
 
     pub(crate) fn promote_active_memory_to_global(
         &mut self,
-        target_global_vault_id: VaultId,
+        target_global_vault_id: Option<VaultId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -381,17 +428,34 @@ impl WeftleafApp {
 
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let res = client
-                .promote_memory_to_global(PromoteMemoryToGlobalRequest {
-                    memory_id,
-                    expected_revision,
-                    target_global_vault_id,
-                })
-                .await;
-            let _ = this.update_in(cx, |view, _window, cx| {
+            let resolved_global_id = match target_global_vault_id {
+                Some(id) => Ok((id, false)),
+                None => client
+                    .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
+                        scope: MemoryScope::Global,
+                        name: None,
+                    })
+                    .await
+                    .map(|v| (v.vault_id, true)),
+            };
+            let res = match resolved_global_id {
+                Ok((gvid, auto_created)) => client
+                    .promote_memory_to_global(PromoteMemoryToGlobalRequest {
+                        memory_id,
+                        expected_revision,
+                        target_global_vault_id: gvid,
+                    })
+                    .await
+                    .map(|promoted| (promoted, auto_created)),
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
-                    Ok(promoted) => {
+                    Ok((promoted, auto_created)) => {
+                        if auto_created {
+                            view.refresh_known_vaults(window, cx);
+                        }
                         view.info_notice = Some(format!(
                             "已提升至全局记忆库：{}",
                             promoted.global_entry.relative_path
@@ -680,7 +744,6 @@ impl WeftleafApp {
             }
 
             if d.entry.scope == MemoryScope::Project
-                && let Some(gvid) = global_target
                 && trust != MemoryTrustState::Archived
                 && trust != MemoryTrustState::Rejected
             {
@@ -696,7 +759,7 @@ impl WeftleafApp {
                     .outline()
                     .disabled(busy)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.promote_active_memory_to_global(gvid, window, cx);
+                        view.promote_active_memory_to_global(global_target, window, cx);
                     })),
                 );
             }

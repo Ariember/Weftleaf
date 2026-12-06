@@ -749,11 +749,26 @@ struct InlineBlockTypography {
     is_blockquote: bool,
 }
 
+fn leading_indent_columns(line: &str) -> usize {
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+    }
+    cols
+}
+
 fn detect_block_typography(text: &str, md_theme: &MarkdownTheme) -> InlineBlockTypography {
     let trimmed_start = text.trim_start_matches([' ', '\t']);
+    let is_indented_code = !trimmed_start.is_empty() && leading_indent_columns(text) >= 4;
 
     // Single-line ATX heading matches the rendered heading's typography seamlessly.
-    if !text.contains('\n')
+    // CommonMark only allows 0-3 leading spaces before `#`; >=4 columns is an indented code block.
+    if !is_indented_code
+        && !text.contains('\n')
         && let Some(level) = parse_atx_heading_level(trimmed_start)
     {
         let (scale, mt, mb, weight) = match level {
@@ -781,8 +796,9 @@ fn detect_block_typography(text: &str, md_theme: &MarkdownTheme) -> InlineBlockT
         };
     }
 
-    // Fenced code blocks, display math, frontmatter, and Markdown tables use monospace.
-    let is_mono_block = trimmed_start.starts_with("```")
+    // Fenced/indented code blocks, display math, frontmatter, and Markdown tables use monospace.
+    let is_mono_block = is_indented_code
+        || trimmed_start.starts_with("```")
         || trimmed_start.starts_with("~~~")
         || trimmed_start.starts_with("$$")
         || trimmed_start.starts_with('|')
@@ -1707,5 +1723,13 @@ mod tests {
 
         let math = detect_block_typography("$$\nx = 1\n$$", &theme);
         assert_eq!(math.font_family, theme.mono_font_family);
+
+        let indented_spaces = detect_block_typography("    # 任务三（实验 10）", &theme);
+        assert_eq!(indented_spaces.font_family, theme.mono_font_family);
+        assert_eq!(indented_spaces.font_weight, FontWeight::NORMAL);
+
+        let indented_tab = detect_block_typography("\t# 任务三（实验 10）", &theme);
+        assert_eq!(indented_tab.font_family, theme.mono_font_family);
+        assert_eq!(indented_tab.font_weight, FontWeight::NORMAL);
     }
 }

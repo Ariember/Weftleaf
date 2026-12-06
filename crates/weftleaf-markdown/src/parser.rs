@@ -204,6 +204,9 @@ pub enum Block {
     CodeBlock {
         language: Option<String>,
         code: String,
+        /// `true` for CommonMark 4-space / tab indented code blocks (`CodeBlockKind::Indented`),
+        /// `false` for explicit fenced code blocks (`` ``` `` / `~~~`).
+        indented: bool,
         notice: Option<String>,
         range: LineRange,
         span: SourceSpan,
@@ -560,6 +563,32 @@ fn normalize_block_span(input: &str, bom_len: usize, start: usize, end: usize) -
     SourceSpan::new(s, e)
 }
 
+/// Extends an indented code block's span start back to the beginning of its first line when
+/// `pulldown-cmark` starts the event offset after the leading 4-space / tab indentation, so
+/// in-place editing exposes and preserves the real leading whitespace.
+fn normalize_indented_code_span(
+    input: &str,
+    bom_len: usize,
+    start: usize,
+    end: usize,
+) -> SourceSpan {
+    let span = normalize_block_span(input, bom_len, start, end);
+    let bytes = input.as_bytes();
+    let mut line_start = span.start;
+    while line_start > bom_len && bytes[line_start - 1] != b'\n' {
+        line_start -= 1;
+    }
+    if line_start < span.start
+        && bytes[line_start..span.start]
+            .iter()
+            .all(|&b| b == b' ' || b == b'\t')
+    {
+        SourceSpan::new(line_start, span.end)
+    } else {
+        span
+    }
+}
+
 fn extract_frontmatter(
     input: &str,
     bom_len: usize,
@@ -820,6 +849,7 @@ enum Container {
     },
     CodeBlock {
         language: Option<String>,
+        indented: bool,
         start: usize,
         code: String,
     },
@@ -999,15 +1029,16 @@ impl<'a> DocBuilder<'a> {
                     });
                 }
                 Tag::CodeBlock(kind) => {
-                    let language = match kind {
+                    let (language, indented) = match kind {
                         CodeBlockKind::Fenced(info) => {
                             let lang = info.split_whitespace().next().unwrap_or("").trim();
-                            (!lang.is_empty()).then(|| lang.to_string())
+                            ((!lang.is_empty()).then(|| lang.to_string()), false)
                         }
-                        CodeBlockKind::Indented => None,
+                        CodeBlockKind::Indented => (None, true),
                     };
                     self.stack.push(Container::CodeBlock {
                         language,
+                        indented,
                         start,
                         code: String::new(),
                     });
@@ -1151,12 +1182,17 @@ impl<'a> DocBuilder<'a> {
                 TagEnd::CodeBlock => {
                     if let Some(Container::CodeBlock {
                         language,
+                        indented,
                         start: c_start,
                         code,
                     }) = self.stack.pop()
                     {
                         let range = self.line_index.range(c_start, end);
-                        let span = self.span(c_start, end);
+                        let span = if indented {
+                            normalize_indented_code_span(self.input, self.bom_len, c_start, end)
+                        } else {
+                            self.span(c_start, end)
+                        };
                         let lower_lang = language.as_deref().map(str::to_ascii_lowercase);
                         if matches!(
                             lower_lang.as_deref(),
@@ -1173,6 +1209,7 @@ impl<'a> DocBuilder<'a> {
                             self.push_block(Block::CodeBlock {
                                 language,
                                 code,
+                                indented,
                                 notice: None,
                                 range,
                                 span,
@@ -2169,6 +2206,74 @@ $$
                 );
             }
             other => panic!("expected List, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn distinguishes_indented_and_fenced_code_blocks_with_exact_spans() {
+        let md = "    # 任务三（实验 10）  3 dB 截止频率\n\n在 MATLAB 中运行 `run_task3;`。\n\n\tlet x = 1;\n\n\tlet y = 2;\n\n```\nplain fence\n```\n\n```rust\nfn main() {}\n```\n";
+        let doc = MarkdownDocument::parse(md);
+        assert_eq!(doc.blocks.len(), 5);
+
+        match &doc.blocks[0] {
+            Block::CodeBlock {
+                language,
+                code,
+                indented,
+                span,
+                ..
+            } => {
+                assert!(*indented);
+                assert!(language.is_none());
+                assert_eq!(code, "# 任务三（实验 10）  3 dB 截止频率\n");
+                assert_eq!(
+                    span.slice(md),
+                    Some("    # 任务三（实验 10）  3 dB 截止频率")
+                );
+            }
+            other => panic!("expected indented CodeBlock, got {other:?}"),
+        }
+
+        assert!(matches!(&doc.blocks[1], Block::Paragraph { .. }));
+
+        match &doc.blocks[2] {
+            Block::CodeBlock {
+                language,
+                code,
+                indented,
+                span,
+                ..
+            } => {
+                assert!(*indented);
+                assert!(language.is_none());
+                assert_eq!(code, "let x = 1;\n\nlet y = 2;\n");
+                assert_eq!(span.slice(md), Some("\tlet x = 1;\n\n\tlet y = 2;"));
+            }
+            other => panic!("expected tab-indented CodeBlock, got {other:?}"),
+        }
+
+        match &doc.blocks[3] {
+            Block::CodeBlock {
+                language,
+                indented,
+                ..
+            } => {
+                assert!(!*indented);
+                assert!(language.is_none());
+            }
+            other => panic!("expected plain fenced CodeBlock, got {other:?}"),
+        }
+
+        match &doc.blocks[4] {
+            Block::CodeBlock {
+                language,
+                indented,
+                ..
+            } => {
+                assert!(!*indented);
+                assert_eq!(language.as_deref(), Some("rust"));
+            }
+            other => panic!("expected rust fenced CodeBlock, got {other:?}"),
         }
     }
 }

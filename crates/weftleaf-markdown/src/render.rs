@@ -733,9 +733,14 @@ impl<'a> MarkdownView<'a> {
             Block::CodeBlock {
                 language,
                 code,
+                indented,
                 notice,
                 ..
             } => {
+                if *indented {
+                    return self.render_indented_code_block(block_id, code, top_pointer);
+                }
+
                 let mut view =
                     CodeBlockView::new(("md-code", block_id), language.clone(), code.clone(), t)
                         .notice(notice.clone());
@@ -1153,6 +1158,87 @@ impl<'a> MarkdownView<'a> {
                 html_card.into_any_element()
             }
         }
+    }
+
+    fn render_indented_code_block(
+        &self,
+        block_id: usize,
+        code: &str,
+        top_pointer: Option<BlockPointerCallback>,
+    ) -> AnyElement {
+        let t = &self.theme;
+        let fs = (t.base_font_size * 0.87).max(11.5);
+        let trimmed = code.trim_end_matches(['\r', '\n']);
+
+        let mut lines_col = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .w_full()
+            .min_w_0()
+            .gap(px(2.0));
+
+        if trimmed.is_empty() {
+            lines_col = lines_col.child(div().h(px(fs * 1.45)));
+        } else {
+            for raw_line in trimmed.split('\n') {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                if line.is_empty() {
+                    lines_col = lines_col.child(div().h(px(fs * 1.45)));
+                } else {
+                    let display = if line.contains('\t') {
+                        line.replace('\t', "    ")
+                    } else {
+                        line.to_string()
+                    };
+                    lines_col = lines_col.child(
+                        div()
+                            .max_w_full()
+                            .px(px(6.5))
+                            .py(px(2.0))
+                            .rounded(px(4.5))
+                            .bg(t.inline_code_bg)
+                            .font_family(t.mono_font_family.clone())
+                            .text_size(px(fs))
+                            .line_height(relative(1.5))
+                            .text_color(t.inline_code_text)
+                            .child(SharedString::from(display)),
+                    );
+                }
+            }
+        }
+
+        // Obsidian-style indented code line(s): subtle left indentation guide + compact inline-tinted
+        // monospace strip without a heavy fenced-code header bar or copy button.
+        let mut container = div()
+            .id(("md-indented-code", block_id))
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .my(px(4.0))
+            .pl(px(28.0))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(10.0))
+                    .top(px(2.0))
+                    .bottom(px(2.0))
+                    .w(px(1.0))
+                    .bg(t.border),
+            )
+            .child(lines_col);
+
+        if let Some(cb) = top_pointer {
+            container = container
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    cx.stop_propagation();
+                    cb(event.position, window, cx);
+                });
+        }
+
+        container.into_any_element()
     }
 
     fn render_block_tinted(

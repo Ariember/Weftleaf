@@ -9,11 +9,17 @@
 //! the source editor and live rendered [`MathView`] appear simultaneously so the user can inspect
 //! rendered output in real time while editing.
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui_kit::component::input::{
+    InputEvent, InputHit, InputHitArea, TextDecoration, Textarea, TextareaState,
+};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div, px, relative,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, canvas, div, px, relative, rgb, rgba,
 };
 use weftleaf_core::SourceId;
 use weftleaf_markdown::{
@@ -28,6 +34,15 @@ use crate::views::WeftleafApp;
 /// Maximum wrapped rows before an unusually long inline block scrolls internally.
 const INLINE_EDITOR_MAX_ROWS: usize = 28;
 
+/// Tracks a press-and-drag gesture that began on a rendered preview block before its inline
+/// `Textarea` was mounted, so the very first click lands at the exact character and dragging
+/// immediately selects text without needing a second click.
+struct PendingPointerDrag {
+    press_pos: Point<Pixels>,
+    anchor_offset: Option<usize>,
+    dragging: bool,
+}
+
 /// Active inline source-editing session for a single top-level Markdown block in the preview pane.
 pub struct InlineBlockEdit {
     pub source_id: SourceId,
@@ -37,10 +52,13 @@ pub struct InlineBlockEdit {
     pub synced_doc_len: usize,
     /// Keeps display-math live preview mounted while the user temporarily clears or edits `$$`.
     pub started_as_display_math: bool,
+    /// True when editing a single cell inside a rendered Markdown table.
+    pub is_table_cell: bool,
     pub input: Entity<TextareaState>,
     pub live_math: Option<LiveMathPreview>,
     /// True while synchronously forwarding an inline edit into the main `EditorState`.
     pub syncing_to_main: bool,
+    pointer_drag: Rc<RefCell<Option<PendingPointerDrag>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -176,11 +194,15 @@ impl WeftleafApp {
         };
 
         let initial = raw_slice.to_string();
+        let initial_decorations =
+            build_inline_source_decorations(raw_slice, self.palette.is_dark);
         let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .auto_grow(1, INLINE_EDITOR_MAX_ROWS)
                 .soft_wrap(true)
-                .default_value(initial)
+                .default_value(initial);
+            state.set_decorations(initial_decorations, cx);
+            state
         });
         input.update(cx, |state, cx| {
             state.set_selected_range(cursor_offset..cursor_offset, cx);
@@ -204,17 +226,67 @@ impl WeftleafApp {
             view.on_inline_block_observed(source_id, entity, cx);
         });
 
+        let pointer_drag = Rc::new(RefCell::new(
+            if activation.clicked_inline_math.is_none() {
+                activation.click_position.map(|press_pos| PendingPointerDrag {
+                    press_pos,
+                    anchor_offset: None,
+                    dragging: true,
+                })
+            } else {
+                None
+            },
+        ));
+
         self.inline_edit = Some(InlineBlockEdit {
             source_id,
             span: activation.span,
             synced_doc_len: doc_text.len(),
             started_as_display_math: activation.is_display_math,
+            is_table_cell: activation.is_table_cell,
             input,
             live_math,
             syncing_to_main: false,
+            pointer_drag,
             _subscriptions: vec![input_sub, observe_sub],
         });
         cx.notify();
+    }
+
+    /// Toggles a GFM task list checkbox (`[ ]` <-> `[x]`) directly in the document buffer without
+    /// opening raw Markdown source editing.
+    pub(crate) fn toggle_task_checkbox(
+        &mut self,
+        marker_span: SourceSpan,
+        next_checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.is_readonly() {
+            return;
+        }
+        let doc_text = self.editor.current_text(cx);
+        let Some(current) = marker_span.slice(&doc_text) else {
+            return;
+        };
+        if !matches!(current, "[ ]" | "[x]" | "[X]") {
+            return;
+        }
+        let replacement = if next_checked { "[x]" } else { "[ ]" };
+        if current == replacement {
+            return;
+        }
+        self.dismiss_inline_block_edit();
+        if self
+            .editor
+            .replace_byte_range(marker_span.range(), replacement, window, cx)
+        {
+            self.flush_active_document_if_dirty(window, cx);
+            cx.notify();
+        }
     }
 
     fn on_inline_block_observed(
@@ -257,28 +329,46 @@ impl WeftleafApp {
         }
         let is_readonly = session.is_readonly();
 
-        let Some((old_span, expected_doc_len, new_block_text, cursor, started_as_display_math)) =
-            self.inline_edit.as_ref().and_then(|edit| {
-                if edit.source_id != source_id {
-                    return None;
-                }
-                let state = edit.input.read(cx);
-                Some((
-                    edit.span,
-                    edit.synced_doc_len,
-                    state.value().to_string(),
-                    state.selected_range().end,
-                    edit.started_as_display_math,
-                ))
-            })
+        let Some((
+            old_span,
+            expected_doc_len,
+            raw_block_text,
+            cursor,
+            started_as_display_math,
+            is_table_cell,
+        )) = self.inline_edit.as_ref().and_then(|edit| {
+            if edit.source_id != source_id {
+                return None;
+            }
+            let state = edit.input.read(cx);
+            Some((
+                edit.span,
+                edit.synced_doc_len,
+                state.value().to_string(),
+                state.selected_range().end,
+                edit.started_as_display_math,
+                edit.is_table_cell,
+            ))
+        })
         else {
             return;
         };
 
+        let new_block_text = if is_table_cell {
+            sanitize_table_cell_text(&raw_block_text)
+        } else {
+            raw_block_text
+        };
+
         let next_math =
             extract_live_math_preview(&new_block_text, Some(cursor), started_as_display_math);
+        let next_decorations =
+            build_inline_source_decorations(&new_block_text, self.palette.is_dark);
         if let Some(edit) = self.inline_edit.as_mut() {
             edit.live_math = next_math;
+            edit.input.update(cx, |state, cx| {
+                state.set_decorations(next_decorations, cx);
+            });
         }
         if is_readonly {
             cx.notify();
@@ -344,37 +434,50 @@ impl WeftleafApp {
         self.flush_active_document_if_dirty(window, cx);
     }
 
-    /// Renders the inline source editor card (and simultaneous live math preview when editing a
-    /// display or inline math formula) to be spliced into [`weftleaf_markdown::MarkdownView`].
+    pub(crate) fn refresh_inline_edit_decorations(&self, cx: &mut App) {
+        let Some(edit) = self.inline_edit.as_ref() else {
+            return;
+        };
+        let is_dark = self.palette.is_dark;
+        let text = edit.input.read(cx).value().to_string();
+        let decorations = build_inline_source_decorations(&text, is_dark);
+        edit.input.update(cx, |state, cx| {
+            state.set_decorations(decorations, cx);
+        });
+    }
+
+    /// Renders the frameless inline source editor (and simultaneous live math preview when editing
+    /// a display or inline math formula) to be spliced into [`weftleaf_markdown::MarkdownView`].
+    ///
+    /// Returns `(span, is_table_cell, element)`.
     pub(crate) fn render_inline_block_editor(
         &self,
         source_id: SourceId,
         md_theme: &MarkdownTheme,
         readonly: bool,
         cx: &Context<Self>,
-    ) -> Option<(SourceSpan, AnyElement)> {
+    ) -> Option<(SourceSpan, bool, AnyElement)> {
         let edit = self.inline_edit.as_ref()?;
         if edit.source_id != source_id {
             return None;
         }
 
-        let p = self.palette;
-        let source_bg = p.accent_soft.opacity(if p.is_dark { 0.44 } else { 0.56 });
-        let outer_border = p.accent.opacity(if p.is_dark { 0.36 } else { 0.26 });
-        let zoom = self.user_config.ui_zoom;
-        let source_font_size = (self.user_config.editor_font_size * zoom).clamp(11.0, 32.0);
-        let source_line_height = self.user_config.editor_line_height.clamp(1.35, 1.85);
-        let live_math = edit.live_math.clone();
-
-        let status_label = if readonly {
-            "只读源码"
-        } else if live_math.as_ref().is_some_and(LiveMathPreview::is_display) {
-            "数学公式源码 · 下方实时渲染"
-        } else if live_math.is_some() {
-            "源码编辑 · 行内公式实时预览"
+        let current_text = edit.input.read(cx).value();
+        let typo = if edit.is_table_cell {
+            InlineBlockTypography {
+                font_family: md_theme.body_font_family.clone(),
+                font_size: (md_theme.base_font_size - 1.5).max(11.0),
+                font_weight: FontWeight::NORMAL,
+                line_height: 1.48,
+                text_color: md_theme.text_primary,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                is_blockquote: false,
+            }
         } else {
-            "源码编辑"
+            detect_block_typography(current_text.as_ref(), md_theme)
         };
+        let live_math = edit.live_math.clone();
 
         let weak_for_paste = cx.entity().downgrade();
         let input_for_paste = edit.input.clone();
@@ -383,10 +486,11 @@ impl WeftleafApp {
             .bordered(false)
             .readonly(readonly)
             .w_full()
-            .font_family(md_theme.mono_font_family.clone())
-            .text_size(px(source_font_size))
-            .line_height(relative(source_line_height))
-            .text_color(p.text_primary)
+            .font_family(typo.font_family)
+            .text_size(px(typo.font_size))
+            .font_weight(typo.font_weight)
+            .line_height(relative(typo.line_height))
+            .text_color(typo.text_color)
             .on_paste(move |clipboard, window, cx| {
                 weak_for_paste
                     .update(cx, |view, cx| {
@@ -400,49 +504,115 @@ impl WeftleafApp {
                     .unwrap_or(false)
             });
 
-        let source_section = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .bg(source_bg)
-            .border_l_2()
-            .border_color(p.accent)
-            .px(px(6.0))
-            .pt(px(4.0))
-            .pb(px(2.0))
-            .child(textarea)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(8.0))
-                    .pt(px(2.0))
-                    .pb(px(3.0))
-                    .text_size(px(10.5))
-                    .text_color(md_theme.text_muted)
-                    .child(status_label)
-                    .child("Esc 或点击空白处恢复"),
-            );
+        let mut editor_row = div().flex().flex_col().w_full().child(textarea);
+        if typo.is_blockquote {
+            editor_row = editor_row
+                .border_l_2()
+                .border_color(md_theme.blockquote_bar)
+                .pl(px(12.0));
+        }
 
-        let mut card = div()
+        let mut container = div()
             .id("md-inline-block-editor")
             .flex()
             .flex_col()
             .w_full()
-            .my(px(6.0))
-            .rounded(radius::MD)
-            .border_1()
-            .border_color(outer_border)
-            .overflow_hidden()
+            .mt(px(typo.margin_top))
+            .mb(px(typo.margin_bottom))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
             .on_click(|_, _, cx| {
                 cx.stop_propagation();
             })
-            .child(source_section);
+            .child(editor_row);
+
+        if edit.pointer_drag.borrow().is_some() {
+            let drag_state = Rc::clone(&edit.pointer_drag);
+            let input_for_drag = edit.input.clone();
+            container = container.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let bottom_y = bounds.origin.y;
+                        let need_anchor = drag_state
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|d| d.anchor_offset.is_none());
+                        if need_anchor {
+                            let (press_pos, dragging) = {
+                                let guard = drag_state.borrow();
+                                match guard.as_ref() {
+                                    Some(d) => (d.press_pos, d.dragging),
+                                    None => return,
+                                }
+                            };
+                            let anchor = resolve_pointer_offset(
+                                input_for_drag.read(cx),
+                                press_pos,
+                                bottom_y,
+                            );
+                            if let Some(d) = drag_state.borrow_mut().as_mut() {
+                                d.anchor_offset = Some(anchor);
+                            }
+                            let head = if dragging {
+                                resolve_pointer_offset(
+                                    input_for_drag.read(cx),
+                                    window.mouse_position(),
+                                    bottom_y,
+                                )
+                            } else {
+                                anchor
+                            };
+                            let (range, reversed) = ordered_selection(anchor, head);
+                            let input_deferred = input_for_drag.clone();
+                            window.defer(cx, move |_window, cx| {
+                                input_deferred.update(cx, |state, cx| {
+                                    state.set_selected_range_with_direction(range, reversed, cx);
+                                });
+                            });
+                        }
+
+                        if drag_state.borrow().as_ref().is_some_and(|d| d.dragging) {
+                            let drag_move = Rc::clone(&drag_state);
+                            let input_move = input_for_drag.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, _phase, _window, cx| {
+                                let anchor = {
+                                    let mut guard = drag_move.borrow_mut();
+                                    let Some(d) = guard.as_mut() else {
+                                        return;
+                                    };
+                                    if !d.dragging {
+                                        return;
+                                    }
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        *guard = None;
+                                        return;
+                                    }
+                                    d.anchor_offset
+                                };
+                                let head = resolve_pointer_offset(
+                                    input_move.read(cx),
+                                    event.position,
+                                    bottom_y,
+                                );
+                                let anchor = anchor.unwrap_or(head);
+                                let (range, reversed) = ordered_selection(anchor, head);
+                                input_move.update(cx, |state, cx| {
+                                    state.set_selected_range_with_direction(range, reversed, cx);
+                                });
+                            });
+
+                            let drag_up = Rc::clone(&drag_state);
+                            window.on_mouse_event(move |_event: &MouseUpEvent, _phase, _window, _cx| {
+                                *drag_up.borrow_mut() = None;
+                            });
+                        }
+                    },
+                )
+                .size_0(),
+            );
+        }
 
         if let Some(preview) = live_math {
             let input_for_refocus = edit.input.clone();
@@ -460,10 +630,8 @@ impl WeftleafApp {
                     div()
                         .id("md-inline-math-live-display")
                         .w_full()
-                        .bg(md_theme.bg)
-                        .border_t_1()
-                        .border_color(md_theme.border_subtle)
-                        .py(px(12.0))
+                        .mt(px(6.0))
+                        .py(px(10.0))
                         .overflow_x_scroll()
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
@@ -503,11 +671,11 @@ impl WeftleafApp {
                         .items_center()
                         .gap(px(10.0))
                         .w_full()
-                        .bg(md_theme.bg)
-                        .border_t_1()
-                        .border_color(md_theme.border_subtle)
-                        .px(px(12.0))
-                        .py(px(8.0))
+                        .mt(px(6.0))
+                        .rounded(radius::SM)
+                        .bg(md_theme.surface_subtle)
+                        .px(px(10.0))
+                        .py(px(6.0))
                         .overflow_x_scroll()
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
@@ -521,9 +689,7 @@ impl WeftleafApp {
                                 .px(px(6.0))
                                 .py(px(1.5))
                                 .rounded(radius::XS)
-                                .bg(md_theme.surface_subtle)
-                                .border_1()
-                                .border_color(md_theme.border_subtle)
+                                .bg(md_theme.bg)
                                 .text_size(px(10.5))
                                 .text_color(md_theme.text_muted)
                                 .child("公式预览"),
@@ -531,10 +697,866 @@ impl WeftleafApp {
                         .child(body)
                 }
             };
-            card = card.child(math_panel);
+            container = container.child(math_panel);
         }
 
-        Some((edit.span, card.into_any_element()))
+        Some((edit.span, edit.is_table_cell, container.into_any_element()))
+    }
+}
+
+fn sanitize_table_cell_text(raw: &str) -> String {
+    if !raw.contains(['\n', '\r']) {
+        return raw.to_string();
+    }
+    raw.replace("\r\n", " ").replace(['\n', '\r'], " ")
+}
+
+fn resolve_pointer_offset(
+    state: &TextareaState,
+    position: Point<Pixels>,
+    editor_bottom_y: Pixels,
+) -> usize {
+    if let Some(InputHit {
+        area: InputHitArea::Text { offset, .. },
+        ..
+    }) = state.hit_test(position)
+    {
+        return offset;
+    }
+    if position.y >= editor_bottom_y {
+        state.value().len()
+    } else {
+        0
+    }
+}
+
+fn ordered_selection(anchor: usize, head: usize) -> (std::ops::Range<usize>, bool) {
+    if head < anchor {
+        (head..anchor, true)
+    } else {
+        (anchor..head, false)
+    }
+}
+
+struct InlineBlockTypography {
+    font_family: SharedString,
+    font_size: f32,
+    font_weight: FontWeight,
+    line_height: f32,
+    text_color: Hsla,
+    margin_top: f32,
+    margin_bottom: f32,
+    is_blockquote: bool,
+}
+
+fn detect_block_typography(text: &str, md_theme: &MarkdownTheme) -> InlineBlockTypography {
+    let trimmed_start = text.trim_start_matches([' ', '\t']);
+
+    // Single-line ATX heading matches the rendered heading's typography seamlessly.
+    if !text.contains('\n')
+        && let Some(level) = parse_atx_heading_level(trimmed_start)
+    {
+        let (scale, mt, mb, weight) = match level {
+            1 => (1.50, 18.0, 8.0, FontWeight::BOLD),
+            2 => (1.28, 18.0, 6.0, FontWeight::BOLD),
+            3 => (1.12, 14.0, 5.0, FontWeight::SEMIBOLD),
+            4 => (1.03, 12.0, 4.0, FontWeight::SEMIBOLD),
+            5 => (0.96, 10.0, 4.0, FontWeight::SEMIBOLD),
+            _ => (0.90, 8.0, 4.0, FontWeight::MEDIUM),
+        };
+        let color = if level <= 4 {
+            md_theme.text_heading
+        } else {
+            md_theme.text_secondary
+        };
+        return InlineBlockTypography {
+            font_family: md_theme.body_font_family.clone(),
+            font_size: md_theme.base_font_size * scale,
+            font_weight: weight,
+            line_height: 1.38,
+            text_color: color,
+            margin_top: mt,
+            margin_bottom: mb,
+            is_blockquote: false,
+        };
+    }
+
+    // Fenced code blocks, display math, frontmatter, and Markdown tables use monospace.
+    let is_mono_block = trimmed_start.starts_with("```")
+        || trimmed_start.starts_with("~~~")
+        || trimmed_start.starts_with("$$")
+        || trimmed_start.starts_with('|')
+        || (text.contains('\n') && trimmed_start.starts_with("---"));
+
+    if is_mono_block {
+        return InlineBlockTypography {
+            font_family: md_theme.mono_font_family.clone(),
+            font_size: (md_theme.base_font_size * 0.92).clamp(11.0, 28.0),
+            font_weight: FontWeight::NORMAL,
+            line_height: 1.55,
+            text_color: md_theme.text_primary,
+            margin_top: 4.0,
+            margin_bottom: 4.0,
+            is_blockquote: false,
+        };
+    }
+
+    let is_blockquote = trimmed_start.starts_with('>');
+    InlineBlockTypography {
+        font_family: md_theme.body_font_family.clone(),
+        font_size: md_theme.base_font_size,
+        font_weight: FontWeight::NORMAL,
+        line_height: md_theme.line_height_ratio.clamp(1.35, 1.95),
+        text_color: md_theme.text_primary,
+        margin_top: 4.0,
+        margin_bottom: 4.0,
+        is_blockquote,
+    }
+}
+
+fn parse_atx_heading_level(line: &str) -> Option<u8> {
+    let bytes = line.as_bytes();
+    let mut hashes = 0usize;
+    while hashes < bytes.len() && hashes < 6 && bytes[hashes] == b'#' {
+        hashes += 1;
+    }
+    if hashes == 0 {
+        return None;
+    }
+    match bytes.get(hashes) {
+        None | Some(b' ' | b'\t') => Some(hashes as u8),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineSyntaxColors {
+    md_syntax: Hsla,
+    latex_bg: Hsla,
+    latex_delim: Hsla,
+    latex_cmd: Hsla,
+    latex_script_op: Hsla,
+    latex_ident: Hsla,
+    latex_number: Hsla,
+    latex_brace: Hsla,
+    latex_operator: Hsla,
+    latex_comment: Hsla,
+}
+
+impl InlineSyntaxColors {
+    fn for_theme(is_dark: bool) -> Self {
+        if is_dark {
+            Self {
+                md_syntax: rgb(0x6B7280).into(),
+                latex_bg: rgba(0xA78BFA22).into(),
+                latex_delim: rgb(0xC4B5FD).into(),
+                latex_cmd: rgb(0xF472B6).into(),
+                latex_script_op: rgb(0xFB7185).into(),
+                latex_ident: rgb(0x2DD4BF).into(),
+                latex_number: rgb(0xFB923C).into(),
+                latex_brace: rgb(0x94A3B8).into(),
+                latex_operator: rgb(0xCBD5E1).into(),
+                latex_comment: rgb(0x64748B).into(),
+            }
+        } else {
+            Self {
+                md_syntax: rgb(0x9CA3AF).into(),
+                latex_bg: rgba(0x7C3AED16).into(),
+                latex_delim: rgb(0x7C3AED).into(),
+                latex_cmd: rgb(0xD62865).into(),
+                latex_script_op: rgb(0xD62865).into(),
+                latex_ident: rgb(0x0D9488).into(),
+                latex_number: rgb(0xC2410C).into(),
+                latex_brace: rgb(0x64748B).into(),
+                latex_operator: rgb(0x475569).into(),
+                latex_comment: rgb(0x94A3B8).into(),
+            }
+        }
+    }
+}
+
+fn fg_style(color: Hsla) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(color),
+        ..HighlightStyle::default()
+    }
+}
+
+fn bg_style(color: Hsla) -> HighlightStyle {
+    HighlightStyle {
+        background_color: Some(color),
+        ..HighlightStyle::default()
+    }
+}
+
+/// Computes Markdown (muted gray syntax markers) and LaTeX (colorful math tokens) decorations for
+/// the frameless inline preview source editor.
+fn build_inline_source_decorations(text: &str, is_dark: bool) -> Vec<TextDecoration> {
+    let colors = InlineSyntaxColors::for_theme(is_dark);
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+
+    // (fence_char, fence_len, is_math_fence)
+    let mut code_fence: Option<(u8, usize, bool)> = None;
+    let mut in_display_math = false;
+
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| pos + rel);
+        let content_end = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let line = &text[line_start..content_end];
+
+        if let Some((fence_ch, fence_len, is_math_fence)) = code_fence {
+            if is_closing_code_fence(line, fence_ch, fence_len) {
+                push_decoration(&mut out, line_start..content_end, fg_style(colors.md_syntax));
+                code_fence = None;
+            } else if is_math_fence {
+                highlight_latex_body(text, line_start, content_end, &colors, &mut out);
+            }
+        } else if in_display_math {
+            let trimmed = line.trim();
+            if trimmed == "$$" {
+                if let Some(rel) = line.find("$$") {
+                    let s = line_start + rel;
+                    push_decoration(&mut out, s..s + 2, fg_style(colors.latex_delim));
+                }
+                in_display_math = false;
+            } else {
+                highlight_latex_body(text, line_start, content_end, &colors, &mut out);
+            }
+        } else if let Some((fence_ch, fence_len, is_math_fence)) = parse_opening_code_fence(line) {
+            push_decoration(&mut out, line_start..content_end, fg_style(colors.md_syntax));
+            code_fence = Some((fence_ch, fence_len, is_math_fence));
+        } else if line.trim() == "$$" {
+            if let Some(rel) = line.find("$$") {
+                let s = line_start + rel;
+                push_decoration(&mut out, s..s + 2, fg_style(colors.latex_delim));
+            }
+            in_display_math = true;
+        } else if is_horizontal_rule(line) || is_table_separator_row(line) {
+            push_decoration(&mut out, line_start..content_end, fg_style(colors.md_syntax));
+        } else {
+            let inline_start = highlight_line_prefixes(text, line_start, content_end, &colors, &mut out);
+            let is_table_row = line.trim_start().starts_with('|');
+            highlight_inline_markdown_and_latex(
+                text,
+                inline_start,
+                content_end,
+                is_table_row,
+                &colors,
+                &mut out,
+            );
+        }
+
+        pos = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+    }
+
+    out
+}
+
+fn push_decoration(
+    out: &mut Vec<TextDecoration>,
+    range: std::ops::Range<usize>,
+    style: HighlightStyle,
+) {
+    if range.start < range.end {
+        out.push(TextDecoration::new(range, style));
+    }
+}
+
+fn parse_opening_code_fence(line: &str) -> Option<(u8, usize, bool)> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let ch = *bytes.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = bytes.iter().take_while(|&&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed[len..].trim();
+    if ch == b'`' && info.contains('`') {
+        return None;
+    }
+    let lang = info.split_whitespace().next().unwrap_or("");
+    let is_math = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "math" | "latex" | "katex"
+    );
+    Some((ch, len, is_math))
+}
+
+fn is_closing_code_fence(line: &str, fence_ch: u8, min_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let len = bytes.iter().take_while(|&&b| b == fence_ch).count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let first = match trimmed.as_bytes().first().copied() {
+        Some(ch @ (b'-' | b'*' | b'_')) => ch,
+        _ => return false,
+    };
+    let mut count = 0usize;
+    for &b in trimmed.as_bytes() {
+        if b == first {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_table_separator_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+}
+
+/// Highlights leading Markdown block markers (`>`, `##`, `-`, `1.`, `[x]`, `[^id]:`) in muted gray
+/// and returns the byte offset where inline scanning should begin.
+fn highlight_line_prefixes(
+    text: &str,
+    line_start: usize,
+    line_end: usize,
+    colors: &InlineSyntaxColors,
+    out: &mut Vec<TextDecoration>,
+) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = line_start;
+
+    // 1. Blockquote markers (`>`) — may be nested (`> > `)
+    loop {
+        let mut j = i;
+        while j < line_end && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j < line_end && bytes[j] == b'>' {
+            push_decoration(out, j..j + 1, fg_style(colors.md_syntax));
+            i = j + 1;
+            if i < line_end && bytes[i] == b' ' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Skip leading indentation before heading/list/footnote markers
+    let mut cur = i;
+    while cur < line_end && matches!(bytes[cur], b' ' | b'\t') {
+        cur += 1;
+    }
+
+    // 2. ATX heading (`#`..`######` + space/end)
+    if let Some(level) = parse_atx_heading_level(&text[cur..line_end]) {
+        let hash_end = cur + usize::from(level);
+        push_decoration(out, cur..hash_end, fg_style(colors.md_syntax));
+
+        // Optional closing ATX hashes (` ##`)
+        let trimmed_end = text[hash_end..line_end].trim_end_matches([' ', '\t']).len() + hash_end;
+        let mut back = trimmed_end;
+        while back > hash_end && bytes[back - 1] == b'#' {
+            back -= 1;
+        }
+        if back < trimmed_end && back > hash_end && matches!(bytes[back - 1], b' ' | b'\t') {
+            push_decoration(out, back..trimmed_end, fg_style(colors.md_syntax));
+        }
+        return hash_end;
+    }
+
+    // 3. Footnote definition `[^id]:`
+    if cur + 3 < line_end && bytes[cur] == b'[' && bytes[cur + 1] == b'^' {
+        if let Some(rel) = text[cur + 2..line_end].find("]:") {
+            let close = cur + 2 + rel;
+            push_decoration(out, cur..cur + 2, fg_style(colors.md_syntax));
+            push_decoration(out, close..close + 2, fg_style(colors.md_syntax));
+            return close + 2;
+        }
+    }
+
+    // 4. Unordered list marker (`- `, `* `, `+ `)
+    if cur + 1 < line_end
+        && matches!(bytes[cur], b'-' | b'*' | b'+')
+        && matches!(bytes[cur + 1], b' ' | b'\t')
+    {
+        push_decoration(out, cur..cur + 1, fg_style(colors.md_syntax));
+        cur += 2;
+        cur = highlight_task_checkbox(bytes, cur, line_end, colors, out);
+        return cur;
+    }
+
+    // 5. Ordered list marker (`1. `, `2) `)
+    let digit_start = cur;
+    while cur < line_end && bytes[cur].is_ascii_digit() {
+        cur += 1;
+    }
+    if cur > digit_start
+        && cur + 1 < line_end
+        && matches!(bytes[cur], b'.' | b')')
+        && matches!(bytes[cur + 1], b' ' | b'\t')
+    {
+        push_decoration(out, digit_start..cur + 1, fg_style(colors.md_syntax));
+        cur += 2;
+        cur = highlight_task_checkbox(bytes, cur, line_end, colors, out);
+        return cur;
+    }
+
+    i
+}
+
+fn highlight_task_checkbox(
+    bytes: &[u8],
+    mut cur: usize,
+    line_end: usize,
+    colors: &InlineSyntaxColors,
+    out: &mut Vec<TextDecoration>,
+) -> usize {
+    while cur < line_end && bytes[cur] == b' ' {
+        cur += 1;
+    }
+    if cur + 3 <= line_end
+        && bytes[cur] == b'['
+        && matches!(bytes[cur + 1], b' ' | b'x' | b'X')
+        && bytes[cur + 2] == b']'
+        && (cur + 3 == line_end || matches!(bytes[cur + 3], b' ' | b'\t'))
+    {
+        push_decoration(out, cur..cur + 3, fg_style(colors.md_syntax));
+        return cur + 3;
+    }
+    cur
+}
+
+fn highlight_inline_markdown_and_latex(
+    text: &str,
+    start: usize,
+    end: usize,
+    is_table_row: bool,
+    colors: &InlineSyntaxColors,
+    out: &mut Vec<TextDecoration>,
+) {
+    let bytes = text.as_bytes();
+    let mut i = start;
+
+    while i < end {
+        let b = bytes[i];
+
+        // 1. Backslash escape (`\*`, `\$`, `\[`, etc.)
+        if b == b'\\' && i + 1 < end && bytes[i + 1].is_ascii_punctuation() {
+            push_decoration(out, i..i + 1, fg_style(colors.md_syntax));
+            i += 2;
+            continue;
+        }
+
+        // 2. Inline code (`` `...` ``)
+        if b == b'`' {
+            let tick_len = bytes[i..end].iter().take_while(|&&c| c == b'`').count();
+            let content_start = i + tick_len;
+            if let Some(close_start) = find_matching_backticks(bytes, content_start, end, tick_len) {
+                push_decoration(out, i..content_start, fg_style(colors.md_syntax));
+                push_decoration(
+                    out,
+                    close_start..close_start + tick_len,
+                    fg_style(colors.md_syntax),
+                );
+                i = close_start + tick_len;
+                continue;
+            }
+            i = content_start;
+            continue;
+        }
+
+        // 3. Single-line display math (`$$...$$`) or inline math (`$...$`)
+        if b == b'$' {
+            if i + 1 < end && bytes[i + 1] == b'$' {
+                if let Some(close_start) = find_closing_double_dollar(bytes, i + 2, end) {
+                    push_decoration(out, i..i + 2, fg_style(colors.latex_delim));
+                    push_decoration(out, i + 2..close_start, bg_style(colors.latex_bg));
+                    highlight_latex_body(text, i + 2, close_start, colors, out);
+                    push_decoration(
+                        out,
+                        close_start..close_start + 2,
+                        fg_style(colors.latex_delim),
+                    );
+                    i = close_start + 2;
+                    continue;
+                }
+            } else if i + 1 < end && !matches!(bytes[i + 1], b' ' | b'\t') {
+                if let Some(close_pos) = find_closing_single_dollar(bytes, i + 1, end) {
+                    push_decoration(out, i..i + 1, fg_style(colors.latex_delim));
+                    push_decoration(out, i + 1..close_pos, bg_style(colors.latex_bg));
+                    highlight_latex_body(text, i + 1, close_pos, colors, out);
+                    push_decoration(out, close_pos..close_pos + 1, fg_style(colors.latex_delim));
+                    i = close_pos + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // 4. Wikilink `[[target|alias]]` or embed `![[target]]`
+        if (b == b'!' && i + 2 < end && bytes[i + 1] == b'[' && bytes[i + 2] == b'[')
+            || (b == b'[' && i + 1 < end && bytes[i + 1] == b'[')
+        {
+            let open_len = if b == b'!' { 3 } else { 2 };
+            if let Some(rel_close) = text[i + open_len..end].find("]]") {
+                let close = i + open_len + rel_close;
+                push_decoration(out, i..i + open_len, fg_style(colors.md_syntax));
+                if let Some(pipe_rel) = text[i + open_len..close].find('|') {
+                    let pipe = i + open_len + pipe_rel;
+                    push_decoration(out, pipe..pipe + 1, fg_style(colors.md_syntax));
+                }
+                push_decoration(out, close..close + 2, fg_style(colors.md_syntax));
+                i = close + 2;
+                continue;
+            }
+        }
+
+        // 5. Markdown image/link `![alt](url)` or `[text](url)`
+        if (b == b'!' && i + 1 < end && bytes[i + 1] == b'[') || b == b'[' {
+            let open_len = if b == b'!' { 2 } else { 1 };
+            if let Some((close_bracket, close_paren)) =
+                find_markdown_link_bounds(bytes, i + open_len, end)
+            {
+                push_decoration(out, i..i + open_len, fg_style(colors.md_syntax));
+                // Recursively highlight inline syntax inside link label
+                highlight_inline_markdown_and_latex(
+                    text,
+                    i + open_len,
+                    close_bracket,
+                    false,
+                    colors,
+                    out,
+                );
+                // Gray out `](url)`
+                push_decoration(out, close_bracket..close_paren + 1, fg_style(colors.md_syntax));
+                i = close_paren + 1;
+                continue;
+            }
+        }
+
+        // 6. Table pipe `|`
+        if is_table_row && b == b'|' {
+            push_decoration(out, i..i + 1, fg_style(colors.md_syntax));
+            i += 1;
+            continue;
+        }
+
+        // 7. Paired inline delimiters (`***`, `___`, `**`, `__`, `~~`, `==`, `*`, `_`)
+        if matches!(b, b'*' | b'_' | b'~' | b'=') {
+            let run_len = bytes[i..end].iter().take_while(|&&c| c == b).count();
+            let valid_delim = match b {
+                b'*' => run_len <= 3,
+                b'_' => {
+                    let prev_alnum = i > start && bytes[i - 1].is_ascii_alphanumeric();
+                    let next_alnum =
+                        i + run_len < end && bytes[i + run_len].is_ascii_alphanumeric();
+                    run_len <= 3 && !(prev_alnum && next_alnum)
+                }
+                b'~' | b'=' => run_len == 2,
+                _ => false,
+            };
+            if valid_delim && i + run_len < end && !matches!(bytes[i + run_len], b' ' | b'\t') {
+                if let Some(close_pos) =
+                    find_closing_inline_delim(bytes, i + run_len, end, b, run_len)
+                {
+                    push_decoration(out, i..i + run_len, fg_style(colors.md_syntax));
+                    highlight_inline_markdown_and_latex(
+                        text,
+                        i + run_len,
+                        close_pos,
+                        is_table_row,
+                        colors,
+                        out,
+                    );
+                    push_decoration(
+                        out,
+                        close_pos..close_pos + run_len,
+                        fg_style(colors.md_syntax),
+                    );
+                    i = close_pos + run_len;
+                    continue;
+                }
+            }
+            i += run_len;
+            continue;
+        }
+
+        // Advance safely by one UTF-8 character
+        let ch_len = text[i..end].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+}
+
+fn find_matching_backticks(bytes: &[u8], mut i: usize, end: usize, tick_len: usize) -> Option<usize> {
+    while i < end {
+        if bytes[i] == b'`' {
+            let run = bytes[i..end].iter().take_while(|&&c| c == b'`').count();
+            if run == tick_len {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_closing_double_dollar(bytes: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    while i + 1 < end {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_single_dollar(bytes: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    let start = i;
+    while i < end {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if i > start
+                && !matches!(bytes[i - 1], b' ' | b'\t')
+                && (i + 1 >= end || bytes[i + 1] != b'$')
+            {
+                return Some(i);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_markdown_link_bounds(bytes: &[u8], mut i: usize, end: usize) -> Option<(usize, usize)> {
+    let mut bracket_depth = 1usize;
+    let mut close_bracket = None;
+    while i < end {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+        } else if bytes[i] == b']' {
+            bracket_depth -= 1;
+            if bracket_depth == 0 {
+                close_bracket = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let close_bracket = close_bracket?;
+    if close_bracket + 1 >= end || bytes[close_bracket + 1] != b'(' {
+        return None;
+    }
+    let mut paren_depth = 1usize;
+    let mut j = close_bracket + 2;
+    while j < end {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'(' {
+            paren_depth += 1;
+        } else if bytes[j] == b')' {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                return Some((close_bracket, j));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_inline_delim(
+    bytes: &[u8],
+    mut i: usize,
+    end: usize,
+    delim: u8,
+    run_len: usize,
+) -> Option<usize> {
+    let start = i;
+    while i < end {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        // Skip inline code & inline math while searching for closing emphasis marker
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..end].iter().take_while(|&&c| c == b'`').count();
+            if let Some(close) = find_matching_backticks(bytes, i + ticks, end, ticks) {
+                i = close + ticks;
+                continue;
+            }
+        }
+        if bytes[i] == b'$' {
+            if let Some(close) = find_closing_single_dollar(bytes, i + 1, end) {
+                i = close + 1;
+                continue;
+            }
+        }
+        if bytes[i] == delim {
+            let count = bytes[i..end].iter().take_while(|&&c| c == delim).count();
+            if count == run_len && i > start && !matches!(bytes[i - 1], b' ' | b'\t') {
+                if delim == b'_' && i + count < end && bytes[i + count].is_ascii_alphanumeric() {
+                    i += count;
+                    continue;
+                }
+                return Some(i);
+            }
+            i += count;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Highlights LaTeX source tokens in distinct colors:
+/// - `\command` / `\_` / `\ ` in rose/magenta
+/// - `_` / `^` in rose/magenta
+/// - identifiers (`f`, `c`, `meas`, `Hz`) in teal
+/// - numbers in amber/orange
+/// - braces / brackets `{ } [ ] ( )` in slate gray
+/// - operators `= + - , ; & ...` in dark slate
+/// - `%` comments in muted gray
+fn highlight_latex_body(
+    text: &str,
+    start: usize,
+    end: usize,
+    colors: &InlineSyntaxColors,
+    out: &mut Vec<TextDecoration>,
+) {
+    let bytes = text.as_bytes();
+    let mut i = start;
+
+    while i < end {
+        let b = bytes[i];
+
+        // Comment `% ...`
+        if b == b'%' {
+            push_decoration(out, i..end, fg_style(colors.latex_comment));
+            break;
+        }
+
+        // Control sequence `\command` or escaped symbol `\ `, `\\`, `\{`
+        if b == b'\\' {
+            let cmd_start = i;
+            i += 1;
+            if i < end {
+                if bytes[i].is_ascii_alphabetic() {
+                    while i < end && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    if i < end && bytes[i] == b'*' {
+                        i += 1;
+                    }
+                } else {
+                    let ch_len = text[i..end].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            }
+            push_decoration(out, cmd_start..i, fg_style(colors.latex_cmd));
+            continue;
+        }
+
+        // Subscript / superscript operators
+        if b == b'_' || b == b'^' {
+            push_decoration(out, i..i + 1, fg_style(colors.latex_script_op));
+            i += 1;
+            continue;
+        }
+
+        // Braces and grouping delimiters
+        if matches!(b, b'{' | b'}' | b'[' | b']' | b'(' | b')') {
+            push_decoration(out, i..i + 1, fg_style(colors.latex_brace));
+            i += 1;
+            continue;
+        }
+
+        // Numbers (including decimal point between digits)
+        if b.is_ascii_digit() {
+            let num_start = i;
+            i += 1;
+            while i < end
+                && (bytes[i].is_ascii_digit()
+                    || (bytes[i] == b'.' && i + 1 < end && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            push_decoration(out, num_start..i, fg_style(colors.latex_number));
+            continue;
+        }
+
+        // Variables / identifiers
+        if b.is_ascii_alphabetic() {
+            let id_start = i;
+            i += 1;
+            while i < end && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            push_decoration(out, id_start..i, fg_style(colors.latex_ident));
+            continue;
+        }
+
+        // Operators & punctuation
+        if matches!(
+            b,
+            b'=' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b',' | b';' | b'&' | b'!' | b'|'
+                | b':' | b'\'' | b'~'
+        ) {
+            push_decoration(out, i..i + 1, fg_style(colors.latex_operator));
+            i += 1;
+            continue;
+        }
+
+        let ch_len = text[i..end].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
     }
 }
 
@@ -575,5 +1597,115 @@ mod tests {
 
         // Out-of-bounds span is safely rejected
         assert_eq!(compute_replaced_span(SourceSpan::new(10, 50), 40, 5), None);
+    }
+
+    #[test]
+    fn highlights_markdown_heading_and_inline_markers_in_gray() {
+        let colors = InlineSyntaxColors::for_theme(false);
+        let text = "## 一、元器件清单 **3 dB** 与 `RC` 选型";
+        let decs = build_inline_source_decorations(text, false);
+
+        let gray_slices: Vec<&str> = decs
+            .iter()
+            .filter(|d| d.style.color == Some(colors.md_syntax))
+            .map(|d| &text[d.range.clone()])
+            .collect();
+
+        assert!(gray_slices.contains(&"##"), "heading hashes should be gray");
+        assert_eq!(
+            gray_slices.iter().filter(|&&s| s == "**").count(),
+            2,
+            "both bold markers should be gray"
+        );
+        assert_eq!(
+            gray_slices.iter().filter(|&&s| s == "`").count(),
+            2,
+            "both inline code backticks should be gray"
+        );
+    }
+
+    #[test]
+    fn highlights_inline_latex_with_colorful_tokens_and_soft_bg() {
+        let colors = InlineSyntaxColors::for_theme(false);
+        let text = r"> 录 $f_{c,\text{meas}}=\underline{\qquad}\ \text{Hz}$。";
+        let decs = build_inline_source_decorations(text, false);
+
+        // Blockquote marker `>` is gray
+        assert!(decs.iter().any(|d| {
+            &text[d.range.clone()] == ">" && d.style.color == Some(colors.md_syntax)
+        }));
+        // Both `$` delimiters are purple
+        assert_eq!(
+            decs.iter()
+                .filter(|d| {
+                    &text[d.range.clone()] == "$" && d.style.color == Some(colors.latex_delim)
+                })
+                .count(),
+            2
+        );
+        // Commands `\text`, `\underline`, `\qquad` are highlighted in command color
+        for cmd in [r"\text", r"\underline", r"\qquad", r"\ "] {
+            assert!(
+                decs.iter().any(|d| {
+                    &text[d.range.clone()] == cmd && d.style.color == Some(colors.latex_cmd)
+                }),
+                "expected LaTeX command {cmd} to be highlighted"
+            );
+        }
+        // Identifiers `f`, `c`, `meas`, `Hz` are highlighted in ident color
+        for ident in ["f", "c", "meas", "Hz"] {
+            assert!(
+                decs.iter().any(|d| {
+                    &text[d.range.clone()] == ident && d.style.color == Some(colors.latex_ident)
+                }),
+                "expected LaTeX identifier {ident} to be highlighted"
+            );
+        }
+        // Soft background tint covers the inline formula body
+        assert!(decs.iter().any(|d| d.style.background_color == Some(colors.latex_bg)));
+    }
+
+    #[test]
+    fn highlights_display_math_and_respects_utf8_boundaries() {
+        let colors = InlineSyntaxColors::for_theme(true);
+        let text = "$$\nf_c = \\frac{1}{2\\pi R C} % 截止频率\n$$";
+        let decs = build_inline_source_decorations(text, true);
+
+        for d in &decs {
+            assert!(d.range.start < d.range.end);
+            assert!(d.range.end <= text.len());
+            assert!(text.is_char_boundary(d.range.start));
+            assert!(text.is_char_boundary(d.range.end));
+        }
+        assert_eq!(
+            decs.iter()
+                .filter(|d| {
+                    &text[d.range.clone()] == "$$" && d.style.color == Some(colors.latex_delim)
+                })
+                .count(),
+            2
+        );
+        assert!(decs.iter().any(|d| {
+            &text[d.range.clone()] == "\\frac" && d.style.color == Some(colors.latex_cmd)
+        }));
+        assert!(decs.iter().any(|d| {
+            &text[d.range.clone()] == "% 截止频率" && d.style.color == Some(colors.latex_comment)
+        }));
+    }
+
+    #[test]
+    fn detects_heading_and_blockquote_typography() {
+        let theme = MarkdownTheme::light();
+        let h2 = detect_block_typography("## 链接与歧义解析", &theme);
+        assert!((h2.font_size - theme.base_font_size * 1.28).abs() < 0.01);
+        assert_eq!(h2.font_weight, FontWeight::BOLD);
+        assert!(!h2.is_blockquote);
+
+        let quote = detect_block_typography("> 引用段落 $x=1$", &theme);
+        assert!(quote.is_blockquote);
+        assert_eq!(quote.font_family, theme.body_font_family);
+
+        let math = detect_block_typography("$$\nx = 1\n$$", &theme);
+        assert_eq!(math.font_family, theme.mono_font_family);
     }
 }

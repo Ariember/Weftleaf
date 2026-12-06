@@ -161,6 +161,8 @@ pub enum Inline {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListItem {
     pub task_checked: Option<bool>,
+    /// Exact UTF-8 byte span of the `[ ]` / `[x]` task marker in the original Markdown source.
+    pub task_marker_span: Option<SourceSpan>,
     pub blocks: Vec<Block>,
     pub range: LineRange,
 }
@@ -229,7 +231,9 @@ pub enum Block {
     Table {
         alignments: Vec<TableAlign>,
         headers: Vec<Vec<Inline>>,
+        header_spans: Vec<SourceSpan>,
         rows: Vec<Vec<Vec<Inline>>>,
+        row_spans: Vec<Vec<SourceSpan>>,
         range: LineRange,
         span: SourceSpan,
     },
@@ -831,6 +835,7 @@ enum Container {
     ListItem {
         start: usize,
         task_checked: Option<bool>,
+        task_marker_span: Option<SourceSpan>,
         blocks: Vec<Block>,
         inline_buf: Vec<Inline>,
     },
@@ -838,11 +843,15 @@ enum Container {
         start: usize,
         alignments: Vec<TableAlign>,
         headers: Vec<Vec<Inline>>,
+        header_spans: Vec<SourceSpan>,
         rows: Vec<Vec<Vec<Inline>>>,
+        row_spans: Vec<Vec<SourceSpan>>,
         in_head: bool,
         current_row: Vec<Vec<Inline>>,
+        current_row_spans: Vec<SourceSpan>,
     },
     TableCell {
+        start: usize,
         inlines: Vec<Inline>,
     },
     FootnoteDefinition {
@@ -893,6 +902,40 @@ impl<'a> DocBuilder<'a> {
 
     fn span(&self, start: usize, end: usize) -> SourceSpan {
         normalize_block_span(self.input, self.bom_len, start, end)
+    }
+
+    fn raw_span(&self, start: usize, end: usize) -> SourceSpan {
+        let s = (self.bom_len + start).min(self.input.len());
+        let e = (self.bom_len + end).min(self.input.len()).max(s);
+        SourceSpan::new(s, e)
+    }
+
+    fn table_cell_span(&self, start: usize, end: usize) -> SourceSpan {
+        let bytes = self.input.as_bytes();
+        let mut s = (self.bom_len + start).min(bytes.len());
+        let mut e = (self.bom_len + end).min(bytes.len()).max(s);
+        // Strip outer pipe delimiters if pulldown_cmark includes them on the edge.
+        if s < e && bytes[s] == b'|' {
+            s += 1;
+        }
+        if e > s && bytes[e - 1] == b'|' {
+            e -= 1;
+        }
+        let inner_start = s;
+        let inner_end = e;
+        while s < e && matches!(bytes[s], b' ' | b'\t' | b'\r' | b'\n') {
+            s += 1;
+        }
+        while e > s && matches!(bytes[e - 1], b' ' | b'\t' | b'\r' | b'\n') {
+            e -= 1;
+        }
+        if s == e && inner_start < inner_end {
+            // Empty cell: place insertion point inside the padding between `|` pipes.
+            let mid = inner_start + (inner_end - inner_start) / 2;
+            SourceSpan::new(mid, mid)
+        } else {
+            SourceSpan::new(s, e)
+        }
     }
 
     fn flush_pending_text(&mut self) {
@@ -986,6 +1029,7 @@ impl<'a> DocBuilder<'a> {
                     self.stack.push(Container::ListItem {
                         start,
                         task_checked: None,
+                        task_marker_span: None,
                         blocks: Vec::new(),
                         inline_buf: Vec::new(),
                     });
@@ -995,29 +1039,41 @@ impl<'a> DocBuilder<'a> {
                         start,
                         alignments: aligns.into_iter().map(TableAlign::from).collect(),
                         headers: Vec::new(),
+                        header_spans: Vec::new(),
                         rows: Vec::new(),
+                        row_spans: Vec::new(),
                         in_head: false,
                         current_row: Vec::new(),
+                        current_row_spans: Vec::new(),
                     });
                 }
                 Tag::TableHead => {
                     if let Some(Container::Table {
                         in_head,
                         current_row,
+                        current_row_spans,
                         ..
                     }) = self.stack.last_mut()
                     {
                         *in_head = true;
                         current_row.clear();
+                        current_row_spans.clear();
                     }
                 }
                 Tag::TableRow => {
-                    if let Some(Container::Table { current_row, .. }) = self.stack.last_mut() {
+                    if let Some(Container::Table {
+                        current_row,
+                        current_row_spans,
+                        ..
+                    }) = self.stack.last_mut()
+                    {
                         current_row.clear();
+                        current_row_spans.clear();
                     }
                 }
                 Tag::TableCell => {
                     self.stack.push(Container::TableCell {
+                        start,
                         inlines: Vec::new(),
                     });
                 }
@@ -1156,6 +1212,7 @@ impl<'a> DocBuilder<'a> {
                     if let Some(Container::ListItem {
                         start: i_start,
                         task_checked,
+                        task_marker_span,
                         mut blocks,
                         inline_buf,
                     }) = self.stack.pop()
@@ -1176,6 +1233,7 @@ impl<'a> DocBuilder<'a> {
                         if let Some(Container::List { items, .. }) = self.stack.last_mut() {
                             items.push(ListItem {
                                 task_checked,
+                                task_marker_span,
                                 blocks,
                                 range,
                             });
@@ -1186,11 +1244,14 @@ impl<'a> DocBuilder<'a> {
                     if let Some(Container::Table {
                         in_head,
                         headers,
+                        header_spans,
                         current_row,
+                        current_row_spans,
                         ..
                     }) = self.stack.last_mut()
                     {
                         *headers = std::mem::take(current_row);
+                        *header_spans = std::mem::take(current_row_spans);
                         *in_head = false;
                     }
                 }
@@ -1198,20 +1259,34 @@ impl<'a> DocBuilder<'a> {
                     if let Some(Container::Table {
                         in_head,
                         rows,
+                        row_spans,
                         current_row,
+                        current_row_spans,
                         ..
                     }) = self.stack.last_mut()
                         && !*in_head
                         && !current_row.is_empty()
                     {
                         rows.push(std::mem::take(current_row));
+                        row_spans.push(std::mem::take(current_row_spans));
                     }
                 }
                 TagEnd::TableCell => {
-                    if let Some(Container::TableCell { inlines }) = self.stack.pop()
-                        && let Some(Container::Table { current_row, .. }) = self.stack.last_mut()
+                    if let Some(Container::TableCell {
+                        start: c_start,
+                        inlines,
+                    }) = self.stack.pop()
                     {
-                        current_row.push(inlines);
+                        let cell_span = self.table_cell_span(c_start, end);
+                        if let Some(Container::Table {
+                            current_row,
+                            current_row_spans,
+                            ..
+                        }) = self.stack.last_mut()
+                        {
+                            current_row.push(inlines);
+                            current_row_spans.push(cell_span);
+                        }
                     }
                 }
                 TagEnd::Table => {
@@ -1219,7 +1294,9 @@ impl<'a> DocBuilder<'a> {
                         start: t_start,
                         alignments,
                         headers,
+                        header_spans,
                         rows,
+                        row_spans,
                         ..
                     }) = self.stack.pop()
                     {
@@ -1227,7 +1304,9 @@ impl<'a> DocBuilder<'a> {
                         self.push_block(Block::Table {
                             alignments,
                             headers,
+                            header_spans,
                             rows,
+                            row_spans,
                             range: self.line_index.range(t_start, end),
                             span,
                         });
@@ -1418,8 +1497,15 @@ impl<'a> DocBuilder<'a> {
                 });
             }
             Event::TaskListMarker(checked) => {
-                if let Some(Container::ListItem { task_checked, .. }) = self.stack.last_mut() {
+                let marker_span = self.raw_span(start, end);
+                if let Some(Container::ListItem {
+                    task_checked,
+                    task_marker_span,
+                    ..
+                }) = self.stack.last_mut()
+                {
                     *task_checked = Some(checked);
+                    *task_marker_span = Some(marker_span);
                 }
             }
             Event::FootnoteReference(label) => {
@@ -1447,7 +1533,7 @@ impl<'a> DocBuilder<'a> {
         match self.stack.last_mut() {
             Some(Container::Heading { inlines, .. })
             | Some(Container::Paragraph { inlines, .. })
-            | Some(Container::TableCell { inlines })
+            | Some(Container::TableCell { inlines, .. })
             | Some(Container::Strong(inlines))
             | Some(Container::Emphasis(inlines))
             | Some(Container::Strikethrough(inlines))
@@ -2040,5 +2126,49 @@ $$
 
         assert_eq!(doc.footnotes.len(), 1);
         assert_eq!(doc.footnotes[0].span.slice(md), Some("[^1]: 脚注说明"));
+    }
+
+    #[test]
+    fn records_exact_task_marker_and_table_cell_spans() {
+        let md = "\u{feff}| 模块 | 数据库 | 可重建 |\n| --- | --- | --- |\n| 持久状态与恢复 | `state.sqlite` | 否 |\n| 全文索引 |  | 是 |\n\n- [x] SQLite FTS5\n- [ ] S3 规则\n";
+        let doc = MarkdownDocument::parse(md);
+
+        match &doc.blocks[0] {
+            Block::Table {
+                header_spans,
+                row_spans,
+                ..
+            } => {
+                assert_eq!(header_spans.len(), 3);
+                assert_eq!(header_spans[0].slice(md), Some("模块"));
+                assert_eq!(header_spans[1].slice(md), Some("数据库"));
+                assert_eq!(header_spans[2].slice(md), Some("可重建"));
+                assert_eq!(row_spans.len(), 2);
+                assert_eq!(row_spans[0][0].slice(md), Some("持久状态与恢复"));
+                assert_eq!(row_spans[0][1].slice(md), Some("`state.sqlite`"));
+                assert_eq!(row_spans[0][2].slice(md), Some("否"));
+                // Empty cell has a valid empty insertion span inside padding.
+                assert_eq!(row_spans[1][1].slice(md), Some(""));
+                assert_eq!(row_spans[1][2].slice(md), Some("是"));
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+
+        match &doc.blocks[1] {
+            Block::List { items, .. } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].task_checked, Some(true));
+                assert_eq!(
+                    items[0].task_marker_span.and_then(|s| s.slice(md)),
+                    Some("[x]")
+                );
+                assert_eq!(items[1].task_checked, Some(false));
+                assert_eq!(
+                    items[1].task_marker_span.and_then(|s| s.slice(md)),
+                    Some("[ ]")
+                );
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
     }
 }

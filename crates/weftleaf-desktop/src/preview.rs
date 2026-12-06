@@ -523,6 +523,7 @@ impl WeftleafApp {
         let weak_link = cx.entity().downgrade();
         let weak_wiki = cx.entity().downgrade();
         let weak_tag = cx.entity().downgrade();
+        let weak_task = cx.entity().downgrade();
         let weak_block = cx.entity().downgrade();
         let weak_bg = cx.entity().downgrade();
         let weak_copy = cx.entity().downgrade();
@@ -563,6 +564,11 @@ impl WeftleafApp {
                     this.open_search_with_tag(tag.clone(), window, cx);
                 });
             })
+            .on_task_toggle(move |marker_span, next_checked, window, cx| {
+                let _ = weak_task.update(cx, |this, cx| {
+                    this.toggle_task_checkbox(marker_span, next_checked, window, cx);
+                });
+            })
             .on_block_activate(move |activation, window, cx| {
                 let _ = weak_block.update(cx, |this, cx| {
                     this.activate_inline_block_edit(activation, window, cx);
@@ -581,8 +587,12 @@ impl WeftleafApp {
             })
             .image_renderer(move |req, theme| render_desktop_attachment(req, &attachments, theme));
 
-        if let Some((span, editor_el)) = active_inline_editor {
-            view = view.active_edit_span(span, editor_el);
+        if let Some((span, is_table_cell, editor_el)) = active_inline_editor {
+            view = if is_table_cell {
+                view.active_edit_table_cell(span, editor_el)
+            } else {
+                view.active_edit_span(span, editor_el)
+            };
         }
 
         if let Some(title) = note_title {

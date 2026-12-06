@@ -954,6 +954,7 @@ impl WeftleafApp {
             &self.user_config,
             cx,
         );
+        self.refresh_inline_edit_decorations(cx);
         self.persist_user_config(cx);
         cx.notify();
     }
@@ -973,6 +974,7 @@ impl WeftleafApp {
             &self.user_config,
             cx,
         );
+        self.refresh_inline_edit_decorations(cx);
         self.persist_user_config(cx);
         cx.notify();
     }
@@ -992,6 +994,7 @@ impl WeftleafApp {
             &self.user_config,
             cx,
         );
+        self.refresh_inline_edit_decorations(cx);
         self.editor.apply_preferences(
             self.user_config.editor_line_numbers,
             self.user_config.editor_soft_wrap,

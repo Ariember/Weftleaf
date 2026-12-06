@@ -911,6 +911,8 @@ impl Element for InlineFlowElement {
             Some(InlineAction::Link { .. } | InlineAction::WikiLink { .. } | InlineAction::Tag(_))
         ) {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        } else if is_hovered_box && self.inline_math_clickable {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
         }
 
         if let Some(layout) = self.cache.borrow().as_ref() {

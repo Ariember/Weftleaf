@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +15,7 @@ use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
     ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent,
-    Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowControlArea,
     canvas, div, img, px, relative, rgb,
 };
@@ -68,7 +68,7 @@ use crate::outline::{
     RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
 };
 use crate::overlays::{filter_palette_commands_with_shortcuts, should_open_selected_search_hit};
-use crate::preview::{ImageCache, PreviewCache};
+use crate::preview::{ImageCache, PreviewCache, is_image_double_click};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::settings_panel::SettingsViewState;
@@ -83,9 +83,9 @@ use crate::updater::UpdateState;
 use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
-    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
-    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, filter_favorite_paths,
-    parent_dir,
+    FileTree, ImageLightboxState, InspectorTab, NavTarget, NavigationHistory, PendingNavigation,
+    SaveState, SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs,
+    filter_favorite_paths, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -190,6 +190,7 @@ pub struct WeftleafApp {
 
     // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
+    pub(crate) last_image_click: Option<(Instant, (f32, f32), u64)>,
     pub(crate) settings_section: SettingsSection,
     pub(crate) settings: SettingsViewState,
     pub(crate) settings_reset_confirm: bool,
@@ -628,6 +629,7 @@ impl WeftleafApp {
             pending_navigation: None,
             save_in_flight_continue_nav: false,
             active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
+            last_image_click: None,
             settings_section: SettingsSection::default(),
             settings,
             settings_reset_confirm: false,
@@ -972,6 +974,39 @@ impl WeftleafApp {
         if self.active_overlay.take().is_some() {
             self.restore_focus(window, cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn open_image_lightbox(
+        &mut self,
+        lightbox: ImageLightboxState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_inline_block_edit();
+        self.inline_title_edit = None;
+        self.vault_switcher_open = false;
+        self.last_image_click = None;
+        self.active_overlay = Some(ActiveOverlay::ImageLightbox(lightbox));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_image_mouse_down(
+        &mut self,
+        image_id: u64,
+        click_count: usize,
+        position: Point<Pixels>,
+        lightbox: ImageLightboxState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let pos = (f32::from(position.x), f32::from(position.y));
+        if is_image_double_click(click_count, image_id, pos, now, self.last_image_click) {
+            self.open_image_lightbox(lightbox, window, cx);
+        } else {
+            self.last_image_click = Some((now, pos, image_id));
         }
     }
 
@@ -6114,7 +6149,7 @@ impl Render for WeftleafApp {
             None
         };
         let vault_switcher = self.render_vault_switcher_popover(cx);
-        let overlay = self.render_active_overlay(cx);
+        let overlay = self.render_active_overlay(window, cx);
 
         div()
             .id("weftleaf-root")

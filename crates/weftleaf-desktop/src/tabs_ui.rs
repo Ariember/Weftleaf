@@ -205,6 +205,7 @@ impl WeftleafApp {
         };
         let source_id = session.source_id;
         session.dirty = false;
+        session.clear_pending_save();
         session.save_state = SaveState::Saved;
         if let Some(tab) = self.tabs.active_mut() {
             tab.session = None;
@@ -810,7 +811,7 @@ impl WeftleafApp {
             let res = client
                 .create_document(CreateDocumentRequest {
                     vault_id,
-                    relative_path: copy_path,
+                    relative_path: copy_path.clone(),
                     content,
                     operation_id: OperationId::new(),
                     auto_rename_on_conflict: true,
@@ -826,6 +827,14 @@ impl WeftleafApp {
                         view.refresh_index_status(window, cx);
                     }
                     Err(err) => {
+                        if err.code == weftleaf_core::ErrorCode::TransportDisconnected {
+                            view.refresh_browsed_directory(
+                                vault_id,
+                                parent_dir(&copy_path),
+                                window,
+                                cx,
+                            );
+                        }
                         view.banner_error = Some(err);
                     }
                 }

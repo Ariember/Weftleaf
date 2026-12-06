@@ -110,6 +110,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+const
+  PathOwnershipKey = 'Software\Weftleaf\Installer\PathEntries';
+
 function NormalizePathToken(const Value: string): string;
 begin
   Result := Trim(Value);
@@ -179,33 +182,40 @@ begin
 
   if OrigPath = '' then
     NewPath := Dir
-  else if OrigPath[Length(OrigPath)] = ';' then
-    NewPath := OrigPath + Dir
   else
     NewPath := OrigPath + ';' + Dir;
 
   if not RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPath) then
-    Log('Failed to add install directory to PATH: ' + Dir);
+    Log('Failed to add install directory to PATH: ' + Dir)
+  else if not RegWriteStringValue(RootKey, PathOwnershipKey, NormalizePathToken(Dir), Dir) then
+  begin
+    Log('Failed to record PATH ownership: ' + Dir);
+    Log('Keeping the unowned PATH entry to preserve concurrent environment edits');
+  end;
 end;
 
 procedure RemoveDirFromPath(const Dir: string);
 var
   RootKey: Integer;
-  SubKey, OrigPath, Remaining, Token, NewPath, Target: string;
-  SepPos: Integer;
-  Changed: Boolean;
+  SubKey, OrigPath, Remaining, Token, NewPath, Target, OwnedDir: string;
+  SepPos, TokenStart, RemoveStart, RemoveLength: Integer;
 begin
   GetEnvRegistryLocation(RootKey, SubKey);
+  Target := NormalizePathToken(Dir);
+  if not RegQueryStringValue(RootKey, PathOwnershipKey, Target, OwnedDir) then
+    Exit;
+  if NormalizePathToken(OwnedDir) <> Target then
+    Exit;
   if not RegQueryStringValue(RootKey, SubKey, 'Path', OrigPath) then
     Exit;
 
-  Target := NormalizePathToken(Dir);
   if Target = '' then
     Exit;
 
   Remaining := OrigPath;
-  NewPath := '';
-  Changed := False;
+  TokenStart := 1;
+  RemoveStart := 0;
+  RemoveLength := 0;
 
   while Remaining <> '' do
   begin
@@ -223,21 +233,32 @@ begin
 
     if NormalizePathToken(Token) = Target then
     begin
-      Changed := True;
-    end
-    else if Trim(Token) <> '' then
-    begin
-      if NewPath <> '' then
-        NewPath := NewPath + ';';
-      NewPath := NewPath + Token;
+      RemoveStart := TokenStart;
+      RemoveLength := Length(Token);
     end;
+    TokenStart := TokenStart + Length(Token) + 1;
   end;
 
-  if Changed then
+  if RemoveStart > 0 then
   begin
+    NewPath := OrigPath;
+    // The installer appends one entry; remove the last match with one separator.
+    if RemoveStart > 1 then
+      Delete(NewPath, RemoveStart - 1, RemoveLength + 1)
+    else
+    begin
+      if Length(NewPath) > RemoveLength then
+        RemoveLength := RemoveLength + 1;
+      Delete(NewPath, 1, RemoveLength);
+    end;
     if not RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPath) then
+    begin
       Log('Failed to remove install directory from PATH: ' + Dir);
+      Exit;
+    end;
   end;
+  RegDeleteValue(RootKey, PathOwnershipKey, Target);
+  RegDeleteKeyIfEmpty(RootKey, PathOwnershipKey);
 end;
 
 procedure StopInstalledDaemon(const AppDir: string);

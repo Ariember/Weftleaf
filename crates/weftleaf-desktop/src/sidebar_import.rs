@@ -200,7 +200,7 @@ impl WeftleafApp {
             let outcome = client
                 .import_files(ImportFilesRequest {
                     vault_id,
-                    target_relative_dir: target_dir,
+                    target_relative_dir: target_dir.clone(),
                     source_paths,
                 })
                 .await;
@@ -241,6 +241,9 @@ impl WeftleafApp {
                         view.info_notice = Some(format_import_summary(&res));
                     }
                     Err(err) => {
+                        if err.code == weftleaf_core::ErrorCode::TransportDisconnected {
+                            view.refresh_browsed_directory(vault_id, &target_dir, window, cx);
+                        }
                         view.info_notice = None;
                         view.banner_error = Some(err);
                     }

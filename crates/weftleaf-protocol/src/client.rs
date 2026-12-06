@@ -44,11 +44,23 @@ pub struct ConnectedClient {
 
 pub struct IpcClient {
     #[cfg(windows)]
-    pipe: NamedPipeClient,
+    pipe: Option<NamedPipeClient>,
     request_timeout: Duration,
 }
 
 impl IpcClient {
+    /// False after cancellation, transport failure, or an invalid response frame.
+    pub fn is_usable(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.pipe.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn with_timeout(mut self, timeout_dur: Duration) -> Self {
         self.request_timeout = timeout_dur;
         self
@@ -67,19 +79,35 @@ impl IpcClient {
         request: ServiceRequest,
         timeout_dur: Duration,
     ) -> Result<ServiceResponse, CoreError> {
-        let req_id = RequestId::new();
-        let envelope = Envelope::new(req_id, MessagePayload::Request(request));
-        let fut = async {
-            #[cfg(windows)]
-            {
-                write_frame(&mut self.pipe, &envelope).await?;
-                let response = read_frame(&mut self.pipe).await?.ok_or_else(|| {
+        #[cfg(windows)]
+        {
+            let req_id = RequestId::new();
+            let envelope = Envelope::new(req_id, MessagePayload::Request(request));
+            // Keep ownership in the future so cancellation also discards a partial exchange.
+            let mut pipe = self.pipe.take().ok_or_else(|| {
+                CoreError::new(ErrorCode::TransportDisconnected, "IPC connection is closed")
+                    .with_request_id(req_id)
+            })?;
+            let mut reusable = false;
+            let fut = async {
+                if let Err(err) = write_frame(&mut pipe, &envelope).await {
+                    // Serialization/size rejection happens before any bytes are written.
+                    reusable = matches!(err.code, ErrorCode::TooLarge | ErrorCode::Internal);
+                    return Err(err);
+                }
+                let response = read_frame(&mut pipe).await?.ok_or_else(|| {
                     CoreError::new(
                         ErrorCode::TransportDisconnected,
                         "daemon closed connection before replying",
                     )
                     .with_request_id(req_id)
                 })?;
+                if response.request_id != req_id {
+                    return Err(CoreError::new(
+                        ErrorCode::ProtocolMismatch,
+                        "IPC response request ID does not match the current request",
+                    ));
+                }
                 if response.protocol_version != PROTOCOL_MAJOR_VERSION {
                     return Err(CoreError::new(
                         ErrorCode::ProtocolMismatch,
@@ -91,32 +119,41 @@ impl IpcClient {
                     .with_request_id(req_id));
                 }
                 match response.payload {
-                    MessagePayload::Response(resp) => Ok(resp),
-                    MessagePayload::Error(err) => Err(err),
-                    other => Err(CoreError::new(
+                    MessagePayload::Response(resp) => {
+                        reusable = true;
+                        Ok(resp)
+                    }
+                    MessagePayload::Error(err) => {
+                        reusable = true;
+                        Err(err)
+                    }
+                    _ => Err(CoreError::new(
                         ErrorCode::ProtocolMismatch,
-                        format!("unexpected IPC response payload: {other:?}"),
+                        "unexpected IPC response payload",
                     )
                     .with_request_id(req_id)),
                 }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = envelope;
-                Err(CoreError::new(
-                    ErrorCode::UnsupportedPlatform,
-                    "IPC transport is currently implemented for Windows named pipes only",
-                ))
-            }
-        };
+            };
 
-        timeout(timeout_dur, fut).await.map_err(|_| {
-            CoreError::new(
-                ErrorCode::Busy,
-                format!("IPC request timed out after {timeout_dur:?}"),
-            )
-            .with_request_id(req_id)
-        })?
+            let result = timeout(timeout_dur, fut).await.unwrap_or_else(|_| {
+                Err(CoreError::new(
+                    ErrorCode::Busy,
+                    format!("IPC request timed out after {timeout_dur:?}"),
+                ))
+            });
+            if reusable {
+                self.pipe = Some(pipe);
+            }
+            result.map_err(|err| err.with_request_id(req_id))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request, timeout_dur);
+            Err(CoreError::new(
+                ErrorCode::UnsupportedPlatform,
+                "IPC transport is currently implemented for Windows named pipes only",
+            ))
+        }
     }
 
     pub async fn health(&mut self) -> Result<HealthInfo, CoreError> {
@@ -1266,6 +1303,14 @@ async fn perform_handshake(
             )
         })?;
 
+    if resp.request_id != req_id {
+        return Err(CoreError::new(
+            ErrorCode::ProtocolMismatch,
+            "handshake response request ID does not match the current request",
+        )
+        .with_request_id(req_id));
+    }
+
     if resp.protocol_version != PROTOCOL_MAJOR_VERSION {
         return Err(CoreError::new(
             ErrorCode::ProtocolMismatch,
@@ -1279,7 +1324,7 @@ async fn perform_handshake(
     match resp.payload {
         MessagePayload::HandshakeResponse(handshake) => Ok(ConnectedClient {
             client: IpcClient {
-                pipe,
+                pipe: Some(pipe),
                 request_timeout: DEFAULT_REQUEST_TIMEOUT,
             },
             handshake,
@@ -1351,4 +1396,193 @@ fn spawn_detached_daemon(
         );
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    async fn connected_pair() -> (IpcClient, NamedPipeServer) {
+        let name = format!(r"\\.\pipe\weftleaf-client-test-{}", RequestId::new());
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let pipe = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        (
+            IpcClient {
+                pipe: Some(pipe),
+                request_timeout: Duration::from_secs(1),
+            },
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn mismatched_response_and_error_ids_close_connection() {
+        for payload in [
+            MessagePayload::Response(ServiceResponse::VaultsListed(vec![])),
+            MessagePayload::Error(CoreError::new(ErrorCode::Busy, "busy")),
+        ] {
+            let (mut client, mut server) = connected_pair().await;
+            let (result, request_id) =
+                tokio::join!(client.send_request(ServiceRequest::ListVaults), async {
+                    let request = read_frame(&mut server).await.unwrap().unwrap();
+                    write_frame(&mut server, &Envelope::new(RequestId::new(), payload))
+                        .await
+                        .unwrap();
+                    request.request_id
+                });
+            let err = result.unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProtocolMismatch);
+            assert_eq!(err.request_id, Some(request_id));
+            assert!(!client.is_usable());
+            assert_eq!(
+                client
+                    .send_request(ServiceRequest::ListVaults)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::TransportDisconnected,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_partial_frame_cannot_reach_next_request() {
+        let (mut client, mut server) = connected_pair().await;
+        let (result, ()) = tokio::join!(
+            client.send_request_with_timeout(ServiceRequest::ListVaults, Duration::from_millis(30)),
+            async {
+                read_frame(&mut server).await.unwrap().unwrap();
+                server.write_all(&[20, 0]).await.unwrap();
+            }
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::Busy);
+        assert!(!client.is_usable());
+        assert_eq!(
+            client
+                .send_request(ServiceRequest::ListVaults)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::TransportDisconnected,
+        );
+        assert!(read_frame(&mut server).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_request_closes_connection() {
+        let (mut client, mut server) = connected_pair().await;
+        let mut pending = Box::pin(client.send_request(ServiceRequest::ListVaults));
+        tokio::select! {
+            result = &mut pending => panic!("request unexpectedly completed: {result:?}"),
+            request = read_frame(&mut server) => { request.unwrap().unwrap(); }
+        }
+        drop(pending);
+        assert!(!client.is_usable());
+        assert!(read_frame(&mut server).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn matching_daemon_error_preserves_connection() {
+        let (mut client, mut server) = connected_pair().await;
+        for payload in [
+            MessagePayload::Error(CoreError::new(ErrorCode::Busy, "daemon busy")),
+            MessagePayload::Response(ServiceResponse::VaultsListed(vec![])),
+        ] {
+            let expected = payload.clone();
+            let (result, ()) =
+                tokio::join!(client.send_request(ServiceRequest::ListVaults), async {
+                    let request = read_frame(&mut server).await.unwrap().unwrap();
+                    write_frame(&mut server, &Envelope::new(request.request_id, payload))
+                        .await
+                        .unwrap();
+                });
+            match expected {
+                MessagePayload::Error(_) => assert_eq!(result.unwrap_err().code, ErrorCode::Busy),
+                MessagePayload::Response(response) => assert_eq!(result.unwrap(), response),
+                _ => unreachable!(),
+            }
+            assert!(client.is_usable());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_frames_close_connection() {
+        for (bytes, code) in [
+            (0u32.to_le_bytes().to_vec(), ErrorCode::ProtocolMismatch),
+            (
+                ((crate::MAX_FRAME_BYTES + 1) as u32).to_le_bytes().to_vec(),
+                ErrorCode::TooLarge,
+            ),
+            (vec![1, 0, 0, 0, b'{'], ErrorCode::ProtocolMismatch),
+        ] {
+            let (mut client, mut server) = connected_pair().await;
+            let (result, ()) =
+                tokio::join!(client.send_request(ServiceRequest::ListVaults), async {
+                    read_frame(&mut server).await.unwrap().unwrap();
+                    server.write_all(&bytes).await.unwrap();
+                });
+            assert_eq!(result.unwrap_err().code, code);
+            assert!(!client.is_usable());
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_wrong_request_id() {
+        let (mut client, mut server) = connected_pair().await;
+        let (result, ()) = tokio::join!(
+            perform_handshake(
+                client.pipe.take().unwrap(),
+                ClientKind::Desktop,
+                "test",
+                None,
+                None
+            ),
+            async {
+                read_frame(&mut server).await.unwrap().unwrap();
+                let payload = MessagePayload::Error(CoreError::new(ErrorCode::Busy, "busy"));
+                write_frame(&mut server, &Envelope::new(RequestId::new(), payload))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(matches!(result, Err(err) if err.code == ErrorCode::ProtocolMismatch));
+    }
+
+    #[tokio::test]
+    async fn oversized_request_is_rejected_before_sending() {
+        let (mut client, mut server) = connected_pair().await;
+        let err = client
+            .send_request(ServiceRequest::OpenVault {
+                root_path: "x".repeat(crate::MAX_FRAME_BYTES),
+                kind: None,
+                memory_scope: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TooLarge);
+        assert!(client.is_usable());
+        let (result, ()) = tokio::join!(client.send_request(ServiceRequest::ListVaults), async {
+            let request = read_frame(&mut server).await.unwrap().unwrap();
+            assert_eq!(
+                request.payload,
+                MessagePayload::Request(ServiceRequest::ListVaults)
+            );
+            write_frame(
+                &mut server,
+                &Envelope::new(
+                    request.request_id,
+                    MessagePayload::Response(ServiceResponse::VaultsListed(vec![])),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(result.unwrap(), ServiceResponse::VaultsListed(vec![]));
+    }
 }

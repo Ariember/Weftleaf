@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
+use weftleaf_core::text::validate_document_size;
 use weftleaf_core::{
     ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DirectoryEntry,
     DirectoryEntryKind, DirectoryListing, DocumentExternalState, ErrorCode,
@@ -16,11 +17,11 @@ use weftleaf_core::{
     MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
     MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryAuthorKind,
     MemoryId, MemoryKind, MemoryScope, MemoryTrustState, OpenedDocument, OpenedFilePreview,
-    OperationId, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SourceId,
-    SourceRevision, TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE,
-    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind, VaultManifest,
-    VaultStoragePort, VaultSummary, can_open_with_system, decode_preview_text_bytes,
+    OperationId, READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest, RecoveryDraftSummary,
+    RecoveryKind, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SkippedImportEntry, SourceId, SourceRevision, TextEncodingInfo, UserConfig,
+    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind,
+    VaultManifest, VaultStoragePort, VaultSummary, can_open_with_system, decode_preview_text_bytes,
     decode_utf8_document, detect_image_format_from_bytes_and_path, detect_image_format_strict,
     encode_utf8_document, extension_lower, extract_memory_header, format_file_size,
     inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
@@ -29,12 +30,15 @@ use weftleaf_core::{
 };
 
 use crate::config_store;
+use crate::indexer::is_markdown_path;
 use crate::path_security::{
     canonicalize_vault_root, is_reparse_or_symlink, path_is_within_root, resolve_within_vault,
     strip_verbatim_prefix, validate_relative_path, validate_vault_name,
 };
 use crate::state_db::{StateDb, now_unix_ms};
-use crate::win_replace::{rename_file_no_overwrite, replace_existing_file_with_backup};
+use crate::win_replace::{
+    ReplacementBackup, rename_file_no_overwrite, replace_existing_file_with_backup,
+};
 
 const DEFAULT_LIST_LIMIT: usize = 200;
 const MAX_LIST_LIMIT: usize = 500;
@@ -49,6 +53,8 @@ pub struct LocalVaultStorage {
     source_locks: Mutex<HashMap<SourceId, Arc<Mutex<()>>>>,
     #[cfg(test)]
     before_replace_hook: Mutex<Option<BeforeReplaceHook>>,
+    #[cfg(test)]
+    after_replace_hook: Mutex<Option<BeforeReplaceHook>>,
 }
 
 impl LocalVaultStorage {
@@ -60,6 +66,8 @@ impl LocalVaultStorage {
             source_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             before_replace_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_replace_hook: Mutex::new(None),
         })
     }
 
@@ -506,7 +514,7 @@ impl VaultStoragePort for LocalVaultStorage {
             };
             let kind = if meta.is_dir() {
                 DirectoryEntryKind::Directory
-            } else if is_markdown_filename(&name) {
+            } else if is_markdown_path(&name) {
                 DirectoryEntryKind::MarkdownFile
             } else {
                 DirectoryEntryKind::OtherFile
@@ -605,15 +613,17 @@ impl VaultStoragePort for LocalVaultStorage {
             ));
         }
 
-        let bytes = std::fs::read(&abs_path).map_err(|err| {
+        validate_document_size(meta.len())?;
+        let file = File::open(&abs_path).map_err(|err| {
             CoreError::new(
                 ErrorCode::SourceUnreadable,
                 format!("failed to read document bytes: {err}"),
             )
         })?;
+        let bytes = read_document_bytes(file)?;
 
-        let revision = SourceRevision::from_bytes(&bytes);
         let decoded = decode_utf8_document(&bytes)?;
+        let revision = SourceRevision::from_bytes(&bytes);
         let identity =
             self.state_db
                 .get_or_create_source_identity(vault_id, &normalized, Some(&revision))?;
@@ -675,8 +685,9 @@ impl VaultStoragePort for LocalVaultStorage {
 
         let mut chosen_rel = requested_normalized.clone();
         let mut chosen_abs = initial_abs_path;
-        let mut chosen_stem = base_stem.to_string();
-        let mut opened_file: Option<File> = None;
+        let mut final_content = String::new();
+        let mut bytes = Vec::new();
+        let mut opened_file = None;
 
         for attempt in 0..max_attempts {
             let candidate_stem = if attempt == 0 {
@@ -690,6 +701,23 @@ impl VaultStoragePort for LocalVaultStorage {
                 join_relative_dir_stem_ext(dir_prefix, &candidate_stem, base_ext)
             };
             let candidate_abs = resolve_within_vault(&vault.root_path, &candidate_rel, false)?;
+            if req.auto_rename_on_conflict && attempt + 1 < max_attempts && candidate_abs.exists() {
+                continue;
+            }
+
+            final_content = if candidate_stem != base_stem {
+                rewrite_initial_h1_heading(&req.content, base_stem, &candidate_stem)
+            } else {
+                req.content.clone()
+            };
+            let encoding = TextEncodingInfo {
+                has_utf8_bom: false,
+                line_ending: LineEnding::Lf,
+                trailing_newline: final_content.ends_with('\n'),
+            };
+            bytes = encode_utf8_document(&final_content, encoding, Some(LineEnding::Lf))?;
+            let decoded = decode_utf8_document(&bytes)
+                .map_err(|err| err.with_operation_id(req.operation_id))?;
 
             // Must never overwrite an existing file when creating a new document (spec section 8.3).
             match OpenOptions::new()
@@ -700,8 +728,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 Ok(f) => {
                     chosen_rel = candidate_rel;
                     chosen_abs = candidate_abs;
-                    chosen_stem = candidate_stem;
-                    opened_file = Some(f);
+                    opened_file = Some((f, decoded));
                     break;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -762,7 +789,7 @@ impl VaultStoragePort for LocalVaultStorage {
             }
         }
 
-        let mut file = opened_file.ok_or_else(|| {
+        let (mut file, decoded) = opened_file.ok_or_else(|| {
             CoreError::new(
                 ErrorCode::RevisionConflict,
                 format!("unable to allocate unique filename for `{requested_normalized}`"),
@@ -771,18 +798,6 @@ impl VaultStoragePort for LocalVaultStorage {
             .with_recoverable(true)
         })?;
 
-        let final_content = if chosen_stem != base_stem {
-            rewrite_initial_h1_heading(&req.content, base_stem, &chosen_stem)
-        } else {
-            req.content.clone()
-        };
-
-        let encoding = TextEncodingInfo {
-            has_utf8_bom: false,
-            line_ending: LineEnding::Lf,
-            trailing_newline: final_content.ends_with('\n'),
-        };
-        let bytes = encode_utf8_document(&final_content, encoding, Some(LineEnding::Lf))?;
         let candidate_revision = SourceRevision::from_bytes(&bytes);
 
         self.state_db.record_operation_start(
@@ -822,7 +837,7 @@ impl VaultStoragePort for LocalVaultStorage {
             Some(&candidate_revision),
         )?;
         // Register human-created Markdown files inside a Memory vault as approved & human_locked.
-        if vault.kind == VaultKind::Memory && is_markdown_filename(&chosen_rel) {
+        if vault.kind == VaultKind::Memory && is_markdown_path(&chosen_rel) {
             let header = extract_memory_header(&final_content);
             let fallback_title = split_relative_dir_stem_ext(&chosen_rel).1.to_string();
             let title = header.h1_title.unwrap_or(fallback_title);
@@ -859,7 +874,6 @@ impl VaultStoragePort for LocalVaultStorage {
                 1,
             );
         }
-        let decoded = decode_utf8_document(&bytes)?;
         let opened = OpenedDocument {
             vault_id: req.vault_id,
             source_id: identity.source_id,
@@ -885,28 +899,73 @@ impl VaultStoragePort for LocalVaultStorage {
     }
 
     fn save_document(&self, req: SaveDocumentRequest) -> Result<SaveDocumentOutcome, CoreError> {
-        // Idempotent retry check on operation_id (spec section 7.2).
-        if let Some(existing) = self.state_db.lookup_operation(req.operation_id)?
-            && matches!(
-                existing.status.as_str(),
-                "committed" | "conflict" | "committed_with_conflict"
-            )
-            && let Some(json) = existing.result_json
-        {
-            return serde_json::from_str::<SaveDocumentOutcome>(&json).map_err(|err| {
-                CoreError::new(
-                    ErrorCode::Internal,
-                    format!("corrupt cached save_document journal payload: {err}"),
-                )
-            });
-        }
-
-        // Serialize internal writes per source_id (spec section 8.1).
+        // Serialize retries together with writes so a waiting retry sees the finished journal.
         let lock = self.source_mutex(req.source_id);
         let _source_guard = lock.lock().map_err(|_| {
             CoreError::new(ErrorCode::Internal, "source write lock poisoned")
                 .with_operation_id(req.operation_id)
         })?;
+
+        let candidate_bytes =
+            encode_utf8_document(&req.content, req.encoding, req.options.line_ending_override)
+                .map_err(|err| err.with_operation_id(req.operation_id))?;
+        let candidate_revision = SourceRevision::from_bytes(&candidate_bytes);
+
+        // Idempotent retry check on operation_id (spec section 7.2).
+        if let Some(existing) = self.state_db.lookup_operation(req.operation_id)? {
+            // Older deleted-target conflict records did not store expected_revision.
+            if existing.vault_id != req.vault_id.to_string()
+                || existing.source_id != Some(req.source_id.to_string())
+                || existing.op_kind != "save_document"
+                || existing
+                    .expected_revision
+                    .as_deref()
+                    .is_some_and(|expected| expected != req.expected_revision.as_str())
+                || existing.candidate_revision != candidate_revision.as_str()
+            {
+                return Err(CoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "operation ID belongs to a different save request",
+                )
+                .with_operation_id(req.operation_id));
+            }
+            if matches!(
+                existing.status.as_str(),
+                "committed" | "conflict" | "committed_with_conflict"
+            ) {
+                let json = existing.result_json.ok_or_else(|| {
+                    CoreError::new(ErrorCode::Internal, "saved operation has no cached result")
+                        .with_operation_id(req.operation_id)
+                })?;
+                return serde_json::from_str::<SaveDocumentOutcome>(&json).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::Internal,
+                        format!("corrupt cached save_document journal payload: {err}"),
+                    )
+                });
+            }
+            if !matches!(
+                existing.status.as_str(),
+                "failed" | "reconciled_uncommitted"
+            ) {
+                return Err(CoreError::new(
+                    ErrorCode::Busy,
+                    "save outcome is still uncertain. Inspect the document and retained recovery before saving again",
+                )
+                .with_operation_id(req.operation_id));
+            }
+            if let Some(backup) = existing.backup_path
+                && !matches!(Path::new(&backup).try_exists(), Ok(false))
+            {
+                return Err(CoreError::new(
+                    ErrorCode::Busy,
+                    format!(
+                        "previous save left an unverified backup `{backup}`. Recovery retained"
+                    ),
+                )
+                .with_operation_id(req.operation_id));
+            }
+        }
 
         // Step 1: Server-side vault & path verification.
         let vault = self.state_db.get_vault(req.vault_id)?;
@@ -914,12 +973,6 @@ impl VaultStoragePort for LocalVaultStorage {
             .state_db
             .get_source_identity(req.vault_id, req.source_id)?;
         let abs_path = resolve_within_vault(&vault.root_path, &identity.relative_path, false)?;
-
-        // Encode candidate bytes first so encoding/mixed-EOL errors reject before mutating disk.
-        let candidate_bytes =
-            encode_utf8_document(&req.content, req.encoding, req.options.line_ending_override)
-                .map_err(|err| err.with_operation_id(req.operation_id))?;
-        let candidate_revision = SourceRevision::from_bytes(&candidate_bytes);
 
         // Step 2: Check current target bytes and expected_revision.
         let current_disk_bytes = match std::fs::read(&abs_path) {
@@ -955,7 +1008,7 @@ impl VaultStoragePort for LocalVaultStorage {
             let _ = self.state_db.upsert_recovery(&rec, req.vault_id);
             let outcome = SaveDocumentOutcome::Conflict {
                 source_id: req.source_id,
-                expected_revision: req.expected_revision,
+                expected_revision: req.expected_revision.clone(),
                 observed_revision: None,
                 recovery_ref,
                 reason: "文件已在外部被删除；已保留当前编辑内容到恢复副本".to_string(),
@@ -966,7 +1019,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 Some(req.source_id),
                 "save_document",
                 &identity.relative_path,
-                None,
+                Some(&req.expected_revision),
                 &candidate_revision,
                 Some(&rec.recovery_path),
                 None,
@@ -1029,6 +1082,17 @@ impl VaultStoragePort for LocalVaultStorage {
 
         // Spec section 8.2: do not rewrite file bytes unnecessarily when content is identical.
         if candidate_revision == observed_revision {
+            self.state_db.record_operation_start(
+                req.operation_id,
+                req.vault_id,
+                Some(req.source_id),
+                "save_document",
+                &identity.relative_path,
+                Some(&req.expected_revision),
+                &candidate_revision,
+                None,
+                None,
+            )?;
             let _ = self.state_db.resolve_drafts_for_source(req.source_id);
             // ADR-010: Memory vaults NEVER auto-rename files when H1 changes.
             let new_relative_path =
@@ -1045,12 +1109,19 @@ impl VaultStoragePort for LocalVaultStorage {
                 } else {
                     None
                 };
-            return Ok(SaveDocumentOutcome::Saved {
+            let outcome = SaveDocumentOutcome::Saved {
                 source_id: req.source_id,
                 new_revision: observed_revision,
                 index_state: IndexState::Unavailable,
                 new_relative_path,
-            });
+            };
+            self.state_db.finish_operation(
+                req.operation_id,
+                "committed",
+                serde_json::to_string(&outcome).ok().as_deref(),
+                None,
+            )?;
+            return Ok(outcome);
         }
 
         // ADR-007 & ADR-010: Preserve bounded pre-version snapshot before modifying a Memory vault document.
@@ -1174,32 +1245,45 @@ impl VaultStoragePort for LocalVaultStorage {
         if let Err(err) =
             replace_existing_file_with_backup(&abs_path, &tmp_path, &bak_path, req.operation_id)
         {
-            let _ = std::fs::remove_file(&tmp_path);
-            let _ =
-                self.state_db
-                    .finish_operation(req.operation_id, "failed", None, Some(err.code));
+            // A partial replacement may have moved the original into the backup.
+            if matches!(bak_path.try_exists(), Ok(false))
+                && std::fs::read(&abs_path).ok().as_deref() == Some(disk_bytes.as_slice())
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = self.state_db.finish_operation(
+                    req.operation_id,
+                    "failed",
+                    None,
+                    Some(err.code),
+                );
+            }
             return Err(err);
         }
 
-        // Step 7: Post-commit verification of replaced backup to detect commit-window external races!
-        let replaced_backup_rev = std::fs::read(&bak_path)
-            .ok()
-            .map(|b| SourceRevision::from_bytes(&b));
+        #[cfg(test)]
+        if let Some(hook) = self.after_replace_hook.lock().ok().and_then(|g| g.clone()) {
+            hook(&bak_path);
+        }
 
-        if let Some(ref bak_rev) = replaced_backup_rev
-            && bak_rev != &req.expected_revision
-        {
+        // Step 7: Post-commit verification of replaced backup to detect commit-window external races!
+        let (backup, replaced_backup_bytes) = ReplacementBackup::read(&bak_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("save replaced the target but could not verify backup `{bak_str}` ({err}). Backup and recovery retained"),
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true)
+        })?;
+        if replaced_backup_bytes != disk_bytes {
+            let bak_rev = SourceRevision::from_bytes(&replaced_backup_bytes);
             // External process modified target between pre-commit check and ReplaceFileW!
             // Preserve the replaced external bytes in `.weftleaf/recovery/` and report CommittedWithConflict.
-            let conflict_bak_bytes = std::fs::read(&bak_path).unwrap_or_default();
             let preserved_path = Self::write_recovery_file(
                 &vault.root_path,
                 &format!("window-conflict-external-{}.md", req.operation_id),
-                &conflict_bak_bytes,
+                &replaced_backup_bytes,
             )?;
             let preserved_str = preserved_path.to_string_lossy().into_owned();
-            let _ = std::fs::remove_file(&bak_path);
-            let _ = std::fs::remove_file(&pending_recovery);
 
             let rec = RecoveryDraftSummary {
                 recovery_id: format!("window-conflict-{}", req.operation_id),
@@ -1230,25 +1314,28 @@ impl VaultStoragePort for LocalVaultStorage {
                 conflicting_backup_ref: preserved_str,
                 index_state: IndexState::Unavailable,
             };
-            let _ = self.state_db.finish_operation(
+            self.state_db.finish_operation(
                 req.operation_id,
                 "committed_with_conflict",
                 serde_json::to_string(&outcome).ok().as_deref(),
                 Some(ErrorCode::RevisionConflict),
+            )?;
+            let _ = self.state_db.resolve_recoveries(
+                req.vault_id,
+                Some(&format!("unfinished-{}", req.operation_id)),
             );
+            let _ = std::fs::remove_file(&pending_recovery);
             return Ok(outcome);
         }
 
-        // Step 8: Clean commit — clean up transient backup/pending recovery and update state DB.
-        let _ = std::fs::remove_file(&bak_path);
-        let _ = std::fs::remove_file(&pending_recovery);
+        // Step 8: Clean commit — retain the protected backup while updating state DB.
         let _ = self
             .state_db
             .update_source_revision(req.source_id, &candidate_revision);
         let _ = self.state_db.resolve_drafts_for_source(req.source_id);
 
         // Step 9: Synchronize memory governance state (or filename for ordinary Notes vaults).
-        if vault.kind == VaultKind::Memory && is_markdown_filename(&identity.relative_path) {
+        if vault.kind == VaultKind::Memory && is_markdown_path(&identity.relative_path) {
             let header = extract_memory_header(&req.content);
             let fallback_title = split_relative_dir_stem_ext(&identity.relative_path)
                 .1
@@ -1345,12 +1432,18 @@ impl VaultStoragePort for LocalVaultStorage {
             index_state: IndexState::Unavailable,
             new_relative_path,
         };
-        let _ = self.state_db.finish_operation(
+        self.state_db.finish_operation(
             req.operation_id,
             "committed",
             serde_json::to_string(&outcome).ok().as_deref(),
             None,
+        )?;
+        let _ = backup.remove();
+        let _ = self.state_db.resolve_recoveries(
+            req.vault_id,
+            Some(&format!("unfinished-{}", req.operation_id)),
         );
+        let _ = std::fs::remove_file(&pending_recovery);
         info!(
             source_id = %req.source_id,
             operation_id = %req.operation_id,
@@ -2202,9 +2295,18 @@ fn read_first_h1_bounded(path: &Path) -> Option<String> {
     extract_memory_header(&text).h1_title
 }
 
-fn is_markdown_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown")
+fn read_document_bytes(reader: impl Read) -> Result<Vec<u8>, CoreError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(READ_ONLY_HARD_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("failed to read document bytes: {err}"),
+            )
+        })?;
+    Ok(bytes)
 }
 
 fn paths_equal(a: &Path, b: &Path) -> bool {
@@ -2445,7 +2547,7 @@ impl ImportExecution<'_> {
             relative_path: dest_rel,
             byte_len: written,
             renamed,
-            is_markdown: is_markdown_filename(&final_name),
+            is_markdown: is_markdown_path(&final_name),
         });
     }
 
@@ -3029,6 +3131,7 @@ mod tests {
         std::fs::write(&file, "version 1\n").unwrap();
 
         let opened = storage.open_document(vault.vault_id, "race.md").unwrap();
+        let operation_id = OperationId::new();
         // Inject an external write right after pre-commit check and right before ReplaceFileW!
         storage.set_before_replace_hook(Some(Arc::new(|target: &Path| {
             std::fs::write(target, "external write in commit window\n").unwrap();
@@ -3041,7 +3144,7 @@ mod tests {
                 expected_revision: opened.revision,
                 content: "weftleaf local save\n".to_string(),
                 encoding: opened.encoding,
-                operation_id: OperationId::new(),
+                operation_id,
                 options: DocumentWriteOptions::default(),
             })
             .unwrap();
@@ -3058,6 +3161,13 @@ mod tests {
                 );
                 assert_eq!(
                     std::fs::read_to_string(&conflicting_backup_ref).unwrap(),
+                    "external write in commit window\n"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(
+                        file.with_file_name(format!(".weftleaf-bak-{operation_id}.bak"))
+                    )
+                    .unwrap(),
                     "external write in commit window\n"
                 );
             }
@@ -3110,6 +3220,157 @@ mod tests {
     }
 
     #[test]
+    fn save_replays_only_the_original_request_for_a_committed_operation() {
+        let (_tmp, storage, vault) = make_storage();
+        let file = Path::new(&vault.root_path).join("replay.md");
+        std::fs::write(&file, "original\n").unwrap();
+        let opened = storage.open_document(vault.vault_id, "replay.md").unwrap();
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: "first save\n".to_string(),
+            encoding: opened.encoding,
+            operation_id: OperationId::new(),
+            options: DocumentWriteOptions::default(),
+        };
+        let saved = storage.save_document(req.clone()).unwrap();
+        assert_eq!(storage.save_document(req.clone()).unwrap(), saved);
+        for changed_req in [
+            SaveDocumentRequest {
+                content: "second save\n".to_string(),
+                ..req.clone()
+            },
+            SaveDocumentRequest {
+                vault_id: VaultId::new(),
+                ..req.clone()
+            },
+            SaveDocumentRequest {
+                source_id: SourceId::new(),
+                ..req.clone()
+            },
+            SaveDocumentRequest {
+                expected_revision: SourceRevision::from_bytes(b"different base"),
+                ..req.clone()
+            },
+        ] {
+            let err = storage.save_document(changed_req).unwrap_err();
+            assert_eq!(err.code, ErrorCode::RevisionConflict);
+            assert_eq!(err.operation_id, Some(req.operation_id));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "first save\n");
+        }
+
+        let mut other_operation = req.clone();
+        other_operation.operation_id = OperationId::new();
+        storage
+            .state_db
+            .record_operation_start(
+                other_operation.operation_id,
+                vault.vault_id,
+                Some(req.source_id),
+                "memory_update",
+                "replay.md",
+                Some(&req.expected_revision),
+                &SourceRevision::from_bytes(req.content.as_bytes()),
+                None,
+                None,
+            )
+            .unwrap();
+        storage
+            .state_db
+            .finish_operation(
+                other_operation.operation_id,
+                "committed",
+                Some(&serde_json::to_string(&saved).unwrap()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            storage.save_document(other_operation).unwrap_err().code,
+            ErrorCode::RevisionConflict
+        );
+        assert_eq!(storage.save_document(req).unwrap(), saved);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first save\n");
+    }
+
+    #[test]
+    fn unchanged_save_replays_its_rename_and_rejects_different_content() {
+        let (_tmp, storage, vault) = make_storage();
+        let root = Path::new(&vault.root_path);
+        std::fs::write(root.join("old.md"), "# Renamed\n").unwrap();
+        let opened = storage.open_document(vault.vault_id, "old.md").unwrap();
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: opened.content,
+            encoding: opened.encoding,
+            operation_id: OperationId::new(),
+            options: DocumentWriteOptions {
+                sync_filename_with_title: true,
+                ..DocumentWriteOptions::default()
+            },
+        };
+        let saved = storage.save_document(req.clone()).unwrap();
+        assert!(matches!(
+            &saved,
+            SaveDocumentOutcome::Saved { new_relative_path: Some(path), .. } if path == "Renamed.md"
+        ));
+        assert_eq!(storage.save_document(req.clone()).unwrap(), saved);
+        let mut changed_req = req;
+        changed_req.content = "changed content\n".to_string();
+        assert_eq!(
+            storage.save_document(changed_req).unwrap_err().code,
+            ErrorCode::RevisionConflict
+        );
+        assert!(!root.join("old.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("Renamed.md")).unwrap(),
+            "# Renamed\n"
+        );
+    }
+
+    #[test]
+    fn deleted_target_conflict_replays_legacy_null_expected_revision() {
+        let (tmp, storage, vault) = make_storage();
+        let file = Path::new(&vault.root_path).join("deleted.md");
+        std::fs::write(&file, "original\n").unwrap();
+        let opened = storage.open_document(vault.vault_id, "deleted.md").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: "recovery\n".to_string(),
+            encoding: opened.encoding,
+            operation_id: OperationId::new(),
+            options: DocumentWriteOptions::default(),
+        };
+        let conflict = storage.save_document(req.clone()).unwrap();
+        let SaveDocumentOutcome::Conflict {
+            ref recovery_ref, ..
+        } = conflict
+        else {
+            panic!("expected a deleted-target conflict");
+        };
+        let conn = rusqlite::Connection::open(tmp.path().join("profile/state.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE operation_journal SET expected_revision = NULL WHERE operation_id = ?1",
+            [req.operation_id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(storage.save_document(req.clone()).unwrap(), conflict);
+        let mut changed_req = req;
+        changed_req.content = "different recovery\n".to_string();
+        assert_eq!(
+            storage.save_document(changed_req).unwrap_err().code,
+            ErrorCode::RevisionConflict
+        );
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(recovery_ref).unwrap(), "recovery\n");
+    }
+
+    #[test]
     fn readonly_file_save_fails_cleanly_while_preserving_original_and_recovery() {
         let (_tmp, storage, vault) = make_storage();
         let file = PathBuf::from(&vault.root_path).join("locked.md");
@@ -3120,26 +3381,380 @@ mod tests {
         perms.set_readonly(true);
         std::fs::set_permissions(&file, perms).unwrap();
 
-        let err = storage
-            .save_document(SaveDocumentRequest {
-                vault_id: vault.vault_id,
-                source_id: opened.source_id,
-                expected_revision: opened.revision,
-                content: "# Edited while readonly\n".to_string(),
-                encoding: opened.encoding,
-                operation_id: OperationId::new(),
-                options: DocumentWriteOptions::default(),
-            })
-            .unwrap_err();
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: "# Edited while readonly\n".to_string(),
+            encoding: opened.encoding,
+            operation_id: OperationId::new(),
+            options: DocumentWriteOptions::default(),
+        };
+        let err = storage.save_document(req.clone()).unwrap_err();
         assert_eq!(err.code, ErrorCode::PermissionDenied);
         assert!(err.recoverable);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Original\n");
+        assert_eq!(
+            storage
+                .state_db
+                .lookup_operation(req.operation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        let recovery = Path::new(&vault.root_path)
+            .join(VAULT_MARKER_DIR)
+            .join("recovery")
+            .join(format!("pending-{}.md", req.operation_id));
+        let mut changed_req = req.clone();
+        changed_req.content = "different request\n".to_string();
+        assert_eq!(
+            storage.save_document(changed_req).unwrap_err().code,
+            ErrorCode::RevisionConflict
+        );
+        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), req.content);
 
         // Restore writable so tempdir cleans up cleanly on Windows.
         let mut perms = std::fs::metadata(&file).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&file, perms).unwrap();
+
+        let saved = storage.save_document(req.clone()).unwrap();
+        assert!(matches!(saved, SaveDocumentOutcome::Saved { .. }));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), req.content);
+        assert!(!recovery.exists());
+        std::fs::write(&file, "later external edit\n").unwrap();
+        assert_eq!(storage.save_document(req).unwrap(), saved);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "later external edit\n"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn shared_writer_on_replaced_file_preserves_backup_and_blocks_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let (_tmp, storage, vault) = make_storage();
+        let file = Path::new(&vault.root_path).join("shared-writer.md");
+        std::fs::write(&file, b"original").unwrap();
+        let opened = storage
+            .open_document(vault.vault_id, "shared-writer.md")
+            .unwrap();
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&file)
+            .unwrap();
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: "candidate".to_string(),
+            encoding: opened.encoding,
+            operation_id: OperationId::new(),
+            options: DocumentWriteOptions::default(),
+        };
+        let err = storage.save_document(req.clone()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SourceUnreadable);
+        assert_eq!(err.operation_id, Some(req.operation_id));
+        assert!(err.recoverable);
+        writer.seek(SeekFrom::End(0)).unwrap();
+        writer.write_all(b" late external edit").unwrap();
+        writer.sync_all().unwrap();
+        let backup = file.with_file_name(format!(".weftleaf-bak-{}.bak", req.operation_id));
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"original late external edit"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"candidate");
+        drop(writer);
+        assert_eq!(
+            storage.save_document(req).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"original late external edit"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn unreadable_replacement_backup_retains_recovery_and_blocks_uncertain_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (_tmp, storage, vault) = make_storage();
+        let file = Path::new(&vault.root_path).join("backup-read.md");
+        std::fs::write(&file, "original\n").unwrap();
+        let opened = storage
+            .open_document(vault.vault_id, "backup-read.md")
+            .unwrap();
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: "saved candidate\n".to_string(),
+            encoding: opened.encoding,
+            operation_id: OperationId::new(),
+            options: DocumentWriteOptions::default(),
+        };
+        let held_backup = Arc::new(Mutex::new(None));
+        let hook_backup = Arc::clone(&held_backup);
+        *storage.after_replace_hook.lock().unwrap() = Some(Arc::new(move |backup| {
+            *hook_backup.lock().unwrap() = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(backup)
+                    .unwrap(),
+            );
+        }));
+
+        let err = storage.save_document(req.clone()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SourceUnreadable);
+        assert_eq!(err.operation_id, Some(req.operation_id));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), req.content);
+        drop(held_backup.lock().unwrap().take());
+        *storage.after_replace_hook.lock().unwrap() = None;
+        let backup = file.with_file_name(format!(".weftleaf-bak-{}.bak", req.operation_id));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original\n");
+        let recovery = Path::new(&vault.root_path)
+            .join(VAULT_MARKER_DIR)
+            .join("recovery")
+            .join(format!("pending-{}.md", req.operation_id));
+        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), req.content);
+        assert_eq!(
+            storage
+                .state_db
+                .lookup_operation(req.operation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "in_progress"
+        );
+
+        // Even if disk returns to the expected bytes, the unresolved operation cannot replay.
+        std::fs::write(&file, "original\n").unwrap();
+        assert_eq!(
+            storage.save_document(req.clone()).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original\n");
+        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), req.content);
+    }
+
+    #[test]
+    fn replacement_failure_with_backup_retains_uncertain_operation() {
+        let (_tmp, storage, vault) = make_storage();
+        let file = Path::new(&vault.root_path).join("partial.md");
+        std::fs::write(&file, "original\n").unwrap();
+        let opened = storage.open_document(vault.vault_id, "partial.md").unwrap();
+        let operation_id = OperationId::new();
+        let backup = file.with_file_name(format!(".weftleaf-bak-{operation_id}.bak"));
+        let moved_backup = backup.clone();
+        storage.set_before_replace_hook(Some(Arc::new(move |target| {
+            std::fs::rename(target, &moved_backup).unwrap();
+        })));
+        let req = SaveDocumentRequest {
+            vault_id: vault.vault_id,
+            source_id: opened.source_id,
+            expected_revision: opened.revision,
+            content: "candidate\n".to_string(),
+            encoding: opened.encoding,
+            operation_id,
+            options: DocumentWriteOptions::default(),
+        };
+        assert!(storage.save_document(req.clone()).is_err());
+        storage.set_before_replace_hook(None);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original\n");
+        assert_eq!(
+            storage
+                .state_db
+                .lookup_operation(operation_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "in_progress"
+        );
+        assert_eq!(
+            storage.save_document(req.clone()).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert!(!file.exists());
+
+        // Older builds recorded partial replacement failures as failed.
+        storage
+            .state_db
+            .finish_operation(operation_id, "failed", None, Some(ErrorCode::Internal))
+            .unwrap();
+        std::fs::write(&file, "original\n").unwrap();
+        assert_eq!(
+            storage.save_document(req).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn reconciled_uncommitted_save_retries_only_without_a_retained_backup() {
+        for with_backup in [false, true] {
+            let (tmp, storage, vault) = make_storage();
+            let root = Path::new(&vault.root_path);
+            let file = root.join("interrupted.md");
+            std::fs::write(&file, "original\n").unwrap();
+            let opened = storage
+                .open_document(vault.vault_id, "interrupted.md")
+                .unwrap();
+            let req = SaveDocumentRequest {
+                vault_id: vault.vault_id,
+                source_id: opened.source_id,
+                expected_revision: opened.revision,
+                content: "candidate\n".to_string(),
+                encoding: opened.encoding,
+                operation_id: OperationId::new(),
+                options: DocumentWriteOptions::default(),
+            };
+            let backup = root.join(format!(".weftleaf-bak-{}.bak", req.operation_id));
+            if with_backup {
+                std::fs::write(&backup, "external edit\n").unwrap();
+            }
+            let recovery = LocalVaultStorage::write_recovery_file(
+                root,
+                &format!("pending-{}.md", req.operation_id),
+                req.content.as_bytes(),
+            )
+            .unwrap();
+            storage
+                .state_db
+                .record_operation_start(
+                    req.operation_id,
+                    vault.vault_id,
+                    Some(req.source_id),
+                    "save_document",
+                    "interrupted.md",
+                    Some(&req.expected_revision),
+                    &SourceRevision::from_bytes(req.content.as_bytes()),
+                    Some(&recovery.to_string_lossy()),
+                    Some(&backup.to_string_lossy()),
+                )
+                .unwrap();
+            drop(storage);
+            let profile = tmp.path().join("profile");
+            let reopened =
+                LocalVaultStorage::open(&profile.join("state.sqlite"), profile.join("config.toml"))
+                    .unwrap();
+            assert_eq!(
+                reopened
+                    .state_db
+                    .lookup_operation(req.operation_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "reconciled_uncommitted"
+            );
+            if with_backup {
+                assert_eq!(
+                    reopened.save_document(req).unwrap_err().code,
+                    ErrorCode::Busy
+                );
+                assert_eq!(std::fs::read_to_string(&backup).unwrap(), "external edit\n");
+                assert_eq!(std::fs::read_to_string(&recovery).unwrap(), "candidate\n");
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
+            } else {
+                let saved = reopened.save_document(req.clone()).unwrap();
+                assert!(matches!(saved, SaveDocumentOutcome::Saved { .. }));
+                assert_eq!(reopened.save_document(req).unwrap(), saved);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "candidate\n");
+                assert!(reopened.list_recoveries(vault.vault_id).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn create_rejects_oversized_final_bytes_before_allocating_a_file() {
+        let (_tmp, storage, vault) = make_storage();
+        let limit = READ_ONLY_HARD_MAX_BYTES as usize;
+        let mut req = CreateDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "large.md".to_string(),
+            content: "x".repeat(limit + 1),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
+        };
+        assert_eq!(
+            storage.create_document(req.clone()).unwrap_err().code,
+            ErrorCode::TooLarge
+        );
+        assert!(!Path::new(&vault.root_path).join("large.md").exists());
+
+        // Numbering the H1 heading increases the encoded size of the selected candidate.
+        req.content = format!("# large\n{}", "x".repeat(limit - "# large\n".len()));
+        req.auto_rename_on_conflict = true;
+        std::fs::write(Path::new(&vault.root_path).join("large.md"), "existing\n").unwrap();
+        assert_eq!(
+            storage.create_document(req).unwrap_err().code,
+            ErrorCode::TooLarge
+        );
+        assert!(!Path::new(&vault.root_path).join("large 1.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&vault.root_path).join("large.md")).unwrap(),
+            "existing\n"
+        );
+    }
+
+    #[test]
+    fn create_checks_encoded_size_after_line_ending_normalization() {
+        let (_tmp, storage, vault) = make_storage();
+        let limit = READ_ONLY_HARD_MAX_BYTES as usize;
+        let content = format!("{}\r\n", "x".repeat(limit - 1));
+        assert_eq!(content.len(), limit + 1);
+        let created = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "limit.md".to_string(),
+                content,
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+        assert_eq!(created.size_bytes, READ_ONLY_HARD_MAX_BYTES);
+        assert_eq!(
+            storage.open_document(vault.vault_id, "limit.md").unwrap(),
+            created
+        );
+    }
+
+    #[test]
+    fn opening_oversized_documents_rejects_metadata_and_bounds_growing_reads() {
+        let (_tmp, storage, vault) = make_storage();
+        let file = File::create(Path::new(&vault.root_path).join("huge.md")).unwrap();
+        file.set_len(READ_ONLY_HARD_MAX_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            storage
+                .open_document(vault.vault_id, "huge.md")
+                .unwrap_err()
+                .code,
+            ErrorCode::TooLarge
+        );
+
+        let mut growing_reader = std::io::repeat(b'x').take(READ_ONLY_HARD_MAX_BYTES * 2);
+        let bytes = read_document_bytes(&mut growing_reader).unwrap();
+        assert_eq!(
+            decode_utf8_document(&bytes).unwrap_err().code,
+            ErrorCode::TooLarge
+        );
+        assert_eq!(bytes.len() as u64, READ_ONLY_HARD_MAX_BYTES + 1);
+        assert_eq!(growing_reader.limit(), READ_ONLY_HARD_MAX_BYTES - 1);
     }
 
     #[test]

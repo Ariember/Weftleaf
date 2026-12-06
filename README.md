@@ -11,7 +11,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-5e6ef0?style=flat-square)](docs/verification/s2-verification.md)
 [![Rust](https://img.shields.io/badge/Rust-1.100.1%20%7C%20Edition%202024-e4633c?style=flat-square)](rust-toolchain.toml)
 [![UI](https://img.shields.io/badge/UI-GPUI%20Kit%200.12.0%20%C2%B7%20Zero%20WebView-3038a8?style=flat-square)](docs/DEPENDENCY_BASELINE.md)
-[![Progress](https://img.shields.io/badge/Stage-S0%20%2B%20S1%20%2B%20S2-2e8b57?style=flat-square)](docs/IMPLEMENTATION_STATUS.md)
+[![Progress](https://img.shields.io/badge/Stage-S0%E2%80%93S4-2e8b57?style=flat-square)](docs/IMPLEMENTATION_STATUS.md)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-6b7280?style=flat-square)](Cargo.toml)
 
 <p>
@@ -37,7 +37,7 @@
 **Weftleaf（笺织）** 以本地 `.md` 文件为唯一编辑事实，旨在提供**输入可靠、界面精致、资源克制**的原生知识库与 AI 上下文基础工作台。桌面端采用 **Rust + GPUI Kit（默认 `gpui-pre` / DirectX 11）** 原生渲染，无需内嵌浏览器；所有文件写入、持久状态、派生索引与文件监视均由**单实例后台服务（`weftleafd`）经 Windows Named Pipe IPC** 统一协调。
 
 > [!NOTE]
-> 当前版本已完成 **S0 + S1 + S2**（技术基线、可靠 Markdown 编辑闭环、完整本地知识库与派生检索），详细状态与人工真机复核项见 [实施状态追踪](docs/IMPLEMENTATION_STATUS.md)，完整产品与架构规格见 [docs/WEFTLEAF_SPEC.md](docs/WEFTLEAF_SPEC.md)。
+> 当前版本已完成 **S0–S4 的核心功能**，包括本地 Markdown 编辑与检索、项目记忆治理和 MCP stdio 桥接，详细状态与人工真机复核项见 [实施状态追踪](docs/IMPLEMENTATION_STATUS.md)，完整产品与架构规格见 [docs/WEFTLEAF_SPEC.md](docs/WEFTLEAF_SPEC.md)。
 
 ---
 
@@ -260,9 +260,10 @@ cargo build --workspace --release --locked
 | **S0** | 技术基线、GPUI 最小窗口、单实例 `weftleafd` + Named Pipe IPC、CLI 依赖隔离 | 🟢 已完成（中文 IME / 多档 DPI / 读屏待人工真机复核） |
 | **S1** | 原文无损编辑闭环、实时自动保存、BLAKE3 + `ReplaceFileW` 安全写入、路径与 junction 防护 | 🟢 已完成（IME 防抖与实时保存手感待人工真机复核） |
 | **S2** | 独立 FTS5 派生索引、无词典中文/代码检索、原生 Markdown/LaTeX/Mermaid 预览、双链/反链、关系图谱、设置中心 | 🟢 已完成（部分前端交互与多档 DPI 视觉待人工真机复核） |
-| **S3** | 项目绑定、确定性开发规则选择、AI 项目记忆工作流、本地版本化文档包 | ⚪ 未开始 |
-| **S4** | 官方 `rmcp` MCP stdio 桥与公开上下文工具 | ⚪ 未开始 |
-| **S5** | 多标签页、日常质量打磨、V1–V4 完整基准与便携发布打包 | ⚪ 未开始 |
+| **S3** | 项目绑定、确定性开发规则选择和 AI 项目记忆工作流 | 🟢 已实现并通过跨进程验证 |
+| **S4** | 官方 `rmcp` MCP stdio 桥与四个记忆工具 | 🟢 已验证 Codex 跨会话读写；其他客户端待实测 |
+| **S4.5** | 本地版本化文档包（`docpack` / `search_docs`） | ⏸️ 暂缓，独立实施 |
+| **S5** | 日常质量打磨、多宿主实测、V1–V4 完整基准与便携发布验证 | ⚪ 未开始 |
 | **S6** | 按需扩展（Live Preview / 语义检索 / 同步等独立 ADR 评估） | ⏸️ 暂缓 |
 
 ---

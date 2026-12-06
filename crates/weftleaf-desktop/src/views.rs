@@ -21,14 +21,14 @@ use gpui_kit::{
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
-    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, EDITOR_FONT_SIZE_MAX,
-    EDITOR_FONT_SIZE_MIN, FilePreviewCategory, IndexGeneration, IndexState, IndexStatus,
-    LineEnding, LinkKind, LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse,
-    MemoryKind, NoteMetadata, OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN,
-    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome,
-    SaveDocumentRequest, SearchHit, SearchNotesRequest, SourceId, SourceRange, SourceRevision,
-    TagSummary, UserConfig, VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path,
-    is_markdown_path, render_memory_markdown, strip_canvas_ext,
+    DocumentExternalState, DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
+    FilePreviewCategory, IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind,
+    LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, MemoryKind, NoteMetadata,
+    OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SearchHit, SearchNotesRequest,
+    SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId, VaultKind,
+    VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path, render_memory_markdown,
+    strip_canvas_ext,
 };
 use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
@@ -170,8 +170,6 @@ pub struct WeftleafApp {
     pub(crate) note_metadata: Option<NoteMetadata>,
     pub(crate) pending_navigation: Option<PendingNavigation>,
     pub(crate) save_in_flight_continue_nav: bool,
-    pub(crate) pending_window_close: bool,
-    pub(crate) pending_full_quit: bool,
 
     // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
@@ -217,6 +215,7 @@ pub struct WeftleafApp {
     pub(crate) update_request_seq: u64,
     pub(crate) pending_update_relaunch: bool,
     pub(crate) update_installer_launched: bool,
+    pub(crate) verified_update_installer: Option<crate::updater::VerifiedInstaller>,
 
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
@@ -576,8 +575,6 @@ impl WeftleafApp {
             note_metadata: None,
             pending_navigation: None,
             save_in_flight_continue_nav: false,
-            pending_window_close: false,
-            pending_full_quit: false,
             active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
             settings_section: SettingsSection::default(),
             settings,
@@ -617,6 +614,7 @@ impl WeftleafApp {
             update_request_seq: 0,
             pending_update_relaunch: false,
             update_installer_launched: false,
+            verified_update_installer: None,
             latest_status_seq: 0,
             latest_diagnostics_seq: 0,
             latest_open_seq: 0,
@@ -817,38 +815,26 @@ impl WeftleafApp {
     }
 
     pub(crate) fn request_full_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_full_quit = true;
-        let needs_note_flush = self.session.as_ref().is_some_and(|session| {
-            (session.dirty || matches!(session.save_state, SaveState::Saving))
-                && self.can_auto_save_active_session(cx)
-        });
-        let needs_canvas_flush = self.canvas_session.as_ref().is_some_and(|canvas| {
-            (canvas.dirty || matches!(canvas.save_state, SaveState::Saving))
-                && self.can_auto_save_active_canvas(cx)
-        });
-        if needs_note_flush || needs_canvas_flush {
-            if !self.pending_window_close {
-                self.pending_window_close = true;
-                self._auto_save_task = None;
-                if needs_note_flush {
-                    self.save_active_document(false, window, cx);
-                } else {
-                    self.save_active_canvas(false, window, cx);
-                }
-            }
-            cx.notify();
-            return;
-        }
-        self.finish_full_quit_now(window, cx);
+        self.flush_or_confirm_navigation(PendingNavigation::FullQuit, window, cx);
     }
 
     pub(crate) fn finish_full_quit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_full_quit = false;
-        self.pending_window_close = false;
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let _ = client.shutdown_daemon().await;
             let _ = this.update_in(cx, |view, window, cx| {
+                let note_needs_flush = view
+                    .session
+                    .as_ref()
+                    .is_some_and(EditorSession::needs_flush);
+                let canvas_needs_flush = view
+                    .canvas_session
+                    .as_ref()
+                    .is_some_and(|c| c.dirty || matches!(c.save_state, SaveState::Saving));
+                if note_needs_flush || canvas_needs_flush {
+                    view.request_full_quit(window, cx);
+                    return;
+                }
                 view.service_client.shutdown();
                 let _ = view.maybe_launch_exit_update_installer(cx);
                 window.remove_window();
@@ -1378,6 +1364,17 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_directory_page(vault_id, relative_dir, 0, window, cx);
+    }
+
+    fn load_directory_page(
+        &mut self,
+        vault_id: VaultId,
+        relative_dir: String,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.file_tree.generation();
         self.file_tree.mark_loading(&relative_dir);
         cx.notify();
@@ -1385,8 +1382,14 @@ impl WeftleafApp {
         let client = self.service_client.clone();
         let dir_key = relative_dir.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let list_res = client.list_directory(vault_id, relative_dir.clone()).await;
-            let rec_res = client.list_recoveries(vault_id).await;
+            let list_res = client
+                .list_directory(vault_id, relative_dir.clone(), offset)
+                .await;
+            let rec_res = if offset == 0 {
+                client.list_recoveries(vault_id).await.ok()
+            } else {
+                None
+            };
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.file_tree.generation() != generation
                     || view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id)
@@ -1394,16 +1397,18 @@ impl WeftleafApp {
                     return;
                 }
                 view.file_tree.finish_loading(&relative_dir);
-                if let Ok(recs) = rec_res {
+                if let Some(recs) = rec_res {
                     view.unresolved_recoveries = recs.len();
                 }
                 match list_res {
                     Ok(listing) => {
-                        let from_startup = view.session.is_none()
+                        let from_startup = offset == 0
+                            && view.session.is_none()
                             && view.file_preview.is_none()
                             && relative_dir.is_empty()
                             && !view.pending_startup_files.is_empty();
-                        let startup_files: Vec<String> = if view.session.is_none()
+                        let startup_files: Vec<String> = if offset == 0
+                            && view.session.is_none()
                             && view.file_preview.is_none()
                             && relative_dir.is_empty()
                         {
@@ -1423,11 +1428,8 @@ impl WeftleafApp {
                         } else {
                             Vec::new()
                         };
-                        view.file_tree.insert_listing(
-                            relative_dir.clone(),
-                            listing.entries,
-                            view.sort_order,
-                        );
+                        view.file_tree
+                            .insert_listing(listing, offset, view.sort_order);
                         let next_dirs = view
                             .file_tree
                             .continue_expand_all_for(&relative_dir, MAX_TREE_DEPTH);
@@ -1453,7 +1455,9 @@ impl WeftleafApp {
                     }
                     Err(err) => {
                         // A folder that vanished should not stay expanded forever.
-                        view.file_tree.set_expanded(&relative_dir, false);
+                        if offset == 0 {
+                            view.file_tree.set_expanded(&relative_dir, false);
+                        }
                         view.banner_error = Some(err);
                     }
                 }
@@ -1471,6 +1475,20 @@ impl WeftleafApp {
         };
         for dir in self.file_tree.refresh_targets() {
             self.load_directory_listing(vault_id, dir, window, cx);
+        }
+    }
+
+    pub(crate) fn refresh_browsed_directory(
+        &mut self,
+        vault_id: VaultId,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault.as_ref().is_some_and(|v| v.vault_id == vault_id)
+            && (dir.is_empty() || self.file_tree.is_loaded(dir) || self.file_tree.is_expanded(dir))
+        {
+            self.load_directory_listing(vault_id, dir.to_string(), window, cx);
         }
     }
 
@@ -2168,7 +2186,7 @@ impl WeftleafApp {
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.dirty || matches!(s.save_state, SaveState::Saving))
+                .is_some_and(EditorSession::needs_flush)
         {
             self.flush_or_confirm_navigation(PendingNavigation::HistoryBack, window, cx);
             return;
@@ -2184,7 +2202,7 @@ impl WeftleafApp {
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.dirty || matches!(s.save_state, SaveState::Saving))
+                .is_some_and(EditorSession::needs_flush)
         {
             self.flush_or_confirm_navigation(PendingNavigation::HistoryForward, window, cx);
             return;
@@ -2624,7 +2642,7 @@ impl WeftleafApp {
             let res = client
                 .create_document(CreateDocumentRequest {
                     vault_id,
-                    relative_path,
+                    relative_path: relative_path.clone(),
                     content: initial_content,
                     operation_id: OperationId::new(),
                     auto_rename_on_conflict,
@@ -2633,6 +2651,18 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 match res {
                     Ok(doc) => {
+                        if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
+                            return;
+                        }
+                        if view
+                            .session
+                            .as_ref()
+                            .is_some_and(EditorSession::needs_flush)
+                        {
+                            view.reveal_in_tree(&doc.relative_path, true, window, cx);
+                            view.request_open_path(doc.relative_path, None, true, window, cx);
+                            return;
+                        }
                         let text = doc.content.clone();
                         let source_id = doc.source_id;
                         let revision = doc.revision.clone();
@@ -2675,6 +2705,14 @@ impl WeftleafApp {
                         view.refresh_index_status(window, cx);
                     }
                     Err(err) => {
+                        if err.code == weftleaf_core::ErrorCode::TransportDisconnected {
+                            view.refresh_browsed_directory(
+                                vault_id,
+                                parent_dir(&relative_path),
+                                window,
+                                cx,
+                            );
+                        }
                         view.banner_error = Some(err);
                     }
                 }
@@ -2684,20 +2722,12 @@ impl WeftleafApp {
         self._doc_task = Some(task);
     }
 
-    pub(crate) fn can_auto_save_active_session(&self, cx: &gpui_kit::App) -> bool {
-        if self.is_any_editor_composing(cx) {
-            return false;
-        }
-        self.session.as_ref().is_some_and(|session| {
-            !session.is_readonly()
-                && session.external_notice.is_none()
-                && !matches!(
-                    session.save_state,
-                    SaveState::Conflict { .. }
-                        | SaveState::CommittedWithConflict { .. }
-                        | SaveState::Error { .. }
-                )
-        })
+    fn can_auto_save_active_session(&self, cx: &gpui_kit::App) -> bool {
+        !self.is_any_editor_composing(cx)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(EditorSession::can_auto_save)
     }
 
     pub(crate) fn flush_active_document_if_dirty(
@@ -2720,10 +2750,13 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.prepare_exit_update(&nav, window, cx) {
+            return;
+        }
         let note_needs_flush = self
             .session
             .as_ref()
-            .is_some_and(|s| s.dirty || matches!(s.save_state, SaveState::Saving));
+            .is_some_and(EditorSession::needs_flush);
         let canvas_needs_flush = self
             .canvas_session
             .as_ref()
@@ -2732,45 +2765,35 @@ impl WeftleafApp {
             self.execute_pending_navigation(nav, window, cx);
             return;
         }
+        self.pending_navigation = Some(nav);
         if note_needs_flush {
             if self.can_auto_save_active_session(cx) {
-                self.pending_navigation = Some(nav);
                 self.save_active_document(true, window, cx);
             } else {
-                self.pending_navigation = Some(nav);
                 cx.notify();
             }
         } else if self.can_auto_save_active_canvas(cx) {
-            self.pending_navigation = Some(nav);
             self.save_active_canvas(true, window, cx);
         } else {
-            self.pending_navigation = Some(nav);
             cx.notify();
         }
     }
 
     fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let note_needs_flush = self.session.as_ref().is_some_and(|session| {
-            (session.dirty || matches!(session.save_state, SaveState::Saving))
-                && self.can_auto_save_active_session(cx)
-        });
-        let canvas_needs_flush = self.canvas_session.as_ref().is_some_and(|canvas| {
-            (canvas.dirty || matches!(canvas.save_state, SaveState::Saving))
-                && self.can_auto_save_active_canvas(cx)
-        });
-        if !note_needs_flush && !canvas_needs_flush {
-            return self.maybe_launch_exit_update_installer(cx);
+        let note_needs_flush = self
+            .session
+            .as_ref()
+            .is_some_and(EditorSession::needs_flush);
+        let canvas_needs_flush = self
+            .canvas_session
+            .as_ref()
+            .is_some_and(|c| c.dirty || matches!(c.save_state, SaveState::Saving));
+        if note_needs_flush || canvas_needs_flush {
+            self.flush_or_confirm_navigation(PendingNavigation::CloseWindow, window, cx);
+            return false;
         }
-        if !self.pending_window_close {
-            self.pending_window_close = true;
-            self._auto_save_task = None;
-            if note_needs_flush {
-                self.save_active_document(false, window, cx);
-            } else {
-                self.save_active_canvas(false, window, cx);
-            }
-        }
-        false
+        self.prepare_exit_update(&PendingNavigation::CloseWindow, window, cx)
+            && self.maybe_launch_exit_update_installer(cx)
     }
 
     fn on_editor_blur(&mut self, source_id: SourceId, window: &mut Window, cx: &mut Context<Self>) {
@@ -2810,13 +2833,19 @@ impl WeftleafApp {
             ) {
                 session.save_state = SaveState::Unsaved;
             }
-            if !matches!(session.save_state, SaveState::Saving) {
-                session.pending_operation_id = None;
-            }
         }
 
         if !is_composing {
-            self.schedule_auto_save(new_rev, window, cx);
+            if self.user_config.recovery_drafts_enabled
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.external_notice.is_some())
+            {
+                self.schedule_recovery_draft(new_rev, window, cx);
+            } else {
+                self.schedule_auto_save(new_rev, window, cx);
+            }
         }
         cx.notify();
     }
@@ -3012,39 +3041,19 @@ impl WeftleafApp {
             return;
         }
         if !session.dirty {
-            if self.pending_window_close {
-                self.pending_window_close = false;
-                if self.pending_full_quit {
-                    self.finish_full_quit_now(window, cx);
-                } else if self.maybe_launch_exit_update_installer(cx) {
-                    window.remove_window();
-                }
-            } else if then_continue_nav && let Some(nav) = self.pending_navigation.take() {
+            if then_continue_nav && let Some(nav) = self.pending_navigation.take() {
                 self.execute_pending_navigation(nav, window, cx);
             }
             return;
         }
 
-        let op_id = session
-            .pending_operation_id
-            .unwrap_or_else(OperationId::new);
-        session.pending_operation_id = Some(op_id);
-        session.save_state = SaveState::Saving;
-
-        let req = SaveDocumentRequest {
-            vault_id: session.vault_id,
-            source_id: session.source_id,
-            expected_revision: session.base_revision.clone(),
-            content: self.editor.current_text(cx),
-            encoding: session.encoding,
-            operation_id: op_id,
-            options: DocumentWriteOptions {
-                line_ending_override: session.explicit_eol_override,
-                sync_filename_with_title: self.user_config.sync_filename_with_title,
-            },
-        };
+        let (saved_buffer_rev, req) = session.begin_save(
+            || self.editor.current_text(cx),
+            self.user_config.sync_filename_with_title,
+        );
         let target_source = session.source_id;
-        let saved_buffer_rev = session.buffer_revision;
+        let saved_eol = req.options.line_ending_override;
+        let operation_id = req.operation_id;
         let target_vault = session.vault_id;
         let client = self.service_client.clone();
         self._auto_save_task = None;
@@ -3053,7 +3062,7 @@ impl WeftleafApp {
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let save_res = client.save_document(req).await;
+            let save_res = client.save_document((*req).clone()).await;
             let rec_count = client
                 .list_recoveries(target_vault)
                 .await
@@ -3067,7 +3076,9 @@ impl WeftleafApp {
                 let Some(session) = view.session.as_mut() else {
                     return;
                 };
-                if session.source_id != target_source {
+                if session.source_id != target_source
+                    || session.pending_save_id() != Some(operation_id)
+                {
                     return;
                 }
 
@@ -3082,27 +3093,15 @@ impl WeftleafApp {
                                 std::mem::replace(&mut session.relative_path, new_rel.clone());
                             (old_rel, new_rel)
                         });
-                        session.base_revision = new_revision.clone();
-                        if let Some(override_eol) = session.explicit_eol_override.take() {
-                            session.encoding.line_ending = override_eol;
-                            session.read_mode = DocumentReadMode::Editable;
-                        }
-                        session.pending_operation_id = None;
+                        session.acknowledge_save(new_revision.clone(), saved_buffer_rev, saved_eol);
                         session.external_notice = None;
                         session.pending_recovery = None;
-                        if session.buffer_revision == saved_buffer_rev {
-                            session.dirty = false;
-                            session.save_state = SaveState::Saved;
-                        } else {
-                            session.dirty = true;
-                            session.save_state = SaveState::Unsaved;
-                        }
 
                         let is_clean = !session.dirty;
                         let next_rev = session.buffer_revision;
-                        let want_continue_nav = then_continue_nav
-                            || std::mem::take(&mut view.save_in_flight_continue_nav);
-                        let want_close = view.pending_window_close;
+                        let want_continue_nav =
+                            std::mem::take(&mut view.save_in_flight_continue_nav)
+                                || then_continue_nav;
 
                         view.editor
                             .update_cached_revision(target_source, new_revision.clone());
@@ -3136,21 +3135,11 @@ impl WeftleafApp {
                         }
 
                         if !is_clean {
-                            if (want_continue_nav || want_close)
-                                && !view.is_any_editor_composing(cx)
-                            {
+                            if want_continue_nav && !view.is_any_editor_composing(cx) {
                                 view.save_active_document(want_continue_nav, window, cx);
                             } else if !view.is_any_editor_composing(cx) {
                                 view.schedule_auto_save(next_rev, window, cx);
                             }
-                        } else if want_close {
-                            view.pending_window_close = false;
-                            if view.pending_full_quit {
-                                view.finish_full_quit_now(window, cx);
-                            } else if view.maybe_launch_exit_update_installer(cx) {
-                                window.remove_window();
-                            }
-                            return;
                         } else if want_continue_nav
                             && let Some(nav) = view.pending_navigation.take()
                         {
@@ -3165,7 +3154,7 @@ impl WeftleafApp {
                         ..
                     }) => {
                         session.dirty = true;
-                        session.pending_operation_id = None;
+                        session.clear_pending_save();
                         session.save_state = SaveState::Conflict {
                             expected_revision,
                             observed_revision,
@@ -3173,37 +3162,37 @@ impl WeftleafApp {
                             reason,
                         };
                         view.save_in_flight_continue_nav = false;
-                        view.pending_window_close = false;
-                        view.pending_full_quit = false;
                     }
                     Ok(SaveDocumentOutcome::CommittedWithConflict {
                         new_revision,
                         conflicting_backup_ref,
                         ..
                     }) => {
-                        session.base_revision = new_revision.clone();
-                        session.pending_operation_id = None;
-                        session.dirty = session.buffer_revision != saved_buffer_rev;
+                        session.acknowledge_save(new_revision.clone(), saved_buffer_rev, saved_eol);
                         session.save_state = SaveState::CommittedWithConflict {
                             conflicting_backup_ref,
                         };
                         view.save_in_flight_continue_nav = false;
-                        view.pending_window_close = false;
-                        view.pending_full_quit = false;
                         view.editor
                             .update_cached_revision(target_source, new_revision);
                         view.schedule_post_save_index_refresh(target_vault, window, cx);
                     }
                     Err(err) => {
                         session.dirty = true;
+                        if matches!(
+                            err.code,
+                            weftleaf_core::ErrorCode::UnsupportedEncoding
+                                | weftleaf_core::ErrorCode::TooLarge
+                                | weftleaf_core::ErrorCode::PermissionDenied
+                        ) {
+                            session.clear_pending_save();
+                        }
                         session.save_state = SaveState::Error {
                             code: err.code,
                             message: err.message.clone(),
                             operation_id: err.operation_id,
                         };
                         view.save_in_flight_continue_nav = false;
-                        view.pending_window_close = false;
-                        view.pending_full_quit = false;
                         view.banner_error = Some(err);
                     }
                 }
@@ -3237,6 +3226,8 @@ impl WeftleafApp {
             return;
         };
         let vault_id = session.vault_id;
+        let original_source = session.source_id;
+        let copied_revision = session.buffer_revision;
         let orig = session.relative_path.clone();
         let copy_path = build_conflict_copy_path(&orig);
         let content = self.editor.current_text(cx);
@@ -3255,6 +3246,24 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 match res {
                     Ok(doc) => {
+                        if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
+                            return;
+                        }
+                        if !view.session.as_ref().is_some_and(|s| {
+                            s.source_id == original_source && s.buffer_revision == copied_revision
+                        }) {
+                            view.refresh_browsed_directory(
+                                vault_id,
+                                parent_dir(&doc.relative_path),
+                                window,
+                                cx,
+                            );
+                            view.info_notice =
+                                Some(format!("已将当时的编辑内容另存为 `{}`", doc.relative_path));
+                            cx.notify();
+                            return;
+                        }
+                        view.pending_navigation = None;
                         let text = doc.content.clone();
                         let source_id = doc.source_id;
                         let revision = doc.revision.clone();
@@ -3276,6 +3285,14 @@ impl WeftleafApp {
                         view.refresh_active_note_metadata(window, cx);
                     }
                     Err(err) => {
+                        if err.code == weftleaf_core::ErrorCode::TransportDisconnected {
+                            view.refresh_browsed_directory(
+                                vault_id,
+                                parent_dir(&copy_path),
+                                window,
+                                cx,
+                            );
+                        }
                         view.banner_error = Some(err);
                     }
                 }
@@ -3372,7 +3389,7 @@ impl WeftleafApp {
                             }
                         }
                         Some(true) => {
-                            let _ = this.update(cx, |view, cx| {
+                            let _ = this.update_in(cx, |view, window, cx| {
                                 if let Some(session) = view.session.as_mut()
                                     && session.source_id == source_id
                                     && session.base_revision == known_rev
@@ -3384,6 +3401,10 @@ impl WeftleafApp {
                                             observed_revision,
                                         },
                                     );
+                                    if session.dirty && view.user_config.recovery_drafts_enabled {
+                                        let rev = session.buffer_revision;
+                                        view.schedule_recovery_draft(rev, window, cx);
+                                    }
                                     cx.notify();
                                 }
                             });
@@ -3444,6 +3465,14 @@ impl WeftleafApp {
                 self.close_tabs_to_right_now(anchor_id, window, cx)
             }
             PendingNavigation::CloseAllTabs => self.close_all_tabs_now(window, cx),
+            PendingNavigation::CloseWindow | PendingNavigation::RestartAndInstall => {
+                self.pending_update_relaunch = matches!(nav, PendingNavigation::RestartAndInstall);
+                if self.maybe_launch_exit_update_installer(cx) {
+                    window.remove_window();
+                }
+            }
+            PendingNavigation::FullQuit => self.finish_full_quit_now(window, cx),
+            PendingNavigation::OpenGraph => self.open_graph_view(true, window, cx),
             PendingNavigation::OpenVault(path) => self.open_vault_path(path, window, cx),
             PendingNavigation::HistoryBack => {
                 let cur = self.current_nav_target();
@@ -3462,9 +3491,12 @@ impl WeftleafApp {
 
     fn enable_explicit_eol_conversion(&mut self, target: LineEnding, cx: &mut Context<Self>) {
         if let Some(session) = self.session.as_mut() {
+            session.buffer_revision = self.editor.bump_revision(session.source_id);
             session.explicit_eol_override = Some(target);
             session.dirty = true;
-            session.save_state = SaveState::Unsaved;
+            if !matches!(session.save_state, SaveState::Saving) {
+                session.save_state = SaveState::Unsaved;
+            }
             self.info_notice = Some(format!(
                 "已解锁编辑：下次保存时将显式转换为 {} 换行符",
                 target.label()
@@ -4614,6 +4646,35 @@ impl WeftleafApp {
                 }
             }
         }
+        if let Some(offset) = self.file_tree.next_offset(dir) {
+            let dir = dir.to_string();
+            let loading = self.file_tree.is_loading(&dir);
+            level = level.child(
+                Button::new(SharedString::from(format!("tree-more:{dir}")))
+                    .ghost()
+                    .compact()
+                    .disabled(loading)
+                    .label(if loading {
+                        "正在读取…"
+                    } else {
+                        "加载更多"
+                    })
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(vault) = &view.vault
+                            && !view.file_tree.is_loading(&dir)
+                            && view.file_tree.next_offset(&dir) == Some(offset)
+                        {
+                            view.load_directory_page(
+                                vault.vault_id,
+                                dir.clone(),
+                                offset,
+                                window,
+                                cx,
+                            );
+                        }
+                    })),
+            );
+        }
         level
     }
 
@@ -4788,6 +4849,10 @@ impl WeftleafApp {
                 PendingNavigation::CloseOtherTabs(_) => "关闭其他标签页".to_string(),
                 PendingNavigation::CloseTabsToRight(_) => "关闭右侧标签页".to_string(),
                 PendingNavigation::CloseAllTabs => "关闭全部标签页".to_string(),
+                PendingNavigation::CloseWindow => "关闭窗口".to_string(),
+                PendingNavigation::FullQuit => "完全退出笺织".to_string(),
+                PendingNavigation::OpenGraph => "打开关系图谱".to_string(),
+                PendingNavigation::RestartAndInstall => "重启并安装更新".to_string(),
                 PendingNavigation::OpenVault(p) => format!("切换到目录 `{p}`"),
                 PendingNavigation::HistoryBack => "返回上一条历史记录".to_string(),
                 PendingNavigation::HistoryForward => "前往下一条历史记录".to_string(),

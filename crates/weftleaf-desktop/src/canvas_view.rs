@@ -577,14 +577,7 @@ impl WeftleafApp {
             return;
         }
         if !canvas.dirty {
-            if self.pending_window_close {
-                self.pending_window_close = false;
-                if self.pending_full_quit {
-                    self.finish_full_quit_now(window, cx);
-                } else if self.maybe_launch_exit_update_installer(cx) {
-                    window.remove_window();
-                }
-            } else if then_continue_nav && let Some(nav) = self.pending_navigation.take() {
+            if then_continue_nav && let Some(nav) = self.pending_navigation.take() {
                 self.execute_pending_navigation(nav, window, cx);
             }
             return;
@@ -662,18 +655,11 @@ impl WeftleafApp {
                         );
                         view.sync_active_tab_canvas(&synced);
 
-                        if still_dirty && (want_continue || view.pending_window_close) {
-                            view.save_active_canvas(want_continue, window, cx);
+                        if still_dirty && want_continue {
+                            view.save_active_canvas(true, window, cx);
                             return;
                         } else if still_dirty {
                             view.schedule_canvas_auto_save(window, cx);
-                        } else if view.pending_window_close {
-                            view.pending_window_close = false;
-                            if view.pending_full_quit {
-                                view.finish_full_quit_now(window, cx);
-                            } else if view.maybe_launch_exit_update_installer(cx) {
-                                window.remove_window();
-                            }
                         } else if want_continue && let Some(nav) = view.pending_navigation.take() {
                             view.execute_pending_navigation(nav, window, cx);
                         }
@@ -693,8 +679,6 @@ impl WeftleafApp {
                         view.tabs
                             .sync_saved_source(target_source, &new_revision, None);
                         view.sync_active_tab_canvas(&synced);
-                        view.pending_window_close = false;
-                        view.pending_full_quit = false;
                         view.info_notice = Some("白板已保存，但存在并发冲突备份副本".to_string());
                     }
                     Ok(SaveDocumentOutcome::Conflict {
@@ -711,8 +695,6 @@ impl WeftleafApp {
                             recovery_ref,
                             reason,
                         };
-                        view.pending_window_close = false;
-                        view.pending_full_quit = false;
                         view.info_notice = Some(
                             "白板在磁盘上已被外部修改，已保留恢复副本；可右键标签页重新加载"
                                 .to_string(),
@@ -725,8 +707,6 @@ impl WeftleafApp {
                             operation_id: err.operation_id,
                         };
                         view.banner_error = Some(err);
-                        view.pending_window_close = false;
-                        view.pending_full_quit = false;
                     }
                 }
                 cx.notify();

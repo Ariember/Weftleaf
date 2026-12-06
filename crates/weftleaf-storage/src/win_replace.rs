@@ -1,6 +1,79 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::Path;
 
 use weftleaf_core::{CoreError, ErrorCode, OperationId};
+
+/// Holds a backup stable on Windows until explicit removal. Dropping it retains the file.
+#[derive(Debug)]
+pub(crate) struct ReplacementBackup {
+    file: File,
+    #[cfg(not(windows))]
+    path: std::path::PathBuf,
+}
+
+impl ReplacementBackup {
+    pub(crate) fn read(path: &Path) -> io::Result<(Self, Vec<u8>)> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                DELETE, FILE_GENERIC_READ, FILE_SHARE_READ,
+            };
+
+            // Deny writers and renames while reserving deletion through this same handle.
+            options
+                .access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ);
+        }
+        let mut file = options.open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((
+            Self {
+                file,
+                #[cfg(not(windows))]
+                path: path.to_path_buf(),
+            },
+            bytes,
+        ))
+    }
+
+    pub(crate) fn remove(self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
+
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            // SAFETY: The live handle has DELETE access and the correctly sized buffer lives through the call.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    self.file.as_raw_handle(),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&disposition).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Closing the handle completes deletion of the verified file, independent of its path.
+            drop(self.file);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let result = std::fs::remove_file(&self.path);
+            drop(self.file);
+            result
+        }
+    }
+}
 
 /// Result of replacing an existing target file with a prepared temporary replacement file while
 /// retaining a backup of the actually replaced target on the same volume.
@@ -175,5 +248,92 @@ pub fn rename_file_no_overwrite(
             ));
         }
         std::fs::rename(from, to)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    #[test]
+    fn replacement_backup_rejects_a_writer_moved_by_replace_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("note.md");
+        let replacement = tmp.path().join("replacement.tmp");
+        let backup = tmp.path().join("backup.bak");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::write(&replacement, b"candidate").unwrap();
+        let mut writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&target)
+            .unwrap();
+
+        replace_existing_file_with_backup(&target, &replacement, &backup, OperationId::new())
+            .unwrap();
+        let err = ReplacementBackup::read(&backup).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        writer.seek(SeekFrom::End(0)).unwrap();
+        writer.write_all(b" late external edit").unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"original late external edit"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"candidate");
+    }
+
+    #[test]
+    fn replacement_backup_blocks_writers_and_rebinding_until_handle_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("backup.bak");
+        let renamed = tmp.path().join("renamed.bak");
+        let other = tmp.path().join("other.bak");
+        std::fs::write(&path, b"verified").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let (backup, bytes) = ReplacementBackup::read(&path).unwrap();
+        assert_eq!(bytes, b"verified");
+        let err = OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        assert!(std::fs::rename(&path, &renamed).is_err());
+        assert!(std::fs::rename(&other, &path).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"verified");
+
+        backup.remove().unwrap();
+        assert!(!path.exists());
+        assert!(!renamed.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    }
+
+    #[test]
+    fn replacement_backup_preserves_file_when_dropped_or_cleanup_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("backup.bak");
+        std::fs::write(&path, b"original").unwrap();
+        let (backup, _) = ReplacementBackup::read(&path).unwrap();
+        drop(backup);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+
+        let (backup, _) = ReplacementBackup::read(&path).unwrap();
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let result = backup.remove();
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
     }
 }

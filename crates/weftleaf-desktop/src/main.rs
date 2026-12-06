@@ -223,3 +223,24 @@ fn main() {
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_accepts_the_resolved_profile_directory() {
+        for original in [None, Some(std::path::Path::new("profile 空格 '& $()"))] {
+            let profile = ProfilePaths::resolve(original).unwrap();
+            let args = Args::try_parse_from([
+                std::ffi::OsStr::new("weftleaf"),
+                std::ffi::OsStr::new("--profile-dir"),
+                profile.profile_dir.as_os_str(),
+            ])
+            .unwrap();
+            let restarted = ProfilePaths::resolve(args.profile_dir.as_deref()).unwrap();
+            assert_eq!(restarted.profile_dir, profile.profile_dir);
+            assert_eq!(restarted.pipe_name, profile.pipe_name);
+        }
+    }
+}

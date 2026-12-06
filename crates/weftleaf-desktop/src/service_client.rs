@@ -487,12 +487,13 @@ impl ServiceClientHandle {
         &self,
         vault_id: VaultId,
         relative_dir: String,
+        offset: usize,
     ) -> Result<DirectoryListing, CoreError> {
         match self
             .await_call(ServiceRequest::ListDirectory {
                 vault_id,
                 relative_dir,
-                offset: 0,
+                offset,
                 limit: 300,
             })
             .await?
@@ -793,12 +794,20 @@ impl ServiceClientHandle {
     }
 
     async fn await_call(&self, req: ServiceRequest) -> Result<ServiceResponse, CoreError> {
+        let read_only = request_is_read_only(&req);
         match self.send_call(req).await {
             Ok(res) => res,
-            Err(_) => Err(CoreError::new(
-                ErrorCode::TransportDisconnected,
-                "background IPC channel closed before replying",
-            )),
+            Err(_) => {
+                let err = CoreError::new(
+                    ErrorCode::TransportDisconnected,
+                    "background IPC channel closed before replying",
+                );
+                Err(if read_only {
+                    err
+                } else {
+                    unknown_mutation_result(err)
+                })
+            }
         }
     }
 
@@ -831,6 +840,12 @@ async fn ensure_connected<'a>(
     profile: &ProfilePaths,
     conn: &'a mut Option<ConnectedClient>,
 ) -> Result<&'a mut ConnectedClient, CoreError> {
+    if conn
+        .as_ref()
+        .is_some_and(|active| !active.client.is_usable())
+    {
+        *conn = None;
+    }
     if conn.is_none() {
         let connected = ensure_daemon(
             profile,
@@ -879,35 +894,81 @@ async fn send_request_with_reconnect(
         _ => Duration::from_secs(10),
     };
     let required_cap = request.required_capability();
-    let active = ensure_connected_with_capability(profile, conn, required_cap).await?;
-    match active
-        .client
-        .send_request_with_timeout(request.clone(), req_timeout)
-        .await
-    {
-        Ok(resp) => Ok(resp),
-        Err(err) if err.code == ErrorCode::TransportDisconnected => {
-            warn!(error = %err, "IPC disconnected; reconnecting and retrying request");
+    let retry_safe = request_is_read_only(&request);
+    let mut retried = false;
+    loop {
+        let active = ensure_connected_with_capability(profile, conn, required_cap).await?;
+        let result = active
+            .client
+            .send_request_with_timeout(request.clone(), req_timeout)
+            .await;
+        let poisoned = !active.client.is_usable();
+        if poisoned || matches!(&result, Err(err) if err.code == ErrorCode::ProtocolMismatch) {
             *conn = None;
-            let reconnected = ensure_connected(profile, conn).await?;
-            if !reconnected.handshake.has_capability(required_cap) {
-                return Err(missing_capability_error(
-                    &reconnected.handshake.daemon_version,
-                    required_cap,
-                ));
+        }
+        match result {
+            Err(err) if poisoned => {
+                if !retry_safe {
+                    return Err(unknown_mutation_result(err));
+                }
+                if !retried
+                    && matches!(err.code, ErrorCode::TransportDisconnected | ErrorCode::Busy)
+                {
+                    warn!(error = %err, "IPC exchange failed; reconnecting and retrying read request");
+                    retried = true;
+                    continue;
+                }
+                return Err(err);
             }
-            reconnected
-                .client
-                .send_request_with_timeout(request, req_timeout)
-                .await
+            result => return result,
         }
-        Err(err) if err.code == ErrorCode::ProtocolMismatch => {
-            warn!(error = %err, "IPC protocol mismatch; resetting connection");
-            *conn = None;
-            Err(err)
-        }
-        Err(err) => Err(err),
     }
+}
+
+fn unknown_mutation_result(mut err: CoreError) -> CoreError {
+    err.message = format!(
+        "操作结果未知，后台可能已执行。请刷新并确认结果后再决定是否重试。[{}] {}",
+        err.code, err.message
+    );
+    err.code = ErrorCode::TransportDisconnected;
+    err.recoverable = false;
+    err
+}
+
+fn request_is_read_only(request: &ServiceRequest) -> bool {
+    // Mutations need durable in-flight deduplication before they can be replayed safely.
+    matches!(
+        request,
+        ServiceRequest::Health
+            | ServiceRequest::GetStatus
+            | ServiceRequest::GetDiagnostics
+            | ServiceRequest::ListVaults
+            | ServiceRequest::ListDirectory { .. }
+            | ServiceRequest::OpenDocument { .. }
+            | ServiceRequest::CheckDocumentState { .. }
+            | ServiceRequest::ListRecoveries { .. }
+            | ServiceRequest::LoadUserConfig
+            | ServiceRequest::GetIndexStatus { .. }
+            | ServiceRequest::SearchNotes(_)
+            | ServiceRequest::QuickOpen(_)
+            | ServiceRequest::ListTags { .. }
+            | ServiceRequest::GetNoteMetadata { .. }
+            | ServiceRequest::GetBacklinks { .. }
+            | ServiceRequest::ResolveLink(_)
+            | ServiceRequest::LocateSource(_)
+            | ServiceRequest::ReadLocalImage { .. }
+            | ServiceRequest::OpenFilePreview { .. }
+            | ServiceRequest::GetVaultGraph(_)
+            | ServiceRequest::ListProjects
+            | ServiceRequest::ListClientBindings { .. }
+            | ServiceRequest::GetProjectContext(_)
+            | ServiceRequest::SearchMemory(_)
+            | ServiceRequest::ReadSource(_)
+            | ServiceRequest::GetMemoryEntry { .. }
+            | ServiceRequest::GetMemoryEntryById { .. }
+            | ServiceRequest::ListMemoryEntries(_)
+            | ServiceRequest::ListMemoryAuditLog { .. }
+    )
 }
 
 async fn fetch_status_with_reconnect(
@@ -987,5 +1048,283 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ProtocolMismatch);
         assert!(err.message.contains("graph"));
         assert!(err.message.contains("weftleaf-daemon"));
+    }
+
+    #[tokio::test]
+    async fn list_directory_forwards_offset_and_keeps_page_size() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = ServiceClientHandle {
+            tx,
+            profile_display: Arc::new(String::new()),
+            pipe_name: Arc::new(String::new()),
+        };
+        let vault_id = VaultId::new();
+        let listing = DirectoryListing {
+            vault_id,
+            relative_dir: "notes".to_string(),
+            entries: vec![],
+            total_count: 950,
+            next_offset: Some(900),
+        };
+        let (result, ()) = tokio::join!(
+            handle.list_directory(vault_id, "notes".to_string(), 600),
+            async {
+                let ClientCommand::ServiceCall { request, reply } = rx.recv().await.unwrap() else {
+                    panic!("expected service call");
+                };
+                assert_eq!(
+                    *request,
+                    ServiceRequest::ListDirectory {
+                        vault_id,
+                        relative_dir: "notes".to_string(),
+                        offset: 600,
+                        limit: 300,
+                    }
+                );
+                reply
+                    .send(Ok(ServiceResponse::DirectoryListed(listing.clone())))
+                    .unwrap();
+            }
+        );
+        assert_eq!(result.unwrap(), listing);
+    }
+
+    #[test]
+    fn ambiguous_mutation_error_keeps_cause_and_request_id() {
+        let request_id = weftleaf_core::RequestId::new();
+        for code in [
+            ErrorCode::Busy,
+            ErrorCode::ProtocolMismatch,
+            ErrorCode::TooLarge,
+        ] {
+            let err = unknown_mutation_result(
+                CoreError::new(code, "original cause").with_request_id(request_id),
+            );
+            assert_eq!(err.code, ErrorCode::TransportDisconnected);
+            assert_eq!(err.request_id, Some(request_id));
+            assert!(!err.recoverable);
+            assert!(err.message.contains("操作结果未知"));
+            assert!(err.message.contains(&format!("[{code}] original cause")));
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_worker_reply_returns_unknown_mutation_result() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = ServiceClientHandle {
+            tx,
+            profile_display: Arc::new(String::new()),
+            pipe_name: Arc::new(String::new()),
+        };
+        let (result, ()) = tokio::join!(handle.await_call(ServiceRequest::ShutdownDaemon), async {
+            drop(rx.recv().await.unwrap());
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.code, ErrorCode::TransportDisconnected);
+        assert!(err.message.contains("操作结果未知"));
+        assert!(!err.recoverable);
+    }
+
+    #[cfg(windows)]
+    mod pipe_tests {
+        use super::*;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use weftleaf_core::{DaemonInstanceId, HealthInfo, OperationId, RequestId};
+        use weftleaf_protocol::{
+            Envelope, MessagePayload, PROTOCOL_MAJOR_VERSION, read_frame, try_connect_existing,
+            write_frame,
+        };
+
+        fn profile() -> ProfilePaths {
+            let path = std::env::temp_dir().join(format!("weftleaf-ipc-test-{}", RequestId::new()));
+            ProfilePaths::resolve(Some(&path)).unwrap()
+        }
+
+        fn serve(
+            profile: &ProfilePaths,
+            replies: Vec<Option<MessagePayload>>,
+        ) -> tokio::task::JoinHandle<Vec<ServiceRequest>> {
+            let mut server = ServerOptions::new().create(&profile.pipe_name).unwrap();
+            tokio::spawn(async move {
+                server.connect().await.unwrap();
+                let handshake = read_frame(&mut server).await.unwrap().unwrap();
+                let response = HandshakeResponse {
+                    daemon_instance_id: DaemonInstanceId::new(),
+                    daemon_version: "test".to_string(),
+                    protocol_version: PROTOCOL_MAJOR_VERSION,
+                    capabilities: DAEMON_CAPABILITIES
+                        .iter()
+                        .map(|cap| (*cap).to_string())
+                        .collect(),
+                };
+                write_frame(
+                    &mut server,
+                    &Envelope::new(
+                        handshake.request_id,
+                        MessagePayload::HandshakeResponse(response),
+                    ),
+                )
+                .await
+                .unwrap();
+                let mut requests = Vec::new();
+                for reply in replies {
+                    let request = read_frame(&mut server).await.unwrap().unwrap();
+                    let MessagePayload::Request(body) = request.payload else {
+                        panic!("expected service request");
+                    };
+                    requests.push(body);
+                    let Some(reply) = reply else {
+                        return requests;
+                    };
+                    write_frame(&mut server, &Envelope::new(request.request_id, reply))
+                        .await
+                        .unwrap();
+                }
+                assert!(read_frame(&mut server).await.unwrap().is_none());
+                requests
+            })
+        }
+
+        fn health_reply() -> Option<MessagePayload> {
+            Some(MessagePayload::Response(ServiceResponse::Health(
+                HealthInfo {
+                    ok: true,
+                    daemon_instance_id: DaemonInstanceId::new(),
+                    version: "test".to_string(),
+                    protocol_version: PROTOCOL_MAJOR_VERSION,
+                    pid: std::process::id(),
+                },
+            )))
+        }
+
+        #[tokio::test]
+        async fn read_retries_once_and_discards_failed_retry() {
+            for reply in [
+                Some(MessagePayload::Response(ServiceResponse::VaultsListed(
+                    vec![],
+                ))),
+                None,
+            ] {
+                let succeeds = reply.is_some();
+                let profile = profile();
+                let first = serve(&profile, vec![None]);
+                let mut conn = try_connect_existing(&profile, ClientKind::Desktop, "test")
+                    .await
+                    .unwrap();
+                let second = serve(&profile, vec![health_reply(), reply]);
+                let result =
+                    send_request_with_reconnect(&profile, &mut conn, ServiceRequest::ListVaults)
+                        .await;
+                if succeeds {
+                    assert_eq!(result.unwrap(), ServiceResponse::VaultsListed(vec![]));
+                    assert!(conn.is_some());
+                } else {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::TransportDisconnected);
+                    assert!(conn.is_none());
+                }
+                drop(conn);
+                assert_eq!(first.await.unwrap(), vec![ServiceRequest::ListVaults]);
+                assert_eq!(
+                    second.await.unwrap(),
+                    vec![ServiceRequest::Health, ServiceRequest::ListVaults]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn ambiguous_mutations_are_not_replayed() {
+            let vault_id = VaultId::new();
+            let requests = [
+                ServiceRequest::ImportFiles(ImportFilesRequest {
+                    vault_id,
+                    target_relative_dir: String::new(),
+                    source_paths: vec!["image.png".to_string()],
+                }),
+                ServiceRequest::SaveLocalImage(SaveLocalImageRequest {
+                    vault_id,
+                    from_relative_path: "note.md".to_string(),
+                    suggested_name: None,
+                    format_hint: None,
+                    bytes: vec![1],
+                }),
+                ServiceRequest::SaveDocument(SaveDocumentRequest {
+                    vault_id,
+                    source_id: SourceId::new(),
+                    expected_revision: SourceRevision::from_bytes(b"old"),
+                    content: "new".to_string(),
+                    encoding: Default::default(),
+                    operation_id: OperationId::new(),
+                    options: Default::default(),
+                }),
+            ];
+            for request in requests {
+                let profile = profile();
+                let first = serve(&profile, vec![None]);
+                let mut conn = try_connect_existing(&profile, ClientKind::Desktop, "test")
+                    .await
+                    .unwrap();
+                let second = serve(
+                    &profile,
+                    vec![
+                        health_reply(),
+                        Some(MessagePayload::Response(ServiceResponse::VaultsListed(
+                            vec![],
+                        ))),
+                    ],
+                );
+                let err = send_request_with_reconnect(&profile, &mut conn, request.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::TransportDisconnected);
+                assert!(err.message.contains("操作结果未知"));
+                assert!(!err.recoverable);
+                assert!(conn.is_none());
+                assert_eq!(first.await.unwrap(), vec![request]);
+                second.abort();
+                let _ = second.await;
+            }
+        }
+
+        #[tokio::test]
+        async fn daemon_busy_is_returned_without_reconnect() {
+            let profile = profile();
+            let server = serve(
+                &profile,
+                vec![Some(MessagePayload::Error(CoreError::new(
+                    ErrorCode::Busy,
+                    "daemon busy",
+                )))],
+            );
+            let mut conn = try_connect_existing(&profile, ClientKind::Desktop, "test")
+                .await
+                .unwrap();
+            let err = send_request_with_reconnect(&profile, &mut conn, ServiceRequest::ListVaults)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Busy);
+            assert!(conn.as_ref().unwrap().client.is_usable());
+            drop(conn);
+            assert_eq!(server.await.unwrap(), vec![ServiceRequest::ListVaults]);
+        }
+
+        #[tokio::test]
+        async fn invalid_mutation_reply_returns_unknown_result_and_discards_pipe() {
+            let profile = profile();
+            let server = serve(
+                &profile,
+                vec![Some(MessagePayload::Request(ServiceRequest::Health))],
+            );
+            let mut conn = try_connect_existing(&profile, ClientKind::Desktop, "test")
+                .await
+                .unwrap();
+            let err =
+                send_request_with_reconnect(&profile, &mut conn, ServiceRequest::ShutdownDaemon)
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.code, ErrorCode::TransportDisconnected);
+            assert!(err.message.contains("[ProtocolMismatch]"));
+            assert!(conn.is_none());
+            assert_eq!(server.await.unwrap(), vec![ServiceRequest::ShutdownDaemon]);
+        }
     }
 }

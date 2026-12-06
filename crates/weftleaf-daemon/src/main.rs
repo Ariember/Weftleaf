@@ -131,6 +131,27 @@ impl DaemonState {
         pids
     }
 
+    async fn finish_tray_quit(&self, deadline: Instant) {
+        loop {
+            if self.active_desktop_pids().is_empty()
+                && self.pending_operations.load(Ordering::SeqCst) == 0
+            {
+                let _ = self.shutdown_tx.send(true);
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                self.shutting_down.store(false, Ordering::SeqCst);
+                self.activity_notify.notify_waiters();
+                warn!("tray exit cancelled while desktop windows or pending operations remain");
+                return;
+            };
+            tokio::select! {
+                _ = self.activity_notify.notified() => {}
+                _ = tokio::time::sleep(remaining.min(Duration::from_millis(200))) => {}
+            }
+        }
+    }
+
     #[cfg(windows)]
     fn set_tray_mode(self: &Arc<Self>, enabled: bool) -> bool {
         if self.tray_disabled_by_cli || self.shutting_down.load(Ordering::SeqCst) {
@@ -691,32 +712,13 @@ async fn run_windows_server(
                                 tokio::spawn(async move {
                                     let pids = quit_state.active_desktop_pids();
                                     if !pids.is_empty() {
-                                        let notified_windows = tokio::task::spawn_blocking(move || {
+                                        let _ = tokio::task::spawn_blocking(move || {
                                             tray::request_close_desktop_windows(&pids)
                                         })
                                         .await
                                         .unwrap_or(0);
-                                        if notified_windows > 0 {
-                                            let deadline = Instant::now() + Duration::from_secs(5);
-                                            loop {
-                                                if quit_state.active_desktop_pids().is_empty()
-                                                    && quit_state.pending_operations.load(Ordering::SeqCst) == 0
-                                                {
-                                                    break;
-                                                }
-                                                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                                                    warn!("timed out waiting for desktop window to close during tray exit");
-                                                    break;
-                                                };
-                                                let notified = quit_state.activity_notify.notified();
-                                                tokio::select! {
-                                                    _ = notified => {}
-                                                    _ = tokio::time::sleep(rem.min(Duration::from_millis(200))) => {}
-                                                }
-                                            }
-                                        }
                                     }
-                                    let _ = quit_state.shutdown_tx.send(true);
+                                    quit_state.finish_tray_quit(Instant::now() + Duration::from_secs(5)).await;
                                 });
                             }
                         }
@@ -1048,14 +1050,14 @@ async fn handle_envelope(state: Arc<DaemonState>, auth: AuthContext, frame: Enve
             };
         }
         ServiceRequest::TriggerIndexScan { vault_id } => {
-            return match state.require_indexer() {
-                Ok(coord) => {
-                    coord.trigger_scan(vault_id);
-                    Envelope::new(
-                        request_id,
-                        MessagePayload::Response(ServiceResponse::IndexScanQueued { vault_id }),
-                    )
-                }
+            return match state
+                .require_indexer()
+                .and_then(|coord| coord.trigger_scan(vault_id))
+            {
+                Ok(()) => Envelope::new(
+                    request_id,
+                    MessagePayload::Response(ServiceResponse::IndexScanQueued { vault_id }),
+                ),
                 Err(err) => Envelope::new(
                     request_id,
                     MessagePayload::Error(err.with_request_id(request_id)),
@@ -1203,8 +1205,7 @@ fn dispatch_storage_request(
                     ..
                 } => {
                     let next_index_state = if let Some(coord) = &state.indexer {
-                        coord.enqueue_high_priority_source(vault_id, source_id);
-                        IndexState::Indexing
+                        coord.enqueue_high_priority_source(vault_id, source_id)
                     } else {
                         IndexState::Unavailable
                     };
@@ -1222,8 +1223,7 @@ fn dispatch_storage_request(
                     ..
                 } => {
                     let next_index_state = if let Some(coord) = &state.indexer {
-                        coord.enqueue_high_priority_source(vault_id, source_id);
-                        IndexState::Indexing
+                        coord.enqueue_high_priority_source(vault_id, source_id)
                     } else {
                         IndexState::Unavailable
                     };
@@ -1344,7 +1344,9 @@ fn dispatch_storage_request(
                     .map(|entry| entry.relative_path.as_str())
                     .collect();
                 if md_paths.len() > 32 {
-                    coord.trigger_scan(vault_id);
+                    if let Err(err) = coord.trigger_scan(vault_id) {
+                        warn!(vault_id = %vault_id, error = %err, "unable to queue post-import index scan");
+                    }
                 } else {
                     for path in md_paths {
                         coord.enqueue_high_priority_path(vault_id, path.to_string());

@@ -11,7 +11,6 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -19,15 +18,16 @@ use gpui_kit::{
 };
 
 use crate::code_block::{CodeBlockView, CodeClickCallback, CodeCopyCallback};
+use crate::hscroll::HorizontalScrollBox;
 use crate::icons::MdIcon;
-use crate::inline_flow::{FlowAlign, InlineAction, InlineClickHandler, InlineFlowElement};
+use crate::inline_flow::{InlineAction, InlineClickHandler, InlineFlowElement};
 use crate::latex::MathView;
 use crate::mermaid::{MermaidBlockView, MermaidDisplayMode};
 use crate::parser::{
     Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, SourceSpan,
-    TableAlign,
 };
 use crate::scroll::MarkdownScrollController;
+use crate::table::{MarkdownTableView, TableCellSpec};
 use crate::theme::{CalloutKind, MarkdownTheme, radius};
 
 /// Request passed to a host application's custom image/embed renderer.
@@ -534,6 +534,7 @@ impl<'a> MarkdownView<'a> {
         panel.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_block(
         &self,
         block: &Block,
@@ -687,34 +688,22 @@ impl<'a> MarkdownView<'a> {
             }
             Block::DisplayMath { latex, .. } => {
                 let math_view = MathView::display(latex, t.math.clone());
-                let hover_bg = t.surface_subtle;
-                let mut container = div()
-                    .id(("md-math", block_id))
-                    .w_full()
-                    .my(px(8.0))
-                    .py(px(6.0))
-                    .rounded(radius::MD)
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_center()
-                            .min_w_full()
-                            .px(px(8.0))
-                            .child(math_view),
-                    );
+                let mut scroll_box =
+                    HorizontalScrollBox::new(("md-math", block_id), math_view, t.is_dark)
+                        .center_when_fits(true)
+                        .my(px(8.0))
+                        .pad_x(px(12.0))
+                        .pad_top(px(8.0))
+                        .pad_bottom(px(14.0))
+                        .rounded(radius::MD);
 
                 if let Some(cb) = top_pointer {
-                    container = container
+                    scroll_box = scroll_box
                         .cursor_text()
-                        .hover(move |s| s.bg(hover_bg))
-                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                            cx.stop_propagation();
-                            cb(event.position, window, cx);
-                        });
+                        .hover_bg(t.surface_subtle)
+                        .on_mouse_down(cb);
                 }
-                container.into_any_element()
+                scroll_box.into_any_element()
             }
             Block::Mermaid { code, .. } => {
                 let mut view = MermaidBlockView::new(("md-mermaid", block_id), code.clone(), t)
@@ -901,210 +890,84 @@ impl<'a> MarkdownView<'a> {
                 range,
                 span: table_span,
             } => {
-                let mut table = div()
-                    .id(("md-table", block_id))
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .my(px(10.0))
-                    .rounded(radius::LG)
-                    .border_1()
-                    .border_color(t.table_border)
-                    .overflow_hidden();
-
                 let table_line = range.start_line;
-
-                if !headers.is_empty() {
-                    let mut hrow = div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .bg(t.table_header_bg)
-                        .border_b_1()
-                        .border_color(t.table_border);
-                    for (c_idx, cell) in headers.iter().enumerate() {
-                        *id_counter += 1;
-                        let cell_id = *id_counter;
-                        let cell_span = header_spans.get(c_idx).copied();
-                        let is_active_cell = cell_span.is_some()
-                            && active_cell_edit
-                                .as_ref()
-                                .is_some_and(|(s, _)| Some(*s) == cell_span);
-                        let mut cdiv = div()
-                            .id(("md-th-cell", cell_id))
-                            .flex_1()
-                            .min_w(px(60.0))
-                            .px(px(12.0))
-                            .py(px(9.0));
-                        if is_active_cell
-                            && let Some((_, editor_el)) = active_cell_edit.take()
-                        {
-                            cdiv = cdiv.child(editor_el);
-                        } else {
-                            let align =
-                                to_flow_align(alignments.get(c_idx).copied().unwrap_or_default());
-                            let cell_inline_handler = if top_level {
-                                cell_span.and_then(|cs| {
-                                    self.inline_click_handler(Some((cs, table_line, false, true)))
-                                })
-                            } else {
-                                inline_handler.clone()
-                            };
-                            let flow = InlineFlowElement::new(
-                                ("md-th", cell_id),
-                                cell,
-                                t,
-                                t.base_font_size - 1.5,
-                                t.text_heading,
-                                FontWeight::SEMIBOLD,
-                                cell_inline_handler,
-                            )
-                            .with_align(align)
-                            .with_line_height(1.45)
-                            .with_inline_math_click(inline_math_click);
-                            cdiv = cdiv.child(flow);
-                            if top_level
-                                && let (Some(cs), Some(on_act)) =
-                                    (cell_span, self.on_block_activate.clone())
-                            {
-                                cdiv = cdiv.cursor_text().on_mouse_down(
-                                    MouseButton::Left,
-                                    move |event, window, cx| {
-                                        cx.stop_propagation();
-                                        on_act(
-                                            BlockActivation {
-                                                span: cs,
-                                                line: table_line,
-                                                is_display_math: false,
-                                                is_table_cell: true,
-                                                clicked_inline_math: None,
-                                                click_position: Some(event.position),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                );
-                            }
-                        }
-                        if c_idx > 0 {
-                            cdiv = cdiv.border_l_1().border_color(t.border_subtle);
-                        }
-                        hrow = hrow.child(cdiv);
-                    }
-                    table = table.child(hrow);
+                let mut header_specs = Vec::with_capacity(headers.len());
+                for (c_idx, cell) in headers.iter().enumerate() {
+                    *id_counter += 1;
+                    let cell_id = *id_counter;
+                    let cell_span = header_spans.get(c_idx).copied();
+                    let is_active_cell = cell_span.is_some()
+                        && active_cell_edit
+                            .as_ref()
+                            .is_some_and(|(s, _)| Some(*s) == cell_span);
+                    let active_editor = if is_active_cell {
+                        active_cell_edit.take().map(|(_, el)| el)
+                    } else {
+                        None
+                    };
+                    let cell_inline_handler = if top_level {
+                        cell_span.and_then(|cs| {
+                            self.inline_click_handler(Some((cs, table_line, false, true)))
+                        })
+                    } else {
+                        inline_handler.clone()
+                    };
+                    header_specs.push(TableCellSpec {
+                        cell_id,
+                        inlines: cell.clone(),
+                        span: cell_span,
+                        inline_handler: cell_inline_handler,
+                        active_editor,
+                    });
                 }
 
+                let mut row_specs = Vec::with_capacity(rows.len());
                 for (r_idx, row) in rows.iter().enumerate() {
-                    let mut rdiv = div().flex().flex_row().w_full();
-                    if r_idx % 2 == 1 {
-                        rdiv = rdiv.bg(t.table_row_alt_bg);
-                    }
-                    if r_idx + 1 < rows.len() {
-                        rdiv = rdiv.border_b_1().border_color(t.border_subtle);
-                    }
+                    let mut cells = Vec::with_capacity(row.len());
                     for (c_idx, cell) in row.iter().enumerate() {
                         *id_counter += 1;
                         let cell_id = *id_counter;
-                        let cell_span = row_spans
-                            .get(r_idx)
-                            .and_then(|r| r.get(c_idx))
-                            .copied();
+                        let cell_span = row_spans.get(r_idx).and_then(|r| r.get(c_idx)).copied();
                         let is_active_cell = cell_span.is_some()
                             && active_cell_edit
                                 .as_ref()
                                 .is_some_and(|(s, _)| Some(*s) == cell_span);
-                        let mut cdiv = div()
-                            .id(("md-td-cell", cell_id))
-                            .flex_1()
-                            .min_w(px(60.0))
-                            .px(px(12.0))
-                            .py(px(8.0));
-                        if is_active_cell
-                            && let Some((_, editor_el)) = active_cell_edit.take()
-                        {
-                            cdiv = cdiv.child(editor_el);
+                        let active_editor = if is_active_cell {
+                            active_cell_edit.take().map(|(_, el)| el)
                         } else {
-                            let align =
-                                to_flow_align(alignments.get(c_idx).copied().unwrap_or_default());
-                            let cell_inline_handler = if top_level {
-                                cell_span.and_then(|cs| {
-                                    self.inline_click_handler(Some((cs, table_line, false, true)))
-                                })
-                            } else {
-                                inline_handler.clone()
-                            };
-                            let flow = InlineFlowElement::new(
-                                ("md-td", cell_id),
-                                cell,
-                                t,
-                                t.base_font_size - 1.5,
-                                t.text_primary,
-                                FontWeight::NORMAL,
-                                cell_inline_handler,
-                            )
-                            .with_align(align)
-                            .with_line_height(1.5)
-                            .with_inline_math_click(inline_math_click);
-                            cdiv = cdiv.child(flow);
-                            if top_level
-                                && let (Some(cs), Some(on_act)) =
-                                    (cell_span, self.on_block_activate.clone())
-                            {
-                                cdiv = cdiv.cursor_text().on_mouse_down(
-                                    MouseButton::Left,
-                                    move |event, window, cx| {
-                                        cx.stop_propagation();
-                                        on_act(
-                                            BlockActivation {
-                                                span: cs,
-                                                line: table_line,
-                                                is_display_math: false,
-                                                is_table_cell: true,
-                                                clicked_inline_math: None,
-                                                click_position: Some(event.position),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                );
-                            }
-                        }
-                        if c_idx > 0 {
-                            cdiv = cdiv.border_l_1().border_color(t.border_subtle);
-                        }
-                        rdiv = rdiv.child(cdiv);
+                            None
+                        };
+                        let cell_inline_handler = if top_level {
+                            cell_span.and_then(|cs| {
+                                self.inline_click_handler(Some((cs, table_line, false, true)))
+                            })
+                        } else {
+                            inline_handler.clone()
+                        };
+                        cells.push(TableCellSpec {
+                            cell_id,
+                            inlines: cell.clone(),
+                            span: cell_span,
+                            inline_handler: cell_inline_handler,
+                            active_editor,
+                        });
                     }
-                    table = table.child(rdiv);
+                    row_specs.push(cells);
                 }
 
-                if top_level && let Some(on_act) = self.on_block_activate.clone() {
-                    let span_for_menu = *table_span;
-                    return table
-                        .context_menu(move |popup, _window, _cx| {
-                            let cb = on_act.clone();
-                            popup.item(PopupMenuItem::new("编辑表格源码").on_click(
-                                move |_, window, cx| {
-                                    cb(
-                                        BlockActivation {
-                                            span: span_for_menu,
-                                            line: table_line,
-                                            is_display_math: false,
-                                            is_table_cell: false,
-                                            clicked_inline_math: None,
-                                            click_position: None,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            ))
-                        })
-                        .into_any_element();
+                MarkdownTableView {
+                    block_id,
+                    table_line,
+                    table_span: *table_span,
+                    top_level,
+                    theme: t.clone(),
+                    alignments: alignments.clone(),
+                    headers: header_specs,
+                    rows: row_specs,
+                    inline_math_click,
+                    on_block_activate: self.on_block_activate.clone(),
                 }
-
-                table.into_any_element()
+                .into_any_element()
             }
             Block::ThematicBreak { .. } => {
                 let mut hr = div()
@@ -1150,10 +1013,11 @@ impl<'a> MarkdownView<'a> {
                             .child(raw.trim_end().to_string()),
                     );
                 if let Some(cb) = top_pointer {
-                    html_card = html_card.on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        cx.stop_propagation();
-                        cb(event.position, window, cx);
-                    });
+                    html_card =
+                        html_card.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                            cx.stop_propagation();
+                            cb(event.position, window, cx);
+                        });
                 }
                 html_card.into_any_element()
             }
@@ -1174,8 +1038,8 @@ impl<'a> MarkdownView<'a> {
             .flex()
             .flex_col()
             .items_start()
-            .w_full()
-            .min_w_0()
+            .flex_none()
+            .min_w_full()
             .gap(px(2.0));
 
         if trimmed.is_empty() {
@@ -1193,7 +1057,8 @@ impl<'a> MarkdownView<'a> {
                     };
                     lines_col = lines_col.child(
                         div()
-                            .max_w_full()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(6.5))
                             .py(px(2.0))
                             .rounded(px(4.5))
@@ -1209,7 +1074,11 @@ impl<'a> MarkdownView<'a> {
         }
 
         // Obsidian-style indented code line(s): subtle left indentation guide + compact inline-tinted
-        // monospace strip without a heavy fenced-code header bar or copy button.
+        // monospace strip with horizontal scrolling for long lines.
+        let scroll_lines =
+            HorizontalScrollBox::new(("md-indented-code-scroll", block_id), lines_col, t.is_dark)
+                .pad_bottom(px(8.0));
+
         let mut container = div()
             .id(("md-indented-code", block_id))
             .relative()
@@ -1227,15 +1096,16 @@ impl<'a> MarkdownView<'a> {
                     .w(px(1.0))
                     .bg(t.border),
             )
-            .child(lines_col);
+            .child(scroll_lines);
 
         if let Some(cb) = top_pointer {
-            container = container
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            container = container.cursor_text().on_mouse_down(
+                MouseButton::Left,
+                move |event, window, cx| {
                     cx.stop_propagation();
                     cb(event.position, window, cx);
-                });
+                },
+            );
         }
 
         container.into_any_element()
@@ -1479,9 +1349,7 @@ impl<'a> IntoElement for MarkdownView<'a> {
     fn into_element(mut self) -> Self::Element {
         let mut active_edit = self.active_edit.take();
         let active_span = active_edit.as_ref().map(|(span, _, _)| *span);
-        let active_is_table_cell = active_edit
-            .as_ref()
-            .is_some_and(|(_, is_cell, _)| *is_cell);
+        let active_is_table_cell = active_edit.as_ref().is_some_and(|(_, is_cell, _)| *is_cell);
         let active_targets_footnote = !active_is_table_cell
             && active_span.is_some_and(|span| {
                 self.document
@@ -1797,14 +1665,6 @@ fn callout_icon(kind: CalloutKind) -> MdIcon {
         CalloutKind::Danger => MdIcon::Danger,
         CalloutKind::Example => MdIcon::Example,
         CalloutKind::Quote => MdIcon::Quote,
-    }
-}
-
-fn to_flow_align(a: TableAlign) -> FlowAlign {
-    match a {
-        TableAlign::Left => FlowAlign::Left,
-        TableAlign::Center => FlowAlign::Center,
-        TableAlign::Right => FlowAlign::Right,
     }
 }
 

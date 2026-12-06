@@ -20,8 +20,8 @@ use gpui_kit::{
     canvas, div, img, px, rgb,
 };
 use weftleaf_core::{
-    CoreError, CreateDocumentRequest, DaemonStatus, DiagnosticsReport, DirectoryEntryKind,
-    DocumentExternalState, DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
+    CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
+    DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, FavoriteToggleOutcome,
     FilePreviewCategory, IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind,
     LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, MemoryKind, NoteMetadata,
     OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
@@ -47,7 +47,7 @@ use crate::commands::{
     NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
     OpenSettings, OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen,
     QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize,
-    RevealInExplorer, RevealInSidebar, SaveDocument, SidebarTabFiles, SidebarTabTags,
+    RevealInExplorer, RevealInSidebar, SaveDocument, SidebarTabFavorites, SidebarTabFiles,
     SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight,
     ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode,
     ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap,
@@ -84,7 +84,8 @@ use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
     FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
-    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
+    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, filter_favorite_paths,
+    parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -191,9 +192,6 @@ pub struct WeftleafApp {
     pub(crate) settings_section: SettingsSection,
     pub(crate) settings: SettingsViewState,
     pub(crate) settings_reset_confirm: bool,
-    pub(crate) diagnostics_report: Option<DiagnosticsReport>,
-    pub(crate) diagnostics_loading: bool,
-    pub(crate) diagnostics_error: Option<CoreError>,
     pub(crate) quick_open_input: Entity<InputState>,
     pub(crate) quick_open_items: Vec<QuickOpenItem>,
     pub(crate) quick_open_selected: usize,
@@ -234,7 +232,6 @@ pub struct WeftleafApp {
 
     // Async request sequence guards (drop stale responses)
     latest_status_seq: u64,
-    latest_diagnostics_seq: u64,
     pub(crate) latest_open_seq: u64,
     latest_sidebar_filter_seq: u64,
     latest_quick_open_seq: u64,
@@ -246,7 +243,6 @@ pub struct WeftleafApp {
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
     _status_task: Option<Task<()>>,
-    _diagnostics_task: Option<Task<()>>,
     _startup_task: Option<Task<()>>,
     _vault_task: Option<Task<()>>,
     pub(crate) _vault_list_task: Option<Task<()>>,
@@ -605,9 +601,6 @@ impl WeftleafApp {
             settings_section: SettingsSection::default(),
             settings,
             settings_reset_confirm: false,
-            diagnostics_report: None,
-            diagnostics_loading: false,
-            diagnostics_error: None,
             quick_open_input,
             quick_open_items: Vec::new(),
             quick_open_selected: 0,
@@ -642,7 +635,6 @@ impl WeftleafApp {
             update_installer_launched: false,
             verified_update_installer: None,
             latest_status_seq: 0,
-            latest_diagnostics_seq: 0,
             latest_open_seq: 0,
             latest_sidebar_filter_seq: 0,
             latest_quick_open_seq: 0,
@@ -652,7 +644,6 @@ impl WeftleafApp {
             latest_ai_bindings_seq: 0,
             _graph_task: None,
             _status_task: None,
-            _diagnostics_task: None,
             _startup_task: None,
             _vault_task: None,
             _vault_list_task: None,
@@ -696,9 +687,6 @@ impl WeftleafApp {
         };
 
         app.refresh_daemon_status(cx);
-        if open_settings_on_start {
-            app.refresh_diagnostics(cx);
-        }
         app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
         window.focus(&app.focus_handle, cx);
@@ -886,36 +874,6 @@ impl WeftleafApp {
         self._config_save_task = Some(task);
     }
 
-    pub(crate) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.latest_diagnostics_seq = self.latest_diagnostics_seq.saturating_add(1);
-        let seq = self.latest_diagnostics_seq;
-        self.diagnostics_loading = true;
-        self.diagnostics_error = None;
-        cx.notify();
-
-        let client = self.service_client.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let res = client.get_diagnostics().await;
-            let _ = this.update(cx, |view, cx| {
-                if seq != view.latest_diagnostics_seq {
-                    return;
-                }
-                view.diagnostics_loading = false;
-                match res {
-                    Ok(report) => {
-                        view.diagnostics_report = Some(report);
-                        view.diagnostics_error = None;
-                    }
-                    Err(err) => {
-                        view.diagnostics_error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self._diagnostics_task = Some(task);
-    }
-
     /// Keeps focus inside `WeftleafApp` so global shortcuts (`Ctrl+P`, `Ctrl+K`,
     /// `Ctrl+Shift+F`, `Esc`, etc.) continue to dispatch even when no text editor
     /// is mounted (empty state, preview-only mode, graph view, or file preview).
@@ -928,6 +886,14 @@ impl WeftleafApp {
             inline.input.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
+            return;
+        }
+        if !self.graph_open
+            && self.active_overlay.is_none()
+            && self.canvas_session.is_some()
+            && let Some(canvas_edit) = &self.canvas_ui.inline_edit
+        {
+            canvas_edit.focus(window, cx);
             return;
         }
         let editor_mounted = !self.graph_open
@@ -956,7 +922,6 @@ impl WeftleafApp {
         self.settings_reset_confirm = false;
         window.focus(&self.focus_handle, cx);
         self.refresh_daemon_status(cx);
-        self.refresh_diagnostics(cx);
         if self.vault.is_some() {
             self.refresh_index_status(window, cx);
         }
@@ -1741,6 +1706,63 @@ impl WeftleafApp {
         self.sidebar_tab = SidebarTab::Files;
         self.current_dir = parent_dir(&path).to_string();
         self.reveal_in_tree(&path, false, window, cx);
+    }
+
+    pub(crate) fn current_vault_favorites(&self) -> &[String] {
+        let Some(vault) = self.vault.as_ref() else {
+            return &[];
+        };
+        self.user_config.favorites_for_vault(&vault.root_path)
+    }
+
+    pub(crate) fn is_path_favorited(&self, relative_path: &str) -> bool {
+        let Some(vault) = self.vault.as_ref() else {
+            return false;
+        };
+        self.user_config
+            .is_favorite(&vault.root_path, relative_path)
+    }
+
+    pub(crate) fn toggle_favorite_note(&mut self, relative_path: String, cx: &mut Context<Self>) {
+        let Some(vault_root) = self.vault.as_ref().map(|v| v.root_path.clone()) else {
+            return;
+        };
+        let label = favorite_entry_label(&relative_path);
+        match self
+            .user_config
+            .toggle_favorite(&vault_root, &relative_path)
+        {
+            FavoriteToggleOutcome::Added => {
+                self.persist_user_config(cx);
+                self.info_notice = Some(format!("已加入收藏：{label}"));
+            }
+            FavoriteToggleOutcome::Removed => {
+                self.persist_user_config(cx);
+                self.info_notice = Some(format!("已取消收藏：{label}"));
+            }
+            FavoriteToggleOutcome::LimitReached => {
+                self.info_notice = Some("收藏列表已达上限，无法继续添加".to_string());
+            }
+            FavoriteToggleOutcome::InvalidPath => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn rename_favorite_note(
+        &mut self,
+        old_rel: &str,
+        new_rel: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_root) = self.vault.as_ref().map(|v| v.root_path.clone()) else {
+            return;
+        };
+        if self
+            .user_config
+            .rename_favorite(&vault_root, old_rel, new_rel)
+        {
+            self.persist_user_config(cx);
+        }
     }
 
     fn set_sort_order(&mut self, order: FileSortOrder, cx: &mut Context<Self>) {
@@ -3308,6 +3330,7 @@ impl WeftleafApp {
                             view.current_dir = parent_dir(&new_rel).to_string();
                             view.history.rename_note(&old_rel, &new_rel);
                             view.tabs.rename_note(&old_rel, &new_rel);
+                            view.rename_favorite_note(&old_rel, &new_rel, cx);
                             view.reveal_in_tree(&new_rel, true, window, cx);
                         }
                         if let Some(active_session) = view.session.clone() {
@@ -3793,11 +3816,12 @@ impl WeftleafApp {
     ) -> impl IntoElement {
         let p = self.palette;
         let has_vault = self.vault.is_some();
-        let on_tags = self.sidebar_tab == SidebarTab::Tags;
-        let tags_tip = if self.vault_tags.is_empty() {
-            "标签".to_string()
+        let on_favorites = self.sidebar_tab == SidebarTab::Favorites;
+        let fav_count = self.current_vault_favorites().len();
+        let favorites_tip = if fav_count == 0 {
+            "收藏".to_string()
         } else {
-            format!("标签（{}）", self.vault_tags.len())
+            format!("收藏（{fav_count}）")
         };
 
         // ── Header segment above the ribbon + sidebar: toggle and sidebar tabs ──
@@ -3859,8 +3883,8 @@ impl WeftleafApp {
                                         WeftleafIcon::Folder,
                                         "文件",
                                     )
-                                    .selected(!on_tags)
-                                    .when(!on_tags, |b| b.text_color(p.icon_active))
+                                    .selected(!on_favorites)
+                                    .when(!on_favorites, |b| b.text_color(p.icon_active))
                                     .on_click(cx.listener(
                                         |view, _, _, cx| {
                                             view.sidebar_tab = SidebarTab::Files;
@@ -3883,21 +3907,16 @@ impl WeftleafApp {
                                 )
                                 .child(
                                     toolbar_icon_button(
-                                        "sb-tab-tags",
-                                        WeftleafIcon::Tags,
-                                        tags_tip,
+                                        "sb-tab-favorites",
+                                        WeftleafIcon::Bookmark,
+                                        favorites_tip,
                                     )
-                                    .selected(on_tags)
-                                    .when(on_tags, |b| b.text_color(p.icon_active))
+                                    .selected(on_favorites)
+                                    .when(on_favorites, |b| b.text_color(p.icon_active))
                                     .disabled(!has_vault)
                                     .on_click(cx.listener(
-                                        |view, _, window, cx| {
-                                            view.sidebar_tab = SidebarTab::Tags;
-                                            if let Some(vid) =
-                                                view.vault.as_ref().map(|v| v.vault_id)
-                                            {
-                                                view.load_vault_tags(vid, window, cx);
-                                            }
+                                        |view, _, _, cx| {
+                                            view.sidebar_tab = SidebarTab::Favorites;
                                             cx.notify();
                                         },
                                     )),
@@ -4211,7 +4230,7 @@ impl WeftleafApp {
         let p = self.palette;
         let has_vault = self.vault.is_some();
         let has_active_file = self.active_path().is_some();
-        let on_tags = self.sidebar_tab == SidebarTab::Tags;
+        let on_favorites = self.sidebar_tab == SidebarTab::Favorites;
         let filter_query = self
             .sidebar_filter_input
             .read(cx)
@@ -4327,7 +4346,7 @@ impl WeftleafApp {
                 .prefix(sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon)),
         );
 
-        let active_drop = if !on_tags && cx.has_active_drag() {
+        let active_drop = if !on_favorites && cx.has_active_drag() {
             self.sidebar_drop_hover.clone()
         } else {
             None
@@ -4372,6 +4391,124 @@ impl WeftleafApp {
                         })),
                     ),
             );
+        } else if on_favorites {
+            let favorites = self.current_vault_favorites();
+            if favorites.is_empty() {
+                list_body =
+                    list_body.child(tree_hint("暂无收藏，在笔记列表右键点击「收藏」即可添加", p));
+            } else {
+                let matched = filter_favorite_paths(favorites, &filter_query);
+                if matched.is_empty() {
+                    list_body = list_body.child(tree_hint("没有匹配的收藏", p));
+                } else {
+                    let active_path = self.active_path();
+                    for (idx, fav_rel) in matched.into_iter().enumerate() {
+                        let rel = fav_rel.clone();
+                        let rel_mid = rel.clone();
+                        let rel_ctx = rel.clone();
+                        let is_selected = active_path == Some(rel.as_str());
+                        let label = favorite_entry_label(&rel);
+                        let folder = parent_dir(&rel).to_string();
+                        let row = row_fill(
+                            ("sb-fav-fill", idx),
+                            div()
+                                .id(("sb-fav-item", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(radius::SM)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.current_dir = parent_dir(&rel_mid).to_string();
+                                        view.request_open_path_in_new_tab(
+                                            rel_mid.clone(),
+                                            None,
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, event: &gpui_kit::ClickEvent, window, cx| {
+                                        view.current_dir = parent_dir(&rel).to_string();
+                                        if event.modifiers().control {
+                                            view.request_open_path_in_new_tab(
+                                                rel.clone(),
+                                                None,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            view.request_open_path(
+                                                rel.clone(),
+                                                None,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div().flex().flex_none().w(px(18.0)).justify_center().child(
+                                        sized_icon(WeftleafIcon::Bookmark, icon_size::LIST)
+                                            .text_color(if is_selected {
+                                                p.accent
+                                            } else {
+                                                p.icon
+                                            }),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(ui_rem(13.5))
+                                                .text_color(if is_selected {
+                                                    p.accent
+                                                } else {
+                                                    p.text_primary
+                                                })
+                                                .child(label),
+                                        )
+                                        .when(!folder.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(ui_rem(11.5))
+                                                    .text_color(p.text_secondary)
+                                                    .child(folder),
+                                            )
+                                        }),
+                                ),
+                            p,
+                            is_selected,
+                        );
+                        list_body = list_body.child(self.wrap_sidebar_file_row(
+                            SharedString::from(format!("sb-fav-ctx:{idx}:{rel_ctx}")),
+                            rel_ctx,
+                            row,
+                            cx,
+                        ));
+                    }
+                }
+            }
         } else if !filter_query.is_empty() {
             if self.sidebar_filter_items.is_empty() {
                 list_body = list_body.child(tree_hint(
@@ -4461,53 +4598,6 @@ impl WeftleafApp {
                     cx,
                 ));
             }
-        } else if on_tags {
-            if self.vault_tags.is_empty() {
-                list_body = list_body.child(tree_hint(
-                    "暂无标签（支持 frontmatter tags 与正文 #标签）",
-                    p,
-                ));
-            } else {
-                for (idx, t) in self.vault_tags.iter().enumerate() {
-                    let tag_name = t.tag.clone();
-                    list_body = list_body.child(row_fill(
-                        ("tag-entry-fill", idx),
-                        div()
-                            .id(("tag-entry", idx))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .h(px(30.0))
-                            .px(px(10.0))
-                            .rounded(radius::SM)
-                            .text_size(ui_rem(13.0))
-                            .text_color(p.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_search_with_tag(tag_name.clone(), window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(p.accent)
-                                    .child(format!("#{}", t.tag)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .rounded_full()
-                                    .bg(p.hover_bg)
-                                    .text_size(ui_rem(11.0))
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{}", t.note_count)),
-                            ),
-                        p,
-                        false,
-                    ));
-                }
-            }
         } else if !self.file_tree.is_loaded("") {
             list_body = list_body.child(tree_hint("正在读取目录…", p));
         } else if self.file_tree.children("").is_some_and(|c| c.is_empty()) {
@@ -4526,7 +4616,7 @@ impl WeftleafApp {
             .rounded(radius::MD)
             .child(list_body);
 
-        if !on_tags {
+        if !on_favorites {
             list_drop_container = list_drop_container
                 .on_drag_move::<ExternalPaths>(cx.listener(
                     |view, event: &DragMoveEvent<ExternalPaths>, _, cx| {
@@ -4877,7 +4967,7 @@ impl WeftleafApp {
         level
     }
 
-    fn missing_daemon_capabilities(&self) -> Vec<&'static str> {
+    pub(crate) fn missing_daemon_capabilities(&self) -> Vec<&'static str> {
         if self.daemon_status.is_none() {
             return Vec::new();
         }
@@ -5768,6 +5858,17 @@ pub(crate) fn display_note_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+pub(crate) fn favorite_entry_label(relative_path: &str) -> String {
+    let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    if is_markdown_path(relative_path) {
+        display_note_name(file_name).to_string()
+    } else if is_canvas_path(relative_path) {
+        strip_canvas_ext(file_name).to_string()
+    } else {
+        file_name.to_string()
+    }
+}
+
 /// Shared row chrome for the sidebar file tree (folders and files). The fill is
 /// owned by [`row_fill`], which fades hover in and out.
 fn tree_row(id: SharedString, p: WeftleafPalette, selected: bool) -> Stateful<Div> {
@@ -6059,8 +6160,8 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &SidebarTabFiles, _, cx| {
                 view.select_sidebar_tab(SidebarTab::Files, cx);
             }))
-            .on_action(cx.listener(|view, _: &SidebarTabTags, _, cx| {
-                view.select_sidebar_tab(SidebarTab::Tags, cx);
+            .on_action(cx.listener(|view, _: &SidebarTabFavorites, _, cx| {
+                view.select_sidebar_tab(SidebarTab::Favorites, cx);
             }))
             .on_action(cx.listener(|view, _: &InspectorTabOutline, window, cx| {
                 view.open_inspector_tab(InspectorTab::Outline, window, cx);

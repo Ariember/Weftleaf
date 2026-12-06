@@ -55,7 +55,7 @@ actions!(
         LocateActiveHeading,
         FocusSidebarFilter,
         SidebarTabFiles,
-        SidebarTabTags,
+        SidebarTabFavorites,
         InspectorTabOutline,
         InspectorTabBacklinks,
         InspectorTabOutgoingLinks,
@@ -492,12 +492,12 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         SidebarTabFiles
     ),
     shortcut_cmd!(
-        "sidebar_tab_tags",
+        "sidebar_tab_favorites",
         ViewAndLayout,
-        "侧栏切换到标签列表",
-        "sidebar tags 侧栏 标签",
+        "侧栏切换到收藏夹",
+        "sidebar favorites bookmarks star 侧栏 收藏 书签",
         &[],
-        SidebarTabTags
+        SidebarTabFavorites
     ),
     shortcut_cmd!(
         "inspector_tab_outline",

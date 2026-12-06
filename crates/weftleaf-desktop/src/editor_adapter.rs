@@ -262,6 +262,15 @@ impl<V: 'static> EditorAdapter<V> {
         });
     }
 
+    /// Opens the editor's built-in Find (`replace_mode = false`) or Find & Replace
+    /// (`replace_mode = true`) bar and focuses the active editor.
+    pub fn open_search(&self, replace_mode: bool, window: &mut Window, cx: &mut App) {
+        self.active_state().update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.open_search(replace_mode, cx);
+        });
+    }
+
     /// Returns true iff the active editor text area itself (not a nested search input) has focus.
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
         self.active_state()

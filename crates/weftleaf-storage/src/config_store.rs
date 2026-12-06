@@ -41,6 +41,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "sidebar_open",
     "graph",
     "shortcuts",
+    "vault_favorites",
 ];
 
 /// Loads TOML user configuration and explicitly surfaces unknown keys instead of silently ignoring them.
@@ -248,6 +249,13 @@ mod tests {
                     ("toggle_graph".to_string(), vec![]),
                 ]),
             },
+            vault_favorites: std::collections::BTreeMap::from([(
+                r"\\?\E:\Notes\知识库".to_string(),
+                vec![
+                    "信息论与编码/平均互信息.md".to_string(),
+                    "index.md".to_string(),
+                ],
+            )]),
             ..UserConfig::default()
         };
 

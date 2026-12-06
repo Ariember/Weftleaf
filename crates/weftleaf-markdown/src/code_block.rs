@@ -11,6 +11,7 @@ use gpui_kit::{
     Window, div, px, relative,
 };
 
+use crate::hscroll::HorizontalScrollBox;
 use crate::icons::MdIcon;
 use crate::syntax::{Language, highlight_code};
 use crate::theme::{MarkdownTheme, radius};
@@ -220,13 +221,8 @@ impl IntoElement for CodeBlockView {
             );
         }
 
-        card = card.child(
-            div()
-                .id(scroll_id)
-                .w_full()
-                .overflow_x_scroll()
-                .child(code_rows),
-        );
+        card = card
+            .child(HorizontalScrollBox::new(scroll_id, code_rows, t.is_dark).pad_bottom(px(6.0)));
 
         if let Some(click_cb) = self.on_click {
             card = card

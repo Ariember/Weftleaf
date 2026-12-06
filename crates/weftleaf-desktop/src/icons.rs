@@ -277,6 +277,10 @@ define_weftleaf_icons! {
     Vault => "vault.svg",
     Tag => "tag.svg",
     Tags => "tags.svg",
+    LinkIncoming => "link-incoming.svg",
+    LinkOutgoing => "link-outgoing.svg",
+    Archive => "archive.svg",
+    ListOutline => "list-outline.svg",
     SquareTerminal => "square-terminal.svg",
 
     // 5. Stationery File Type Family

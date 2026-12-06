@@ -1336,7 +1336,7 @@ impl WeftleafApp {
 
     /// Renders native-feel Windows/Linux window controls (`—`, `❐`/`□`, `✕`) flush to
     /// the top-right corner, sitting right beside the right-sidebar toggle like Obsidian.
-    fn render_window_controls(&self, window: &Window) -> impl IntoElement {
+    pub(crate) fn render_window_controls(&self, window: &Window) -> impl IntoElement {
         if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
             return div().into_any_element();
         }
@@ -1478,6 +1478,8 @@ impl WeftleafApp {
                     .window_control_area(WindowControlArea::Drag),
             );
 
+        let inspector_visible = self.is_inspector_visible();
+        let inspector_enabled = !self.graph_open && (self.session.is_some() || self.vault.is_some());
         let right_controls = div()
             .flex()
             .flex_row()
@@ -1485,33 +1487,33 @@ impl WeftleafApp {
             .items_center()
             .h_full()
             .pl(px(2.0))
+            .when(inspector_visible, |el| el.pr(px(6.0)))
             .child(
                 compact_icon_button(
                     "toggle-inspector-btn",
-                    if self.inspector_open {
+                    if inspector_visible {
                         WeftleafIcon::PanelRightClose
                     } else {
                         WeftleafIcon::PanelRightOpen
                     },
-                    "大纲预览 (Ctrl+Shift+O)",
+                    "切换右侧栏 (Ctrl+Shift+O)",
                 )
-                .disabled(self.session.is_none() || self.graph_open)
-                .selected(self.inspector_open && self.session.is_some() && !self.graph_open)
-                .when(
-                    self.inspector_open && self.session.is_some() && !self.graph_open,
-                    |b| b.text_color(p.icon_active),
-                )
+                .disabled(!inspector_enabled)
+                .selected(inspector_visible)
+                .when(inspector_visible, |b| b.text_color(p.icon_active))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.toggle_inspector(cx);
                 })),
             )
-            .child(
-                div()
-                    .w(px(6.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(self.render_window_controls(window));
+            .when(!inspector_visible, |el| {
+                el.child(
+                    div()
+                        .w(px(6.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(self.render_window_controls(window))
+            });
 
         if self.tabs.is_empty() {
             return div()

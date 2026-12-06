@@ -43,13 +43,15 @@ use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
 use crate::graph_view::GraphViewState;
 use crate::icons::{
-    WeftleafIcon, icon_size, labeled_icon_button, ribbon_icon_button, sized_icon,
-    status_bar_icon_button, toolbar_icon_button,
+    WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, ribbon_icon_button,
+    sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
 use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::InlineBlockEdit;
 use crate::memory_ui::{MemoryGovernanceState, WorkspaceDomain};
-use crate::outline::{ancestor_indices_of, build_outline_tree, first_matching_heading};
+use crate::outline::{
+    RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
+};
 use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
@@ -65,8 +67,8 @@ use crate::updater::UpdateState;
 use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
-    FileTree, NavTarget, NavigationHistory, PendingNavigation, SaveState, SettingsSection,
-    SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
+    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
+    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -109,6 +111,11 @@ pub struct WeftleafApp {
     pub(crate) graph_open: bool,
     pub(crate) graph: GraphViewState,
     pub(crate) inspector_open: bool,
+    pub(crate) inspector_tab: InspectorTab,
+    pub(crate) inspector_scroll: ScrollHandle,
+    pub(crate) inspector_search_open: bool,
+    pub(crate) inspector_filter_input: Entity<InputState>,
+    pub(crate) inspector_tag_sort_by_count: bool,
     pub(crate) outline_scroll: ScrollHandle,
     pub(crate) outline_scroll_to_active_pending: Rc<Cell<bool>>,
     pub(crate) outline_collapsed: HashSet<usize>,
@@ -291,6 +298,8 @@ impl WeftleafApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入并开始搜索…"));
         let outline_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选标题…"));
+        let inspector_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
         let quick_open_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入文件名、路径、标题或标签…"));
         let search_input = cx.new(|cx| {
@@ -341,6 +350,13 @@ impl WeftleafApp {
                 _ => {}
             },
         );
+
+        let inspector_filter_sub =
+            cx.subscribe_in(&inspector_filter_input, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
 
         let quick_open_sub = cx.subscribe_in(
             &quick_open_input,
@@ -511,6 +527,11 @@ impl WeftleafApp {
             graph_open: startup.open_graph,
             graph,
             inspector_open: startup.inspector_open,
+            inspector_tab: InspectorTab::Outline,
+            inspector_scroll: ScrollHandle::new(),
+            inspector_search_open: false,
+            inspector_filter_input,
+            inspector_tag_sort_by_count: true,
             outline_scroll: ScrollHandle::new(),
             outline_scroll_to_active_pending: Rc::new(Cell::new(false)),
             outline_collapsed: HashSet::new(),
@@ -638,6 +659,7 @@ impl WeftleafApp {
             _subscriptions: vec![
                 sidebar_filter_sub,
                 outline_filter_sub,
+                inspector_filter_sub,
                 quick_open_sub,
                 search_sub,
                 command_sub,
@@ -3462,10 +3484,56 @@ impl WeftleafApp {
         cx.notify();
     }
 
+    pub(crate) fn is_inspector_visible(&self) -> bool {
+        !self.graph_open && self.inspector_open && (self.session.is_some() || self.vault.is_some())
+    }
+
     pub(crate) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
         self.inspector_open = !self.inspector_open;
+        if self.inspector_open {
+            // Always open on Outline by default, matching user expectation.
+            self.inspector_tab = InspectorTab::Outline;
+            self.inspector_search_open = false;
+        }
         self.user_config.inspector_open = self.inspector_open;
         self.persist_user_config(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_inspector_tab(
+        &mut self,
+        tab: InspectorTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspector_tab != tab {
+            self.inspector_tab = tab;
+            self.inspector_search_open = false;
+            self.inspector_scroll.set_offset(Point::default());
+            self.inspector_filter_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        if tab == InspectorTab::Tags
+            && let Some(vid) = self.vault.as_ref().map(|v| v.vault_id)
+        {
+            self.load_vault_tags(vid, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_inspector_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_search_open = !self.inspector_search_open;
+        if self.inspector_search_open {
+            self.inspector_filter_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        } else {
+            self.inspector_filter_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.restore_focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -3587,6 +3655,81 @@ impl WeftleafApp {
                 )
             });
 
+        let inspector_visible = self.is_inspector_visible();
+        let inspector_header = inspector_visible.then(|| {
+            let mut tab_strip = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .pl(px(8.0));
+
+            for &tab in InspectorTab::ALL {
+                let is_active = self.inspector_tab == tab;
+                let tooltip = match tab {
+                    InspectorTab::Backlinks => {
+                        let count = self
+                            .note_metadata
+                            .as_ref()
+                            .map_or(0, |m| m.backlinks.len());
+                        if count > 0 {
+                            format!("{}（{}）", tab.label(), count)
+                        } else {
+                            tab.label().to_string()
+                        }
+                    }
+                    InspectorTab::OutgoingLinks => {
+                        let count = self
+                            .note_metadata
+                            .as_ref()
+                            .map_or(0, |m| m.outgoing_links.len());
+                        if count > 0 {
+                            format!("{}（{}）", tab.label(), count)
+                        } else {
+                            tab.label().to_string()
+                        }
+                    }
+                    InspectorTab::Tags => {
+                        if self.vault_tags.is_empty() {
+                            tab.label().to_string()
+                        } else {
+                            format!("{}（{}）", tab.label(), self.vault_tags.len())
+                        }
+                    }
+                    InspectorTab::Properties | InspectorTab::Outline => tab.label().to_string(),
+                };
+
+                tab_strip = tab_strip.child(
+                    compact_icon_button(tab.id(), tab.icon(), tooltip)
+                        .selected(is_active)
+                        .when(is_active, |b| b.text_color(p.icon_active))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.set_inspector_tab(tab, window, cx);
+                        })),
+                );
+            }
+
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .h_full()
+                .w(px(RIGHT_SIDEBAR_WIDTH))
+                .bg(p.sidebar_bg)
+                .border_l_1()
+                .border_b_1()
+                .border_color(p.border)
+                .child(tab_strip)
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(self.render_window_controls(window))
+        });
+
         div()
             .flex()
             .flex_row()
@@ -3595,6 +3738,7 @@ impl WeftleafApp {
             .bg(p.tab_bar_bg())
             .child(sidebar_header)
             .child(self.render_workspace_tab_bar(window, cx))
+            .when_some(inspector_header, |el, header| el.child(header))
     }
 
     /// Leftmost vertical icon column (ribbon) with global actions.
@@ -5362,7 +5506,7 @@ impl Render for WeftleafApp {
         let show_editor = !self.graph_open
             && self.session.is_some()
             && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
-        let show_inspector = !self.graph_open && self.inspector_open && self.session.is_some();
+        let show_inspector = self.is_inspector_visible();
 
         let graph_pane = if self.graph_open {
             Some(self.render_graph_workspace(window, cx))
@@ -5377,7 +5521,7 @@ impl Render for WeftleafApp {
             None
         };
         let inspector_pane = if show_inspector {
-            Some(self.render_outline_panel(cx))
+            Some(self.render_right_sidebar(cx))
         } else {
             None
         };

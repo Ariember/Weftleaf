@@ -15,16 +15,17 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, canvas, div, point, px,
     relative,
 };
-use weftleaf_markdown::OutlineHeading;
+use weftleaf_core::LinkResolutionStatus;
+use weftleaf_markdown::{FrontmatterValue, OutlineHeading};
 
 use crate::icons::{WeftleafIcon, icon_size, sized_icon, toolbar_icon_button};
-use crate::theme::radius;
+use crate::theme::{radius, ui_rem};
 use crate::ui::{HoverFill, mix};
-use crate::view_models::ViewMode;
-use crate::views::WeftleafApp;
+use crate::view_models::{InspectorTab, ViewMode};
+use crate::views::{WeftleafApp, display_note_name};
 
-/// Right outline sidebar width (matches the left file-tree sidebar).
-const OUTLINE_SIDEBAR_WIDTH: f32 = 264.0;
+/// Right sidebar width — wide enough for the 5 inspector tab buttons plus Windows caption controls.
+pub(crate) const RIGHT_SIDEBAR_WIDTH: f32 = 304.0;
 
 /// One node in the hierarchical document outline tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,11 +236,38 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    pub(crate) fn render_outline_panel(
+    pub(crate) fn render_right_sidebar(
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = self.palette;
+        let body = match self.inspector_tab {
+            InspectorTab::Backlinks => self.render_backlinks_tab(cx).into_any_element(),
+            InspectorTab::OutgoingLinks => self.render_outgoing_links_tab(cx).into_any_element(),
+            InspectorTab::Tags => self.render_tags_tab(cx).into_any_element(),
+            InspectorTab::Properties => self.render_properties_tab(cx).into_any_element(),
+            InspectorTab::Outline => self.render_outline_tab(cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(RIGHT_SIDEBAR_WIDTH))
+            .flex_none()
+            .h_full()
+            .bg(p.sidebar_bg)
+            .border_l_1()
+            .border_color(p.border)
+            .px(px(8.0))
+            .pt(px(8.0))
+            .pb(px(8.0))
+            .gap(px(8.0))
+            .child(body)
+    }
+
+    fn render_outline_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let has_note = self.session.is_some();
         let headings = self
             .current_parsed_markdown(cx)
             .map(|parsed| parsed.headings.clone())
@@ -273,7 +301,7 @@ impl WeftleafApp {
         let collapse_ids_for_click = collapsible_ids.clone();
         let headings_empty = headings.is_empty();
 
-        // Compact centered icon toolbar (matches left sidebar and Obsidian Outline header)
+        // Compact centered icon toolbar (matches Obsidian Outline header)
         let toolbar = div()
             .flex()
             .flex_row()
@@ -349,28 +377,18 @@ impl WeftleafApp {
             .gap(px(1.0))
             .overflow_y_scroll();
 
-        if headings.is_empty() {
-            list_body = list_body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .px(px(10.0))
-                    .py(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
-                            .child("当前笔记暂无大纲"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(p.text_secondary.opacity(0.8))
-                            .child("使用 # 添加标题后会在这里生成目录"),
-                    ),
-            );
+        if !has_note {
+            list_body = list_body.child(inspector_empty_state(
+                "未打开笔记",
+                "打开 Markdown 笔记后可在这里查看目录大纲",
+                p,
+            ));
+        } else if headings.is_empty() {
+            list_body = list_body.child(inspector_empty_state(
+                "当前笔记暂无大纲",
+                "使用 # 添加标题后会在这里生成目录",
+                p,
+            ));
         } else if visible_tree.is_empty() {
             list_body = list_body.child(
                 div()
@@ -392,20 +410,926 @@ impl WeftleafApp {
         div()
             .flex()
             .flex_col()
-            .w(px(OUTLINE_SIDEBAR_WIDTH))
-            .flex_none()
-            .h_full()
-            .bg(p.sidebar_bg)
-            .border_l_1()
-            .border_color(p.border)
-            .px(px(8.0))
-            .pt(px(8.0))
-            .pb(px(8.0))
+            .flex_1()
+            .min_h_0()
             .gap(px(8.0))
             .child(toolbar)
             .when(self.outline_search_open, |el| {
                 el.child(
                     Input::new(&self.outline_filter_input)
+                        .cleanable(true)
+                        .prefix(
+                            sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
+                        ),
+                )
+            })
+            .child(list_body)
+    }
+
+    fn render_backlinks_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let has_note = self.session.is_some();
+        let query = self
+            .inspector_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let search_active = self.inspector_search_open || !query.is_empty();
+        let backlinks = self
+            .note_metadata
+            .as_ref()
+            .map(|m| m.backlinks.clone())
+            .unwrap_or_default();
+        let filtered: Vec<_> = backlinks
+            .iter()
+            .filter(|entry| {
+                if query.is_empty() {
+                    return true;
+                }
+                entry.source_title.to_lowercase().contains(&query)
+                    || entry.source_relative_path.to_lowercase().contains(&query)
+                    || entry.snippet.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                toolbar_icon_button(
+                    "inspector-backlinks-search",
+                    WeftleafIcon::Search,
+                    if self.inspector_search_open {
+                        "关闭筛选"
+                    } else {
+                        "筛选反向链接"
+                    },
+                )
+                .disabled(!has_note && !self.inspector_search_open)
+                .selected(search_active)
+                .when(search_active, |b| b.text_color(p.icon_active))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_inspector_search(window, cx);
+                })),
+            )
+            .child(
+                toolbar_icon_button(
+                    "inspector-backlinks-refresh",
+                    WeftleafIcon::RefreshCw,
+                    "刷新反向链接",
+                )
+                .disabled(!has_note)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.refresh_active_note_metadata(window, cx);
+                })),
+            );
+
+        let mut list_body = div()
+            .id("inspector-backlinks-scroll")
+            .track_scroll(&self.inspector_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(4.0))
+            .overflow_y_scroll();
+
+        if !has_note {
+            list_body = list_body.child(inspector_empty_state(
+                "未打开笔记",
+                "打开 Markdown 笔记后可查看引用当前笔记的反向链接",
+                p,
+            ));
+        } else if backlinks.is_empty() {
+            list_body = list_body.child(inspector_empty_state(
+                "暂无反向链接",
+                "其他笔记使用 [[双链]] 指向当前笔记后会显示在这里",
+                p,
+            ));
+        } else {
+            list_body = list_body.child(inspector_section_header("链接提及", filtered.len(), p));
+            if filtered.is_empty() {
+                list_body = list_body.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.text_secondary)
+                        .child("没有匹配的反向链接"),
+                );
+            } else {
+                let clear = p.hover_bg.opacity(0.0);
+                for (idx, entry) in filtered.into_iter().enumerate() {
+                    let title = if entry.source_title.trim().is_empty() {
+                        let name = entry
+                            .source_relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&entry.source_relative_path);
+                        display_note_name(name).to_string()
+                    } else {
+                        entry.source_title.clone()
+                    };
+                    let subtitle = if entry.heading_path.is_empty() {
+                        entry.source_relative_path.clone()
+                    } else {
+                        format!(
+                            "{} › {}",
+                            entry.source_relative_path,
+                            entry.heading_path.join(" › ")
+                        )
+                    };
+                    let snippet = entry.snippet.trim().to_string();
+                    let source_id = entry.source_id;
+                    let source_revision = entry.source_revision;
+                    let range = entry.range;
+                    let expected_heading = entry.heading_path.last().cloned();
+
+                    let row = div()
+                        .id(("inspector-backlink", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.verify_and_open_indexed_location(
+                                source_id,
+                                source_revision.clone(),
+                                range,
+                                expected_heading.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rem(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(ui_rem(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(format!("L{}", range.start_line)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui_rem(11.0))
+                                .text_color(p.text_secondary)
+                                .child(subtitle),
+                        )
+                        .when(!snippet.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(ui_rem(11.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(mix(p.text_primary, p.text_secondary, 0.35))
+                                    .child(snippet),
+                            )
+                        });
+
+                    list_body = list_body.child(HoverFill::new(
+                        ("inspector-backlink-fill", idx),
+                        row,
+                        clear,
+                        p.hover_bg,
+                    ));
+                }
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(8.0))
+            .child(toolbar)
+            .when(self.inspector_search_open, |el| {
+                el.child(
+                    Input::new(&self.inspector_filter_input)
+                        .cleanable(true)
+                        .prefix(
+                            sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
+                        ),
+                )
+            })
+            .child(list_body)
+    }
+
+    fn render_outgoing_links_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let has_note = self.session.is_some();
+        let query = self
+            .inspector_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let search_active = self.inspector_search_open || !query.is_empty();
+        let outgoing = self
+            .note_metadata
+            .as_ref()
+            .map(|m| m.outgoing_links.clone())
+            .unwrap_or_default();
+        let filtered: Vec<_> = outgoing
+            .iter()
+            .filter(|item| {
+                if query.is_empty() {
+                    return true;
+                }
+                let resolved_title = item
+                    .resolved
+                    .as_ref()
+                    .and_then(|r| r.title.as_deref())
+                    .unwrap_or("");
+                let resolved_path = item
+                    .resolved
+                    .as_ref()
+                    .map(|r| r.relative_path.as_str())
+                    .unwrap_or("");
+                item.link.raw_target.to_lowercase().contains(&query)
+                    || item.link.target_path.to_lowercase().contains(&query)
+                    || resolved_title.to_lowercase().contains(&query)
+                    || resolved_path.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                toolbar_icon_button(
+                    "inspector-outgoing-search",
+                    WeftleafIcon::Search,
+                    if self.inspector_search_open {
+                        "关闭筛选"
+                    } else {
+                        "筛选出链"
+                    },
+                )
+                .disabled(!has_note && !self.inspector_search_open)
+                .selected(search_active)
+                .when(search_active, |b| b.text_color(p.icon_active))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_inspector_search(window, cx);
+                })),
+            )
+            .child(
+                toolbar_icon_button(
+                    "inspector-outgoing-refresh",
+                    WeftleafIcon::RefreshCw,
+                    "刷新出链",
+                )
+                .disabled(!has_note)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.refresh_active_note_metadata(window, cx);
+                })),
+            );
+
+        let mut list_body = div()
+            .id("inspector-outgoing-scroll")
+            .track_scroll(&self.inspector_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(2.0))
+            .overflow_y_scroll();
+
+        if !has_note {
+            list_body = list_body.child(inspector_empty_state(
+                "未打开笔记",
+                "打开 Markdown 笔记后可查看当前笔记中的出链",
+                p,
+            ));
+        } else if outgoing.is_empty() {
+            list_body = list_body.child(inspector_empty_state(
+                "当前笔记暂无出链",
+                "在正文中添加 [[双链]] 或 Markdown 链接后会显示在这里",
+                p,
+            ));
+        } else {
+            list_body = list_body.child(inspector_section_header("出链", filtered.len(), p));
+            if filtered.is_empty() {
+                list_body = list_body.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.text_secondary)
+                        .child("没有匹配的出链"),
+                );
+            } else {
+                let clear = p.hover_bg.opacity(0.0);
+                for (idx, item) in filtered.into_iter().enumerate() {
+                    let primary_label = item
+                        .resolved
+                        .as_ref()
+                        .and_then(|r| r.title.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if !item.link.target_path.trim().is_empty() {
+                                item.link.target_path.clone()
+                            } else {
+                                item.link.raw_target.clone()
+                            }
+                        });
+                    let secondary = item
+                        .resolved
+                        .as_ref()
+                        .map(|r| r.relative_path.clone())
+                        .filter(|path| path != &primary_label);
+                    let status_badge: Option<(&'static str, gpui_kit::Hsla)> = match item.status {
+                        LinkResolutionStatus::Resolved => None,
+                        LinkResolutionStatus::Unresolved => Some(("未创建", p.text_secondary)),
+                        LinkResolutionStatus::Ambiguous => Some(("同名", p.status_warn)),
+                        LinkResolutionStatus::External => Some(("外部", p.accent)),
+                        LinkResolutionStatus::Blocked => Some(("已拦截", p.status_err)),
+                    };
+                    let kind = item.link.kind;
+                    let raw_target = item.link.raw_target.clone();
+                    let line = item.link.range.start_line;
+
+                    let row = div()
+                        .id(("inspector-outgoing", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.activate_link(kind, raw_target.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rem(13.0))
+                                        .text_color(if item.status == LinkResolutionStatus::Unresolved {
+                                            p.text_secondary
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .child(primary_label),
+                                )
+                                .when_some(status_badge, |el, (label, color)| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(p.hover_bg)
+                                            .text_size(ui_rem(10.5))
+                                            .text_color(color)
+                                            .child(label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(ui_rem(11.0))
+                                        .text_color(p.text_secondary)
+                                        .child(format!("L{line}")),
+                                ),
+                        )
+                        .when_some(secondary, |el, sub| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(ui_rem(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(sub),
+                            )
+                        });
+
+                    list_body = list_body.child(HoverFill::new(
+                        ("inspector-outgoing-fill", idx),
+                        row,
+                        clear,
+                        p.hover_bg,
+                    ));
+                }
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(8.0))
+            .child(toolbar)
+            .when(self.inspector_search_open, |el| {
+                el.child(
+                    Input::new(&self.inspector_filter_input)
+                        .cleanable(true)
+                        .prefix(
+                            sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
+                        ),
+                )
+            })
+            .child(list_body)
+    }
+
+    fn render_tags_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let has_vault = self.vault.is_some();
+        let query = self
+            .inspector_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let search_active = self.inspector_search_open || !query.is_empty();
+        let sort_by_count = self.inspector_tag_sort_by_count;
+
+        let mut tags: Vec<_> = self
+            .vault_tags
+            .iter()
+            .filter(|t| query.is_empty() || t.tag.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        if sort_by_count {
+            tags.sort_by(|a, b| b.note_count.cmp(&a.note_count).then_with(|| a.tag.cmp(&b.tag)));
+        } else {
+            tags.sort_by(|a, b| a.tag.cmp(&b.tag));
+        }
+
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                toolbar_icon_button(
+                    "inspector-tags-search",
+                    WeftleafIcon::Search,
+                    if self.inspector_search_open {
+                        "关闭筛选"
+                    } else {
+                        "筛选标签"
+                    },
+                )
+                .disabled(!has_vault && !self.inspector_search_open)
+                .selected(search_active)
+                .when(search_active, |b| b.text_color(p.icon_active))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_inspector_search(window, cx);
+                })),
+            )
+            .child(
+                toolbar_icon_button(
+                    "inspector-tags-sort",
+                    if sort_by_count {
+                        WeftleafIcon::ArrowDownWideNarrow
+                    } else {
+                        WeftleafIcon::ArrowUpNarrowWide
+                    },
+                    if sort_by_count {
+                        "当前：按出现次数排序（点击切换为按名称）"
+                    } else {
+                        "当前：按名称排序（点击切换为按次数）"
+                    },
+                )
+                .disabled(self.vault_tags.is_empty())
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.inspector_tag_sort_by_count = !view.inspector_tag_sort_by_count;
+                    cx.notify();
+                })),
+            )
+            .child(
+                toolbar_icon_button(
+                    "inspector-tags-refresh",
+                    WeftleafIcon::RefreshCw,
+                    "刷新标签",
+                )
+                .disabled(!has_vault)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
+                        view.load_vault_tags(vid, window, cx);
+                    }
+                })),
+            );
+
+        let mut list_body = div()
+            .id("inspector-tags-scroll")
+            .track_scroll(&self.inspector_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(2.0))
+            .overflow_y_scroll();
+
+        if !has_vault {
+            list_body = list_body.child(inspector_empty_state(
+                "未打开仓库",
+                "打开仓库后可查看全库标签统计",
+                p,
+            ));
+        } else if self.vault_tags.is_empty() {
+            list_body = list_body.child(inspector_empty_state(
+                "暂无标签",
+                "支持 YAML frontmatter tags 与正文 #标签",
+                p,
+            ));
+        } else if tags.is_empty() {
+            list_body = list_body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(ui_rem(12.0))
+                    .text_color(p.text_secondary)
+                    .child("没有匹配的标签"),
+            );
+        } else {
+            let clear = p.hover_bg.opacity(0.0);
+            for (idx, t) in tags.into_iter().enumerate() {
+                let tag_name = t.tag.clone();
+                let row = div()
+                    .id(("inspector-tag", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(radius::SM)
+                    .text_size(ui_rem(13.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.open_search_with_tag(tag_name.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.accent)
+                            .child(format!("#{}", t.tag)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(7.0))
+                            .rounded_full()
+                            .bg(p.hover_bg)
+                            .text_size(ui_rem(11.0))
+                            .text_color(p.text_secondary)
+                            .child(format!("{}", t.note_count)),
+                    );
+
+                list_body = list_body.child(HoverFill::new(
+                    ("inspector-tag-fill", idx),
+                    row,
+                    clear,
+                    p.hover_bg,
+                ));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(8.0))
+            .child(toolbar)
+            .when(self.inspector_search_open, |el| {
+                el.child(
+                    Input::new(&self.inspector_filter_input)
+                        .cleanable(true)
+                        .prefix(
+                            sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
+                        ),
+                )
+            })
+            .child(list_body)
+    }
+
+    fn render_properties_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let has_note = self.session.is_some();
+        let frontmatter = self
+            .current_parsed_markdown(cx)
+            .and_then(|parsed| parsed.frontmatter.clone());
+        let query = self
+            .inspector_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let search_active = self.inspector_search_open || !query.is_empty();
+        let has_props = frontmatter
+            .as_ref()
+            .is_some_and(|fm| !fm.properties.is_empty());
+
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                toolbar_icon_button(
+                    "inspector-props-search",
+                    WeftleafIcon::Search,
+                    if self.inspector_search_open {
+                        "关闭筛选"
+                    } else {
+                        "筛选属性"
+                    },
+                )
+                .disabled(!has_props && !self.inspector_search_open)
+                .selected(search_active)
+                .when(search_active, |b| b.text_color(p.icon_active))
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_inspector_search(window, cx);
+                })),
+            );
+
+        let mut list_body = div()
+            .id("inspector-props-scroll")
+            .track_scroll(&self.inspector_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(4.0))
+            .overflow_y_scroll();
+
+        if !has_note {
+            list_body = list_body.child(inspector_empty_state(
+                "未打开笔记",
+                "打开 Markdown 笔记后可查看该笔记的 YAML 属性",
+                p,
+            ));
+        } else if let Some(fm) = frontmatter
+            && !fm.properties.is_empty()
+        {
+            let fm_line = fm.range.start_line.max(1);
+            let filtered: Vec<_> = fm
+                .properties
+                .into_iter()
+                .filter(|prop| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    if prop.key.to_lowercase().contains(&query) {
+                        return true;
+                    }
+                    match &prop.value {
+                        FrontmatterValue::Scalar(v) | FrontmatterValue::Nested(v) => {
+                            v.to_lowercase().contains(&query)
+                        }
+                        FrontmatterValue::List(items) => {
+                            items.iter().any(|item| item.to_lowercase().contains(&query))
+                        }
+                    }
+                })
+                .collect();
+
+            if filtered.is_empty() {
+                list_body = list_body.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.text_secondary)
+                        .child("没有匹配的属性"),
+                );
+            } else {
+                let clear = p.hover_bg.opacity(0.0);
+                for (idx, prop) in filtered.into_iter().enumerate() {
+                    let key_lower = prop.key.to_ascii_lowercase();
+                    let is_tags_prop = matches!(key_lower.as_str(), "tags" | "tag");
+                    let lead_icon = match key_lower.as_str() {
+                        "tags" | "tag" => WeftleafIcon::Tags,
+                        "aliases" | "alias" => WeftleafIcon::ExternalLink,
+                        _ => match &prop.value {
+                            FrontmatterValue::List(_) => WeftleafIcon::ListOutline,
+                            FrontmatterValue::Scalar(_) | FrontmatterValue::Nested(_) => {
+                                WeftleafIcon::FileText
+                            }
+                        },
+                    };
+                    let count_badge = match &prop.value {
+                        FrontmatterValue::List(items) => Some(items.len()),
+                        FrontmatterValue::Scalar(_) | FrontmatterValue::Nested(_) => None,
+                    };
+
+                    let mut card = div()
+                        .id(("inspector-prop", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.jump_editor_to_line(fm_line, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            sized_icon(lead_icon, icon_size::LIST)
+                                                .text_color(p.icon),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(ui_rem(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_primary)
+                                                .child(prop.key.clone()),
+                                        ),
+                                )
+                                .when_some(count_badge, |el, count| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(ui_rem(11.5))
+                                            .text_color(p.text_secondary)
+                                            .child(format!("{count}")),
+                                    )
+                                }),
+                        );
+
+                    match prop.value {
+                        FrontmatterValue::List(items) if !items.is_empty() => {
+                            let mut chips = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .pl(px(25.0));
+                            for (chip_idx, item) in items.into_iter().enumerate() {
+                                if is_tags_prop {
+                                    let normalized = item.trim_start_matches('#').to_string();
+                                    chips = chips.child(
+                                        div()
+                                            .id(("inspector-prop-tag", idx * 1000 + chip_idx))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(p.selected_bg)
+                                            .text_size(ui_rem(11.5))
+                                            .text_color(p.accent)
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                cx.stop_propagation();
+                                                view.open_search_with_tag(
+                                                    normalized.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(format!("#{}", item.trim_start_matches('#'))),
+                                    );
+                                } else {
+                                    chips = chips.child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(radius::XS)
+                                            .bg(p.hover_bg)
+                                            .text_size(ui_rem(11.5))
+                                            .text_color(p.text_primary)
+                                            .child(item),
+                                    );
+                                }
+                            }
+                            card = card.child(chips);
+                        }
+                        FrontmatterValue::List(_) => {
+                            card = card.child(
+                                div()
+                                    .pl(px(25.0))
+                                    .text_size(ui_rem(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child("空列表"),
+                            );
+                        }
+                        FrontmatterValue::Scalar(val) | FrontmatterValue::Nested(val) => {
+                            card = card.child(
+                                div()
+                                    .pl(px(25.0))
+                                    .text_size(ui_rem(12.0))
+                                    .line_height(relative(1.4))
+                                    .text_color(p.text_secondary)
+                                    .child(if val.trim().is_empty() {
+                                        "（空）".to_string()
+                                    } else {
+                                        val
+                                    }),
+                            );
+                        }
+                    }
+
+                    list_body = list_body.child(HoverFill::new(
+                        ("inspector-prop-fill", idx),
+                        card,
+                        clear,
+                        p.hover_bg,
+                    ));
+                }
+            }
+        } else {
+            list_body = list_body.child(inspector_empty_state(
+                "当前笔记暂无属性",
+                "可在笔记顶部使用 YAML frontmatter（---）定义 aliases、tags 等属性",
+                p,
+            ));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(8.0))
+            .child(toolbar)
+            .when(self.inspector_search_open, |el| {
+                el.child(
+                    Input::new(&self.inspector_filter_input)
                         .cleanable(true)
                         .prefix(
                             sized_icon(WeftleafIcon::Search, icon_size::INLINE).text_color(p.icon),
@@ -574,6 +1498,63 @@ impl WeftleafApp {
     }
 }
 
+fn inspector_section_header(
+    title: &'static str,
+    count: usize,
+    p: crate::theme::WeftleafPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(10.0))
+        .py(px(4.0))
+        .child(
+            div()
+                .text_size(ui_rem(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child(title),
+        )
+        .child(
+            div()
+                .px(px(6.0))
+                .rounded_full()
+                .bg(p.hover_bg)
+                .text_size(ui_rem(11.0))
+                .text_color(p.text_secondary)
+                .child(format!("{count}")),
+        )
+}
+
+fn inspector_empty_state(
+    title: &'static str,
+    hint: &'static str,
+    p: crate::theme::WeftleafPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(10.0))
+        .py(px(12.0))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(relative(1.4))
+                .text_color(p.text_secondary.opacity(0.8))
+                .child(hint),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +1671,20 @@ mod tests {
         assert_eq!(active_heading_for_line(&headings, 15), Some(1));
         assert_eq!(active_heading_for_line(&headings, 99), Some(2));
         assert_eq!(active_heading_for_line(&[], 10), None);
+    }
+
+    #[test]
+    fn inspector_tab_defaults_to_outline_and_lists_all_five_tabs() {
+        assert_eq!(InspectorTab::default(), InspectorTab::Outline);
+        assert_eq!(
+            InspectorTab::ALL,
+            &[
+                InspectorTab::Backlinks,
+                InspectorTab::OutgoingLinks,
+                InspectorTab::Tags,
+                InspectorTab::Properties,
+                InspectorTab::Outline,
+            ]
+        );
     }
 }

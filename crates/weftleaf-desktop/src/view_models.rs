@@ -333,6 +333,56 @@ pub enum SidebarTab {
     Tags,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    Backlinks,
+    OutgoingLinks,
+    Tags,
+    Properties,
+    #[default]
+    Outline,
+}
+
+impl InspectorTab {
+    pub const ALL: &'static [Self] = &[
+        Self::Backlinks,
+        Self::OutgoingLinks,
+        Self::Tags,
+        Self::Properties,
+        Self::Outline,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Backlinks => "inspector-tab-backlinks",
+            Self::OutgoingLinks => "inspector-tab-outgoing",
+            Self::Tags => "inspector-tab-tags",
+            Self::Properties => "inspector-tab-properties",
+            Self::Outline => "inspector-tab-outline",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Backlinks => "反向链接",
+            Self::OutgoingLinks => "出链",
+            Self::Tags => "标签",
+            Self::Properties => "笔记属性",
+            Self::Outline => "大纲",
+        }
+    }
+
+    pub const fn icon(self) -> WeftleafIcon {
+        match self {
+            Self::Backlinks => WeftleafIcon::LinkIncoming,
+            Self::OutgoingLinks => WeftleafIcon::LinkOutgoing,
+            Self::Tags => WeftleafIcon::Tags,
+            Self::Properties => WeftleafIcon::Archive,
+            Self::Outline => WeftleafIcon::ListOutline,
+        }
+    }
+}
+
 /// Ordering applied to every loaded level of the sidebar file tree.
 /// Folders always come before files, mirroring common file explorers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

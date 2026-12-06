@@ -11,9 +11,9 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 use weftleaf_core::{
-    ActivateRuleRequest, DeactivateRuleRequest, MemoryEntryDetail, MemoryScope, MemoryTrustState,
-    PromoteMemoryToGlobalRequest, ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest,
-    RuleId, SnapshotId, SourceId, VaultId, VaultKind,
+    ActivateRuleRequest, DeactivateRuleRequest, EnsureMemoryPartitionRequest, MemoryEntryDetail,
+    MemoryScope, MemoryTrustState, PromoteMemoryToGlobalRequest, ReviewMemoryAction,
+    ReviewMemoryRequest, RollbackMemoryRequest, RuleId, SnapshotId, SourceId, VaultId, VaultKind,
 };
 
 use crate::icons::{WeftleafIcon, labeled_icon_button};
@@ -115,29 +115,70 @@ impl WeftleafApp {
         }
 
         // Switch to the most recent available vault in the target domain if one exists.
-        if let Some(target) = self
-            .known_vaults
-            .iter()
-            .find(|v| v.available && v.kind == domain.vault_kind())
-            .cloned()
-        {
+        let target_opt = match domain {
+            WorkspaceDomain::Notes => self
+                .known_vaults
+                .iter()
+                .find(|v| v.available && v.kind == VaultKind::Notes)
+                .cloned(),
+            WorkspaceDomain::Memory => self
+                .known_vaults
+                .iter()
+                .find(|v| {
+                    v.available
+                        && v.kind == VaultKind::Memory
+                        && v.memory_scope == Some(MemoryScope::Global)
+                })
+                .or_else(|| {
+                    self.known_vaults
+                        .iter()
+                        .find(|v| v.available && v.kind == VaultKind::Memory)
+                })
+                .cloned(),
+        };
+        if let Some(target) = target_opt {
             self.request_open_vault(target.root_path, window, cx);
             return;
         }
 
-        // Otherwise open Vault Manager pre-set to create a vault of the chosen domain.
-        self.vault_manager.create_kind = domain.vault_kind();
-        self.vault_manager.create_memory_scope = match domain {
-            WorkspaceDomain::Notes => None,
-            WorkspaceDomain::Memory => Some(MemoryScope::Project),
-        };
+        // For Memory domain: auto-initialize and open the unified Global partition directly
+        // without asking the user to pick separate folders for every memory vault.
+        if domain == WorkspaceDomain::Memory {
+            let client = self.service_client.clone();
+            self.info_notice = Some("正在初始化统一记忆库（全局分区）…".to_string());
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let res = client
+                    .ensure_memory_partition(EnsureMemoryPartitionRequest {
+                        scope: MemoryScope::Global,
+                        name: None,
+                    })
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    match res {
+                        Ok(vault) => {
+                            let root = vault.root_path.clone();
+                            view.refresh_known_vaults(window, cx);
+                            view.request_open_vault(root, window, cx);
+                            view.info_notice = Some(
+                                "已打开统一记忆库「全局分区」（可在「设置 → AI 与记忆」修改统一存放位置与分区）"
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            view.banner_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            self._memory_task = Some(task);
+            cx.notify();
+            return;
+        }
+
+        // Notes domain with no registered Notes vault -> open Notes Vault Manager.
         self.open_vault_manager(VaultManagerPage::Home, window, cx);
-        self.info_notice = Some(match domain {
-            WorkspaceDomain::Notes => "当前尚未注册普通笔记库，可在此新建或打开目录".to_string(),
-            WorkspaceDomain::Memory => {
-                "当前尚未注册记忆库，可新建「项目记忆库」或「全局记忆库」".to_string()
-            }
-        });
+        self.info_notice = Some("当前尚未注册本地笔记库，可在此新建或打开目录".to_string());
         cx.notify();
     }
 

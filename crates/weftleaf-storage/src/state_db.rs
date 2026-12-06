@@ -13,7 +13,7 @@ use weftleaf_core::{
 
 use crate::path_security::{canonicalize_vault_root, path_is_within_root};
 
-pub const STATE_SCHEMA_VERSION: u32 = 2;
+pub const STATE_SCHEMA_VERSION: u32 = 3;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -99,12 +99,28 @@ impl StateDb {
         kind: VaultKind,
         memory_scope: Option<MemoryScope>,
     ) -> Result<VaultSummary, CoreError> {
+        self.upsert_vault_with_kind_and_name(canonical_root, kind, memory_scope, None)
+    }
+
+    pub fn upsert_vault_with_kind_and_name(
+        &self,
+        canonical_root: &Path,
+        kind: VaultKind,
+        memory_scope: Option<MemoryScope>,
+        display_name_override: Option<&str>,
+    ) -> Result<VaultSummary, CoreError> {
         validate_vault_kind_and_scope(kind, memory_scope)?;
         let root_str = canonical_root.to_string_lossy().into_owned();
-        let display_name = canonical_root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let display_name = display_name_override
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                canonical_root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| root_str.clone());
         let now = now_unix_ms();
 
@@ -145,9 +161,14 @@ impl StateDb {
                 // Re-check overlap against other active vaults before reactivating.
                 check_no_overlapping_active_vaults(&conn, canonical_root, kind, Some(&existing_id))?;
             }
+            let final_name = display_name_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or(existing_name);
             conn.execute(
-                "UPDATE vaults SET last_opened_at_ms = ?1, status = 'active' WHERE vault_id = ?2",
-                params![now, &existing_id],
+                "UPDATE vaults SET display_name = ?1, last_opened_at_ms = ?2, status = 'active' WHERE vault_id = ?3",
+                params![&final_name, now, &existing_id],
             )
             .map_err(map_sql_err)?;
             let vault_id = VaultId::from_str(&existing_id)?;
@@ -158,7 +179,7 @@ impl StateDb {
             return Ok(VaultSummary {
                 vault_id,
                 root_path: root_str,
-                display_name: existing_name,
+                display_name: final_name,
                 available: true,
                 has_marker,
                 kind: existing_kind,
@@ -818,6 +839,41 @@ impl StateDb {
         Ok(out)
     }
 
+    /// Rejects configuring a unified memory root that overlaps any active Notes vault
+    /// (same directory, ancestor/descendant, or via symlinks / NTFS junctions).
+    pub fn check_root_overlaps_active_notes_vault(
+        &self,
+        canonical_root: &Path,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT root_path FROM vaults WHERE status = 'active' AND kind = 'notes'")
+            .map_err(map_sql_err)?;
+        let notes_roots: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sql_err)?;
+
+        for other_root_str in notes_roots {
+            let other_path = PathBuf::from(&other_root_str);
+            let other_canon = canonicalize_vault_root(&other_path).unwrap_or(other_path);
+            let overlaps = path_is_within_root(canonical_root, &other_canon)
+                || path_is_within_root(&other_canon, canonical_root);
+            if overlaps {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidPath,
+                    format!(
+                        "记忆库存放目录 `{}` 与已注册笔记库 `{}` 存在重叠，服务端拒绝设置",
+                        canonical_root.display(),
+                        other_root_str
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
         self.conn.lock().map_err(|_| {
             CoreError::new(
@@ -1079,6 +1135,23 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
 
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
+    if current < 3 {
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "ALTER TABLE client_bindings ADD COLUMN write_policy TEXT;
+             UPDATE client_bindings
+             SET write_policy = CASE WHEN allow_project_write != 0 THEN 'project_only' ELSE 'read_only' END
+             WHERE write_policy IS NULL;",
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, ?1)",
             params![now_unix_ms()],
         )
         .map_err(map_sql_err)?;

@@ -1365,9 +1365,62 @@ fn dispatch_storage_request(
             let graph = coord.index().get_vault_graph(&graph_req)?;
             Ok(ServiceResponse::VaultGraphLoaded(Box::new(graph)))
         }
+        // Unified memory storage & partition management
+        ServiceRequest::GetMemoryStorageStatus => {
+            let status = memory.get_memory_storage_status()?;
+            Ok(ServiceResponse::MemoryStorageStatusLoaded(status))
+        }
+        ServiceRequest::ConfigureMemoryStorage(cfg_req) => {
+            let previous_mem_ids: Vec<_> = storage
+                .list_vaults()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| v.kind == weftleaf_core::VaultKind::Memory)
+                .map(|v| v.vault_id)
+                .collect();
+            let status = memory.configure_memory_storage(&cfg_req)?;
+            if let Some(coord) = &state.indexer {
+                let mut active_ids = std::collections::HashSet::new();
+                if let Some(g) = &status.global_vault {
+                    active_ids.insert(g.vault_id);
+                    coord.ensure_vault_watched_and_scanned(g.vault_id, Path::new(&g.root_path));
+                }
+                for pv in &status.project_vaults {
+                    active_ids.insert(pv.vault_id);
+                    coord.ensure_vault_watched_and_scanned(pv.vault_id, Path::new(&pv.root_path));
+                }
+                for old_id in previous_mem_ids {
+                    if !active_ids.contains(&old_id) {
+                        coord.unwatch_and_clear_vault(old_id);
+                    }
+                }
+            }
+            Ok(ServiceResponse::MemoryStorageStatusLoaded(status))
+        }
+        ServiceRequest::EnsureMemoryPartition(part_req) => {
+            let summary = memory.ensure_memory_partition(&part_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.ensure_vault_watched_and_scanned(
+                    summary.vault_id,
+                    Path::new(&summary.root_path),
+                );
+            }
+            Ok(ServiceResponse::MemoryPartitionEnsured(summary))
+        }
         // S3 Memory, Project, Binding & Governance IPC
         ServiceRequest::CreateProject(proj_req) => {
             let proj = memory.create_project(&proj_req)?;
+            if let Some(coord) = &state.indexer
+                && let Ok(vaults) = storage.list_vaults()
+            {
+                for v in vaults {
+                    if v.vault_id == proj.project_memory_vault_id
+                        || proj.global_memory_vault_id == Some(v.vault_id)
+                    {
+                        coord.ensure_vault_watched_and_scanned(v.vault_id, Path::new(&v.root_path));
+                    }
+                }
+            }
             Ok(ServiceResponse::ProjectCreated(proj))
         }
         ServiceRequest::UpdateProject(proj_req) => {

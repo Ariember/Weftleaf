@@ -15,10 +15,11 @@ use crate::index::{
     TagSummary, VaultGraph, VaultGraphRequest,
 };
 use crate::memory::{
-    ActivateRuleRequest, AuthContext, ClientBindingSummary, CreateClientBindingRequest,
-    CreateProjectRequest, CreatedClientBinding, DeactivateRuleRequest, GetProjectContextRequest,
-    GetProjectContextResponse, ListMemoryEntriesRequest, MemoryAuditEntry, MemoryEntryDetail,
-    MemoryEntrySummary, MemoryWriteRequest, MemoryWriteResponse, ProjectSummary,
+    ActivateRuleRequest, AuthContext, ClientBindingSummary, ConfigureMemoryStorageRequest,
+    CreateClientBindingRequest, CreateProjectRequest, CreatedClientBinding, DeactivateRuleRequest,
+    EnsureMemoryPartitionRequest, GetProjectContextRequest, GetProjectContextResponse,
+    ListMemoryEntriesRequest, MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary,
+    MemoryStorageStatus, MemoryWriteRequest, MemoryWriteResponse, ProjectSummary,
     PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, ReadSourceRequest,
     ReadSourceResponse, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
     RuleBindingSummary, SearchMemoryRequest, SearchMemoryResponse, UpdateClientBindingRequest,
@@ -138,6 +139,17 @@ pub trait VaultMemoryPort: Send + Sync {
         raw_token: &str,
     ) -> Result<AuthContext, CoreError>;
     fn refresh_binding_auth(&self, binding_id: BindingId) -> Result<AuthContext, CoreError>;
+
+    // Unified memory storage root & partition management (DesktopAdmin only)
+    fn get_memory_storage_status(&self) -> Result<MemoryStorageStatus, CoreError>;
+    fn configure_memory_storage(
+        &self,
+        req: &ConfigureMemoryStorageRequest,
+    ) -> Result<MemoryStorageStatus, CoreError>;
+    fn ensure_memory_partition(
+        &self,
+        req: &EnsureMemoryPartitionRequest,
+    ) -> Result<VaultSummary, CoreError>;
 
     // Project & Client Binding lifecycle (DesktopAdmin only)
     fn create_project(&self, req: &CreateProjectRequest) -> Result<ProjectSummary, CoreError>;

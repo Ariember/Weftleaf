@@ -241,8 +241,9 @@ async fn s4_mcp_sdk_full_lifecycle_rules_progressive_disclosure_write_and_isolat
         .create_project(CreateProjectRequest {
             name: "ProjectAlpha".to_string(),
             code_root_path: repo_a_dir.to_string_lossy().into_owned(),
-            project_memory_vault_id: proj_a_vault.vault_id,
+            project_memory_vault_id: Some(proj_a_vault.vault_id),
             global_memory_vault_id: Some(global_vault.vault_id),
+            attach_unified_global: None,
         })
         .await
         .unwrap();
@@ -251,8 +252,9 @@ async fn s4_mcp_sdk_full_lifecycle_rules_progressive_disclosure_write_and_isolat
         .create_project(CreateProjectRequest {
             name: "ProjectBeta".to_string(),
             code_root_path: repo_b_dir.to_string_lossy().into_owned(),
-            project_memory_vault_id: proj_b_vault.vault_id,
+            project_memory_vault_id: Some(proj_b_vault.vault_id),
             global_memory_vault_id: None,
+            attach_unified_global: None,
         })
         .await
         .unwrap();
@@ -296,6 +298,7 @@ async fn s4_mcp_sdk_full_lifecycle_rules_progressive_disclosure_write_and_isolat
             display_name: "Codex-Alpha".to_string(),
             allow_project_write: true,
             allow_global_read: true,
+            write_policy: None,
             allowed_tools: Vec::new(),
             max_output_bytes: None,
         })
@@ -312,6 +315,7 @@ async fn s4_mcp_sdk_full_lifecycle_rules_progressive_disclosure_write_and_isolat
             display_name: "Codex-Beta".to_string(),
             allow_project_write: true,
             allow_global_read: false,
+            write_policy: None,
             allowed_tools: Vec::new(),
             max_output_bytes: None,
         })
@@ -694,8 +698,9 @@ async fn s4_mcp_two_bridges_share_daemon_and_idle_shutdown_after_exit() {
             .create_project(CreateProjectRequest {
                 name: "IdleDemo".to_string(),
                 code_root_path: repo_dir.to_string_lossy().into_owned(),
-                project_memory_vault_id: pmv.vault_id,
+                project_memory_vault_id: Some(pmv.vault_id),
                 global_memory_vault_id: None,
+                attach_unified_global: None,
             })
             .await
             .unwrap();
@@ -706,6 +711,7 @@ async fn s4_mcp_two_bridges_share_daemon_and_idle_shutdown_after_exit() {
                 display_name: "Bridge-1".to_string(),
                 allow_project_write: false,
                 allow_global_read: false,
+                write_policy: None,
                 allowed_tools: Vec::new(),
                 max_output_bytes: None,
             })
@@ -718,6 +724,7 @@ async fn s4_mcp_two_bridges_share_daemon_and_idle_shutdown_after_exit() {
                 display_name: "Bridge-2".to_string(),
                 allow_project_write: false,
                 allow_global_read: false,
+                write_policy: None,
                 allowed_tools: Vec::new(),
                 max_output_bytes: None,
             })

@@ -12,8 +12,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, StyledText, div, img, px, relative, rgb,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, div, img, px,
+    relative, rgb,
 };
 use weftleaf_core::{
     ArchiveEntrySummary, FilePreviewCategory, FilePreviewContent, ImageDimensions,
@@ -24,7 +25,9 @@ use weftleaf_markdown::{MarkdownTheme, MermaidDiagramView, highlight_code};
 use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
 use crate::theme::{WeftleafPalette, radius, resolve_mono_font, resolve_text_font};
 use crate::ui::Segmented;
-use crate::view_models::{FilePreviewSession, ImageBackdrop, ImageZoomMode, PreviewSubMode};
+use crate::view_models::{
+    FilePreviewSession, ImageBackdrop, ImageLightboxState, ImageZoomMode, PreviewSubMode,
+};
 use crate::views::WeftleafApp;
 
 /// Returns a distinct bespoke icon and subtle accent color for non-Markdown files in the sidebar & header.
@@ -66,6 +69,7 @@ impl WeftleafApp {
             .next()
             .unwrap_or(&preview.relative_path)
             .to_string();
+        let filename_for_lightbox = filename.clone();
         let dir_prefix = preview
             .relative_path
             .rsplit_once('/')
@@ -363,7 +367,14 @@ impl WeftleafApp {
                         p,
                     )
                 } else {
-                    render_image_viewer_body(fp, *format, *dimensions, p)
+                    render_image_viewer_body(
+                        fp,
+                        *format,
+                        *dimensions,
+                        filename_for_lightbox,
+                        p,
+                        cx,
+                    )
                 }
             }
             FilePreviewContent::Text {
@@ -508,7 +519,9 @@ fn render_image_viewer_body(
     fp: &FilePreviewSession,
     format: LocalImageFormat,
     dimensions: Option<ImageDimensions>,
+    title: String,
     p: WeftleafPalette,
+    cx: &mut Context<WeftleafApp>,
 ) -> AnyElement {
     let stage_bg: Hsla = match fp.image_backdrop {
         ImageBackdrop::Neutral => p.sidebar_bg,
@@ -529,6 +542,11 @@ fn render_image_viewer_body(
     };
 
     let img_id = gpui_img.id();
+    let lightbox = ImageLightboxState {
+        image: Arc::clone(gpui_img),
+        title,
+        dimensions,
+    };
     let fallback_bg = p.status_warn_bg;
     let fallback_border = p.status_warn;
     let fallback_fg = p.text_primary;
@@ -543,8 +561,23 @@ fn render_image_viewer_body(
                 .w(px(scaled_w))
                 .h(px(scaled_h))
                 .flex_none()
+                .cursor_pointer()
                 .object_fit(ObjectFit::Contain)
                 .rounded(radius::XS)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.handle_image_mouse_down(
+                            img_id,
+                            event.click_count,
+                            event.position,
+                            lightbox.clone(),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .with_fallback(move || {
                     render_decode_fallback(fallback_bg, fallback_border, fallback_fg, fallback_sub)
                 })
@@ -554,8 +587,23 @@ fn render_image_viewer_body(
             .id(("file-preview-img", img_id))
             .max_w_full()
             .max_h_full()
+            .cursor_pointer()
             .object_fit(ObjectFit::ScaleDown)
             .rounded(radius::XS)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.handle_image_mouse_down(
+                        img_id,
+                        event.click_count,
+                        event.position,
+                        lightbox.clone(),
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .with_fallback(move || {
                 render_decode_fallback(fallback_bg, fallback_border, fallback_fg, fallback_sub)
             })

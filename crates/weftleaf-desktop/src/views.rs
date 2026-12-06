@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +15,7 @@ use gpui_kit::{
     Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
     ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent,
-    Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowControlArea,
     canvas, div, img, px, relative, rgb,
 };
@@ -23,8 +23,8 @@ use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
     DocumentReadMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, FavoriteToggleOutcome,
     FilePreviewCategory, IndexGeneration, IndexState, IndexStatus, LineEnding, LinkKind,
-    LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, MemoryKind, NoteMetadata,
-    OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
+    LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, NoteMetadata, OperationId,
+    PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
     RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SearchHit, SearchNotesRequest,
     SourceId, SourceRange, SourceRevision, TagSummary, UI_ZOOM_MAX, UI_ZOOM_MIN, UserConfig,
     VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
@@ -63,13 +63,13 @@ use crate::icons::{
 };
 use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::{InlineBlockEdit, InlineTitleEdit, InlineTitleSurface, note_file_stem};
-use crate::memory_ui::{MemoryGovernanceState, WorkspaceDomain};
+use crate::memory_ui::{MemoryGovernanceState, MemorySidebarView, WorkspaceDomain};
 use crate::outline::{
     RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
 };
 use crate::overlays::{filter_palette_commands_with_shortcuts, should_open_selected_search_hit};
 use crate::pdf_export::PdfExportPrefs;
-use crate::preview::{ImageCache, PreviewCache};
+use crate::preview::{ImageCache, PreviewCache, is_image_double_click};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::settings_panel::SettingsViewState;
@@ -84,9 +84,9 @@ use crate::updater::UpdateState;
 use crate::vault_manager::{VaultManagerPage, VaultManagerState};
 use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
-    FileTree, InspectorTab, NavTarget, NavigationHistory, PendingNavigation, SaveState,
-    SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs, filter_favorite_paths,
-    parent_dir,
+    FileTree, ImageLightboxState, InspectorTab, NavTarget, NavigationHistory, PendingNavigation,
+    SaveState, SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs,
+    filter_favorite_paths, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -191,6 +191,7 @@ pub struct WeftleafApp {
 
     // S2 overlays (Quick Open / Global Search / Command Palette / Settings / Link Chooser)
     pub(crate) active_overlay: Option<ActiveOverlay>,
+    pub(crate) last_image_click: Option<(Instant, (f32, f32), u64)>,
     pub(crate) settings_section: SettingsSection,
     pub(crate) settings: SettingsViewState,
     pub(crate) settings_reset_confirm: bool,
@@ -633,6 +634,7 @@ impl WeftleafApp {
             pending_navigation: None,
             save_in_flight_continue_nav: false,
             active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
+            last_image_click: None,
             settings_section: SettingsSection::default(),
             settings,
             settings_reset_confirm: false,
@@ -984,6 +986,39 @@ impl WeftleafApp {
         if self.active_overlay.take().is_some() {
             self.restore_focus(window, cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn open_image_lightbox(
+        &mut self,
+        lightbox: ImageLightboxState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_inline_block_edit();
+        self.inline_title_edit = None;
+        self.vault_switcher_open = false;
+        self.last_image_click = None;
+        self.active_overlay = Some(ActiveOverlay::ImageLightbox(lightbox));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_image_mouse_down(
+        &mut self,
+        image_id: u64,
+        click_count: usize,
+        position: Point<Pixels>,
+        lightbox: ImageLightboxState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let pos = (f32::from(position.x), f32::from(position.y));
+        if is_image_double_click(click_count, image_id, pos, now, self.last_image_click) {
+            self.open_image_lightbox(lightbox, window, cx);
+        } else {
+            self.last_image_click = Some((now, pos, image_id));
         }
     }
 
@@ -2922,7 +2957,7 @@ impl WeftleafApp {
             .as_ref()
             .is_some_and(|v| v.kind == VaultKind::Memory);
         let relative_path = if is_memory_vault {
-            let slug = generate_memory_slug(MemoryKind::Reference, "新记忆条目");
+            let slug = generate_memory_slug("新记忆条目");
             if self.current_dir.is_empty() {
                 slug
             } else {
@@ -2960,10 +2995,9 @@ impl WeftleafApp {
             .is_some_and(|v| v.kind == VaultKind::Memory);
         let initial_content = if is_memory_vault {
             render_memory_markdown(
-                MemoryKind::Reference,
                 "新记忆条目",
-                &[],
-                "## 何时触发\n\n## 下次怎么做\n\n## 依据\n",
+                "一句话说明这条记忆何时生效",
+                "记录事实、原因及后续应用方式。\n",
             )
         } else {
             format!("# {stem}\n\n")
@@ -4778,8 +4812,23 @@ impl WeftleafApp {
             .pb(px(8.0))
             .gap(px(8.0))
             .child(toolbar)
-            .child(search)
-            .child(list_drop_container)
+            .when(self.workspace_domain == WorkspaceDomain::Memory, |el| {
+                el.child(self.render_memory_sidebar_tabs(cx))
+            })
+            .when(
+                self.workspace_domain != WorkspaceDomain::Memory
+                    || self.memory_gov.sidebar_view == MemorySidebarView::Entries,
+                |el| el.child(search),
+            )
+            .child(
+                if self.workspace_domain == WorkspaceDomain::Memory
+                    && self.memory_gov.sidebar_view != MemorySidebarView::Entries
+                {
+                    self.render_memory_sidebar_panel(cx)
+                } else {
+                    list_drop_container.into_any_element()
+                },
+            )
             .when(show_alerts, |el| {
                 el.child(
                     div()
@@ -6112,7 +6161,7 @@ impl Render for WeftleafApp {
             None
         };
         let vault_switcher = self.render_vault_switcher_popover(cx);
-        let overlay = self.render_active_overlay(cx);
+        let overlay = self.render_active_overlay(window, cx);
 
         div()
             .id("weftleaf-root")

@@ -8,14 +8,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Div, Hsla, Image, ImageFormat, ImageSource,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Stateful,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity, Window, div, img,
-    px, relative,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    WeakEntity, Window, div, img, px, relative,
 };
 use weftleaf_core::{
     BufferRevision, ImageDimensions, LinkKind, LocalImageFormat, SourceId, VaultId, VaultKind,
@@ -29,7 +31,7 @@ use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
 use crate::inline_edit::{InlineTitleSurface, note_file_stem};
 use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
 use crate::theme::{radius, resolve_mono_font, resolve_text_font};
-use crate::view_models::ViewMode;
+use crate::view_models::{ImageLightboxState, ViewMode};
 use crate::views::WeftleafApp;
 
 /// Maximum cached parsed documents (spec section 19.5: bounded derived preview cache).
@@ -44,6 +46,29 @@ const MAX_INLINE_IMAGE_HEIGHT: f32 = 560.0;
 const STATUS_CARD_MAX_WIDTH: f32 = 520.0;
 /// Shared hover group for the inline image frame.
 const IMAGE_FRAME_GROUP: &str = "weftleaf-preview-image";
+/// Maximum interval between two clicks on the same image to count as a double-click fallback.
+const IMAGE_DOUBLE_CLICK_MAX_MS: u128 = 500;
+/// Maximum pointer travel between two clicks on the same image to count as a double-click fallback.
+const IMAGE_DOUBLE_CLICK_MAX_DIST: f32 = 8.0;
+
+/// Detects a double-click on an image using both GPUI's native `click_count` and a bounded
+/// timestamp + distance fallback for Windows reliability.
+pub(crate) fn is_image_double_click(
+    click_count: usize,
+    image_id: u64,
+    pos: (f32, f32),
+    now: Instant,
+    last_click: Option<(Instant, (f32, f32), u64)>,
+) -> bool {
+    if click_count >= 2 {
+        return true;
+    }
+    last_click.is_some_and(|(prev_t, (px, py), prev_id)| {
+        prev_id == image_id
+            && now.duration_since(prev_t).as_millis() <= IMAGE_DOUBLE_CLICK_MAX_MS
+            && (pos.0 - px).hypot(pos.1 - py) <= IMAGE_DOUBLE_CLICK_MAX_DIST
+    })
+}
 
 #[derive(Default)]
 pub struct PreviewCache {
@@ -681,6 +706,7 @@ struct AttachmentContext {
 }
 
 type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type ImageMouseDownAction = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 fn render_desktop_attachment(
     req: ImageRenderRequest,
@@ -702,6 +728,61 @@ fn image_caption(req: &ImageRenderRequest) -> Option<String> {
     }
     let file_name = req.target.rsplit(['/', '\\']).next().unwrap_or_default();
     (alt != file_name).then(|| alt.to_string())
+}
+
+/// Title shown at the top of the image lightbox modal: prefers explicit alt text, falling back to
+/// the target's file name.
+fn lightbox_image_title(alt: &str, target: &str, is_remote: bool) -> String {
+    let trimmed_alt = alt.trim();
+    if !trimmed_alt.is_empty() {
+        return trimmed_alt.to_string();
+    }
+    if is_remote {
+        return display_file_name(target).unwrap_or(target).to_string();
+    }
+    target
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(target)
+        .to_string()
+}
+
+fn make_image_lightbox_handlers(
+    app: &WeakEntity<WeftleafApp>,
+    loaded: &LoadedImage,
+    title: String,
+) -> (ImageMouseDownAction, UiAction) {
+    let lightbox = ImageLightboxState {
+        image: Arc::clone(&loaded.image),
+        title,
+        dimensions: loaded.dimensions,
+    };
+    let image_id = loaded.image.id();
+    let on_mouse_down: ImageMouseDownAction = {
+        let app = app.clone();
+        let lightbox = lightbox.clone();
+        Rc::new(move |event, window, cx| {
+            let _ = app.update(cx, |view, cx| {
+                view.handle_image_mouse_down(
+                    image_id,
+                    event.click_count,
+                    event.position,
+                    lightbox.clone(),
+                    window,
+                    cx,
+                );
+            });
+        })
+    };
+    let on_preview: UiAction = {
+        let app = app.clone();
+        Rc::new(move |window, cx| {
+            let _ = app.update(cx, |view, cx| {
+                view.open_image_lightbox(lightbox.clone(), window, cx);
+            });
+        })
+    };
+    (on_mouse_down, on_preview)
 }
 
 fn render_remote_image(
@@ -732,10 +813,11 @@ fn render_remote_image(
         Rc::new(move |_window, cx| cx.open_url(&url))
     };
 
-    let menu = RemoteMenu {
+    let mut menu = RemoteMenu {
         url: url.clone(),
         app: ctx.app.clone(),
         auto_remote: ctx.auto_remote,
+        preview: None,
         load_label: match &state {
             None if loadable => Some("加载此图片"),
             Some(CachedImageState::Failed(_) | CachedImageState::Evicted) if loadable => {
@@ -747,7 +829,18 @@ fn render_remote_image(
 
     let body: Stateful<Div> = match &state {
         Some(CachedImageState::Loaded(loaded)) => {
-            image_frame(id, loaded, image_caption(req), theme, None)
+            let lightbox_title = lightbox_image_title(&req.alt, &req.target, true);
+            let (on_mouse_down, on_preview) =
+                make_image_lightbox_handlers(&ctx.app, loaded, lightbox_title);
+            menu.preview = Some(on_preview.clone());
+            image_frame(
+                id,
+                loaded,
+                image_caption(req),
+                theme,
+                on_mouse_down,
+                on_preview,
+            )
         }
         Some(CachedImageState::Loading(_)) => status_card(
             ("md-remote-img", id),
@@ -852,6 +945,7 @@ fn render_local_image(
 
     let mut menu = LocalMenu {
         copy_text: target.clone(),
+        preview: None,
         open: None,
         reload: None,
         app: ctx.app.clone(),
@@ -868,8 +962,19 @@ fn render_local_image(
                     });
                 }) as UiAction
             });
-            menu.open = open.clone();
-            image_frame(id, loaded, image_caption(req), theme, open)
+            menu.open = open;
+            let lightbox_title = lightbox_image_title(&req.alt, &req.target, false);
+            let (on_mouse_down, on_preview) =
+                make_image_lightbox_handlers(&ctx.app, loaded, lightbox_title);
+            menu.preview = Some(on_preview.clone());
+            image_frame(
+                id,
+                loaded,
+                image_caption(req),
+                theme,
+                on_mouse_down,
+                on_preview,
+            )
         }
         Some(CachedImageState::Loading(_)) => status_card(
             ("md-local-img", id),
@@ -950,17 +1055,22 @@ fn inline_image_bounds(dims: ImageDimensions) -> (f32, f32, f32) {
 
 /// Borderless inline picture: natural size up to the reading width (aspect ratio preserved, tall
 /// images capped at [`MAX_INLINE_IMAGE_HEIGHT`]), soft rounded corners, hairline + accent ring on
-/// hover, optional muted caption.
+/// hover, optional muted caption, double-click and hover zoom button for full-window lightbox preview.
 fn image_frame(
     id: usize,
     loaded: &LoadedImage,
     caption: Option<String>,
     theme: &MarkdownTheme,
-    on_open: Option<UiAction>,
+    on_mouse_down: ImageMouseDownAction,
+    on_preview: UiAction,
 ) -> Stateful<Div> {
     let ring = theme.link.opacity(0.6);
     let hairline = theme.border.opacity(0.55);
     let fallback_color = theme.text_muted;
+    let zoom_bg = theme.bg.opacity(0.90);
+    let zoom_hover_bg = theme.surface_subtle;
+    let zoom_border = theme.border;
+    let zoom_fg = theme.text_primary;
 
     let mut picture = img(ImageSource::Image(Arc::clone(&loaded.image)))
         .id(("md-img", id))
@@ -1003,24 +1113,53 @@ fn image_frame(
         }
     }
 
-    frame = frame.child(picture).child(
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .rounded(radius::MD)
-            .border_1()
-            .border_color(hairline)
-            .group_hover(IMAGE_FRAME_GROUP, move |s| s.border_color(ring)),
-    );
-
-    if let Some(open) = on_open {
-        frame = frame.cursor_pointer().on_click(move |_, window, cx| {
+    let zoom_button = div()
+        .id(("md-img-zoom-btn", id))
+        .absolute()
+        .top(px(8.0))
+        .right(px(8.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(28.0))
+        .rounded(radius::SM)
+        .bg(zoom_bg)
+        .border_1()
+        .border_color(zoom_border)
+        .text_color(zoom_fg)
+        .cursor_pointer()
+        .opacity(0.0)
+        .group_hover(IMAGE_FRAME_GROUP, |s| s.opacity(1.0))
+        .hover(move |s| s.bg(zoom_hover_bg))
+        .tooltip(|window, cx| Tooltip::new("放大预览（或双击图片）").build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
-            open(window, cx);
-        });
-    }
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_preview(window, cx);
+        })
+        .child(sized_icon(WeftleafIcon::ZoomIn, 15.0));
+
+    frame = frame
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            cx.stop_propagation();
+            on_mouse_down(event, window, cx);
+        })
+        .child(picture)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded(radius::MD)
+                .border_1()
+                .border_color(hairline)
+                .group_hover(IMAGE_FRAME_GROUP, move |s| s.border_color(ring)),
+        )
+        .child(zoom_button);
 
     // Wrap aspect-ratio frames in a Block container so taffy computes the frame height after
     // clamping `w_full()` by `max_w`/`max_h`. Directly placing a `w_full().max_w(...).aspect_ratio`
@@ -1206,11 +1345,19 @@ struct RemoteMenu {
     url: String,
     app: WeakEntity<WeftleafApp>,
     auto_remote: bool,
+    preview: Option<UiAction>,
     load_label: Option<&'static str>,
 }
 
 impl RemoteMenu {
     fn build(&self, mut popup: PopupMenu) -> PopupMenu {
+        if let Some(preview) = self.preview.clone() {
+            popup = popup.item(
+                PopupMenuItem::new("放大预览")
+                    .icon(sized_icon(WeftleafIcon::ZoomIn, 14.0))
+                    .on_click(move |_, window, cx| preview(window, cx)),
+            );
+        }
         if let Some(label) = self.load_label {
             let app = self.app.clone();
             let url = self.url.clone();
@@ -1261,6 +1408,7 @@ impl RemoteMenu {
 /// Right-click menu for local attachments.
 struct LocalMenu {
     copy_text: String,
+    preview: Option<UiAction>,
     open: Option<UiAction>,
     reload: Option<UiAction>,
     app: WeakEntity<WeftleafApp>,
@@ -1268,9 +1416,16 @@ struct LocalMenu {
 
 impl LocalMenu {
     fn build(&self, mut popup: PopupMenu) -> PopupMenu {
+        if let Some(preview) = self.preview.clone() {
+            popup = popup.item(
+                PopupMenuItem::new("放大预览")
+                    .icon(sized_icon(WeftleafIcon::ZoomIn, 14.0))
+                    .on_click(move |_, window, cx| preview(window, cx)),
+            );
+        }
         if let Some(open) = self.open.clone() {
             popup = popup.item(
-                PopupMenuItem::new("查看大图")
+                PopupMenuItem::new("在新标签页打开")
                     .icon(sized_icon(WeftleafIcon::Maximize, 14.0))
                     .on_click(move |_, window, cx| open(window, cx)),
             );
@@ -1444,5 +1599,61 @@ mod tests {
         assert!((w - 1120.0).abs() < 0.01);
         assert!((h - MAX_INLINE_IMAGE_HEIGHT).abs() < 0.01);
         assert!((ratio - 2.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn lightbox_title_prefers_alt_and_falls_back_to_file_name() {
+        assert_eq!(
+            lightbox_image_title(
+                "  图1 4 kHz RC 低通滤波器设计波特图对比  ",
+                "assets/bode.png",
+                false
+            ),
+            "图1 4 kHz RC 低通滤波器设计波特图对比"
+        );
+        assert_eq!(
+            lightbox_image_title("", "assets/charts/bode.png", false),
+            "bode.png"
+        );
+        assert_eq!(
+            lightbox_image_title("", "https://example.com/img/plot.png?w=800", true),
+            "plot.png"
+        );
+    }
+
+    #[test]
+    fn double_click_detector_honors_native_count_and_fallback_window() {
+        let t0 = Instant::now();
+        assert!(is_image_double_click(2, 42, (100.0, 100.0), t0, None));
+        let t_fast = t0 + std::time::Duration::from_millis(220);
+        assert!(is_image_double_click(
+            1,
+            42,
+            (103.0, 104.0),
+            t_fast,
+            Some((t0, (100.0, 100.0), 42))
+        ));
+        let t_slow = t0 + std::time::Duration::from_millis(700);
+        assert!(!is_image_double_click(
+            1,
+            42,
+            (100.0, 100.0),
+            t_slow,
+            Some((t0, (100.0, 100.0), 42))
+        ));
+        assert!(!is_image_double_click(
+            1,
+            42,
+            (130.0, 100.0),
+            t_fast,
+            Some((t0, (100.0, 100.0), 42))
+        ));
+        assert!(!is_image_double_click(
+            1,
+            99,
+            (100.0, 100.0),
+            t_fast,
+            Some((t0, (100.0, 100.0), 42))
+        ));
     }
 }

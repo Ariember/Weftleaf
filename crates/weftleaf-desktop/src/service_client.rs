@@ -4,27 +4,26 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ActivateRuleRequest, BindingId, ClientBindingSummary, ConfigLoadOutcome,
-    ConfigureMemoryStorageRequest, CoreError, CreateClientBindingRequest, CreateDocumentRequest,
-    CreateProjectRequest, CreateVaultRequest, CreatedClientBinding, DaemonStatus,
-    DeactivateRuleRequest, DeleteDocumentRequest, DeleteDocumentResponse, DirectoryListing,
+    ActivityId, AiClientSummary, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest,
+    CoreError, CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
+    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DirectoryListing,
     DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
     ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
-    MemoryEntryDetail, MemoryEntrySummary, MemoryScope, MemoryStorageStatus, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest,
-    PromoteMemoryToGlobalResponse, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
-    RecoveryDraftSummary, RenameDocumentRequest, RenameDocumentResponse, ResolveLinkRequest,
-    ResolvedLink, ReviewMemoryRequest, RollbackMemoryRequest, RollbackMemoryResponse,
-    RuleBindingSummary, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
-    SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SourceId, SourceRevision, TagSummary,
-    UpdateClientBindingRequest, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
+    MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
+    ProjectSummary, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    RelocateProjectRequest, RenameDocumentRequest, RenameDocumentResponse, ResolveLinkRequest,
+    ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
+    SearchNotesResponse, SetMemoryProtectedRequest, SourceId, SourceRevision, TagSummary,
+    UndoMemoryActivityResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
     VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
     CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INDEX,
-    CAPABILITY_LINKS, CAPABILITY_SEARCH, CAPABILITY_UNIFIED_MEMORY_STORAGE, CAPABILITY_VAULT,
+    CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_VAULT,
     CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
     ServiceRequest, ServiceResponse, ensure_daemon,
 };
@@ -42,7 +41,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_ATTACHMENTS,
     CAPABILITY_IMPORT,
     CAPABILITY_GRAPH,
-    CAPABILITY_UNIFIED_MEMORY_STORAGE,
+    CAPABILITY_MEMORY_V2,
 ];
 
 /// Returns which desktop-required capabilities are absent from the daemon's handshake list.
@@ -275,7 +274,6 @@ impl ServiceClientHandle {
         }
     }
 
-    #[allow(dead_code)]
     pub async fn list_memory_entries(
         &self,
         req: ListMemoryEntriesRequest,
@@ -289,46 +287,59 @@ impl ServiceClientHandle {
         }
     }
 
-    pub async fn review_memory(
+    pub async fn set_memory_protected(
         &self,
-        req: ReviewMemoryRequest,
+        req: SetMemoryProtectedRequest,
     ) -> Result<MemoryEntrySummary, CoreError> {
-        match self.await_call(ServiceRequest::ReviewMemory(req)).await? {
-            ServiceResponse::MemoryReviewed(entry) => Ok(entry),
-            other => Err(protocol_mismatch("MemoryReviewed", other)),
-        }
-    }
-
-    pub async fn activate_rule(
-        &self,
-        req: ActivateRuleRequest,
-    ) -> Result<RuleBindingSummary, CoreError> {
-        match self.await_call(ServiceRequest::ActivateRule(req)).await? {
-            ServiceResponse::RuleActivated(rule) => Ok(rule),
-            other => Err(protocol_mismatch("RuleActivated", other)),
-        }
-    }
-
-    pub async fn deactivate_rule(
-        &self,
-        req: DeactivateRuleRequest,
-    ) -> Result<RuleBindingSummary, CoreError> {
-        match self.await_call(ServiceRequest::DeactivateRule(req)).await? {
-            ServiceResponse::RuleDeactivated(rule) => Ok(rule),
-            other => Err(protocol_mismatch("RuleDeactivated", other)),
-        }
-    }
-
-    pub async fn promote_memory_to_global(
-        &self,
-        req: PromoteMemoryToGlobalRequest,
-    ) -> Result<PromoteMemoryToGlobalResponse, CoreError> {
         match self
-            .await_call(ServiceRequest::PromoteMemoryToGlobal(req))
+            .await_call(ServiceRequest::SetMemoryProtected(req))
             .await?
         {
-            ServiceResponse::MemoryPromotedToGlobal(resp) => Ok(resp),
-            other => Err(protocol_mismatch("MemoryPromotedToGlobal", other)),
+            ServiceResponse::MemoryProtectedUpdated(entry) => Ok(entry),
+            other => Err(protocol_mismatch("MemoryProtectedUpdated", other)),
+        }
+    }
+
+    pub async fn move_memory(
+        &self,
+        req: MoveMemoryRequest,
+    ) -> Result<MoveMemoryResponse, CoreError> {
+        match self.await_call(ServiceRequest::MoveMemory(req)).await? {
+            ServiceResponse::MemoryMoved(resp) => Ok(resp),
+            other => Err(protocol_mismatch("MemoryMoved", other)),
+        }
+    }
+
+    pub async fn trash_memory(&self, memory_id: MemoryId) -> Result<MemoryEntrySummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::TrashMemory { memory_id })
+            .await?
+        {
+            ServiceResponse::MemoryTrashed(entry) => Ok(entry),
+            other => Err(protocol_mismatch("MemoryTrashed", other)),
+        }
+    }
+
+    pub async fn restore_memory(
+        &self,
+        memory_id: MemoryId,
+    ) -> Result<MemoryEntrySummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::RestoreMemory { memory_id })
+            .await?
+        {
+            ServiceResponse::MemoryRestored(entry) => Ok(entry),
+            other => Err(protocol_mismatch("MemoryRestored", other)),
+        }
+    }
+
+    pub async fn purge_memory(&self, memory_id: MemoryId) -> Result<(), CoreError> {
+        match self
+            .await_call(ServiceRequest::PurgeMemory { memory_id })
+            .await?
+        {
+            ServiceResponse::MemoryPurged { .. } => Ok(()),
+            other => Err(protocol_mismatch("MemoryPurged", other)),
         }
     }
 
@@ -385,79 +396,74 @@ impl ServiceClientHandle {
         }
     }
 
-    pub async fn create_project(
+    #[allow(dead_code)]
+    pub async fn relocate_project(
         &self,
-        req: CreateProjectRequest,
+        req: RelocateProjectRequest,
     ) -> Result<ProjectSummary, CoreError> {
-        match self.await_call(ServiceRequest::CreateProject(req)).await? {
-            ServiceResponse::ProjectCreated(p) => Ok(p),
-            other => Err(protocol_mismatch("ProjectCreated", other)),
-        }
-    }
-
-    pub async fn list_client_bindings(
-        &self,
-        project_id: Option<ProjectId>,
-    ) -> Result<Vec<ClientBindingSummary>, CoreError> {
         match self
-            .await_call(ServiceRequest::ListClientBindings { project_id })
+            .await_call(ServiceRequest::RelocateProject(req))
             .await?
         {
-            ServiceResponse::ClientBindingsListed(list) => Ok(list),
-            other => Err(protocol_mismatch("ClientBindingsListed", other)),
+            ServiceResponse::ProjectRelocated(p) => Ok(p),
+            other => Err(protocol_mismatch("ProjectRelocated", other)),
         }
     }
 
-    pub async fn create_client_binding(
+    pub async fn list_ai_clients(&self) -> Result<Vec<AiClientSummary>, CoreError> {
+        match self.await_call(ServiceRequest::ListAiClients).await? {
+            ServiceResponse::AiClientsListed(list) => Ok(list),
+            other => Err(protocol_mismatch("AiClientsListed", other)),
+        }
+    }
+
+    pub async fn create_ai_client(
         &self,
-        req: CreateClientBindingRequest,
-    ) -> Result<CreatedClientBinding, CoreError> {
+        req: CreateAiClientRequest,
+    ) -> Result<CreatedAiClient, CoreError> {
+        match self.await_call(ServiceRequest::CreateAiClient(req)).await? {
+            ServiceResponse::AiClientCreated(c) => Ok(*c),
+            other => Err(protocol_mismatch("AiClientCreated", other)),
+        }
+    }
+
+    pub async fn revoke_ai_client(
+        &self,
+        client_id: ClientId,
+    ) -> Result<AiClientSummary, CoreError> {
         match self
-            .await_call(ServiceRequest::CreateClientBinding(req))
+            .await_call(ServiceRequest::RevokeAiClient { client_id })
             .await?
         {
-            ServiceResponse::ClientBindingCreated(b) => Ok(*b),
-            other => Err(protocol_mismatch("ClientBindingCreated", other)),
+            ServiceResponse::AiClientRevoked(c) => Ok(c),
+            other => Err(protocol_mismatch("AiClientRevoked", other)),
         }
     }
 
-    pub async fn update_client_binding(
+    pub async fn list_memory_activities(
         &self,
-        req: UpdateClientBindingRequest,
-    ) -> Result<ClientBindingSummary, CoreError> {
-        match self
-            .await_call(ServiceRequest::UpdateClientBinding(req))
-            .await?
-        {
-            ServiceResponse::ClientBindingUpdated(b) => Ok(b),
-            other => Err(protocol_mismatch("ClientBindingUpdated", other)),
-        }
-    }
-
-    pub async fn revoke_client_binding(
-        &self,
-        binding_id: BindingId,
-    ) -> Result<ClientBindingSummary, CoreError> {
-        match self
-            .await_call(ServiceRequest::RevokeClientBinding { binding_id })
-            .await?
-        {
-            ServiceResponse::ClientBindingRevoked(b) => Ok(b),
-            other => Err(protocol_mismatch("ClientBindingRevoked", other)),
-        }
-    }
-
-    pub async fn list_memory_audit_log(
-        &self,
-        project_id: Option<ProjectId>,
+        client_id: Option<ClientId>,
         limit: usize,
-    ) -> Result<Vec<MemoryAuditEntry>, CoreError> {
+    ) -> Result<Vec<MemoryActivityEntry>, CoreError> {
         match self
-            .await_call(ServiceRequest::ListMemoryAuditLog { project_id, limit })
+            .await_call(ServiceRequest::ListMemoryActivities { client_id, limit })
             .await?
         {
-            ServiceResponse::MemoryAuditLogListed(entries) => Ok(entries),
-            other => Err(protocol_mismatch("MemoryAuditLogListed", other)),
+            ServiceResponse::MemoryActivitiesListed(entries) => Ok(entries),
+            other => Err(protocol_mismatch("MemoryActivitiesListed", other)),
+        }
+    }
+
+    pub async fn undo_memory_activity(
+        &self,
+        activity_id: ActivityId,
+    ) -> Result<UndoMemoryActivityResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::UndoMemoryActivity { activity_id })
+            .await?
+        {
+            ServiceResponse::MemoryActivityUndone(resp) => Ok(resp),
+            other => Err(protocol_mismatch("MemoryActivityUndone", other)),
         }
     }
 
@@ -981,15 +987,15 @@ fn request_is_read_only(request: &ServiceRequest) -> bool {
             | ServiceRequest::ReadLocalImage { .. }
             | ServiceRequest::OpenFilePreview { .. }
             | ServiceRequest::GetVaultGraph(_)
+            | ServiceRequest::GetMemoryStorageStatus
             | ServiceRequest::ListProjects
-            | ServiceRequest::ListClientBindings { .. }
-            | ServiceRequest::GetProjectContext(_)
-            | ServiceRequest::SearchMemory(_)
-            | ServiceRequest::ReadSource(_)
+            | ServiceRequest::ListAiClients
+            | ServiceRequest::ListMemories(_)
+            | ServiceRequest::ReadMemory(_)
             | ServiceRequest::GetMemoryEntry { .. }
             | ServiceRequest::GetMemoryEntryById { .. }
             | ServiceRequest::ListMemoryEntries(_)
-            | ServiceRequest::ListMemoryAuditLog { .. }
+            | ServiceRequest::ListMemoryActivities { .. }
     )
 }
 
@@ -1054,7 +1060,7 @@ mod tests {
                 CAPABILITY_ATTACHMENTS,
                 CAPABILITY_IMPORT,
                 CAPABILITY_GRAPH,
-                CAPABILITY_UNIFIED_MEMORY_STORAGE
+                CAPABILITY_MEMORY_V2
             ]
         );
 

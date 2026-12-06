@@ -13,7 +13,7 @@ use weftleaf_core::{
 
 use crate::path_security::{canonicalize_vault_root, path_is_within_root};
 
-pub const STATE_SCHEMA_VERSION: u32 = 3;
+pub const STATE_SCHEMA_VERSION: u32 = 4;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -1216,6 +1216,132 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         .map_err(map_sql_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
+    if current < 4 {
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN git_common_dir TEXT;
+             ALTER TABLE memory_entries ADD COLUMN short_id TEXT;
+             ALTER TABLE memory_entries ADD COLUMN description TEXT NOT NULL DEFAULT '';
+             ALTER TABLE memory_entries ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
+             ALTER TABLE memory_entries ADD COLUMN protected INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE memory_entries ADD COLUMN source_client_id TEXT;
+             ALTER TABLE memory_entries ADD COLUMN trashed_at_ms INTEGER;
+
+             CREATE TABLE ai_clients (
+                 client_id TEXT PRIMARY KEY,
+                 slug TEXT NOT NULL UNIQUE,
+                 display_name TEXT NOT NULL,
+                 preset TEXT NOT NULL,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 status TEXT NOT NULL DEFAULT 'active',
+                 last_project_id TEXT REFERENCES projects(project_id),
+                 last_tool_call_at_ms INTEGER,
+                 created_at_ms INTEGER NOT NULL,
+                 revoked_at_ms INTEGER
+             );
+
+             CREATE TABLE memory_activities (
+                 activity_id TEXT PRIMARY KEY,
+                 memory_id TEXT NOT NULL,
+                 short_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 actor_kind TEXT NOT NULL,
+                 client_id TEXT,
+                 client_name TEXT,
+                 from_vault_id TEXT,
+                 to_vault_id TEXT,
+                 from_scope TEXT,
+                 to_scope TEXT,
+                 from_project_name TEXT,
+                 to_project_name TEXT,
+                 from_relative_path TEXT,
+                 to_relative_path TEXT,
+                 before_snapshot_path TEXT,
+                 after_revision TEXT,
+                 summary_zh TEXT NOT NULL,
+                 undone_at_ms INTEGER,
+                 created_at_ms INTEGER NOT NULL
+             );
+
+             CREATE TABLE memory_op_receipts (
+                 client_id TEXT NOT NULL,
+                 op_id TEXT NOT NULL,
+                 response_json TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (client_id, op_id)
+             );",
+        )
+        .map_err(map_sql_err)?;
+
+        // Backfill existing memory_entries in-place without modifying disk Markdown files.
+        let existing_rows: Vec<(String, String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT memory_id, trust_state, human_locked, updated_at_ms
+                     FROM memory_entries",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(map_sql_err)?);
+            }
+            out
+        };
+
+        let mut used_short_ids = std::collections::HashSet::new();
+        for (mem_id, trust_state, human_locked, updated_at_ms) in existing_rows {
+            let mut short_id = weftleaf_core::generate_short_memory_id();
+            while !used_short_ids.insert(short_id.clone()) {
+                short_id = weftleaf_core::generate_short_memory_id();
+            }
+            let is_trashed = matches!(trust_state.as_str(), "archived" | "rejected" | "superseded");
+            let status = if is_trashed { "trashed" } else { "active" };
+            let trashed_at: Option<i64> = if is_trashed {
+                Some(updated_at_ms)
+            } else {
+                None
+            };
+            let protected: i64 = if trust_state == "active_rule" || human_locked != 0 {
+                1
+            } else {
+                0
+            };
+            tx.execute(
+                "UPDATE memory_entries
+                 SET short_id = ?1, status = ?2, protected = ?3, trashed_at_ms = ?4
+                 WHERE memory_id = ?5",
+                params![short_id, status, protected, trashed_at, mem_id],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX idx_memory_entries_short_id ON memory_entries(short_id);
+             CREATE INDEX idx_memory_entries_vault_status ON memory_entries(vault_id, status, updated_at_ms DESC);
+             CREATE INDEX idx_memory_activities_time ON memory_activities(created_at_ms DESC);
+             CREATE INDEX idx_projects_git_common ON projects(git_common_dir);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (4, ?1)",
             params![now_unix_ms()],
         )
         .map_err(map_sql_err)?;

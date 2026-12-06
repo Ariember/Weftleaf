@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use directories::{ProjectDirs, UserDirs};
-use weftleaf_core::{BindingId, CoreError, ErrorCode};
+use weftleaf_core::{CoreError, ErrorCode, normalize_client_slug};
 
 /// Resolved local application profile paths and deterministic OS IPC identifiers.
 #[derive(Debug, Clone)]
@@ -9,7 +9,7 @@ pub struct ProfilePaths {
     pub profile_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub cache_dir: PathBuf,
-    pub bindings_dir: PathBuf,
+    pub clients_dir: PathBuf,
     pub state_db_path: PathBuf,
     pub index_db_path: PathBuf,
     pub pid_file_path: PathBuf,
@@ -71,7 +71,7 @@ impl ProfilePaths {
         Ok(Self {
             logs_dir: raw_dir.join("logs"),
             cache_dir: raw_dir.join("cache"),
-            bindings_dir: raw_dir.join("bindings"),
+            clients_dir: raw_dir.join("clients"),
             state_db_path: raw_dir.join("state.sqlite"),
             index_db_path: raw_dir.join("index.sqlite"),
             pid_file_path: raw_dir.join("daemon.pid"),
@@ -107,51 +107,51 @@ impl ProfilePaths {
         Ok(())
     }
 
-    /// Saves a client binding credential locally under `<profile_dir>/bindings/<binding_id>.token`
-    /// so external client config files never embed raw secret tokens (spec section 16.5).
-    pub fn save_binding_token(
-        &self,
-        binding_id: BindingId,
-        token: &str,
-    ) -> Result<PathBuf, CoreError> {
-        std::fs::create_dir_all(&self.bindings_dir).map_err(|err| {
+    /// Saves a revocable AI client credential locally under `<profile_dir>/clients/<slug>.token`
+    /// so external client config files never embed raw secret tokens.
+    pub fn save_client_token(&self, client_slug: &str, token: &str) -> Result<PathBuf, CoreError> {
+        let slug = normalize_client_slug(client_slug)?;
+        std::fs::create_dir_all(&self.clients_dir).map_err(|err| {
             CoreError::new(
                 ErrorCode::PermissionDenied,
-                format!("failed to create bindings credential directory: {err}"),
+                format!("failed to create client credential directory: {err}"),
             )
         })?;
-        let path = self.bindings_dir.join(format!("{binding_id}.token"));
+        let path = self.clients_dir.join(format!("{slug}.token"));
         std::fs::write(&path, format!("{token}\n")).map_err(|err| {
             CoreError::new(
                 ErrorCode::PermissionDenied,
-                format!("failed to write binding token file: {err}"),
+                format!("failed to write client token file: {err}"),
             )
         })?;
         Ok(path)
     }
 
-    /// Loads a locally stored client binding credential for `--binding <binding_id>`.
-    pub fn load_binding_token(&self, binding_id: BindingId) -> Result<String, CoreError> {
-        let path = self.bindings_dir.join(format!("{binding_id}.token"));
+    /// Loads a locally stored AI client credential for `--client <slug>`.
+    pub fn load_client_token(&self, client_slug: &str) -> Result<String, CoreError> {
+        let slug = normalize_client_slug(client_slug)?;
+        let path = self.clients_dir.join(format!("{slug}.token"));
         let raw = std::fs::read_to_string(&path).map_err(|err| {
             CoreError::new(
                 ErrorCode::PermissionDenied,
-                format!("unable to read local binding credential for {binding_id}: {err}"),
+                format!("unable to read local client credential for `{slug}`: {err}"),
             )
         })?;
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return Err(CoreError::new(
                 ErrorCode::PermissionDenied,
-                format!("local binding credential for {binding_id} is empty"),
+                format!("local client credential for `{slug}` is empty"),
             ));
         }
         Ok(trimmed)
     }
 
-    pub fn remove_binding_token(&self, binding_id: BindingId) {
-        let path = self.bindings_dir.join(format!("{binding_id}.token"));
-        let _ = std::fs::remove_file(path);
+    pub fn remove_client_token(&self, client_slug: &str) {
+        if let Ok(slug) = normalize_client_slug(client_slug) {
+            let path = self.clients_dir.join(format!("{slug}.token"));
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

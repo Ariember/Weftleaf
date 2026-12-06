@@ -220,6 +220,13 @@ pub struct UserConfig {
     /// explicit isolated `--profile-dir` profiles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_root_dir: Option<String>,
+    /// Master switch controlling whether external AI clients (MCP / Agent CLI) may access
+    /// Weftleaf's memory bank. Local desktop browsing and editing remain available when `false`.
+    pub memory_enabled: bool,
+    /// User-authorized development root directories (or individual repositories) within which
+    /// external AI sessions may automatically resolve a project memory partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_project_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +276,8 @@ impl Default for UserConfig {
             update_last_checked_unix_secs: None,
             last_vault_path: None,
             memory_root_dir: None,
+            memory_enabled: true,
+            allowed_project_roots: Vec::new(),
             window_width: None,
             window_height: None,
             sidebar_open: true,
@@ -364,6 +373,7 @@ impl UserConfig {
             .auto_save_delay_ms
             .clamp(AUTO_SAVE_DELAY_MS_MIN, AUTO_SAVE_DELAY_MS_MAX);
         self.memory_root_dir = normalize_optional_font(self.memory_root_dir.take());
+        sanitize_allowed_project_roots(&mut self.allowed_project_roots);
 
         if let Some(w) = self.window_width
             && (!w.is_finite() || w < 300.0)
@@ -484,10 +494,12 @@ impl UserConfig {
     }
 
     /// Resets user-facing preferences to defaults while keeping workspace session state
-    /// (`last_vault_path`, `memory_root_dir`, `window_width`, `window_height`, `update_last_checked_unix_secs`, `vault_favorites`).
+    /// (`last_vault_path`, `memory_root_dir`, `memory_enabled`, `allowed_project_roots`, `window_width`, `window_height`, `update_last_checked_unix_secs`, `vault_favorites`).
     pub fn reset_preferences(&mut self) {
         let last_vault_path = self.last_vault_path.clone();
         let memory_root_dir = self.memory_root_dir.clone();
+        let memory_enabled = self.memory_enabled;
+        let allowed_project_roots = self.allowed_project_roots.clone();
         let window_width = self.window_width;
         let window_height = self.window_height;
         let update_last_checked_unix_secs = self.update_last_checked_unix_secs;
@@ -495,12 +507,38 @@ impl UserConfig {
         *self = Self {
             last_vault_path,
             memory_root_dir,
+            memory_enabled,
+            allowed_project_roots,
             window_width,
             window_height,
             update_last_checked_unix_secs,
             vault_favorites,
             ..Self::default()
         };
+    }
+}
+
+const MAX_ALLOWED_PROJECT_ROOTS: usize = 64;
+
+fn sanitize_allowed_project_roots(roots: &mut Vec<String>) {
+    let existing = std::mem::take(roots);
+    let mut seen = BTreeSet::new();
+    for raw in existing {
+        if roots.len() >= MAX_ALLOWED_PROJECT_ROOTS {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let key = trimmed.replace('\\', "/").to_ascii_lowercase();
+        let key = key.trim_end_matches('/').to_string();
+        if key.is_empty() {
+            continue;
+        }
+        if seen.insert(key) {
+            roots.push(trimmed.to_string());
+        }
     }
 }
 

@@ -16,19 +16,19 @@ use weftleaf_core::{
     MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SOURCES,
     MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MAX_MEMORY_SNAPSHOTS_PER_ENTRY,
     MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES,
-    MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryAuthorKind, MemoryId, MemoryKind,
-    MemoryScope, MemoryTrustState, OpenedDocument, OpenedFilePreview, OperationId,
+    MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryActivityAction, MemoryAuthorKind,
+    MemoryId, MemoryScope, OpenedDocument, OpenedFilePreview, OperationId,
     READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
     RenameDocumentRequest, RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest,
     SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SourceId, SourceRevision,
     TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION,
     VAULT_MARKER_DIR, VaultId, VaultKind, VaultManifest, VaultStoragePort, VaultSummary,
     can_open_with_system, decode_preview_text_bytes, decode_utf8_document,
-    detect_image_format_from_bytes_and_path, detect_image_format_strict, encode_utf8_document,
-    extension_lower, extract_memory_header, format_file_size, inspect_image_dimensions,
-    inspect_pdf_version, language_label_for_path, mime_hint_for_path, parse_delimited_table,
-    parse_zip_central_directory, parse_zip_eocd, truncate_preview_text, validate_image_dimensions,
-    validate_user_file_stem, validate_vault_kind_and_scope,
+    detect_image_format_from_bytes_and_path, detect_image_format_strict, effective_description,
+    encode_utf8_document, extension_lower, extract_memory_header, format_file_size,
+    inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
+    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
+    validate_image_dimensions, validate_user_file_stem, validate_vault_kind_and_scope,
 };
 
 use crate::config_store;
@@ -136,6 +136,7 @@ impl LocalVaultStorage {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ensure_proposals_dir(vault_root: &Path) -> Result<PathBuf, CoreError> {
         let dir = vault_root.join(VAULT_MARKER_DIR).join("proposals");
         std::fs::create_dir_all(&dir).map_err(|err| {
@@ -851,43 +852,67 @@ impl VaultStoragePort for LocalVaultStorage {
             &chosen_rel,
             Some(&candidate_revision),
         )?;
-        // Register human-created Markdown files inside a Memory vault as approved & human_locked.
+        // Register human-created Markdown files inside a Memory vault (unlocked by default).
         if vault.kind == VaultKind::Memory && is_markdown_path(&chosen_rel) {
             let header = extract_memory_header(&final_content);
             let fallback_title = split_relative_dir_stem_ext(&chosen_rel).1.to_string();
-            let title = header.h1_title.unwrap_or(fallback_title);
-            let mem_kind = header.kind.unwrap_or(MemoryKind::Reference);
+            let title = header.h1_title.clone().unwrap_or(fallback_title);
+            let description = effective_description(&header);
             let scope = vault.memory_scope.unwrap_or(MemoryScope::Project);
             let mem_id = MemoryId::new();
-            let _ = self.state_db.insert_memory_entry(
-                mem_id,
-                req.vault_id,
-                scope,
-                identity.source_id,
-                &chosen_rel,
-                mem_kind,
-                &title,
-                &header.tags,
-                MemoryTrustState::Approved,
-                MemoryAuthorKind::Human,
-                None,
-                &candidate_revision,
-                Some(&candidate_revision),
-                true,
-            );
-            let _ = self.state_db.record_memory_audit(
-                "human",
-                None,
-                None,
-                Some(req.vault_id),
-                Some(identity.source_id),
-                Some(mem_id),
-                "human_create_memory",
-                "ok",
-                None,
-                0,
-                1,
-            );
+            if let Ok(short_id) = self.state_db.allocate_unique_short_id()
+                && self
+                    .state_db
+                    .insert_memory_entry(
+                        mem_id,
+                        &short_id,
+                        req.vault_id,
+                        identity.source_id,
+                        &chosen_rel,
+                        &title,
+                        &description,
+                        false,
+                        MemoryAuthorKind::Human,
+                        None,
+                        &candidate_revision,
+                    )
+                    .is_ok()
+            {
+                let scope_label = match scope {
+                    MemoryScope::Global => "全局记忆".to_string(),
+                    MemoryScope::Project => self
+                        .state_db
+                        .find_project_by_memory_vault(req.vault_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.name)
+                        .unwrap_or_else(|| "项目记忆".to_string()),
+                };
+                let summary_zh = format!("你在 {scope_label} 新增了〈{title}〉");
+                let _ =
+                    self.state_db
+                        .insert_memory_activity(crate::memory_db::InsertActivityParams {
+                            memory_id: mem_id,
+                            short_id: &short_id,
+                            title: &title,
+                            action: MemoryActivityAction::Remember,
+                            actor_kind: MemoryAuthorKind::Human,
+                            client_id: None,
+                            client_name: None,
+                            from_vault_id: None,
+                            to_vault_id: Some(req.vault_id),
+                            from_scope: None,
+                            to_scope: Some(scope),
+                            from_project_name: None,
+                            to_project_name: (scope == MemoryScope::Project)
+                                .then_some(scope_label.as_str()),
+                            from_relative_path: None,
+                            to_relative_path: Some(&chosen_rel),
+                            before_snapshot_path: None,
+                            after_revision: Some(&candidate_revision),
+                            summary_zh: &summary_zh,
+                        });
+            }
         }
         let opened = OpenedDocument {
             vault_id: req.vault_id,
@@ -1148,6 +1173,7 @@ impl VaultStoragePort for LocalVaultStorage {
         } else {
             None
         };
+        let mut human_edit_snap_path: Option<String> = None;
         if let Some(ref mem) = existing_memory_entry {
             let snap_file = format!(
                 "mem-snap-{}-{}-{}.md",
@@ -1159,6 +1185,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 Self::write_recovery_file(&vault.root_path, &snap_file, &disk_bytes)
             {
                 let snap_str = snap_path.to_string_lossy().into_owned();
+                human_edit_snap_path = Some(snap_str.clone());
                 if let Ok((_, pruned)) = self.state_db.insert_memory_snapshot(
                     mem.memory_id,
                     req.vault_id,
@@ -1349,78 +1376,73 @@ impl VaultStoragePort for LocalVaultStorage {
             .update_source_revision(req.source_id, &candidate_revision);
         let _ = self.state_db.resolve_drafts_for_source(req.source_id);
 
-        // Step 9: Synchronize memory governance state (or filename for ordinary Notes vaults).
+        // Step 9: Synchronize memory metadata (human edits do NOT auto-lock; optimistic rev guards overwrites).
         if vault.kind == VaultKind::Memory && is_markdown_path(&identity.relative_path) {
             let header = extract_memory_header(&req.content);
             let fallback_title = split_relative_dir_stem_ext(&identity.relative_path)
                 .1
                 .to_string();
-            let title = header.h1_title.unwrap_or(fallback_title);
-            let mem_kind = header
-                .kind
-                .or_else(|| existing_memory_entry.as_ref().map(|m| m.kind))
-                .unwrap_or(MemoryKind::Reference);
+            let title = header.h1_title.clone().unwrap_or(fallback_title);
+            let description = effective_description(&header);
+            let scope = vault.memory_scope.unwrap_or(MemoryScope::Project);
+            let scope_label = match scope {
+                MemoryScope::Global => "全局记忆".to_string(),
+                MemoryScope::Project => self
+                    .state_db
+                    .find_project_by_memory_vault(req.vault_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| "项目记忆".to_string()),
+            };
             if let Some(mem) = existing_memory_entry {
-                // Spec 14.3: human editing an approved ordinary memory keeps `approved` and updates
-                // `approved_revision`; editing an `active_rule` requires explicit re-confirmation.
-                // Setting `human_locked = true` immediately revokes AI self-correction overwrite.
-                let (next_state, next_approved) = match mem.trust_state {
-                    MemoryTrustState::Approved => {
-                        (MemoryTrustState::Approved, Some(candidate_revision.clone()))
-                    }
-                    MemoryTrustState::ActiveRule => {
-                        let _ = self
-                            .state_db
-                            .mark_memory_and_rules_pending_review(mem.memory_id, req.source_id);
-                        (
-                            MemoryTrustState::ChangedPendingReview,
-                            mem.approved_revision.clone(),
-                        )
-                    }
-                    other => (other, mem.approved_revision.clone()),
-                };
-                let _ = self.state_db.update_memory_entry_content_and_state(
+                let _ = self.state_db.update_memory_entry_content(
                     mem.memory_id,
-                    mem_kind,
                     &title,
-                    &header.tags,
-                    next_state,
-                    &candidate_revision,
-                    next_approved.as_ref(),
-                    true,
-                    mem.superseded_by,
-                );
-                let _ = self.state_db.record_memory_audit(
-                    "human",
-                    None,
-                    None,
-                    Some(req.vault_id),
-                    Some(req.source_id),
-                    Some(mem.memory_id),
-                    "human_save_memory",
-                    "ok",
-                    None,
-                    0,
-                    1,
-                );
-            } else {
-                let scope = vault.memory_scope.unwrap_or(MemoryScope::Project);
-                let mem_id = MemoryId::new();
-                let _ = self.state_db.insert_memory_entry(
-                    mem_id,
-                    req.vault_id,
-                    scope,
-                    req.source_id,
-                    &identity.relative_path,
-                    mem_kind,
-                    &title,
-                    &header.tags,
-                    MemoryTrustState::Approved,
+                    &description,
                     MemoryAuthorKind::Human,
                     None,
                     &candidate_revision,
-                    Some(&candidate_revision),
-                    true,
+                );
+                let summary_zh = format!("你在 {scope_label} 编辑了〈{title}〉");
+                let _ =
+                    self.state_db
+                        .insert_memory_activity(crate::memory_db::InsertActivityParams {
+                            memory_id: mem.memory_id,
+                            short_id: &mem.short_id,
+                            title: &title,
+                            action: MemoryActivityAction::HumanEdit,
+                            actor_kind: MemoryAuthorKind::Human,
+                            client_id: None,
+                            client_name: None,
+                            from_vault_id: Some(req.vault_id),
+                            to_vault_id: Some(req.vault_id),
+                            from_scope: Some(scope),
+                            to_scope: Some(scope),
+                            from_project_name: (scope == MemoryScope::Project)
+                                .then_some(scope_label.as_str()),
+                            to_project_name: (scope == MemoryScope::Project)
+                                .then_some(scope_label.as_str()),
+                            from_relative_path: Some(&identity.relative_path),
+                            to_relative_path: Some(&identity.relative_path),
+                            before_snapshot_path: human_edit_snap_path.as_deref(),
+                            after_revision: Some(&candidate_revision),
+                            summary_zh: &summary_zh,
+                        });
+            } else if let Ok(short_id) = self.state_db.allocate_unique_short_id() {
+                let mem_id = MemoryId::new();
+                let _ = self.state_db.insert_memory_entry(
+                    mem_id,
+                    &short_id,
+                    req.vault_id,
+                    req.source_id,
+                    &identity.relative_path,
+                    &title,
+                    &description,
+                    false,
+                    MemoryAuthorKind::Human,
+                    None,
+                    &candidate_revision,
                 );
             }
         }
@@ -1730,7 +1752,7 @@ impl VaultStoragePort for LocalVaultStorage {
         if vault.kind == VaultKind::Memory {
             return Err(CoreError::new(
                 ErrorCode::PermissionDenied,
-                "记忆库条目请通过记忆治理流程管理，不支持直接删除文件",
+                "记忆库条目请通过记忆工作区的「移入回收站」操作管理",
             )
             .with_operation_id(req.operation_id));
         }

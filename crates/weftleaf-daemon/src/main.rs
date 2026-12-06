@@ -1157,16 +1157,6 @@ fn dispatch_storage_request(
             }
             Ok(ServiceResponse::VaultCreated(summary))
         }
-        ServiceRequest::EnsureManagedMemoryVault(ensure_req) => {
-            let summary = storage.ensure_managed_memory_vault(&ensure_req)?;
-            if let Some(coord) = &state.indexer {
-                coord.ensure_vault_watched_and_scanned(
-                    summary.vault_id,
-                    Path::new(&summary.root_path),
-                );
-            }
-            Ok(ServiceResponse::ManagedMemoryVaultEnsured(summary))
-        }
         ServiceRequest::RemoveVault { vault_id } => {
             if let Some(coord) = &state.indexer {
                 coord.unwatch_and_clear_vault(vault_id);

@@ -16,16 +16,15 @@ use std::time::Duration;
 use tempfile::TempDir;
 use weftleaf_core::{
     ActivateRuleRequest, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
-    CreateVaultRequest, EnsureManagedMemoryVaultRequest, ErrorCode, GetProjectContextRequest,
-    MemoryKind, MemoryScope, MemoryTrustBadge, MemoryTrustState, MemoryWriteMode,
-    MemoryWriteRequest, OperationId, PromoteMemoryToGlobalRequest, ReadSourceRequest,
-    ReadSourceResponse, ReviewMemoryAction, ReviewMemoryRequest, RollbackMemoryRequest,
-    RuleOriginKind, SearchMemoryRequest, VaultKind,
+    CreateVaultRequest, ErrorCode, GetProjectContextRequest, MemoryKind, MemoryScope,
+    MemoryTrustBadge, MemoryTrustState, MemoryWriteMode, MemoryWriteRequest, OperationId,
+    PromoteMemoryToGlobalRequest, ReadSourceRequest, ReadSourceResponse, ReviewMemoryAction,
+    ReviewMemoryRequest, RollbackMemoryRequest, RuleOriginKind, SearchMemoryRequest, VaultKind,
 };
 use weftleaf_protocol::{
-    CAPABILITY_CONNECTION_AUTH, CAPABILITY_MANAGED_MEMORY, CAPABILITY_MEMORY,
-    CAPABILITY_MEMORY_GOVERNANCE, ClientKind, ProfilePaths, ServiceRequest, ensure_daemon,
-    ensure_daemon_with_binding, try_connect_existing_with_binding,
+    CAPABILITY_CONNECTION_AUTH, CAPABILITY_MEMORY, CAPABILITY_MEMORY_GOVERNANCE, ClientKind,
+    ProfilePaths, ServiceRequest, ensure_daemon, ensure_daemon_with_binding,
+    try_connect_existing_with_binding,
 };
 
 struct DaemonProcessGuard {
@@ -684,120 +683,4 @@ async fn s3_full_lifecycle_rules_drift_rollback_rebuild_and_cli_verification() {
         .await
         .unwrap();
     assert!(!audits.is_empty());
-}
-
-#[tokio::test]
-async fn managed_memory_auto_creation_and_scoped_rejection_over_named_pipe() {
-    let tmp = TempDir::new().unwrap();
-    let profile_dir = tmp.path().join("profile");
-    let code_root = tmp.path().join("repo-managed");
-    std::fs::create_dir_all(&code_root).unwrap();
-
-    let _daemon = spawn_test_daemon(&profile_dir);
-    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
-    let mut admin = wait_for_admin_client(&profile).await;
-    assert!(admin.handshake.has_capability(CAPABILITY_MANAGED_MEMORY));
-
-    // Auto-create unified managed global memory vault under <profile>/memories/global
-    let g1 = admin
-        .client
-        .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
-            scope: MemoryScope::Global,
-            name: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(g1.kind, VaultKind::Memory);
-    assert_eq!(g1.memory_scope, Some(MemoryScope::Global));
-    assert_eq!(g1.display_name, "全局记忆库");
-    assert!(PathBuf::from(&g1.root_path).ends_with("global"));
-
-    // Idempotent reuse on repeated call
-    let g2 = admin
-        .client
-        .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
-            scope: MemoryScope::Global,
-            name: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(g1.vault_id, g2.vault_id);
-
-    // Auto-create dedicated managed project memory vault under <profile>/memories/projects/
-    let pmv = admin
-        .client
-        .ensure_managed_memory_vault(EnsureManagedMemoryVaultRequest {
-            scope: MemoryScope::Project,
-            name: Some("WeftLeaf 项目".to_string()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(pmv.kind, VaultKind::Memory);
-    assert_eq!(pmv.memory_scope, Some(MemoryScope::Project));
-    assert!(PathBuf::from(&pmv.root_path).ends_with("WeftLeaf 项目"));
-
-    let project = admin
-        .client
-        .create_project(CreateProjectRequest {
-            name: "WeftLeaf 项目".to_string(),
-            code_root_path: code_root.to_string_lossy().into_owned(),
-            project_memory_vault_id: pmv.vault_id,
-            global_memory_vault_id: Some(g1.vault_id),
-        })
-        .await
-        .unwrap();
-    let created_binding = admin
-        .client
-        .create_client_binding(CreateClientBindingRequest {
-            project_id: project.project_id,
-            display_name: "Codex".to_string(),
-            allow_project_write: true,
-            allow_global_read: true,
-            allowed_tools: Vec::new(),
-            max_output_bytes: None,
-        })
-        .await
-        .unwrap();
-
-    // Scoped AI client connection MUST be hard-rejected from calling EnsureManagedMemoryVault
-    let mut scoped = ensure_daemon_with_binding(
-        &profile,
-        ClientKind::McpBridge,
-        "0.2.0",
-        Some(created_binding.binding.binding_id),
-        Some(&created_binding.binding_token),
-        Duration::from_secs(3),
-    )
-    .await
-    .unwrap();
-    let denied = scoped
-        .client
-        .send_request(ServiceRequest::EnsureManagedMemoryVault(
-            EnsureManagedMemoryVaultRequest {
-                scope: MemoryScope::Global,
-                name: None,
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, ErrorCode::PermissionDenied);
-
-    // Scoped AI client CAN write into the auto-created managed project memory vault
-    let written = scoped
-        .client
-        .memory_write(MemoryWriteRequest {
-            project_id: None,
-            target_scope: Some(MemoryScope::Project),
-            mode: MemoryWriteMode::Create,
-            kind: MemoryKind::Pitfall,
-            title: "Managed vault write works".to_string(),
-            body_md: "Verified end-to-end write into managed project memory vault.".to_string(),
-            tags: vec!["managed/test".to_string()],
-            evidence: Vec::new(),
-            idempotency_key: "managed-e2e-1".to_string(),
-        })
-        .await
-        .unwrap();
-    assert!(written.persisted);
-    assert_eq!(written.vault_id, pmv.vault_id);
 }

@@ -26,8 +26,8 @@ use crate::memory::{
 };
 use crate::model::{BindingId, MemoryId, ProjectId, SourceId, SourceRevision, VaultId};
 use crate::vault::{
-    CreateVaultRequest, DirectoryListing, EnsureManagedMemoryVaultRequest, ImportFilesRequest,
-    ImportFilesResponse, MemoryScope, VaultKind, VaultSummary,
+    CreateVaultRequest, DirectoryListing, ImportFilesRequest, ImportFilesResponse, MemoryScope,
+    VaultKind, VaultSummary,
 };
 
 /// Core storage port implemented by `weftleaf-storage` and invoked exclusively by `weftleaf-daemon`.
@@ -43,10 +43,6 @@ pub trait VaultStoragePort: Send + Sync {
         memory_scope: Option<MemoryScope>,
     ) -> Result<VaultSummary, CoreError>;
     fn create_vault(&self, req: &CreateVaultRequest) -> Result<VaultSummary, CoreError>;
-    fn ensure_managed_memory_vault(
-        &self,
-        req: &EnsureManagedMemoryVaultRequest,
-    ) -> Result<VaultSummary, CoreError>;
     fn remove_vault(&self, vault_id: VaultId) -> Result<(), CoreError>;
     fn list_vaults(&self) -> Result<Vec<VaultSummary>, CoreError>;
     fn list_directory(

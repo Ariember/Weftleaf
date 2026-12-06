@@ -4,13 +4,13 @@ use weftleaf_core::{
     CoreError, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
     CreateVaultRequest, CreatedClientBinding, DaemonInstanceId, DaemonStatus,
     DeactivateRuleRequest, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    EnsureManagedMemoryVaultRequest, GetProjectContextRequest, GetProjectContextResponse,
-    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
-    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
-    MemoryAuditEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
-    MemoryWriteRequest, MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
-    ProjectId, ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse,
-    QuickOpenItem, QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
+    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryWriteRequest,
+    MemoryWriteResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectId,
+    ProjectSummary, PromoteMemoryToGlobalRequest, PromoteMemoryToGlobalResponse, QuickOpenItem,
+    QuickOpenRequest, ReadSourceRequest, ReadSourceResponse, RecoveryDraftRequest,
     RecoveryDraftSummary, RequestId, ResolveLinkRequest, ResolvedLink, ReviewMemoryRequest,
     RollbackMemoryRequest, RollbackMemoryResponse, RuleBindingSummary, SaveDocumentOutcome,
     SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchMemoryRequest,
@@ -39,7 +39,6 @@ pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
 pub const CAPABILITY_IMPORT: &str = "import";
 pub const CAPABILITY_MEMORY: &str = "memory";
 pub const CAPABILITY_MEMORY_GOVERNANCE: &str = "memory_governance";
-pub const CAPABILITY_MANAGED_MEMORY: &str = "managed_memory";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 
@@ -63,7 +62,6 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_IMPORT,
     CAPABILITY_MEMORY,
     CAPABILITY_MEMORY_GOVERNANCE,
-    CAPABILITY_MANAGED_MEMORY,
     CAPABILITY_CONNECTION_AUTH,
     CAPABILITY_TRAY_LIFECYCLE,
 ];
@@ -124,7 +122,6 @@ pub enum ServiceRequest {
         memory_scope: Option<MemoryScope>,
     },
     CreateVault(CreateVaultRequest),
-    EnsureManagedMemoryVault(EnsureManagedMemoryVaultRequest),
     RemoveVault {
         vault_id: VaultId,
     },
@@ -263,7 +260,6 @@ impl ServiceRequest {
                 CAPABILITY_VAULT
             }
             Self::CreateVault(_) | Self::RemoveVault { .. } => CAPABILITY_VAULT_MANAGE,
-            Self::EnsureManagedMemoryVault(_) => CAPABILITY_MANAGED_MEMORY,
             Self::OpenDocument { .. }
             | Self::CreateDocument(_)
             | Self::SaveDocument(_)
@@ -318,7 +314,6 @@ pub enum ServiceResponse {
     Diagnostics(Box<DiagnosticsReport>),
     VaultOpened(VaultSummary),
     VaultCreated(VaultSummary),
-    ManagedMemoryVaultEnsured(VaultSummary),
     VaultRemoved { vault_id: VaultId },
     VaultsListed(Vec<VaultSummary>),
     DirectoryListed(DirectoryListing),
@@ -493,10 +488,6 @@ mod tests {
             }),
             ServiceRequest::SetTrayMode { enabled: true },
             ServiceRequest::ShutdownDaemon,
-            ServiceRequest::EnsureManagedMemoryVault(EnsureManagedMemoryVaultRequest {
-                scope: MemoryScope::Global,
-                name: None,
-            }),
         ];
 
         assert_eq!(requests[11].required_capability(), CAPABILITY_FILE_PREVIEW);
@@ -513,13 +504,8 @@ mod tests {
             requests[18].required_capability(),
             CAPABILITY_TRAY_LIFECYCLE
         );
-        assert_eq!(
-            requests[19].required_capability(),
-            CAPABILITY_MANAGED_MEMORY
-        );
         assert!(!requests[17].is_allowed_for_scoped_binding());
         assert!(!requests[18].is_allowed_for_scoped_binding());
-        assert!(!requests[19].is_allowed_for_scoped_binding());
         for req in &requests {
             let cap = req.required_capability();
             assert!(

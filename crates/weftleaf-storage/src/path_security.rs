@@ -93,51 +93,6 @@ pub fn validate_vault_name(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_string())
 }
 
-/// Sanitizes an arbitrary project display name into a safe, Unicode-preserving single Windows
-/// folder name suitable for auto-managed memory vault subfolders (`<memory_root>/projects/<name>`).
-pub fn sanitize_managed_folder_name(raw: &str, fallback: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut last_dash = false;
-    for ch in raw.trim().chars() {
-        let illegal = matches!(
-            ch,
-            '\0' | '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
-        ) || (ch as u32) < 0x20;
-        if illegal {
-            if !last_dash && !cleaned.is_empty() {
-                cleaned.push('-');
-                last_dash = true;
-            }
-        } else {
-            cleaned.push(ch);
-            last_dash = false;
-        }
-    }
-
-    // Limit length cleanly on UTF-8 character boundaries and strip Windows-forbidden suffixes.
-    let truncated: String = cleaned.chars().take(64).collect();
-    let trimmed = truncated
-        .trim_matches(|c: char| c == ' ' || c == '.' || c == '-')
-        .to_string();
-
-    let base = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        fallback.to_string()
-    } else {
-        trimmed
-    };
-
-    let stem = base.split('.').next().unwrap_or(&base);
-    let upper = stem.to_ascii_uppercase();
-    let lower = base.to_ascii_lowercase();
-    if WINDOWS_RESERVED_NAMES.contains(&upper.as_str())
-        || INTERNAL_RESERVED_DIRS.contains(&lower.as_str())
-    {
-        format!("mem-{base}")
-    } else {
-        base
-    }
-}
-
 /// Validates and normalizes a vault-relative path (`/`-separated) against Windows/cross-platform traversal rules.
 pub fn validate_relative_path(raw: &str, allow_empty: bool) -> Result<String, CoreError> {
     if raw.contains('\0') {
@@ -470,29 +425,6 @@ mod tests {
             assert!(
                 validate_vault_name(name).is_err(),
                 "expected vault name `{name}` to be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn sanitize_managed_folder_name_always_produces_valid_vault_names() {
-        let cases = [
-            ("WeftLeaf", "WeftLeaf"),
-            ("我的项目", "我的项目"),
-            ("a/b:c*d?e", "a-b-c-d-e"),
-            ("CON", "mem-CON"),
-            ("nul.txt", "mem-nul.txt"),
-            (".weftleaf", "weftleaf"),
-            (".git", "git"),
-            ("  trailing... ", "trailing"),
-            ("   ...   ", "project"),
-        ];
-        for (raw, expected) in cases {
-            let out = sanitize_managed_folder_name(raw, "project");
-            assert_eq!(out, expected, "raw={raw}");
-            assert!(
-                validate_vault_name(&out).is_ok(),
-                "sanitized name `{out}` from `{raw}` must pass validate_vault_name"
             );
         }
     }

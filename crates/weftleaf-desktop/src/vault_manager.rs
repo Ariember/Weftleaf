@@ -179,11 +179,15 @@ impl WeftleafApp {
     }
 
     fn prepare_create_vault_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_manager.create_parent_dir.is_none() {
-            self.vault_manager.create_parent_dir = self.default_parent_dir_for_create_kind(
-                self.vault_manager.create_kind,
-                self.vault_manager.create_memory_scope,
-            );
+        if self.vault_manager.create_parent_dir.is_none()
+            && let Some(default_parent) = self
+                .vault
+                .as_ref()
+                .and_then(|v| Path::new(&v.root_path).parent())
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        {
+            self.vault_manager.create_parent_dir = Some(default_parent);
         }
         self.vault_manager
             .create_name_input
@@ -191,31 +195,6 @@ impl WeftleafApp {
                 input.set_value("", window, cx);
                 input.focus(window, cx);
             });
-    }
-
-    fn default_parent_dir_for_create_kind(
-        &self,
-        kind: VaultKind,
-        scope: Option<MemoryScope>,
-    ) -> Option<String> {
-        if kind == VaultKind::Memory {
-            let managed_root = self.effective_managed_memory_root();
-            let preferred = match scope {
-                Some(MemoryScope::Project) => managed_root.join("projects"),
-                _ => managed_root.clone(),
-            };
-            if preferred.is_dir() {
-                return Some(preferred.to_string_lossy().into_owned());
-            }
-            if managed_root.is_dir() {
-                return Some(managed_root.to_string_lossy().into_owned());
-            }
-        }
-        self.vault
-            .as_ref()
-            .and_then(|v| Path::new(&v.root_path).parent())
-            .map(|p| p.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
     }
 
     pub(crate) fn back_to_vault_manager_home(
@@ -1393,7 +1372,7 @@ impl WeftleafApp {
                                 div()
                                     .text_size(ui_rem(12.0))
                                     .text_color(p.text_secondary)
-                                    .child("笔记库与 AI 记忆库严格隔离；记忆库默认在统一托管目录自动维护"),
+                                    .child("笔记库与 AI 记忆库严格隔离"),
                             ),
                     )
                     .child(
@@ -1438,12 +1417,6 @@ impl WeftleafApp {
                                         view.vault_manager.create_kind = VaultKind::Memory;
                                         view.vault_manager.create_memory_scope =
                                             Some(MemoryScope::Project);
-                                        if let Some(dir) = view.default_parent_dir_for_create_kind(
-                                            VaultKind::Memory,
-                                            Some(MemoryScope::Project),
-                                        ) {
-                                            view.vault_manager.create_parent_dir = Some(dir);
-                                        }
                                         cx.notify();
                                     })),
                             )
@@ -1467,12 +1440,6 @@ impl WeftleafApp {
                                         view.vault_manager.create_kind = VaultKind::Memory;
                                         view.vault_manager.create_memory_scope =
                                             Some(MemoryScope::Global);
-                                        if let Some(dir) = view.default_parent_dir_for_create_kind(
-                                            VaultKind::Memory,
-                                            Some(MemoryScope::Global),
-                                        ) {
-                                            view.vault_manager.create_parent_dir = Some(dir);
-                                        }
                                         cx.notify();
                                     })),
                             ),

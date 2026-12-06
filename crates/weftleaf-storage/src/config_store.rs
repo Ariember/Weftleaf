@@ -35,7 +35,6 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "update_download_source",
     "update_last_checked_unix_secs",
     "last_vault_path",
-    "memory_root_dir",
     "window_width",
     "window_height",
     "sidebar_open",

@@ -99,71 +99,12 @@ impl StateDb {
         kind: VaultKind,
         memory_scope: Option<MemoryScope>,
     ) -> Result<VaultSummary, CoreError> {
-        self.upsert_vault_with_kind_and_name(canonical_root, kind, memory_scope, None)
-    }
-
-    /// Pre-flight ADR-010 boundary validation for a unified managed memory root directory.
-    ///
-    /// - Rejects any overlap (equal, parent, child, or via symlink/junction) with active `Notes` vaults.
-    /// - Rejects nesting inside (or equaling) an active `Memory` vault (while allowing the managed
-    ///   root to be an ancestor of its own `global/` and `projects/*/` memory vaults).
-    pub fn validate_managed_memory_root(&self, candidate_root: &Path) -> Result<(), CoreError> {
-        let resolved = resolve_possibly_nonexistent_path(candidate_root)?;
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT root_path, kind FROM vaults WHERE status = 'active'")
-            .map_err(map_sql_err)?;
-        let existing: Vec<(String, String)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(map_sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_sql_err)?;
-
-        for (other_root_str, other_kind_s) in existing {
-            let other_kind = VaultKind::from_str(&other_kind_s).unwrap_or(VaultKind::Notes);
-            let other_path = PathBuf::from(&other_root_str);
-            let other_canon = canonicalize_vault_root(&other_path).unwrap_or(other_path);
-            let inside_other = path_is_within_root(&resolved, &other_canon);
-            let contains_other = path_is_within_root(&other_canon, &resolved);
-
-            let forbidden = match other_kind {
-                VaultKind::Notes => inside_other || contains_other,
-                VaultKind::Memory => inside_other,
-            };
-            if forbidden {
-                return Err(CoreError::new(
-                    ErrorCode::InvalidPath,
-                    format!(
-                        "统一记忆库根目录 `{}` 与已注册仓库 `{}`（{:?}）存在重叠或嵌套冲突，服务端拒绝使用",
-                        resolved.display(),
-                        other_root_str,
-                        other_kind
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn upsert_vault_with_kind_and_name(
-        &self,
-        canonical_root: &Path,
-        kind: VaultKind,
-        memory_scope: Option<MemoryScope>,
-        display_name_override: Option<&str>,
-    ) -> Result<VaultSummary, CoreError> {
         validate_vault_kind_and_scope(kind, memory_scope)?;
         let root_str = canonical_root.to_string_lossy().into_owned();
-        let display_name = display_name_override
-            .map(str::trim)
+        let display_name = canonical_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                canonical_root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-            })
             .unwrap_or_else(|| root_str.clone());
         let now = now_unix_ms();
 
@@ -1187,36 +1128,6 @@ fn check_no_overlapping_active_vaults(
         }
     }
     Ok(())
-}
-
-/// Resolves symlinks/junctions on the deepest existing ancestor of `path` and re-attaches any
-/// not-yet-created tail components so overlap checks work before creating directories on disk.
-fn resolve_possibly_nonexistent_path(path: &Path) -> Result<PathBuf, CoreError> {
-    if !path.is_absolute() {
-        return Err(CoreError::new(
-            ErrorCode::InvalidPath,
-            format!("路径必须是绝对路径：`{}`", path.display()),
-        ));
-    }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    loop {
-        if cur.exists() {
-            let mut base = canonicalize_vault_root(cur)?;
-            for seg in tail.into_iter().rev() {
-                base.push(seg);
-            }
-            return Ok(base);
-        }
-        let Some(name) = cur.file_name() else {
-            return Ok(path.to_path_buf());
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Ok(path.to_path_buf());
-        };
-        cur = parent;
-    }
 }
 
 /// Scans incomplete `operation_journal` rows on daemon startup and records explicit diagnostics

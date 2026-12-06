@@ -7,8 +7,8 @@ use weftleaf_core::{
     ActivateRuleRequest, BacklinkEntry, BindingId, ClientBindingSummary, ConfigLoadOutcome,
     CoreError, CreateClientBindingRequest, CreateDocumentRequest, CreateProjectRequest,
     CreateVaultRequest, CreatedClientBinding, DaemonStatus, DeactivateRuleRequest,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, EnsureManagedMemoryVaultRequest,
-    ErrorCode, GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, ErrorCode,
+    GetProjectContextRequest, GetProjectContextResponse, HealthInfo, ImportFilesRequest,
     ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
     LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryAuditEntry,
     MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryWriteRequest,
@@ -196,22 +196,6 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected VaultCreated response, got {other:?}"),
-            )),
-        }
-    }
-
-    pub async fn ensure_managed_memory_vault(
-        &mut self,
-        req: EnsureManagedMemoryVaultRequest,
-    ) -> Result<VaultSummary, CoreError> {
-        match self
-            .send_request(ServiceRequest::EnsureManagedMemoryVault(req))
-            .await?
-        {
-            ServiceResponse::ManagedMemoryVaultEnsured(vault) => Ok(vault),
-            other => Err(CoreError::new(
-                ErrorCode::ProtocolMismatch,
-                format!("expected ManagedMemoryVaultEnsured response, got {other:?}"),
             )),
         }
     }

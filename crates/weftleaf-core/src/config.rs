@@ -202,10 +202,6 @@ pub struct UserConfig {
     pub update_last_checked_unix_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_vault_path: Option<String>,
-    /// Optional unified root directory for auto-managed AI memory vaults (`global/` & `projects/`).
-    /// When `None`, defaults to `<profile_dir>/memories`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_root_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,7 +245,6 @@ impl Default for UserConfig {
             update_download_source: UpdateDownloadSource::default().as_config_str().to_string(),
             update_last_checked_unix_secs: None,
             last_vault_path: None,
-            memory_root_dir: None,
             window_width: None,
             window_height: None,
             sidebar_open: true,
@@ -305,7 +300,6 @@ impl UserConfig {
         self.ui_font_family = normalize_optional_font(self.ui_font_family.take());
         self.text_font_family = normalize_optional_font(self.text_font_family.take());
         self.mono_font_family = normalize_optional_font(self.mono_font_family.take());
-        self.memory_root_dir = normalize_optional_path(self.memory_root_dir.take());
         self.editor_font_size = clamp_finite(
             self.editor_font_size,
             EDITOR_FONT_SIZE_MIN,
@@ -364,17 +358,14 @@ impl UserConfig {
     }
 
     /// Resets user-facing preferences to defaults while keeping workspace session state
-    /// (`last_vault_path`, `memory_root_dir`, `window_width`, `window_height`,
-    /// `update_last_checked_unix_secs`).
+    /// (`last_vault_path`, `window_width`, `window_height`, `update_last_checked_unix_secs`).
     pub fn reset_preferences(&mut self) {
         let last_vault_path = self.last_vault_path.clone();
-        let memory_root_dir = self.memory_root_dir.clone();
         let window_width = self.window_width;
         let window_height = self.window_height;
         let update_last_checked_unix_secs = self.update_last_checked_unix_secs;
         *self = Self {
             last_vault_path,
-            memory_root_dir,
             window_width,
             window_height,
             update_last_checked_unix_secs,
@@ -392,15 +383,6 @@ fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 }
 
 fn normalize_optional_font(value: Option<String>) -> Option<String> {
-    let trimmed = value?.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-fn normalize_optional_path(value: Option<String>) -> Option<String> {
     let trimmed = value?.trim().to_string();
     if trimmed.is_empty() {
         None
@@ -556,24 +538,5 @@ mod tests {
         assert_eq!(cfg.graph.link_distance, GRAPH_LINK_DISTANCE_MIN);
         assert_eq!(cfg.graph.color_groups[0].color, "#10B981");
         assert_eq!(cfg.graph.color_groups[1].color, DEFAULT_GRAPH_GROUP_COLOR);
-    }
-
-    #[test]
-    fn memory_root_dir_sanitizes_and_survives_reset_preferences() {
-        let mut cfg = UserConfig {
-            memory_root_dir: Some("   ".to_string()),
-            ..UserConfig::default()
-        };
-        cfg.sanitize();
-        assert_eq!(cfg.memory_root_dir, None);
-
-        cfg.memory_root_dir = Some(r"  D:\WeftleafMemory  ".to_string());
-        cfg.theme = "dark".to_string();
-        cfg.sanitize();
-        assert_eq!(cfg.memory_root_dir.as_deref(), Some(r"D:\WeftleafMemory"));
-
-        cfg.reset_preferences();
-        assert_eq!(cfg.theme, "system");
-        assert_eq!(cfg.memory_root_dir.as_deref(), Some(r"D:\WeftleafMemory"));
     }
 }

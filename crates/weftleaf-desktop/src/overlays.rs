@@ -1,21 +1,35 @@
 //! Keyboard-driven overlays (Quick Open `Ctrl+P`, Global Search `Ctrl+Shift+F`,
 //! Command Palette `Ctrl+Shift+P`, Ambiguous Link Chooser, and Unresolved Link Creator).
 
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnimationExt as _, Context, FontWeight, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, img, px,
 };
-use weftleaf_core::{ResolvedLinkTarget, SearchHit, ShortcutSettings};
+use weftleaf_core::{ImageDimensions, ResolvedLinkTarget, SearchHit, ShortcutSettings};
 
 use crate::commands::effective_shortcut_label_compact;
+use crate::icons::{WeftleafIcon, sized_icon};
 use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::ui::{HoverFill, elevation, motion};
 use crate::vault_manager::VaultManagerPage;
-use crate::view_models::{ActiveOverlay, ViewMode};
+use crate::view_models::{ActiveOverlay, ImageLightboxState, ViewMode};
 use crate::views::WeftleafApp;
+
+/// Header height reserved above the image inside the lightbox modal.
+const LIGHTBOX_HEADER_HEIGHT: f32 = 44.0;
+/// Total horizontal margin (left + right) around the lightbox image so blank backdrop stays clickable.
+const LIGHTBOX_HORIZONTAL_MARGIN: f32 = 80.0;
+/// Total vertical margin (top gap + bottom breathing room) around the lightbox image.
+const LIGHTBOX_VERTICAL_MARGIN: f32 = 40.0;
+/// Maximum upscale factor for smaller images inside the lightbox so icons stay crisp.
+const LIGHTBOX_MAX_UPSCALE: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommandId {
@@ -317,9 +331,13 @@ impl WeftleafApp {
 
     pub(crate) fn render_active_overlay(
         &self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let overlay = self.active_overlay.as_ref()?;
+        if let ActiveOverlay::ImageLightbox(lightbox) = overlay {
+            return Some(self.render_image_lightbox_overlay(lightbox, window, cx));
+        }
         let p = self.palette;
 
         let is_centered_modal = matches!(
@@ -336,6 +354,7 @@ impl WeftleafApp {
             ActiveOverlay::CommandPalette => "overlay-enter-palette",
             ActiveOverlay::Settings => "overlay-enter-settings",
             ActiveOverlay::VaultManager => "overlay-enter-vault-manager",
+            ActiveOverlay::ImageLightbox(_) => "overlay-enter-image-lightbox",
             ActiveOverlay::AmbiguousLink { .. } => "overlay-enter-ambiguous",
             ActiveOverlay::UnresolvedLink { .. } => "overlay-enter-unresolved",
             ActiveOverlay::RenameDocument { .. } => "overlay-enter-rename",
@@ -347,6 +366,7 @@ impl WeftleafApp {
             ActiveOverlay::CommandPalette => self.render_command_palette_card(p, cx),
             ActiveOverlay::Settings => self.render_settings_modal_card(p, cx),
             ActiveOverlay::VaultManager => self.render_vault_manager_modal_card(p, cx),
+            ActiveOverlay::ImageLightbox(_) => unreachable!("handled above"),
             ActiveOverlay::AmbiguousLink {
                 raw_target,
                 candidates,
@@ -1347,6 +1367,190 @@ impl WeftleafApp {
             )
             .into_any_element()
     }
+
+    fn render_image_lightbox_overlay(
+        &self,
+        lightbox: &ImageLightboxState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let p = self.palette;
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let (avail_w, avail_h) = lightbox_available_stage(vw, vh);
+        let img_id = lightbox.image.id();
+        let scrim_alpha = 0.84_f32;
+
+        let mut picture = img(ImageSource::Image(Arc::clone(&lightbox.image)))
+            .id(("weftleaf-lightbox-img", img_id))
+            .object_fit(ObjectFit::Contain)
+            .with_fallback(move || {
+                div()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .rounded(radius::MD)
+                    .bg(gpui_kit::hsla(0.0, 0.0, 0.14, 0.96))
+                    .text_size(ui_rem(13.0))
+                    .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 0.85))
+                    .child("图片解码失败")
+                    .into_any_element()
+            });
+
+        let mut image_box = div()
+            .id("weftleaf-lightbox-image-box")
+            .flex_none()
+            .rounded(radius::SM)
+            .overflow_hidden()
+            .shadow(elevation::floating(&p))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+
+        match lightbox.dimensions {
+            Some(dims) if dims.width > 0 && dims.height > 0 => {
+                let (display_w, display_h) = lightbox_image_bounds(dims, vw, vh);
+                image_box = image_box.w(px(display_w)).h(px(display_h));
+                picture = picture.size_full();
+            }
+            _ => {
+                image_box = image_box.max_w(px(avail_w)).max_h(px(avail_h));
+                picture = picture.max_w(px(avail_w)).max_h(px(avail_h));
+            }
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .h(px(LIGHTBOX_HEADER_HEIGHT))
+            .px(px(12.0))
+            .child(div().flex_none().w(px(36.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(12.0))
+                    .child(
+                        div()
+                            .max_w(px((vw - 120.0).max(160.0)))
+                            .truncate()
+                            .text_size(ui_rem(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 0.92))
+                            .child(lightbox.title.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("weftleaf-lightbox-close-btn")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(32.0))
+                    .rounded(radius::SM)
+                    .cursor_pointer()
+                    .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 0.78))
+                    .hover(|s| {
+                        s.bg(gpui_kit::hsla(0.0, 0.0, 1.0, 0.14))
+                            .text_color(gpui_kit::hsla(0.0, 0.0, 1.0, 0.98))
+                    })
+                    .tooltip(|window, cx| Tooltip::new("关闭预览 (Esc)").build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.close_active_overlay(window, cx);
+                    }))
+                    .child(sized_icon(WeftleafIcon::Close, 18.0)),
+            );
+
+        div()
+            .id("weftleaf-overlay-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.close_active_overlay(window, cx);
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(gpui_kit::hsla(0.0, 0.0, 0.0, scrim_alpha))
+                    .with_animation(
+                        (
+                            gpui_kit::ElementId::from("overlay-enter-image-lightbox"),
+                            "scrim",
+                        ),
+                        motion::enter(),
+                        move |el, t| el.bg(gpui_kit::hsla(0.0, 0.0, 0.0, scrim_alpha * t)),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(LIGHTBOX_HORIZONTAL_MARGIN * 0.5))
+                            .pt(px(8.0))
+                            .pb(px(LIGHTBOX_VERTICAL_MARGIN - 8.0))
+                            .child(image_box.child(picture)),
+                    )
+                    .with_animation(
+                        (
+                            gpui_kit::ElementId::from("overlay-enter-image-lightbox"),
+                            "content",
+                        ),
+                        motion::enter(),
+                        move |el, t| el.opacity(t).top(px(8.0 * (1.0 - t))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn lightbox_available_stage(viewport_w: f32, viewport_h: f32) -> (f32, f32) {
+    let avail_w = (viewport_w - LIGHTBOX_HORIZONTAL_MARGIN).max(160.0);
+    let avail_h = (viewport_h - LIGHTBOX_HEADER_HEIGHT - LIGHTBOX_VERTICAL_MARGIN).max(120.0);
+    (avail_w, avail_h)
+}
+
+/// Computes the rendered `(width, height)` for an image inside the full-window lightbox so it
+/// enlarges comfortably within the viewport margins, preserves aspect ratio, and avoids over-scaling
+/// tiny icons.
+pub(crate) fn lightbox_image_bounds(
+    dims: ImageDimensions,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let (avail_w, avail_h) = lightbox_available_stage(viewport_w, viewport_h);
+    let nat_w = dims.width.max(1) as f32;
+    let nat_h = dims.height.max(1) as f32;
+    let fit_scale = (avail_w / nat_w).min(avail_h / nat_h);
+    let scale = fit_scale.clamp(0.05, LIGHTBOX_MAX_UPSCALE);
+    let display_w = (nat_w * scale).clamp(1.0, avail_w);
+    let display_h = (nat_h * scale).clamp(1.0, avail_h);
+    (display_w, display_h)
 }
 
 /// Steps a keyboard selection index within `0..len`, wrapping around the ends.
@@ -1480,5 +1684,54 @@ mod tests {
         assert!(by_quit.iter().any(|c| c.id == PaletteCommandId::QuitAll));
         let by_quit_en = filter_palette_commands("quit");
         assert!(by_quit_en.iter().any(|c| c.id == PaletteCommandId::QuitAll));
+    }
+
+    #[test]
+    fn lightbox_image_bounds_fit_large_images_and_cap_small_icons() {
+        let (w, h) = lightbox_image_bounds(
+            ImageDimensions {
+                width: 2400,
+                height: 1200,
+            },
+            1440.0,
+            900.0,
+        );
+        assert!((w - 1360.0).abs() < 0.5, "width={w}");
+        assert!((h - 680.0).abs() < 0.5, "height={h}");
+
+        let (tw, th) = lightbox_image_bounds(
+            ImageDimensions {
+                width: 900,
+                height: 2700,
+            },
+            1440.0,
+            900.0,
+        );
+        assert!((th - 816.0).abs() < 0.5, "height={th}");
+        assert!((tw - 272.0).abs() < 0.5, "width={tw}");
+
+        // Medium image enlarges up to fit without exceeding 2x natural size.
+        let (mw, mh) = lightbox_image_bounds(
+            ImageDimensions {
+                width: 800,
+                height: 450,
+            },
+            1440.0,
+            900.0,
+        );
+        assert!((mw - 1360.0).abs() < 0.5, "width={mw}");
+        assert!((mh - 765.0).abs() < 0.5, "height={mh}");
+
+        // Tiny icon is capped at 2x rather than exploding to viewport width.
+        let (iw, ih) = lightbox_image_bounds(
+            ImageDimensions {
+                width: 48,
+                height: 48,
+            },
+            1440.0,
+            900.0,
+        );
+        assert!((iw - 96.0).abs() < 0.5, "width={iw}");
+        assert!((ih - 96.0).abs() < 0.5, "height={ih}");
     }
 }

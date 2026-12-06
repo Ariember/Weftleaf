@@ -5,9 +5,9 @@ use std::sync::Arc;
 use gpui_kit::{Image, ImageFormat};
 use weftleaf_core::{
     BufferRevision, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DocumentReadMode,
-    DocumentWriteOptions, ErrorCode, FilePreviewContent, LineEnding, LocalImageFormat,
-    OpenedDocument, OpenedFilePreview, OperationId, RecoveryDraftSummary, ResolvedLinkTarget,
-    SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, VaultId,
+    DocumentWriteOptions, ErrorCode, FilePreviewContent, ImageDimensions, LineEnding,
+    LocalImageFormat, OpenedDocument, OpenedFilePreview, OperationId, RecoveryDraftSummary,
+    ResolvedLinkTarget, SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, VaultId,
 };
 
 use crate::icons::WeftleafIcon;
@@ -922,6 +922,24 @@ impl SettingsSection {
     }
 }
 
+/// Payload for the full-window image lightbox modal preview.
+#[derive(Clone)]
+pub struct ImageLightboxState {
+    pub image: Arc<Image>,
+    pub title: String,
+    pub dimensions: Option<ImageDimensions>,
+}
+
+impl std::fmt::Debug for ImageLightboxState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageLightboxState")
+            .field("image_id", &self.image.id())
+            .field("title", &self.title)
+            .field("dimensions", &self.dimensions)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     QuickOpen,
@@ -929,6 +947,7 @@ pub enum ActiveOverlay {
     CommandPalette,
     Settings,
     VaultManager,
+    ImageLightbox(ImageLightboxState),
     AmbiguousLink {
         raw_target: String,
         candidates: Vec<ResolvedLinkTarget>,

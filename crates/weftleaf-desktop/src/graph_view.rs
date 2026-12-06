@@ -29,8 +29,8 @@ use weftleaf_core::{
 };
 
 use crate::graph_sim::{
-    GraphCamera, GraphFilterOptions, GraphInteraction, GraphSimulation, PointerAction, SimNodeKind,
-    matches_graph_query,
+    GraphCamera, GraphFilterOptions, GraphInteraction, GraphSimulation, LabelRect, PointerAction,
+    SimNodeKind, graph_label_alpha, graph_label_zoom_fade, matches_graph_query,
 };
 use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon};
 use crate::theme::{WeftleafPalette, radius};
@@ -2155,20 +2155,20 @@ fn paint_graph_canvas(
             window.paint_path(path, colors.edge_highlight);
         }
 
-        // 2. Paint nodes & labels in 3 z-order passes:
+        // 2. Paint node circles in 3 z-order passes so circles never paint over labels:
         //    Pass 0: dimmed / normal nodes
         //    Pass 1: highlighted neighbor nodes
         //    Pass 2: focused (hovered / dragged) node on top
-        let base_text_style = window.text_style();
-        let font_px = (11.5 * cam.zoom.sqrt()).clamp(9.5, 13.5);
-        let font_size = px(font_px);
-        let line_height = px(font_px * 1.3);
-        let large_graph = data.nodes.len() > 80;
-        let label_lod_alpha = if large_graph && cam.zoom < 0.55 {
-            ((cam.zoom - 0.25) / 0.30).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let zoom_fade = graph_label_zoom_fade(cam.zoom);
+
+        struct LabelCandidate {
+            idx: usize,
+            cx_px: f32,
+            cy_px: f32,
+            r: f32,
+            color: Hsla,
+        }
+        let mut label_candidates: Vec<LabelCandidate> = Vec::new();
 
         for pass in 0..3u8 {
             for (idx, node) in data.nodes.iter().enumerate() {
@@ -2265,35 +2265,80 @@ fn paint_graph_canvas(
                     BorderStyle::Solid,
                 ));
 
-                // Draw centered label beneath the node, honoring `text_opacity`.
-                let label_color = if node.is_focus {
+                if node.label.is_empty() {
+                    continue;
+                }
+
+                let base_label = if node.is_focus {
                     colors.label_focus
                 } else if data.has_focus {
                     if node.is_neighbor {
-                        colors.label_neighbor.opacity(data.text_opacity.max(0.75))
+                        colors.label_neighbor
                     } else {
-                        colors
-                            .label_dimmed
-                            .opacity(colors.label_dimmed.a * data.text_opacity)
+                        colors.label_dimmed
                     }
                 } else {
-                    let base = match node.kind {
+                    match node.kind {
                         SimNodeKind::Unresolved => colors.label_ghost,
                         SimNodeKind::Note | SimNodeKind::Tag | SimNodeKind::Attachment => {
                             colors.label_note
                         }
-                    };
-                    let lod = if large_graph && label_lod_alpha < 0.99 && node.degree < 4 {
-                        label_lod_alpha
-                    } else {
-                        1.0
-                    };
-                    base.opacity(base.a * data.text_opacity * lod)
+                    }
                 };
-
-                if label_color.a < 0.03 || node.label.is_empty() {
+                let alpha = graph_label_alpha(
+                    base_label.a,
+                    data.text_opacity,
+                    zoom_fade,
+                    data.has_focus,
+                    node.is_focus,
+                    node.is_neighbor,
+                );
+                if alpha < 0.03 {
                     continue;
                 }
+
+                let mut label_color = base_label;
+                label_color.a = alpha;
+                label_candidates.push(LabelCandidate {
+                    idx,
+                    cx_px,
+                    cy_px,
+                    r,
+                    color: label_color,
+                });
+            }
+        }
+
+        // 3. Paint surviving node labels after circles with priority-ordered screen-space
+        //    collision culling so labels fade cleanly when zoomed out and never pile up.
+        if !label_candidates.is_empty() {
+            let base_text_style = window.text_style();
+            let font_px = (11.5 * cam.zoom.sqrt()).clamp(9.5, 13.5);
+
+            label_candidates.sort_by(|a, b| {
+                let na = &data.nodes[a.idx];
+                let nb = &data.nodes[b.idx];
+                nb.is_focus
+                    .cmp(&na.is_focus)
+                    .then_with(|| nb.is_neighbor.cmp(&na.is_neighbor))
+                    .then_with(|| nb.is_current_doc.cmp(&na.is_current_doc))
+                    .then_with(|| nb.degree.cmp(&na.degree))
+                    .then_with(|| a.idx.cmp(&b.idx))
+            });
+
+            let mut placed_rects: Vec<LabelRect> = Vec::with_capacity(label_candidates.len());
+            let mut accepted_labels = Vec::with_capacity(label_candidates.len());
+
+            for cand in label_candidates {
+                let node = &data.nodes[cand.idx];
+                let item_font_px = if node.is_focus {
+                    font_px.max(11.0)
+                } else {
+                    font_px
+                };
+                let font_size = px(item_font_px);
+                let line_height_px = item_font_px * 1.3;
+                let line_height = px(line_height_px);
 
                 let font = Font {
                     family: base_text_style.font_family.clone(),
@@ -2309,7 +2354,7 @@ fn paint_graph_canvas(
                 let run = TextRun {
                     len: node.label.len(),
                     font,
-                    color: label_color,
+                    color: cand.color,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -2318,16 +2363,26 @@ fn paint_graph_canvas(
                     window
                         .text_system()
                         .shape_line(node.label.clone(), font_size, &[run], None);
-                let label_x = px(cx_px) - shaped.width * 0.5;
-                let label_y = px(cy_px + r + 4.5);
-                let _ = shaped.paint(
-                    point(label_x, label_y),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
+                let top_y = cand.cy_px + cand.r + 4.5;
+                let rect = LabelRect::from_centered_label(
+                    cand.cx_px,
+                    top_y,
+                    f32::from(shaped.width),
+                    line_height_px,
+                    4.0,
+                    2.0,
                 );
+                if !node.is_focus && placed_rects.iter().any(|existing| existing.overlaps(&rect)) {
+                    continue;
+                }
+                placed_rects.push(rect);
+                let label_x = px(cand.cx_px) - shaped.width * 0.5;
+                accepted_labels.push((shaped, point(label_x, px(top_y)), line_height));
+            }
+
+            // Paint lower-priority labels first so the focused label always sits on top.
+            for (shaped, origin, line_height) in accepted_labels.into_iter().rev() {
+                let _ = shaped.paint(origin, line_height, TextAlign::Left, None, window, cx);
             }
         }
     });

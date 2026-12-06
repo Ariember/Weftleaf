@@ -26,6 +26,96 @@ pub const MIN_ZOOM: f32 = 0.15;
 pub const MAX_ZOOM: f32 = 4.0;
 pub const DRAG_THRESHOLD_PX: f32 = 5.0;
 
+/// Below this camera zoom level, non-focused node labels are fully hidden so
+/// zoomed-out overviews stay clean without overlapping text.
+pub const LABEL_FADE_HIDE_ZOOM: f32 = 0.60;
+/// At or above this camera zoom level, node labels render at full configured opacity.
+pub const LABEL_FADE_FULL_ZOOM: f32 = 0.90;
+
+/// Returns a smooth `[0.0, 1.0]` visibility factor for graph node labels based on camera zoom.
+///
+/// Applies uniformly to all graph sizes and node degrees so zooming out smoothly fades labels
+/// away before they crowd together, while zooming in brings them back cleanly.
+pub fn graph_label_zoom_fade(zoom: f32) -> f32 {
+    if !zoom.is_finite() || zoom <= LABEL_FADE_HIDE_ZOOM {
+        return 0.0;
+    }
+    if zoom >= LABEL_FADE_FULL_ZOOM {
+        return 1.0;
+    }
+    let t = (zoom - LABEL_FADE_HIDE_ZOOM) / (LABEL_FADE_FULL_ZOOM - LABEL_FADE_HIDE_ZOOM);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes the effective opacity `[0.0, 1.0]` for a node label given focus state,
+/// configured `text_opacity`, and the zoom-based fade factor.
+///
+/// The actively hovered/dragged node (`is_focus`) always remains readable at full opacity
+/// even when zoomed far out; neighbor, dimmed, and normal labels all respect `zoom_fade`.
+pub fn graph_label_alpha(
+    base_alpha: f32,
+    text_opacity: f32,
+    zoom_fade: f32,
+    has_focus: bool,
+    is_focus: bool,
+    is_neighbor: bool,
+) -> f32 {
+    if is_focus {
+        return base_alpha.clamp(0.0, 1.0);
+    }
+    let zf = zoom_fade.clamp(0.0, 1.0);
+    if zf <= 0.0 {
+        return 0.0;
+    }
+    let to = text_opacity.clamp(0.0, 1.0);
+    if has_focus {
+        if is_neighbor {
+            (to.max(0.75) * zf).clamp(0.0, 1.0)
+        } else {
+            (base_alpha * to * zf).clamp(0.0, 1.0)
+        }
+    } else {
+        (base_alpha * to * zf).clamp(0.0, 1.0)
+    }
+}
+
+/// Screen-space bounding box (with breathing padding) used to prevent node labels
+/// from painting directly on top of higher-priority labels at intermediate zoom levels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelRect {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+impl LabelRect {
+    pub fn from_centered_label(
+        center_x: f32,
+        top_y: f32,
+        width: f32,
+        height: f32,
+        pad_x: f32,
+        pad_y: f32,
+    ) -> Self {
+        let half_w = width.max(0.0) * 0.5 + pad_x.max(0.0);
+        let py = pad_y.max(0.0);
+        Self {
+            min_x: center_x - half_w,
+            min_y: top_y - py,
+            max_x: center_x + half_w,
+            max_y: top_y + height.max(0.0) + py,
+        }
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.min_x < other.max_x
+            && self.max_x > other.min_x
+            && self.min_y < other.max_y
+            && self.max_y > other.min_y
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimNodeKind {
     Note,
@@ -1574,5 +1664,66 @@ mod tests {
             sim.step();
         }
         assert!(sim.nodes.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
+    }
+
+    #[test]
+    fn label_zoom_fade_hides_when_zoomed_out_and_ramps_smoothly() {
+        assert_eq!(graph_label_zoom_fade(f32::NAN), 0.0);
+        assert_eq!(graph_label_zoom_fade(-1.0), 0.0);
+        assert_eq!(graph_label_zoom_fade(MIN_ZOOM), 0.0);
+        assert_eq!(graph_label_zoom_fade(LABEL_FADE_HIDE_ZOOM), 0.0);
+        assert_eq!(graph_label_zoom_fade(LABEL_FADE_FULL_ZOOM), 1.0);
+        assert_eq!(graph_label_zoom_fade(1.5), 1.0);
+
+        let mid_low = graph_label_zoom_fade(0.68);
+        let mid = graph_label_zoom_fade(0.75);
+        let mid_high = graph_label_zoom_fade(0.82);
+        assert!(mid_low > 0.0 && mid_low < mid);
+        assert!((mid - 0.5).abs() < 1e-4);
+        assert!(mid < mid_high && mid_high < 1.0);
+    }
+
+    #[test]
+    fn label_alpha_keeps_focused_node_visible_while_hiding_others_when_zoomed_out() {
+        let zoomed_out = graph_label_zoom_fade(0.45);
+        assert_eq!(zoomed_out, 0.0);
+
+        // Focused node stays fully visible even when zoomed far out or text_opacity is 0.
+        assert_eq!(
+            graph_label_alpha(1.0, 0.0, zoomed_out, true, true, false),
+            1.0
+        );
+        // Normal, neighbor, and dimmed nodes all hide cleanly when zoomed out.
+        assert_eq!(
+            graph_label_alpha(1.0, 0.85, zoomed_out, false, false, false),
+            0.0
+        );
+        assert_eq!(
+            graph_label_alpha(1.0, 0.85, zoomed_out, true, false, true),
+            0.0
+        );
+        assert_eq!(
+            graph_label_alpha(0.18, 0.85, zoomed_out, true, false, false),
+            0.0
+        );
+
+        // When zoomed in, normal/neighbor/dimmed labels respect text_opacity.
+        let zoomed_in = graph_label_zoom_fade(1.0);
+        assert_eq!(zoomed_in, 1.0);
+        assert!((graph_label_alpha(1.0, 0.85, zoomed_in, false, false, false) - 0.85).abs() < 1e-5);
+        assert!((graph_label_alpha(1.0, 0.50, zoomed_in, true, false, true) - 0.75).abs() < 1e-5);
+        assert!((graph_label_alpha(0.20, 0.85, zoomed_in, true, false, false) - 0.17).abs() < 1e-5);
+    }
+
+    #[test]
+    fn label_rect_detects_overlap_with_padding() {
+        let a = LabelRect::from_centered_label(100.0, 50.0, 60.0, 14.0, 4.0, 2.0);
+        let overlapping = LabelRect::from_centered_label(140.0, 54.0, 60.0, 14.0, 4.0, 2.0);
+        let separate_x = LabelRect::from_centered_label(180.0, 50.0, 60.0, 14.0, 4.0, 2.0);
+        let separate_y = LabelRect::from_centered_label(100.0, 72.0, 60.0, 14.0, 4.0, 2.0);
+
+        assert!(a.overlaps(&overlapping));
+        assert!(!a.overlaps(&separate_x));
+        assert!(!a.overlaps(&separate_y));
     }
 }

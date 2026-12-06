@@ -61,3 +61,17 @@
   - `cargo tree -p weftleaf-cli --locked --depth 1`：通过（仍仅依赖 `clap` / `serde_json` / `tokio` / `weftleaf-core` / `weftleaf-protocol`，零 GPUI/SQLite）
   - 独立临时 profile 实机冒烟启动 `weftleaf.exe --mode graph` 与 `weftleaf.exe --file assets/weftleaf-mark.png`（连接最新 `weftleafd.exe`）：均正常展示并干净退出，后台日志零 IPC 错误；实时检查运行中的 `weftleaf-ui-dev` 后台（`weftleaf-cli status/diagnostics --json`）确认 `index_state = ready`、`indexed_sources = 7`、`recoverable_warnings = []`。
   - 人工在当前窗口内点击关系图谱与图片文件的视觉交互与多档 DPI 缩放表现仍需用户真机确认。
+
+## 补充优化：关系图谱缩小时自动隐藏节点名称与防重叠裁剪（2026-12-06）
+
+- **问题根因**：`graph_view.rs` 原有 LOD 仅在节点数超过 80 且节点连接度 `< 4` 时才于 `cam.zoom < 0.55` 淡出文字，且 `has_focus` 下的 `label_dimmed` 未乘以缩放淡出系数；同时字号下限锁定在 `9.5px`，导致中小型图谱和高连接度节点在缩小后仍密集展示全量名称，造成严重文字挤压。
+- **改动内容**：
+  1. `crates/weftleaf-desktop/src/graph_sim.rs` 新增面向全图谱的平滑缩放淡出函数 `graph_label_zoom_fade`（`LABEL_FADE_HIDE_ZOOM = 0.60` 以下完全隐藏，`0.60..=0.90` 三次 smoothstep 平滑过渡，`0.90` 以上保持完整配置透明度）、`graph_label_alpha`（悬停/拖拽焦点节点在任意缩放比例下始终以完整透明度显示，普通/邻接/淡化节点统一遵循缩放淡出）及 `LabelRect` 屏幕空间碰撞包围盒。
+  2. `crates/weftleaf-desktop/src/graph_view.rs` 调整 `paint_graph_canvas` 为先按 3 层 z-order 绘制所有节点圆与光晕，再按「焦点节点 → 邻接节点 → 当前文档 → 高连接度节点 → 稳定索引」顺序对可见标签执行屏幕空间防重叠裁剪与逆序绘制（焦点节点永不裁剪且字号下限提升至 `11.0px`）；缩小到隐藏阈值以下且无悬停时直接跳过全部文本排版。
+  3. 新增 3 项单元测试覆盖缩放淡出边界/单调性/NaN 保护、悬停与缩小状态透明度及 `LabelRect` 带边距碰撞判定。
+- **实测结果**：
+  - `rustfmt --edition 2024 --check crates/weftleaf-desktop/src/graph_sim.rs crates/weftleaf-desktop/src/graph_view.rs`：通过
+  - `cargo build -p weftleaf-desktop --locked`：通过（零 warning）
+  - `cargo test -p weftleaf-desktop --locked`：**97/97 通过**（1 项需联网单测 ignored，含新增 3 项图谱标签淡出与碰撞单测）
+  - `cargo clippy --no-deps -p weftleaf-desktop --all-targets --locked -- -D warnings`：`graph_sim.rs` 与 `graph_view.rs` 零 warning（既有未改动文件 `inline_edit.rs` 存在 4 处 `collapsible_if`）
+  - Windows 真机滚轮缩放淡入淡出视觉、悬停显示焦点标签交互手感与多档 DPI 缩放表现：**未验证**（需在真机窗口实操复核）。

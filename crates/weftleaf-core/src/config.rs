@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::shortcuts::ShortcutSettings;
 use crate::update::{AutoUpdateMode, UpdateDownloadSource};
 
 pub const UI_FONT_SIZE_MIN: f32 = 12.0;
@@ -213,6 +214,8 @@ pub struct UserConfig {
     pub sidebar_open: bool,
     #[serde(default)]
     pub graph: GraphSettings,
+    #[serde(default)]
+    pub shortcuts: ShortcutSettings,
 }
 
 impl Default for UserConfig {
@@ -254,6 +257,7 @@ impl Default for UserConfig {
             window_height: None,
             sidebar_open: true,
             graph: GraphSettings::default(),
+            shortcuts: ShortcutSettings::default(),
         }
     }
 }
@@ -355,6 +359,7 @@ impl UserConfig {
             self.window_height = None;
         }
         self.graph.sanitize();
+        self.shortcuts.sanitize();
     }
 
     pub fn sanitized(&self) -> Self {

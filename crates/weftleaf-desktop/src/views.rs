@@ -26,9 +26,9 @@ use weftleaf_core::{
     LinkResolutionStatus, LocateSourceRequest, LocateSourceResponse, MemoryKind, NoteMetadata,
     OperationId, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, QuickOpenItem, QuickOpenRequest,
     RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SearchHit, SearchNotesRequest,
-    SourceId, SourceRange, SourceRevision, TagSummary, UserConfig, VaultId, VaultKind,
-    VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path, render_memory_markdown,
-    strip_canvas_ext,
+    SourceId, SourceRange, SourceRevision, TagSummary, UI_ZOOM_MAX, UI_ZOOM_MIN, UserConfig,
+    VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
+    render_memory_markdown, strip_canvas_ext,
 };
 use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
 
@@ -36,9 +36,23 @@ use crate::ai_bindings_ui::AiBindingsState;
 use crate::canvas_state::CanvasSession;
 use crate::canvas_view::CanvasUiState;
 use crate::commands::{
-    CloseOverlay, CloseTab, CommandPalette, GlobalSearch, NavigateBack, NavigateForward,
-    NewDocument, NewTab, NextTab, OpenSettings, OpenVaultDialog, PrevTab, QuickOpen, SaveDocument,
-    ToggleGraph, ToggleInspector, TogglePreviewMode, ToggleSidebar,
+    CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseTab, CloseTabsToRight,
+    CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme, DecreaseFontSize,
+    DuplicateActiveNote, DuplicateTab, FocusSidebarFilter, GlobalSearch, IncreaseFontSize,
+    InsertBlockquote, InsertBold, InsertBulletList, InsertCodeBlock, InsertHeading1,
+    InsertHeading2, InsertHeading3, InsertHorizontalRule, InsertInlineCode, InsertItalic,
+    InsertLink, InsertOrderedList, InsertStrikethrough, InsertTaskItem, InsertWikilink,
+    InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline, InspectorTabProperties,
+    InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview, ModeSource, ModeSplit,
+    NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
+    OpenSettings, OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen,
+    QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize,
+    RevealInExplorer, RevealInSidebar, SaveDocument, SidebarTabFiles, SidebarTabTags,
+    SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight,
+    ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode,
+    ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap,
+    ToggleVaultSwitcher, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi, apply_keybindings,
+    effective_shortcut_label_display,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -53,13 +67,14 @@ use crate::memory_ui::{MemoryGovernanceState, WorkspaceDomain};
 use crate::outline::{
     RIGHT_SIDEBAR_WIDTH, ancestor_indices_of, build_outline_tree, first_matching_heading,
 };
-use crate::overlays::{filter_palette_commands, should_open_selected_search_hit};
+use crate::overlays::{filter_palette_commands_with_shortcuts, should_open_selected_search_hit};
 use crate::preview::{ImageCache, PreviewCache};
 use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::settings_panel::SettingsViewState;
 use crate::sidebar_import::SidebarDropHover;
 use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
+use crate::tabs_ui::{build_note_copy_path, build_wikilink_text};
 use crate::theme::{
     ThemePreference, ThemePreset, WeftleafPalette, apply_theme, radius, resolve_text_font, ui_rem,
 };
@@ -298,8 +313,7 @@ impl WeftleafApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入并开始搜索…"));
         let outline_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选标题…"));
-        let inspector_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
+        let inspector_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
         let quick_open_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入文件名、路径、标题或标签…"));
         let search_input = cx.new(|cx| {
@@ -441,7 +455,8 @@ impl WeftleafApp {
                     }
                     InputEvent::PressEnter { .. } => {
                         let q = view.command_input.read(cx).value().to_string();
-                        let filtered = filter_palette_commands(&q);
+                        let filtered =
+                            filter_palette_commands_with_shortcuts(&q, &view.user_config.shortcuts);
                         if let Some(selected) = filtered
                             .get(view.command_selected)
                             .or_else(|| filtered.first())
@@ -493,6 +508,17 @@ impl WeftleafApp {
                 view.user_config.window_width = Some(w);
                 view.user_config.window_height = Some(h);
                 view.persist_user_config(cx);
+            }
+        });
+
+        let weak_for_shortcuts = cx.entity().downgrade();
+        let shortcut_intercept_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            let mut consumed = false;
+            let _ = weak_for_shortcuts.update(cx, |view, cx| {
+                consumed = view.handle_shortcut_keystroke_intercept(&event.keystroke, window, cx);
+            });
+            if consumed {
+                cx.stop_propagation();
             }
         });
 
@@ -665,6 +691,7 @@ impl WeftleafApp {
                 appearance_sub,
                 activation_sub,
                 bounds_sub,
+                shortcut_intercept_sub,
             ],
         };
 
@@ -734,6 +761,7 @@ impl WeftleafApp {
                             vault_to_open = loaded.config.last_vault_path.clone();
                         }
                         view.user_config = loaded.config;
+                        apply_keybindings(&view.user_config.shortcuts, cx);
                         view.settings
                             .sync_from_config(&view.user_config, window, cx);
                         view.sync_graph_controls_from_config(window, cx);
@@ -922,6 +950,7 @@ impl WeftleafApp {
         self.active_overlay = Some(ActiveOverlay::Settings);
         self.settings.active_font_picker = None;
         self.settings.active_release_notes = false;
+        self.settings.cancel_shortcut_listening();
         self.settings
             .sync_from_config(&self.user_config, window, cx);
         self.settings_reset_confirm = false;
@@ -937,6 +966,7 @@ impl WeftleafApp {
     pub(crate) fn close_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.active_font_picker = None;
         self.settings.active_release_notes = false;
+        self.settings.cancel_shortcut_listening();
         self.settings_reset_confirm = false;
         self.vault_manager.page = VaultManagerPage::Home;
         self.vault_manager.error_message = None;
@@ -1014,6 +1044,7 @@ impl WeftleafApp {
         if !self.user_config.recovery_drafts_enabled {
             self._recovery_task = None;
         }
+        apply_keybindings(&self.user_config.shortcuts, cx);
         if persist {
             self.persist_user_config(cx);
         }
@@ -1050,6 +1081,168 @@ impl WeftleafApp {
         self.apply_runtime_preferences(window, cx);
     }
 
+    pub(crate) fn reset_note_font_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = UserConfig::default();
+        self.user_config.editor_font_size = defaults.editor_font_size;
+        self.user_config.preview_font_size = defaults.preview_font_size;
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
+        self.apply_runtime_preferences(window, cx);
+    }
+
+    pub(crate) fn adjust_ui_zoom(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = ((self.user_config.ui_zoom + delta) * 20.0).round() / 20.0;
+        let clamped = next.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+        if (clamped - self.user_config.ui_zoom).abs() < 0.005 {
+            return;
+        }
+        self.user_config.ui_zoom = clamped;
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
+        self.apply_runtime_preferences(window, cx);
+    }
+
+    pub(crate) fn reset_ui_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_config.ui_zoom = UserConfig::default().ui_zoom;
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
+        self.apply_runtime_preferences(window, cx);
+    }
+
+    pub(crate) fn toggle_editor_line_numbers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_config.editor_line_numbers = !self.user_config.editor_line_numbers;
+        self.apply_runtime_preferences(window, cx);
+    }
+
+    pub(crate) fn toggle_editor_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.user_config.editor_soft_wrap = !self.user_config.editor_soft_wrap;
+        self.apply_runtime_preferences(window, cx);
+    }
+
+    pub(crate) fn open_settings_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_inline_block_edit();
+        self.settings.active_font_picker = None;
+        self.settings.active_release_notes = false;
+        self.settings.cancel_shortcut_listening();
+        self.settings_reset_confirm = false;
+        self.settings_section = SettingsSection::Shortcuts;
+        self.active_overlay = Some(ActiveOverlay::Settings);
+        self.settings
+            .sync_from_config(&self.user_config, window, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn switch_tab_edge(
+        &mut self,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_id = if first {
+            self.tabs.tabs().first().map(|t| t.id)
+        } else {
+            self.tabs.tabs().last().map(|t| t.id)
+        };
+        if let Some(id) = target_id {
+            self.request_switch_tab(id, window, cx);
+        }
+    }
+
+    pub(crate) fn focus_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.user_config.sidebar_open = true;
+            self.persist_user_config(cx);
+        }
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_filter_input.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.user_config.sidebar_open = true;
+            self.persist_user_config(cx);
+        }
+        self.sidebar_tab = tab;
+        cx.notify();
+    }
+
+    pub(crate) fn open_inspector_tab(
+        &mut self,
+        tab: InspectorTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.inspector_open {
+            self.inspector_open = true;
+            self.user_config.inspector_open = true;
+            self.persist_user_config(cx);
+        }
+        self.set_inspector_tab(tab, window, cx);
+    }
+
+    fn can_edit_markdown_now(&self) -> bool {
+        !self.graph_open
+            && self.active_overlay.is_none()
+            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split)
+            && self.session.as_ref().is_some_and(|s| !s.is_readonly())
+    }
+
+    pub(crate) fn apply_editor_wrap(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit_markdown_now() {
+            return;
+        }
+        self.editor
+            .wrap_selection_or_insert(prefix, suffix, placeholder, window, cx);
+    }
+
+    pub(crate) fn apply_editor_line_prefix(
+        &mut self,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit_markdown_now() {
+            return;
+        }
+        self.editor.toggle_line_prefix(prefix, window, cx);
+    }
+
+    pub(crate) fn apply_editor_snippet(
+        &mut self,
+        snippet: &str,
+        select_subrange: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit_markdown_now() {
+            return;
+        }
+        self.editor
+            .insert_markdown_snippet(snippet, select_subrange, window, cx);
+    }
+
     pub(crate) fn reset_settings_to_defaults(
         &mut self,
         window: &mut Window,
@@ -1062,6 +1255,7 @@ impl WeftleafApp {
         self.sidebar_open = self.user_config.sidebar_open;
         self.inspector_open = self.user_config.inspector_open;
         self.settings.active_font_picker = None;
+        self.settings.cancel_shortcut_listening();
         self.settings_reset_confirm = false;
         self.settings
             .sync_from_config(&self.user_config, window, cx);
@@ -3667,10 +3861,12 @@ impl WeftleafApp {
                                     )
                                     .selected(!on_tags)
                                     .when(!on_tags, |b| b.text_color(p.icon_active))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.sidebar_tab = SidebarTab::Files;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            view.sidebar_tab = SidebarTab::Files;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     toolbar_icon_button(
@@ -3679,9 +3875,11 @@ impl WeftleafApp {
                                         "全库搜索 (Ctrl+Shift+F)",
                                     )
                                     .disabled(!has_vault)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_global_search(None, window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.open_global_search(None, window, cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     toolbar_icon_button(
@@ -3692,13 +3890,17 @@ impl WeftleafApp {
                                     .selected(on_tags)
                                     .when(on_tags, |b| b.text_color(p.icon_active))
                                     .disabled(!has_vault)
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.sidebar_tab = SidebarTab::Tags;
-                                        if let Some(vid) = view.vault.as_ref().map(|v| v.vault_id) {
-                                            view.load_vault_tags(vid, window, cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.sidebar_tab = SidebarTab::Tags;
+                                            if let Some(vid) =
+                                                view.vault.as_ref().map(|v| v.vault_id)
+                                            {
+                                                view.load_vault_tags(vid, window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         )
                         .child(
@@ -3733,10 +3935,7 @@ impl WeftleafApp {
                 let is_active = self.inspector_tab == tab;
                 let tooltip = match tab {
                     InspectorTab::Backlinks => {
-                        let count = self
-                            .note_metadata
-                            .as_ref()
-                            .map_or(0, |m| m.backlinks.len());
+                        let count = self.note_metadata.as_ref().map_or(0, |m| m.backlinks.len());
                         if count > 0 {
                             format!("{}（{}）", tab.label(), count)
                         } else {
@@ -5534,7 +5733,7 @@ pub(crate) fn app_logo(size: f32) -> impl IntoElement {
     img(APP_LOGO.clone()).size(px(size)).flex_none()
 }
 
-pub(crate) fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoElement {
+pub(crate) fn kbd_hint(keys: impl Into<SharedString>, p: WeftleafPalette) -> impl IntoElement {
     div()
         .flex_none()
         .px(px(6.0))
@@ -5544,10 +5743,14 @@ pub(crate) fn kbd_hint(keys: &'static str, p: WeftleafPalette) -> impl IntoEleme
         .bg(p.surface)
         .text_size(ui_rem(10.5))
         .text_color(p.text_secondary)
-        .child(keys)
+        .child(keys.into())
 }
 
-fn shortcut_hint(keys: &'static str, label: &'static str, p: WeftleafPalette) -> impl IntoElement {
+fn shortcut_hint(
+    keys: impl Into<SharedString>,
+    label: &'static str,
+    p: WeftleafPalette,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -5756,6 +5959,241 @@ impl Render for WeftleafApp {
             }))
             .on_action(cx.listener(|view, _: &OpenSettings, window, cx| {
                 view.open_settings_panel(window, cx);
+            }))
+            // ── Notes & Files ──
+            .on_action(cx.listener(|view, _: &NewCanvas, window, cx| {
+                view.create_untitled_canvas(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &DuplicateActiveNote, window, cx| {
+                if let Some(path) = view.active_path().map(str::to_string) {
+                    view.duplicate_note_file(path, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ReloadActiveTab, window, cx| {
+                if let Some(id) = view.tabs.active_id() {
+                    view.reload_tab_from_disk(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &RevealInSidebar, window, cx| {
+                if let Some(path) = view.active_path().map(str::to_string) {
+                    view.reveal_path_in_sidebar(path, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &RevealInExplorer, _, cx| {
+                if let Some(path) = view.active_path().map(str::to_string) {
+                    view.reveal_vault_path_in_os(&path, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &OpenWithSystem, _, cx| {
+                if let Some(path) = view.active_path().map(str::to_string) {
+                    view.open_vault_path_with_system(&path, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &CopyRelativePath, _, cx| {
+                if let Some(path) = view.active_path().map(str::to_string) {
+                    let formatted = build_note_copy_path(&path);
+                    view.copy_text_with_notice(formatted, "已复制相对路径", cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &CopyWikilink, _, cx| {
+                if let Some(path) = view.active_path().map(str::to_string) {
+                    let link = build_wikilink_text(&path);
+                    view.copy_text_with_notice(link, "已复制双链", cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &RefreshFileTree, window, cx| {
+                view.refresh_file_tree(window, cx);
+            }))
+            // ── Tabs ──
+            .on_action(cx.listener(|view, _: &CloseOtherTabs, window, cx| {
+                if let Some(id) = view.tabs.active_id() {
+                    view.request_close_other_tabs(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &CloseTabsToRight, window, cx| {
+                if let Some(id) = view.tabs.active_id() {
+                    view.request_close_tabs_to_right(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &CloseAllTabs, window, cx| {
+                view.request_close_all_tabs(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &TogglePinTab, _, cx| {
+                if let Some(id) = view.tabs.active_id() {
+                    view.toggle_pin_tab(id, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &DuplicateTab, window, cx| {
+                if let Some(id) = view.tabs.active_id() {
+                    view.duplicate_tab_action(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &SwitchFirstTab, window, cx| {
+                view.switch_tab_edge(true, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SwitchLastTab, window, cx| {
+                view.switch_tab_edge(false, window, cx);
+            }))
+            // ── View & Layout ──
+            .on_action(cx.listener(|view, _: &ModeSource, window, cx| {
+                view.set_view_mode(ViewMode::Source, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ModeSplit, window, cx| {
+                view.set_view_mode(ViewMode::Split, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ModePreview, window, cx| {
+                view.set_view_mode(ViewMode::Preview, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleMermaidMode, _, cx| {
+                view.set_mermaid_preview_mode(view.mermaid_preview_mode.toggle(), cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleOutlineSearch, window, cx| {
+                view.toggle_outline_search(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &LocateActiveHeading, window, cx| {
+                view.locate_active_outline_heading(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &FocusSidebarFilter, window, cx| {
+                view.focus_sidebar_filter(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SidebarTabFiles, _, cx| {
+                view.select_sidebar_tab(SidebarTab::Files, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SidebarTabTags, _, cx| {
+                view.select_sidebar_tab(SidebarTab::Tags, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InspectorTabOutline, window, cx| {
+                view.open_inspector_tab(InspectorTab::Outline, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InspectorTabBacklinks, window, cx| {
+                view.open_inspector_tab(InspectorTab::Backlinks, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InspectorTabOutgoingLinks, window, cx| {
+                view.open_inspector_tab(InspectorTab::OutgoingLinks, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InspectorTabTags, window, cx| {
+                view.open_inspector_tab(InspectorTab::Tags, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InspectorTabProperties, window, cx| {
+                view.open_inspector_tab(InspectorTab::Properties, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleLineNumbers, window, cx| {
+                view.toggle_editor_line_numbers(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleSoftWrap, window, cx| {
+                view.toggle_editor_soft_wrap(window, cx);
+            }))
+            // ── Editor Markdown Formatting ──
+            .on_action(cx.listener(|view, _: &InsertBold, window, cx| {
+                view.apply_editor_wrap("**", "**", "粗体文本", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertItalic, window, cx| {
+                view.apply_editor_wrap("*", "*", "斜体文本", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertStrikethrough, window, cx| {
+                view.apply_editor_wrap("~~", "~~", "删除线", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertInlineCode, window, cx| {
+                view.apply_editor_wrap("`", "`", "code", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertCodeBlock, window, cx| {
+                view.apply_editor_snippet("```\n\n```", Some(4..4), window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertWikilink, window, cx| {
+                view.apply_editor_wrap("[[", "]]", "笔记名", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertLink, window, cx| {
+                view.apply_editor_wrap("[", "](https://)", "链接文本", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertHeading1, window, cx| {
+                view.apply_editor_line_prefix("# ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertHeading2, window, cx| {
+                view.apply_editor_line_prefix("## ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertHeading3, window, cx| {
+                view.apply_editor_line_prefix("### ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertBulletList, window, cx| {
+                view.apply_editor_line_prefix("- ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertOrderedList, window, cx| {
+                view.apply_editor_line_prefix("1. ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertTaskItem, window, cx| {
+                view.apply_editor_line_prefix("- [ ] ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertBlockquote, window, cx| {
+                view.apply_editor_line_prefix("> ", window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &InsertHorizontalRule, window, cx| {
+                view.apply_editor_snippet("\n---\n", None, window, cx);
+            }))
+            // ── Appearance & Zoom ──
+            .on_action(cx.listener(|view, _: &CycleTheme, window, cx| {
+                view.cycle_theme(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ThemeLight, window, cx| {
+                view.set_theme_preference(ThemePreference::Light, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ThemeDark, window, cx| {
+                view.set_theme_preference(ThemePreference::Dark, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ThemeSystem, window, cx| {
+                view.set_theme_preference(ThemePreference::System, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &IncreaseFontSize, window, cx| {
+                view.adjust_note_font_size(1.0, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &DecreaseFontSize, window, cx| {
+                view.adjust_note_font_size(-1.0, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ResetFontSize, window, cx| {
+                view.reset_note_font_size(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ZoomInUi, window, cx| {
+                view.adjust_ui_zoom(0.05, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ZoomOutUi, window, cx| {
+                view.adjust_ui_zoom(-0.05, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ZoomResetUi, window, cx| {
+                view.reset_ui_zoom(window, cx);
+            }))
+            // ── Vault, AI Memory & System ──
+            .on_action(cx.listener(|view, _: &ManageVaults, window, cx| {
+                view.open_vault_manager(VaultManagerPage::Home, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleVaultSwitcher, window, cx| {
+                view.toggle_vault_switcher(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SwitchDomainNotes, window, cx| {
+                view.switch_workspace_domain(WorkspaceDomain::Notes, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SwitchDomainMemory, window, cx| {
+                view.switch_workspace_domain(WorkspaceDomain::Memory, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenAiMemoryBindings, window, cx| {
+                view.open_settings_ai_bindings(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenShortcutsSettings, window, cx| {
+                view.open_settings_shortcuts(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &TriggerIndexScan, window, cx| {
+                view.trigger_active_vault_scan(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &RebuildIndex, window, cx| {
+                view.rebuild_active_vault_index(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &RefreshDaemon, _, cx| {
+                view.refresh_daemon_status(cx);
+            }))
+            .on_action(cx.listener(|view, _: &CheckForUpdates, window, cx| {
+                view.open_settings_about_updates(window, cx);
+                view.check_for_updates(true, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &QuitAll, window, cx| {
+                view.request_full_quit(window, cx);
             }))
             .on_action(cx.listener(|view, _: &CloseOverlay, window, cx| {
                 if view.vault_switcher_open {
@@ -6236,40 +6674,47 @@ impl Render for WeftleafApp {
                                                             ),
                                                     )
                                                 })
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .gap(px(18.0))
-                                                        .mt(px(10.0))
-                                                        .text_size(ui_rem(12.0))
-                                                        .text_color(p.text_secondary)
-                                                        .child(shortcut_hint(
-                                                            "Ctrl P / K",
-                                                            "快速打开",
-                                                            p,
-                                                        ))
-                                                        .child(shortcut_hint(
-                                                            "Ctrl G",
-                                                            "关系图谱",
-                                                            p,
-                                                        ))
-                                                        .child(shortcut_hint(
-                                                            "Ctrl Shift F",
-                                                            "全库搜索",
-                                                            p,
-                                                        ))
-                                                        .child(shortcut_hint(
-                                                            "Ctrl N",
-                                                            "新建笔记",
-                                                            p,
-                                                        ))
-                                                        .child(shortcut_hint(
-                                                            "Ctrl Shift P",
-                                                            "命令面板",
-                                                            p,
-                                                        )),
-                                                ),
+                                                .when(self.user_config.shortcuts.enabled, |el| {
+                                                    let hints = [
+                                                        ("quick_open", "快速打开"),
+                                                        ("toggle_graph", "关系图谱"),
+                                                        ("global_search", "全库搜索"),
+                                                        ("new_document", "新建笔记"),
+                                                        ("command_palette", "命令面板"),
+                                                    ];
+                                                    let active_hints: Vec<(String, &'static str)> = hints
+                                                        .into_iter()
+                                                        .filter_map(|(id, label)| {
+                                                            effective_shortcut_label_display(
+                                                                &self.user_config.shortcuts,
+                                                                id,
+                                                            )
+                                                            .map(|keys| (keys, label))
+                                                        })
+                                                        .collect();
+                                                    el.when(!active_hints.is_empty(), |row_el| {
+                                                        row_el.child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .flex_wrap()
+                                                                .justify_center()
+                                                                .gap(px(18.0))
+                                                                .mt(px(10.0))
+                                                                .text_size(ui_rem(12.0))
+                                                                .text_color(p.text_secondary)
+                                                                .children(
+                                                                    active_hints.into_iter().map(
+                                                                        |(keys, label)| {
+                                                                            shortcut_hint(
+                                                                                keys, label, p,
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    })
+                                                }),
                                         )
                                     },
                                 )

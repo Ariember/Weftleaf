@@ -40,6 +40,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "window_height",
     "sidebar_open",
     "graph",
+    "shortcuts",
 ];
 
 /// Loads TOML user configuration and explicitly surfaces unknown keys instead of silently ignoring them.
@@ -235,6 +236,17 @@ mod tests {
                 repel_force: 12.5,
                 link_force: 0.85,
                 link_distance: 240.0,
+            },
+            shortcuts: weftleaf_core::ShortcutSettings {
+                enabled: false,
+                overrides: std::collections::BTreeMap::from([
+                    (
+                        "save_document".to_string(),
+                        vec!["ctrl-shift-s".to_string()],
+                    ),
+                    ("insert_bold".to_string(), vec!["ctrl-shift-b".to_string()]),
+                    ("toggle_graph".to_string(), vec![]),
+                ]),
             },
             ..UserConfig::default()
         };

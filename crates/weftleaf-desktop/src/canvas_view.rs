@@ -1130,38 +1130,40 @@ impl WeftleafApp {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
+        let shortcuts_enabled = self.user_config.shortcuts.enabled;
 
         let mut handled = false;
         let mut mutated = false;
 
-        if ctrl && key.eq_ignore_ascii_case("z") && !shift {
+        if shortcuts_enabled && ctrl && key.eq_ignore_ascii_case("z") && !shift {
             if let Some(canvas) = self.canvas_session.as_mut() {
                 mutated = canvas.undo();
                 handled = true;
             }
-        } else if (ctrl && key.eq_ignore_ascii_case("y"))
-            || (ctrl && shift && key.eq_ignore_ascii_case("z"))
+        } else if shortcuts_enabled
+            && ((ctrl && key.eq_ignore_ascii_case("y"))
+                || (ctrl && shift && key.eq_ignore_ascii_case("z")))
         {
             if let Some(canvas) = self.canvas_session.as_mut() {
                 mutated = canvas.redo();
                 handled = true;
             }
-        } else if ctrl && key.eq_ignore_ascii_case("d") {
+        } else if shortcuts_enabled && ctrl && key.eq_ignore_ascii_case("d") {
             if let Some(canvas) = self.canvas_session.as_mut() {
                 mutated = canvas.duplicate_selection();
                 handled = true;
             }
-        } else if ctrl && key.eq_ignore_ascii_case("a") {
+        } else if shortcuts_enabled && ctrl && key.eq_ignore_ascii_case("a") {
             if let Some(canvas) = self.canvas_session.as_mut() {
                 canvas.select_all();
                 handled = true;
             }
-        } else if ctrl && key == "0" {
+        } else if shortcuts_enabled && ctrl && key == "0" {
             if let Some(canvas) = self.canvas_session.as_mut() {
                 canvas.camera.zoom = 1.0;
                 handled = true;
             }
-        } else if (ctrl || shift) && key == "1" {
+        } else if shortcuts_enabled && (ctrl || shift) && key == "1" {
             let (vw, vh) = self.canvas_ui.viewport_size();
             if let Some(canvas) = self.canvas_session.as_mut() {
                 canvas.fit_to_content(vw, vh);

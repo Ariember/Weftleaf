@@ -191,7 +191,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale("zh-CN");
-            commands::register_keybindings(cx);
+            commands::init_keybindings(cx);
             cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
                     cx.quit();

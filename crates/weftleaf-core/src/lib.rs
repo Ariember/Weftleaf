@@ -9,6 +9,7 @@ pub mod markdown;
 pub mod memory;
 pub mod model;
 pub mod ports;
+pub mod shortcuts;
 pub mod status;
 pub mod text;
 pub mod tokenizer;
@@ -90,6 +91,11 @@ pub use model::{
     ProjectId, RequestId, RuleId, SnapshotId, SourceId, SourceRevision, TextEncodingInfo, VaultId,
 };
 pub use ports::{VaultIndexPort, VaultMemoryPort, VaultStoragePort};
+pub use shortcuts::{
+    ParsedKeystroke, SHORTCUT_MAX_BINDINGS_PER_COMMAND, SHORTCUT_MAX_OVERRIDE_ENTRIES,
+    ShortcutSettings, canonicalize_keystroke, format_keystroke_compact, format_keystroke_display,
+    is_function_key_name, is_safe_assignable_keystroke, parse_keystroke,
+};
 pub use status::{DaemonStatus, DiagnosticsReport, HealthInfo};
 pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,

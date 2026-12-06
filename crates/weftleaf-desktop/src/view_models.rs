@@ -901,7 +901,7 @@ impl SettingsSection {
             Self::AiAndMemory => {
                 "统一记忆库存放位置、全局与项目分区、AI 写入策略（手动/自主决策）及 MCP 绑定"
             }
-            Self::Shortcuts => "按使用场景分组的全局与编辑器常用快捷键",
+            Self::Shortcuts => "全局快捷键开关、自定义组合键绑定、冲突检测与按条件筛选",
         }
     }
 }

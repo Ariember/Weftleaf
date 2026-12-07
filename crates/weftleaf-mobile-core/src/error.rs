@@ -2,82 +2,85 @@ use thiserror::Error;
 use weftleaf_core::{CoreError, ErrorCode};
 
 /// Stable FFI error surfaced to Kotlin/Swift callers via UniFFI.
+///
+/// Field is named `detail` (not `message`) so UniFFI's generated Kotlin `Exception` subclasses
+/// do not collide with `kotlin.Throwable.message`.
 #[derive(Debug, Clone, PartialEq, Eq, Error, uniffi::Error)]
 pub enum MobileError {
-    #[error("not found: {message}")]
-    NotFound { message: String },
-    #[error("permission denied: {message}")]
-    PermissionDenied { message: String },
-    #[error("invalid path or input: {message}")]
-    InvalidPath { message: String },
-    #[error("unsupported encoding: {message}")]
-    UnsupportedEncoding { message: String },
-    #[error("content too large: {message}")]
-    TooLarge { message: String },
-    #[error("revision conflict: {message}")]
-    RevisionConflict { message: String },
-    #[error("stale revision: {message}")]
-    StaleRevision { message: String },
-    #[error("engine busy or closed: {message}")]
-    Busy { message: String },
-    #[error("operation cancelled: {message}")]
-    Cancelled { message: String },
-    #[error("source unreadable: {message}")]
-    SourceUnreadable { message: String },
-    #[error("index unavailable: {message}")]
-    IndexUnavailable { message: String },
-    #[error("unsupported operation: {message}")]
-    UnsupportedOperation { message: String },
-    #[error("internal error: {message}")]
-    Internal { message: String },
+    #[error("not found: {detail}")]
+    NotFound { detail: String },
+    #[error("permission denied: {detail}")]
+    PermissionDenied { detail: String },
+    #[error("invalid path or input: {detail}")]
+    InvalidPath { detail: String },
+    #[error("unsupported encoding: {detail}")]
+    UnsupportedEncoding { detail: String },
+    #[error("content too large: {detail}")]
+    TooLarge { detail: String },
+    #[error("revision conflict: {detail}")]
+    RevisionConflict { detail: String },
+    #[error("stale revision: {detail}")]
+    StaleRevision { detail: String },
+    #[error("engine busy or closed: {detail}")]
+    Busy { detail: String },
+    #[error("operation cancelled: {detail}")]
+    Cancelled { detail: String },
+    #[error("source unreadable: {detail}")]
+    SourceUnreadable { detail: String },
+    #[error("index unavailable: {detail}")]
+    IndexUnavailable { detail: String },
+    #[error("unsupported operation: {detail}")]
+    UnsupportedOperation { detail: String },
+    #[error("internal error: {detail}")]
+    Internal { detail: String },
 }
 
 impl MobileError {
-    pub fn invalid_input(message: impl Into<String>) -> Self {
+    pub fn invalid_input(detail: impl Into<String>) -> Self {
         Self::InvalidPath {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn permission_denied(message: impl Into<String>) -> Self {
+    pub fn permission_denied(detail: impl Into<String>) -> Self {
         Self::PermissionDenied {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn busy(message: impl Into<String>) -> Self {
+    pub fn busy(detail: impl Into<String>) -> Self {
         Self::Busy {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 
-    pub fn internal(message: impl Into<String>) -> Self {
+    pub fn internal(detail: impl Into<String>) -> Self {
         Self::Internal {
-            message: message.into(),
+            detail: detail.into(),
         }
     }
 }
 
 impl From<CoreError> for MobileError {
     fn from(err: CoreError) -> Self {
-        let message = err.message;
+        let detail = err.message;
         match err.code {
-            ErrorCode::NotFound => Self::NotFound { message },
-            ErrorCode::PermissionDenied => Self::PermissionDenied { message },
-            ErrorCode::InvalidPath => Self::InvalidPath { message },
-            ErrorCode::UnsupportedEncoding => Self::UnsupportedEncoding { message },
-            ErrorCode::TooLarge => Self::TooLarge { message },
-            ErrorCode::RevisionConflict => Self::RevisionConflict { message },
-            ErrorCode::StaleRevision => Self::StaleRevision { message },
-            ErrorCode::Busy => Self::Busy { message },
-            ErrorCode::Cancelled => Self::Cancelled { message },
-            ErrorCode::SourceUnreadable => Self::SourceUnreadable { message },
-            ErrorCode::IndexUnavailable => Self::IndexUnavailable { message },
+            ErrorCode::NotFound => Self::NotFound { detail },
+            ErrorCode::PermissionDenied => Self::PermissionDenied { detail },
+            ErrorCode::InvalidPath => Self::InvalidPath { detail },
+            ErrorCode::UnsupportedEncoding => Self::UnsupportedEncoding { detail },
+            ErrorCode::TooLarge => Self::TooLarge { detail },
+            ErrorCode::RevisionConflict => Self::RevisionConflict { detail },
+            ErrorCode::StaleRevision => Self::StaleRevision { detail },
+            ErrorCode::Busy => Self::Busy { detail },
+            ErrorCode::Cancelled => Self::Cancelled { detail },
+            ErrorCode::SourceUnreadable => Self::SourceUnreadable { detail },
+            ErrorCode::IndexUnavailable => Self::IndexUnavailable { detail },
             ErrorCode::VersionUnavailable
             | ErrorCode::ProtocolMismatch
             | ErrorCode::TransportDisconnected
-            | ErrorCode::UnsupportedPlatform => Self::UnsupportedOperation { message },
-            ErrorCode::Internal => Self::Internal { message },
+            | ErrorCode::UnsupportedPlatform => Self::UnsupportedOperation { detail },
+            ErrorCode::Internal => Self::Internal { detail },
         }
     }
 }

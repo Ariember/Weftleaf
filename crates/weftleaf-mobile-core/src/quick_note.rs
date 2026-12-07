@@ -59,7 +59,7 @@ pub(crate) fn execute_capture_quick_note(
     if let Some(existing) = storage.state_db().lookup_operation(op_id)? {
         if existing.vault_id != vault_id.to_string() || existing.op_kind != "create_document" {
             return Err(MobileError::RevisionConflict {
-                message: "operation_id already belongs to a different operation or vault"
+                detail: "operation_id already belongs to a different operation or vault"
                     .to_string(),
             });
         }
@@ -232,7 +232,7 @@ fn validate_attachment_sources(
 ) -> Result<Vec<ValidatedAttachmentSource>, MobileError> {
     if raw_paths.len() > MAX_IMPORT_SOURCES {
         return Err(MobileError::TooLarge {
-            message: format!(
+            detail: format!(
                 "单次闪念最多支持导入 {MAX_IMPORT_SOURCES} 个附件（当前 {} 个）",
                 raw_paths.len()
             ),
@@ -250,9 +250,9 @@ fn validate_attachment_sources(
         let sym_meta = std::fs::symlink_metadata(&path).map_err(|err| {
             let msg = format!("无法读取附件临时文件 `{trimmed}`: {err}");
             if err.kind() == std::io::ErrorKind::NotFound {
-                MobileError::NotFound { message: msg }
+                MobileError::NotFound { detail: msg }
             } else {
-                MobileError::SourceUnreadable { message: msg }
+                MobileError::SourceUnreadable { detail: msg }
             }
         })?;
         if sym_meta.file_type().is_symlink() {
@@ -268,7 +268,7 @@ fn validate_attachment_sources(
         let byte_len = sym_meta.len();
         if byte_len > MAX_IMPORT_FILE_BYTES {
             return Err(MobileError::TooLarge {
-                message: format!(
+                detail: format!(
                     "附件 `{trimmed}` 大小（{byte_len} 字节）超过单文件上限（{MAX_IMPORT_FILE_BYTES} 字节）"
                 ),
             });
@@ -276,7 +276,7 @@ fn validate_attachment_sources(
         total_bytes = total_bytes.saturating_add(byte_len);
         if total_bytes > MAX_IMPORT_TOTAL_BYTES {
             return Err(MobileError::TooLarge {
-                message: format!(
+                detail: format!(
                     "闪念附件总大小（{total_bytes} 字节）超过单次上限（{MAX_IMPORT_TOTAL_BYTES} 字节）"
                 ),
             });
@@ -386,7 +386,7 @@ fn copy_attachment_streaming(
     }
 
     Err(MobileError::Busy {
-        message: format!("无法为附件 `{}` 分配不冲突的目标文件名", src.original_name),
+        detail: format!("无法为附件 `{}` 分配不冲突的目标文件名", src.original_name),
     })
 }
 
@@ -395,7 +395,7 @@ fn stream_copy_and_hash(
     dest_file: &mut File,
 ) -> Result<(u64, SourceRevision), MobileError> {
     let mut reader = File::open(src_path).map_err(|err| MobileError::SourceUnreadable {
-        message: format!("无法打开附件临时文件 `{}`: {err}", src_path.display()),
+        detail: format!("无法打开附件临时文件 `{}`: {err}", src_path.display()),
     })?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
@@ -405,7 +405,7 @@ fn stream_copy_and_hash(
         let n = reader
             .read(&mut buf)
             .map_err(|err| MobileError::SourceUnreadable {
-                message: format!("读取附件临时文件失败 `{}`: {err}", src_path.display()),
+                detail: format!("读取附件临时文件失败 `{}`: {err}", src_path.display()),
             })?;
         if n == 0 {
             break;
@@ -413,9 +413,7 @@ fn stream_copy_and_hash(
         total = total.saturating_add(n as u64);
         if total > MAX_IMPORT_FILE_BYTES {
             return Err(MobileError::TooLarge {
-                message: format!(
-                    "附件在读取期间超过单文件大小上限（{MAX_IMPORT_FILE_BYTES} 字节）"
-                ),
+                detail: format!("附件在读取期间超过单文件大小上限（{MAX_IMPORT_FILE_BYTES} 字节）"),
             });
         }
         hasher.update(&buf[..n]);

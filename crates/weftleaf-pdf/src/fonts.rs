@@ -972,50 +972,106 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
-    #[test]
-    fn fallback_probes_the_cmap_chosen_by_the_shaper() -> Result<()> {
-        let mut bytes = font_bytes("arial.ttf")?.to_vec();
-        let face = parse_face(&bytes, 0)?;
-        let cmap_offset = face
-            .raw_face()
-            .table_records
-            .into_iter()
-            .find(|record| record.tag == ttf_parser::Tag::from_bytes(b"cmap"))
-            .ok_or_else(|| PdfError::Invalid("test font has no cmap".into()))?
-            .offset as usize;
-        let table_count =
-            u16::from_be_bytes([bytes[cmap_offset + 2], bytes[cmap_offset + 3]]) as usize;
-        let full_map_offset = bytes[cmap_offset + 4..cmap_offset + 4 + table_count * 8]
+    fn inject_ucs4_format12_notdef_for_a(bytes: &mut Vec<u8>) -> Result<()> {
+        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        let mut cmap_dir_idx = None;
+        for idx in 0..num_tables {
+            let entry = 12 + idx * 16;
+            if &bytes[entry..entry + 4] == b"cmap" {
+                cmap_dir_idx = Some(entry);
+                break;
+            }
+        }
+        let cmap_dir =
+            cmap_dir_idx.ok_or_else(|| PdfError::Invalid("test font has no cmap".into()))?;
+        let cmap_offset = u32::from_be_bytes([
+            bytes[cmap_dir + 8],
+            bytes[cmap_dir + 9],
+            bytes[cmap_dir + 10],
+            bytes[cmap_dir + 11],
+        ]) as usize;
+        let cmap_len = u32::from_be_bytes([
+            bytes[cmap_dir + 12],
+            bytes[cmap_dir + 13],
+            bytes[cmap_dir + 14],
+            bytes[cmap_dir + 15],
+        ]) as usize;
+
+        let orig_cmap = bytes[cmap_offset..cmap_offset + cmap_len].to_vec();
+        let orig_count = u16::from_be_bytes([orig_cmap[2], orig_cmap[3]]) as usize;
+        let kept_records: Vec<([u8; 4], u32)> = orig_cmap[4..4 + orig_count * 8]
             .as_chunks::<8>()
             .0
             .iter()
-            .find(|record| record[..4] == [0, 3, 0, 10])
-            .map(|record| {
-                cmap_offset
-                    + u32::from_be_bytes([record[4], record[5], record[6], record[7]]) as usize
+            .filter(|r| r[..4] != [0, 3, 0, 10])
+            .map(|r| {
+                (
+                    [r[0], r[1], r[2], r[3]],
+                    u32::from_be_bytes([r[4], r[5], r[6], r[7]]),
+                )
             })
-            .ok_or_else(|| PdfError::Invalid("test font has no UCS-4 cmap".into()))?;
-        let count_offset = full_map_offset + 12;
-        let group_count = u32::from_be_bytes([
-            bytes[count_offset],
-            bytes[count_offset + 1],
-            bytes[count_offset + 2],
-            bytes[count_offset + 3],
-        ]) as usize;
-        let groups_start = full_map_offset + 16;
-        let group = bytes[groups_start..groups_start + group_count * 12]
-            .as_chunks_mut::<12>()
-            .0
-            .iter_mut()
-            .find(|group| {
-                let start = u32::from_be_bytes([group[0], group[1], group[2], group[3]]);
-                let end = u32::from_be_bytes([group[4], group[5], group[6], group[7]]);
-                (start..=end).contains(&u32::from('A'))
+            .collect();
+        let new_count = kept_records.len() + 1;
+        let orig_header_len = 4 + orig_count * 8;
+        let new_header_len = 4 + new_count * 8;
+        let subtables = &orig_cmap[orig_header_len..];
+
+        let mut records: Vec<([u8; 4], u32)> = kept_records
+            .into_iter()
+            .map(|(key, off)| {
+                let rel = (off as usize)
+                    .checked_sub(orig_header_len)
+                    .expect("subtable offset after cmap header");
+                (key, (new_header_len + rel) as u32)
             })
-            .ok_or_else(|| PdfError::Invalid("test font has no A mapping".into()))?;
-        group[..4].copy_from_slice(&u32::from('A').to_be_bytes());
-        group[4..8].copy_from_slice(&u32::from('A').to_be_bytes());
-        group[8..12].fill(0);
+            .collect();
+
+        let raw_subtable_offset = (new_header_len + subtables.len()) as u32;
+        let pad = ((4 - (raw_subtable_offset % 4)) % 4) as usize;
+        let aligned_subtable_offset = raw_subtable_offset + pad as u32;
+        records.push(([0, 3, 0, 10], aligned_subtable_offset));
+        records.sort_by_key(|(key, _)| *key);
+
+        let mut new_cmap = Vec::with_capacity(new_header_len + subtables.len() + pad + 28);
+        new_cmap.extend_from_slice(&orig_cmap[0..2]); // version
+        new_cmap.extend_from_slice(&(new_count as u16).to_be_bytes());
+        for (key, off) in records {
+            new_cmap.extend_from_slice(&key);
+            new_cmap.extend_from_slice(&off.to_be_bytes());
+        }
+        new_cmap.extend_from_slice(subtables);
+        new_cmap.resize(new_cmap.len() + pad, 0);
+
+        // Format 12 UCS-4 subtable (28 bytes): maps 'A'..'A' -> glyph 0 (.notdef).
+        new_cmap.extend_from_slice(&12_u16.to_be_bytes());
+        new_cmap.extend_from_slice(&0_u16.to_be_bytes());
+        new_cmap.extend_from_slice(&28_u32.to_be_bytes());
+        new_cmap.extend_from_slice(&0_u32.to_be_bytes());
+        new_cmap.extend_from_slice(&1_u32.to_be_bytes());
+        new_cmap.extend_from_slice(&u32::from('A').to_be_bytes());
+        new_cmap.extend_from_slice(&u32::from('A').to_be_bytes());
+        new_cmap.extend_from_slice(&0_u32.to_be_bytes());
+
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        let new_cmap_offset = bytes.len() as u32;
+        let new_cmap_len = new_cmap.len() as u32;
+        bytes.extend_from_slice(&new_cmap);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+
+        bytes[cmap_dir + 8..cmap_dir + 12].copy_from_slice(&new_cmap_offset.to_be_bytes());
+        bytes[cmap_dir + 12..cmap_dir + 16].copy_from_slice(&new_cmap_len.to_be_bytes());
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn fallback_probes_the_cmap_chosen_by_the_shaper() -> Result<()> {
+        let mut bytes = font_bytes("arial.ttf")?.to_vec();
+        inject_ucs4_format12_notdef_for_a(&mut bytes)?;
         assert!(
             parse_face(&bytes, 0)?
                 .glyph_index('A')

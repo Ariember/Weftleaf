@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use weftleaf_core::{
     CoreError, ErrorCode, IndexRebuildReport, IndexState, VaultId, VaultIndexPort,
 };
-use weftleaf_storage::{LocalVaultIndex, VaultWatchHint, VaultWatcherManager};
+use weftleaf_storage::{LocalVaultIndex, VaultFileKind, VaultWatchHint, VaultWatcherManager};
 
 const WATCHER_DEBOUNCE: Duration = Duration::from_millis(220);
 const MAX_CONCURRENT_INDEX_JOBS: usize = 2;
@@ -302,21 +302,33 @@ async fn run_coordinator_loop(
             Some(ev) = ev_rx.recv() => {
                 match ev {
                     IndexEvent::WatchHint(hint) => {
+                        let mut queued_for_index = false;
                         match hint {
-                            VaultWatchHint::PathChanged { vault_id, relative_path } => {
-                                index.mark_vault_stale(vault_id);
-                                debounced_paths.insert((vault_id, relative_path));
+                            VaultWatchHint::PathChanged {
+                                vault_id,
+                                relative_path,
+                                kind,
+                            } => {
+                                if kind == VaultFileKind::Markdown {
+                                    index.mark_vault_stale(vault_id);
+                                    debounced_paths.insert((vault_id, relative_path));
+                                    queued_for_index = true;
+                                }
                             }
                             VaultWatchHint::NeedsReconcile { vault_id, reason } => {
                                 info!(vault_id = %vault_id, %reason, "scheduling watcher reconcile scan");
                                 index.mark_vault_stale(vault_id);
                                 debounced_reconciles.insert(vault_id);
+                                queued_for_index = true;
                             }
                         }
-                        if debounced_paths.len() >= 64 {
-                            flush_deadline = Some(tokio::time::Instant::now());
-                        } else {
-                            flush_deadline = Some(tokio::time::Instant::now() + WATCHER_DEBOUNCE);
+                        if queued_for_index {
+                            if debounced_paths.len() >= 64 {
+                                flush_deadline = Some(tokio::time::Instant::now());
+                            } else {
+                                flush_deadline =
+                                    Some(tokio::time::Instant::now() + WATCHER_DEBOUNCE);
+                            }
                         }
                     }
                     IndexEvent::ScanVault { vault_id } => {

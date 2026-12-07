@@ -4,14 +4,19 @@ pub mod indexer;
 pub mod memory_db;
 pub mod memory_store;
 pub mod path_security;
+pub mod safe_replace;
 pub mod state_db;
 pub mod storage;
+pub mod vault_scanner;
 pub mod watcher;
-pub mod win_replace;
 
 pub use index_db::{INDEX_PARSER_VERSION, INDEX_SCHEMA_VERSION, IndexDb};
 pub use indexer::LocalVaultIndex;
 pub use memory_store::LocalMemoryService;
 pub use state_db::STATE_SCHEMA_VERSION;
-pub use storage::LocalVaultStorage;
+pub use storage::{LocalVaultStorage, RemoteEchoSuppressor};
+pub use vault_scanner::{
+    ScannedVaultFile, VaultFileKind, VaultScanReport, VaultScanScope, classify_vault_file_kind,
+    scan_vault_files, verify_vault_mount_marker,
+};
 pub use watcher::{VaultWatchHint, VaultWatcherManager};

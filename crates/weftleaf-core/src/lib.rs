@@ -10,6 +10,7 @@ pub mod index;
 pub mod markdown;
 pub mod memory;
 pub mod model;
+pub mod path_fold;
 pub mod ports;
 pub mod shortcuts;
 pub mod status;
@@ -37,10 +38,10 @@ pub use config::{
     UserConfig, normalize_favorite_relative_path,
 };
 pub use document::{
-    CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse, DocumentExternalState,
-    DocumentReadMode, DocumentWriteOptions, OpenedDocument, RecoveryDraftRequest,
-    RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest, RenameDocumentResponse,
-    SaveDocumentOutcome, SaveDocumentRequest, validate_user_file_stem,
+    ApplyRemoteBytesOutcome, CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse,
+    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, OpenedDocument,
+    RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest,
+    RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest, validate_user_file_stem,
 };
 pub use error::{CoreError, ErrorCode};
 pub use file_preview::{
@@ -92,6 +93,10 @@ pub use model::{
     ActivityId, BufferRevision, ClientId, DaemonInstanceId, IndexState, LineEnding, MemoryId,
     OperationId, ProjectId, RequestId, SnapshotId, SourceId, SourceRevision, TextEncodingInfo,
     VaultId,
+};
+pub use path_fold::{
+    PathFoldCollision, compute_path_fold_key, detect_path_fold_collisions,
+    find_distinct_path_fold_conflict, find_path_fold_conflict, paths_fold_collide,
 };
 pub use ports::{VaultIndexPort, VaultMemoryPort, VaultStoragePort};
 pub use shortcuts::{

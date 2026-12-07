@@ -8,12 +8,12 @@ use tracing::warn;
 use weftleaf_core::{
     BufferRevision, CoreError, ErrorCode, MemoryScope, OperationId, RecoveryDraftSummary,
     RecoveryKind, SourceId, SourceRevision, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId,
-    VaultKind, VaultStatus, VaultSummary, validate_vault_kind_and_scope,
+    VaultKind, VaultStatus, VaultSummary, compute_path_fold_key, validate_vault_kind_and_scope,
 };
 
 use crate::path_security::{canonicalize_vault_root, path_is_within_root};
 
-pub const STATE_SCHEMA_VERSION: u32 = 4;
+pub const STATE_SCHEMA_VERSION: u32 = 5;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -46,6 +46,7 @@ pub struct JournalRecord {
     pub vault_id: String,
     pub source_id: Option<String>,
     pub op_kind: String,
+    pub relative_path: String,
     pub expected_revision: Option<String>,
     pub candidate_revision: String,
     pub backup_path: Option<String>,
@@ -413,12 +414,13 @@ impl StateDb {
         observed_revision: Option<&SourceRevision>,
     ) -> Result<SourceIdentityRecord, CoreError> {
         let now = now_unix_ms();
+        let fold_key = compute_path_fold_key(relative_path);
         let conn = self.lock_conn()?;
 
         if let Some((sid_str, rev_str)) = conn
             .query_row(
                 "SELECT source_id, last_known_revision FROM source_identity
-                 WHERE vault_id = ?1 AND relative_path = ?2",
+                 WHERE vault_id = ?1 AND relative_path = ?2 AND status = 'active'",
                 params![vault_id.to_string(), relative_path],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             )
@@ -428,9 +430,10 @@ impl StateDb {
             let source_id = SourceId::from_str(&sid_str)?;
             if let Some(rev) = observed_revision {
                 conn.execute(
-                    "UPDATE source_identity SET last_known_revision = ?1, status = 'active', updated_at_ms = ?2
-                     WHERE source_id = ?3",
-                    params![rev.as_str(), now, &sid_str],
+                    "UPDATE source_identity
+                     SET last_known_revision = ?1, path_fold_key = ?2, updated_at_ms = ?3
+                     WHERE source_id = ?4",
+                    params![rev.as_str(), &fold_key, now, &sid_str],
                 )
                 .map_err(map_sql_err)?;
                 return Ok(SourceIdentityRecord {
@@ -449,14 +452,18 @@ impl StateDb {
             });
         }
 
+        // Deleted tombstones at `(vault_id, relative_path)` are intentionally preserved for sync
+        // traceability; recreating a file at a previously deleted path allocates a fresh SourceId.
         let source_id = SourceId::new();
         conn.execute(
-            "INSERT INTO source_identity (source_id, vault_id, relative_path, last_known_revision, status, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+            "INSERT INTO source_identity (
+                source_id, vault_id, relative_path, path_fold_key, last_known_revision, status, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)",
             params![
                 source_id.to_string(),
                 vault_id.to_string(),
                 relative_path,
+                &fold_key,
                 observed_revision.map(SourceRevision::as_str),
                 now
             ],
@@ -491,23 +498,26 @@ impl StateDb {
             let mut select_stmt = tx
                 .prepare_cached(
                     "SELECT source_id, last_known_revision FROM source_identity
-                     WHERE vault_id = ?1 AND relative_path = ?2",
+                     WHERE vault_id = ?1 AND relative_path = ?2 AND status = 'active'",
                 )
                 .map_err(map_sql_err)?;
             let mut update_stmt = tx
                 .prepare_cached(
-                    "UPDATE source_identity SET last_known_revision = ?1, status = 'active', updated_at_ms = ?2
-                     WHERE source_id = ?3",
+                    "UPDATE source_identity
+                     SET last_known_revision = ?1, path_fold_key = ?2, updated_at_ms = ?3
+                     WHERE source_id = ?4",
                 )
                 .map_err(map_sql_err)?;
             let mut insert_stmt = tx
                 .prepare_cached(
-                    "INSERT INTO source_identity (source_id, vault_id, relative_path, last_known_revision, status, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                    "INSERT INTO source_identity (
+                        source_id, vault_id, relative_path, path_fold_key, last_known_revision, status, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)",
                 )
                 .map_err(map_sql_err)?;
 
             for (rel_path, rev) in entries {
+                let fold_key = compute_path_fold_key(rel_path);
                 if let Some((sid_str, old_rev)) = select_stmt
                     .query_row(params![&vid, rel_path], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
@@ -518,7 +528,7 @@ impl StateDb {
                     let source_id = SourceId::from_str(&sid_str)?;
                     if old_rev.as_deref() != Some(rev.as_str()) {
                         update_stmt
-                            .execute(params![rev.as_str(), now, &sid_str])
+                            .execute(params![rev.as_str(), &fold_key, now, &sid_str])
                             .map_err(map_sql_err)?;
                     }
                     out.push(source_id);
@@ -529,6 +539,7 @@ impl StateDb {
                             source_id.to_string(),
                             &vid,
                             rel_path,
+                            &fold_key,
                             rev.as_str(),
                             now
                         ])
@@ -540,6 +551,163 @@ impl StateDb {
 
         tx.commit().map_err(map_sql_err)?;
         Ok(out)
+    }
+
+    /// Looks up a `source_identity` row by `(vault_id, source_id)` along with its current status
+    /// (`active` or `deleted`), returning `Ok(None)` if not registered yet.
+    pub fn find_source_identity_by_id_with_status(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<Option<(SourceIdentityRecord, String)>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT relative_path, last_known_revision, status FROM source_identity
+                 WHERE vault_id = ?1 AND source_id = ?2",
+                params![vault_id.to_string(), source_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some((relative_path, rev_str, status)) = row else {
+            return Ok(None);
+        };
+        Ok(Some((
+            SourceIdentityRecord {
+                source_id,
+                vault_id,
+                relative_path,
+                last_known_revision: rev_str.map(SourceRevision::parse).transpose()?,
+            },
+            status,
+        )))
+    }
+
+    /// Finds all active `source_identity` rows in `vault_id` whose `path_fold_key` matches.
+    pub fn find_active_source_identities_by_fold_key(
+        &self,
+        vault_id: VaultId,
+        path_fold_key: &str,
+    ) -> Result<Vec<SourceIdentityRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_id, relative_path, last_known_revision FROM source_identity
+                 WHERE vault_id = ?1 AND path_fold_key = ?2 AND status = 'active'
+                 ORDER BY relative_path ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![vault_id.to_string(), path_fold_key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (sid_str, relative_path, rev_str) = item.map_err(map_sql_err)?;
+            out.push(SourceIdentityRecord {
+                source_id: SourceId::from_str(&sid_str)?,
+                vault_id,
+                relative_path,
+                last_known_revision: rev_str.map(SourceRevision::parse).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Records or updates an explicit remote `source_id` at `relative_path` without overwriting
+    /// any other active `source_id` occupying that path.
+    pub fn upsert_remote_source_identity(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        relative_path: &str,
+        revision: &SourceRevision,
+    ) -> Result<SourceIdentityRecord, CoreError> {
+        let now = now_unix_ms();
+        let vid = vault_id.to_string();
+        let sid = source_id.to_string();
+        let fold_key = compute_path_fold_key(relative_path);
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+
+        if let Some(occupant_sid) = tx
+            .query_row(
+                "SELECT source_id FROM source_identity
+                 WHERE vault_id = ?1 AND relative_path = ?2 AND status = 'active' AND source_id != ?3",
+                params![&vid, relative_path, &sid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                format!(
+                    "target path `{relative_path}` is already occupied by active source {occupant_sid}"
+                ),
+            ));
+        }
+
+        if let Some(existing_vid) = tx
+            .query_row(
+                "SELECT vault_id FROM source_identity WHERE source_id = ?1",
+                params![&sid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            if existing_vid != vid {
+                return Err(CoreError::new(
+                    ErrorCode::RevisionConflict,
+                    format!("source_id {source_id} already belongs to another vault"),
+                ));
+            }
+            tx.execute(
+                "UPDATE source_identity
+                 SET relative_path = ?1, path_fold_key = ?2, last_known_revision = ?3,
+                     status = 'active', updated_at_ms = ?4
+                 WHERE vault_id = ?5 AND source_id = ?6",
+                params![relative_path, &fold_key, revision.as_str(), now, &vid, &sid],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE recovery_records
+                 SET relative_path = ?1
+                 WHERE vault_id = ?2 AND source_id = ?3 AND resolved = 0",
+                params![relative_path, &vid, &sid],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            tx.execute(
+                "INSERT INTO source_identity (
+                    source_id, vault_id, relative_path, path_fold_key, last_known_revision, status, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)",
+                params![&sid, &vid, relative_path, &fold_key, revision.as_str(), now],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(SourceIdentityRecord {
+            source_id,
+            vault_id,
+            relative_path: relative_path.to_string(),
+            last_known_revision: Some(revision.clone()),
+        })
     }
 
     pub fn get_source_identity(
@@ -619,6 +787,10 @@ impl StateDb {
 
     /// Updates the relative path of an existing `source_id` after an in-vault rename, preserving
     /// its stable `SourceId` identity and updating any active recovery records.
+    ///
+    /// Fails with `RevisionConflict` if another active `source_id` currently occupies
+    /// `(vault_id, new_relative_path)`. Existing deleted tombstones are retained for sync
+    /// traceability (never silently deleted alongside active rows).
     pub fn rename_source_path(
         &self,
         vault_id: VaultId,
@@ -629,23 +801,61 @@ impl StateDb {
         let now = now_unix_ms();
         let vid = vault_id.to_string();
         let sid = source_id.to_string();
+        let fold_key = compute_path_fold_key(new_relative_path);
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
-        // Remove any stale row previously occupying `(vault_id, new_relative_path)` so the UNIQUE
-        // constraint on `(vault_id, relative_path)` does not conflict when reusing a deleted path.
+
+        if let Some(occupant_sid) = tx
+            .query_row(
+                "SELECT source_id FROM source_identity
+                 WHERE vault_id = ?1 AND relative_path = ?2 AND status = 'active' AND source_id != ?3",
+                params![&vid, new_relative_path, &sid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                format!(
+                    "target path `{new_relative_path}` is already occupied by active source {occupant_sid}"
+                ),
+            ));
+        }
+
+        // Remove only non-active, non-deleted stale rows if any ever existed; preserve deleted
+        // tombstones and never touch active rows.
         tx.execute(
             "DELETE FROM source_identity
-             WHERE vault_id = ?1 AND relative_path = ?2 AND source_id != ?3",
+             WHERE vault_id = ?1 AND relative_path = ?2 AND source_id != ?3
+               AND status != 'active' AND status != 'deleted'",
             params![&vid, new_relative_path, &sid],
         )
         .map_err(map_sql_err)?;
-        tx.execute(
-            "UPDATE source_identity
-             SET relative_path = ?1, last_known_revision = ?2, status = 'active', updated_at_ms = ?3
-             WHERE vault_id = ?4 AND source_id = ?5",
-            params![new_relative_path, new_revision.as_str(), now, &vid, &sid],
-        )
-        .map_err(map_sql_err)?;
+
+        let updated = tx
+            .execute(
+                "UPDATE source_identity
+                 SET relative_path = ?1, path_fold_key = ?2, last_known_revision = ?3,
+                     status = 'active', updated_at_ms = ?4
+                 WHERE vault_id = ?5 AND source_id = ?6",
+                params![
+                    new_relative_path,
+                    &fold_key,
+                    new_revision.as_str(),
+                    now,
+                    &vid,
+                    &sid
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if updated == 0 {
+            return Err(CoreError::new(
+                ErrorCode::NotFound,
+                format!("unknown source_id {source_id} in vault {vault_id}"),
+            ));
+        }
+
         tx.execute(
             "UPDATE recovery_records
              SET relative_path = ?1
@@ -665,7 +875,7 @@ impl StateDb {
         let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE source_identity SET status = 'deleted', updated_at_ms = ?1
-             WHERE vault_id = ?2 AND relative_path = ?3",
+             WHERE vault_id = ?2 AND relative_path = ?3 AND status = 'active'",
             params![now_unix_ms(), vault_id.to_string(), relative_path],
         )
         .map_err(map_sql_err)?;
@@ -679,7 +889,7 @@ impl StateDb {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT status, result_json, vault_id, source_id, op_kind,
+                "SELECT status, result_json, vault_id, source_id, op_kind, relative_path,
                         expected_revision, candidate_revision, backup_path
                  FROM operation_journal WHERE operation_id = ?1",
                 params![operation_id.to_string()],
@@ -691,9 +901,10 @@ impl StateDb {
                         vault_id: row.get(2)?,
                         source_id: row.get(3)?,
                         op_kind: row.get(4)?,
-                        expected_revision: row.get(5)?,
-                        candidate_revision: row.get(6)?,
-                        backup_path: row.get(7)?,
+                        relative_path: row.get(5)?,
+                        expected_revision: row.get(6)?,
+                        candidate_revision: row.get(7)?,
+                        backup_path: row.get(8)?,
                     })
                 },
             )
@@ -1348,6 +1559,96 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         tx.commit().map_err(map_sql_err)?;
     }
 
+    if current < 5 {
+        // Stage 0 migration: allow historical deleted tombstones to coexist with a newly created
+        // active SourceId at the same `(vault_id, relative_path)` via a partial unique index, and
+        // persist deterministic cross-platform `path_fold_key` for collision detection.
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE source_identity_v5 (
+                source_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                relative_path TEXT NOT NULL,
+                path_fold_key TEXT NOT NULL,
+                last_known_revision TEXT,
+                status TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )
+        .map_err(map_sql_err)?;
+
+        let existing_identities: Vec<(String, String, String, Option<String>, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT source_id, vault_id, relative_path, last_known_revision, status, updated_at_ms
+                     FROM source_identity",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(map_sql_err)?);
+            }
+            out
+        };
+
+        {
+            let mut insert_stmt = tx
+                .prepare(
+                    "INSERT INTO source_identity_v5 (
+                        source_id, vault_id, relative_path, path_fold_key,
+                        last_known_revision, status, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(map_sql_err)?;
+            for (sid, vid, rel_path, rev, status, updated_at_ms) in existing_identities {
+                let fold_key = compute_path_fold_key(&rel_path);
+                insert_stmt
+                    .execute(params![
+                        sid,
+                        vid,
+                        rel_path,
+                        fold_key,
+                        rev,
+                        status,
+                        updated_at_ms
+                    ])
+                    .map_err(map_sql_err)?;
+            }
+        }
+
+        tx.execute_batch(
+            "DROP TABLE source_identity;
+             ALTER TABLE source_identity_v5 RENAME TO source_identity;
+             CREATE UNIQUE INDEX idx_source_identity_active_vault_path
+                 ON source_identity(vault_id, relative_path)
+                 WHERE status = 'active';
+             CREATE INDEX idx_source_identity_vault_path
+                 ON source_identity(vault_id, relative_path);
+             CREATE INDEX idx_source_identity_vault_fold
+                 ON source_identity(vault_id, path_fold_key);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (5, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
     Ok(())
 }
 
@@ -1651,5 +1952,244 @@ mod tests {
             assert_eq!(record.status, status);
             assert_eq!(record.result_json.as_deref(), Some("retained result"));
         }
+    }
+
+    #[test]
+    fn recreate_after_delete_allocates_new_source_id_and_preserves_tombstone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.sqlite")).unwrap();
+        let vault = db.upsert_vault(tmp.path()).unwrap();
+        let rev = SourceRevision::from_bytes(b"same content");
+
+        let first = db
+            .get_or_create_source_identity(vault.vault_id, "notes/alpha.md", Some(&rev))
+            .unwrap();
+        db.mark_source_deleted_by_path(vault.vault_id, "notes/alpha.md")
+            .unwrap();
+
+        let second = db
+            .get_or_create_source_identity(vault.vault_id, "notes/alpha.md", Some(&rev))
+            .unwrap();
+        assert_ne!(
+            first.source_id, second.source_id,
+            "recreating a deleted path must allocate a fresh SourceId"
+        );
+
+        let (_, first_status) = db
+            .find_source_identity_by_id_with_status(vault.vault_id, first.source_id)
+            .unwrap()
+            .unwrap();
+        let (_, second_status) = db
+            .find_source_identity_by_id_with_status(vault.vault_id, second.source_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_status, "deleted");
+        assert_eq!(second_status, "active");
+
+        // Deleting and batch-recreating also preserves all prior tombstones and issues a third ID.
+        db.mark_source_deleted_by_path(vault.vault_id, "notes/alpha.md")
+            .unwrap();
+        let batch_ids = db
+            .get_or_create_source_identities_batch(
+                vault.vault_id,
+                &[("notes/alpha.md".to_string(), rev.clone())],
+            )
+            .unwrap();
+        assert_eq!(batch_ids.len(), 1);
+        assert_ne!(batch_ids[0], first.source_id);
+        assert_ne!(batch_ids[0], second.source_id);
+        assert_eq!(
+            db.find_source_identity_by_path(vault.vault_id, "notes/alpha.md")
+                .unwrap()
+                .unwrap()
+                .source_id,
+            batch_ids[0]
+        );
+    }
+
+    #[test]
+    fn rename_source_path_rejects_active_target_conflict_and_preserves_deleted_tombstones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.sqlite")).unwrap();
+        let vault = db.upsert_vault(tmp.path()).unwrap();
+        let rev_a = SourceRevision::from_bytes(b"alpha");
+        let rev_b = SourceRevision::from_bytes(b"beta");
+
+        let alpha = db
+            .get_or_create_source_identity(vault.vault_id, "a.md", Some(&rev_a))
+            .unwrap();
+        let beta = db
+            .get_or_create_source_identity(vault.vault_id, "b.md", Some(&rev_b))
+            .unwrap();
+
+        // Attempting to rename `a.md` onto active `b.md` must fail cleanly without deleting `beta`.
+        let err = db
+            .rename_source_path(vault.vault_id, alpha.source_id, "b.md", &rev_a)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RevisionConflict);
+        assert_eq!(
+            db.find_source_identity_by_path(vault.vault_id, "a.md")
+                .unwrap()
+                .unwrap()
+                .source_id,
+            alpha.source_id
+        );
+        assert_eq!(
+            db.find_source_identity_by_path(vault.vault_id, "b.md")
+                .unwrap()
+                .unwrap()
+                .source_id,
+            beta.source_id
+        );
+
+        // Once `b.md` is deleted, renaming `a.md` -> `b.md` succeeds while retaining `beta`'s tombstone.
+        db.mark_source_deleted_by_path(vault.vault_id, "b.md")
+            .unwrap();
+        db.rename_source_path(vault.vault_id, alpha.source_id, "b.md", &rev_a)
+            .unwrap();
+        assert_eq!(
+            db.find_source_identity_by_path(vault.vault_id, "b.md")
+                .unwrap()
+                .unwrap()
+                .source_id,
+            alpha.source_id
+        );
+        let (_, beta_status) = db
+            .find_source_identity_by_id_with_status(vault.vault_id, beta.source_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(beta_status, "deleted");
+    }
+
+    #[test]
+    fn fold_key_lookup_detects_case_and_nfc_nfd_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&tmp.path().join("state.sqlite")).unwrap();
+        let vault = db.upsert_vault(tmp.path()).unwrap();
+        let rev = SourceRevision::from_bytes(b"hello");
+
+        let nfc = db
+            .get_or_create_source_identity(vault.vault_id, "Notes/Café.md", Some(&rev))
+            .unwrap();
+        let nfd_key = compute_path_fold_key("notes/Cafe\u{0301}.MD");
+        let matches = db
+            .find_active_source_identities_by_fold_key(vault.vault_id, &nfd_key)
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].source_id, nfc.source_id);
+        assert_eq!(matches[0].relative_path, "Notes/Café.md");
+    }
+
+    #[test]
+    fn migration_v4_to_v5_backfills_fold_keys_and_enables_tombstone_coexistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("state-v4.sqlite");
+        let vault_id = VaultId::new();
+        let active_sid = SourceId::new();
+        let deleted_sid = SourceId::new();
+
+        // Construct a genuine v4 schema database containing table-level UNIQUE(vault_id, relative_path).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE vaults (
+                    vault_id TEXT PRIMARY KEY,
+                    root_path TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    last_opened_at_ms INTEGER NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'notes',
+                    memory_scope TEXT,
+                    status TEXT NOT NULL DEFAULT 'active'
+                );
+                CREATE TABLE source_identity (
+                    source_id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                    relative_path TEXT NOT NULL,
+                    last_known_revision TEXT,
+                    status TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    UNIQUE(vault_id, relative_path)
+                );
+                CREATE TABLE operation_journal (
+                    operation_id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                    source_id TEXT,
+                    op_kind TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    expected_revision TEXT,
+                    candidate_revision TEXT NOT NULL,
+                    recovery_path TEXT,
+                    backup_path TEXT,
+                    status TEXT NOT NULL,
+                    result_json TEXT,
+                    error_code TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE recovery_records (
+                    recovery_id TEXT PRIMARY KEY,
+                    vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                    source_id TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    base_revision TEXT NOT NULL,
+                    buffer_revision INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    recovery_path TEXT NOT NULL,
+                    resolved INTEGER NOT NULL DEFAULT 0,
+                    saved_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1), (2, 1), (3, 1), (4, 1);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vaults (vault_id, root_path, display_name, created_at_ms, last_opened_at_ms)
+                 VALUES (?1, ?2, 'v4-vault', 1, 1)",
+                params![vault_id.to_string(), tmp.path().to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            let rev = SourceRevision::from_bytes(b"v4-data");
+            conn.execute(
+                "INSERT INTO source_identity (source_id, vault_id, relative_path, last_known_revision, status, updated_at_ms)
+                 VALUES (?1, ?2, 'Notes/Café.md', ?3, 'active', 1)",
+                params![active_sid.to_string(), vault_id.to_string(), rev.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_identity (source_id, vault_id, relative_path, last_known_revision, status, updated_at_ms)
+                 VALUES (?1, ?2, 'notes/old.md', ?3, 'deleted', 1)",
+                params![deleted_sid.to_string(), vault_id.to_string(), rev.as_str()],
+            )
+            .unwrap();
+        }
+
+        let db = StateDb::open(&db_path).unwrap();
+        assert_eq!(db.schema_version(), 5);
+
+        // Existing active row has backfilled `path_fold_key` matching NFD/case-folded lookup.
+        let fold_matches = db
+            .find_active_source_identities_by_fold_key(
+                vault_id,
+                &compute_path_fold_key("notes/Cafe\u{0301}.MD"),
+            )
+            .unwrap();
+        assert_eq!(fold_matches.len(), 1);
+        assert_eq!(fold_matches[0].source_id, active_sid);
+
+        // Recreating `notes/old.md` allocates a new active SourceId while preserving the v4 tombstone.
+        let rev_new = SourceRevision::from_bytes(b"recreated");
+        let recreated = db
+            .get_or_create_source_identity(vault_id, "notes/old.md", Some(&rev_new))
+            .unwrap();
+        assert_ne!(recreated.source_id, deleted_sid);
+        let (_, old_status) = db
+            .find_source_identity_by_id_with_status(vault_id, deleted_sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_status, "deleted");
     }
 }

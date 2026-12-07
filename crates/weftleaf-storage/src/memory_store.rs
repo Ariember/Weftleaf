@@ -41,9 +41,9 @@ use weftleaf_core::{
 use crate::indexer::LocalVaultIndex;
 use crate::memory_db::{InsertActivityParams, MemoryActivityRow, normalize_win_path_key};
 use crate::path_security::{canonicalize_vault_root, is_reparse_or_symlink, resolve_within_vault};
+use crate::safe_replace::replace_existing_file_with_backup;
 use crate::state_db::{StateDb, VaultRecord};
 use crate::storage::LocalVaultStorage;
-use crate::win_replace::replace_existing_file_with_backup;
 
 const DEFAULT_WRITE_RATE_LIMIT: usize = 30;
 const WRITE_RATE_WINDOW: Duration = Duration::from_secs(60);

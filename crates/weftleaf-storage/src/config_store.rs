@@ -145,7 +145,7 @@ pub fn save_config(path: &Path, config: &UserConfig) -> Result<(), CoreError> {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(format!(".config-{}.bak", uuid::Uuid::new_v4()));
-        crate::win_replace::replace_existing_file_with_backup(
+        crate::safe_replace::replace_existing_file_with_backup(
             path,
             &tmp_path,
             &bak_path,
@@ -160,6 +160,7 @@ pub fn save_config(path: &Path, config: &UserConfig) -> Result<(), CoreError> {
                 format!("failed to move new config.toml into place: {err}"),
             )
         })?;
+        let _ = crate::safe_replace::sync_parent_dir(path);
     }
 
     Ok(())

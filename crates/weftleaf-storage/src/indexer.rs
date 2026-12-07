@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 use tracing::{info, warn};
 use weftleaf_core::markdown::{parse_markdown_bytes, slugify_heading};
@@ -18,23 +18,12 @@ use weftleaf_core::{
 };
 
 use crate::index_db::{IndexDb, PreparedSourceIndex, prepare_source_index};
-use crate::path_security::{
-    is_reparse_or_symlink, path_is_within_root, resolve_within_vault, strip_verbatim_prefix,
-    validate_relative_path,
-};
+use crate::path_security::{resolve_within_vault, validate_relative_path};
 use crate::state_db::{StateDb, now_unix_ms};
+pub(crate) use crate::vault_scanner::is_markdown_path;
+use crate::vault_scanner::{VaultScanScope, meta_modified_ms, scan_vault_files};
 
 const INDEX_BATCH_SIZE: usize = 64;
-
-const EXCLUDED_DIRS: &[&str] = &[
-    ".git",
-    ".weftleaf",
-    ".obsidian",
-    "node_modules",
-    "target",
-    ".venv",
-    "__pycache__",
-];
 
 #[derive(Debug, Clone)]
 struct VaultRuntimeState {
@@ -243,34 +232,38 @@ impl LocalVaultIndex {
             let _exclusive = gate
                 .write()
                 .map_err(|_| CoreError::new(ErrorCode::Internal, "vault index gate poisoned"))?;
-            let (discovered, traversal_error) =
-                walk_vault_markdown_files(&vault.root_path, cancel)?;
+            let scan = scan_vault_files(
+                &vault.root_path,
+                Some(vault_id),
+                VaultScanScope::MarkdownOnly,
+                cancel,
+            )?;
             #[cfg(test)]
             tests::after_scan_discovery();
-            if cancel.load(Ordering::Relaxed) {
+            if scan.cancelled || cancel.load(Ordering::Relaxed) {
                 return Err(CoreError::new(
                     ErrorCode::Cancelled,
                     "indexing scan cancelled",
                 ));
             }
 
-            if force_rebuild && traversal_error.is_none() {
+            if force_rebuild && scan.allows_missing_inference() {
                 self.index_db.clear_vault(vault_id)?;
             }
 
-            let existing = if force_rebuild {
+            let existing = if force_rebuild && scan.allows_missing_inference() {
                 HashMap::new()
             } else {
                 self.index_db.list_fingerprints(vault_id)?
             };
 
-            let mut live_paths: HashSet<String> = HashSet::with_capacity(discovered.len());
+            let mut live_paths: HashSet<String> = HashSet::with_capacity(scan.files.len());
             let mut raw_batch: Vec<ParsedPendingFile> = Vec::with_capacity(INDEX_BATCH_SIZE);
             let mut indexed_files = 0u64;
             let mut skipped_files = 0u64;
             let mut failed_files = 0u64;
 
-            for file in discovered {
+            for file in &scan.files {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(CoreError::new(
                         ErrorCode::Cancelled,
@@ -318,9 +311,15 @@ impl LocalVaultIndex {
                 indexed_files += flushed;
             }
 
-            // Reachable files still converge, but missing paths are uncertain after traversal errors.
-            if let Some(err) = traversal_error {
-                return Err(err);
+            // Reachable files still converge, but missing paths MUST NOT be pruned or marked
+            // deleted unless the scan completed cleanly with a verified vault mount marker.
+            if !scan.allows_missing_inference() {
+                return Err(scan.missing_inference_error().unwrap_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::SourceUnreadable,
+                        "vault scan did not satisfy completeness gate",
+                    )
+                }));
             }
             let removed = self.index_db.prune_missing_paths(vault_id, &live_paths)?;
             for rel in &removed {
@@ -687,124 +686,6 @@ impl VaultIndexPort for LocalVaultIndex {
     }
 }
 
-struct DiscoveredFile {
-    relative_path: String,
-    file_size: u64,
-    modified_at_ms: Option<i64>,
-}
-
-fn walk_vault_markdown_files(
-    vault_root: &Path,
-    cancel: &AtomicBool,
-) -> Result<(Vec<DiscoveredFile>, Option<CoreError>), CoreError> {
-    let vault_root_canon =
-        strip_verbatim_prefix(std::fs::canonicalize(vault_root).map_err(|err| {
-            CoreError::new(
-                ErrorCode::PermissionDenied,
-                format!("cannot access vault root for scan: {err}"),
-            )
-        })?);
-
-    let mut stack: Vec<(std::path::PathBuf, String)> =
-        vec![(vault_root_canon.clone(), String::new())];
-    let mut discovered = Vec::new();
-    let mut first_error = None;
-
-    while let Some((dir_path, rel_prefix)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let scan_error = |err| {
-            CoreError::new(
-                ErrorCode::SourceUnreadable,
-                format!(
-                    "incomplete index traversal in `{}`: {err}",
-                    dir_path.display()
-                ),
-            )
-        };
-        let read_dir = match std::fs::read_dir(&dir_path) {
-            Ok(read_dir) => read_dir,
-            Err(err) => {
-                first_error.get_or_insert_with(|| scan_error(err));
-                continue;
-            }
-        };
-
-        for entry_res in read_dir {
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
-                    first_error.get_or_insert_with(|| scan_error(err));
-                    continue;
-                }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if should_ignore_entry_name(&name) {
-                continue;
-            }
-
-            let entry_path = entry.path();
-            // Directory enumeration already carries this metadata on Windows. Reopening
-            // every file here races a concurrent ReplaceFileW of that same entry.
-            let link_meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    first_error.get_or_insert_with(|| scan_error(err));
-                    continue;
-                }
-            };
-
-            let meta = if is_reparse_or_symlink(&link_meta) {
-                let canon = match std::fs::canonicalize(&entry_path) {
-                    Ok(canon) => canon,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        first_error.get_or_insert_with(|| scan_error(err));
-                        continue;
-                    }
-                };
-                if !path_is_within_root(&strip_verbatim_prefix(canon), &vault_root_canon) {
-                    continue;
-                }
-                match std::fs::metadata(&entry_path) {
-                    Ok(meta) => meta,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        first_error.get_or_insert_with(|| scan_error(err));
-                        continue;
-                    }
-                }
-            } else {
-                link_meta
-            };
-
-            let rel_path = if rel_prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-
-            if meta.is_dir() {
-                stack.push((entry_path, rel_path));
-            } else if meta.is_file()
-                && is_markdown_path(&name)
-                && let Ok(clean_rel) = validate_relative_path(&rel_path, false)
-            {
-                discovered.push(DiscoveredFile {
-                    relative_path: clean_rel,
-                    file_size: meta.len(),
-                    modified_at_ms: meta_modified_ms(&meta),
-                });
-            }
-        }
-    }
-
-    discovered.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok((discovered, first_error))
-}
-
 struct ParsedFileData {
     relative_path: String,
     revision: SourceRevision,
@@ -875,25 +756,6 @@ fn extract_verified_excerpt(bytes: &[u8], start_byte: usize, end_byte: usize) ->
     } else {
         String::new()
     }
-}
-
-pub(crate) fn should_ignore_entry_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    EXCLUDED_DIRS.contains(&lower.as_str())
-        || lower.starts_with(".weftleaf-tmp-")
-        || lower.starts_with(".weftleaf-bak-")
-}
-
-pub(crate) fn is_markdown_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown")
-}
-
-fn meta_modified_ms(meta: &std::fs::Metadata) -> Option<i64> {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
 }
 
 #[cfg(test)]
@@ -1097,30 +959,88 @@ mod tests {
     }
 
     #[test]
-    fn single_path_restore_reactivates_unchanged_source_identity() {
+    fn single_path_recreate_after_delete_allocates_new_source_id_and_keeps_tombstone() {
         let (tmp, storage, index, vault_dir, _) = setup_storage_and_index();
         let path = vault_dir.join("note.md");
         std::fs::write(&path, "same content").unwrap();
         let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
         index.index_single_path(vault_id, "note.md").unwrap();
-        let source_id = index.index_db.list_fingerprints(vault_id).unwrap()["note.md"].source_id;
+        let old_source_id =
+            index.index_db.list_fingerprints(vault_id).unwrap()["note.md"].source_id;
         std::fs::remove_file(&path).unwrap();
         index.index_single_path(vault_id, "note.md").unwrap();
         std::fs::write(&path, "same content").unwrap();
         index.index_single_path(vault_id, "note.md").unwrap();
-        assert_eq!(
-            index.index_db.list_fingerprints(vault_id).unwrap()["note.md"].source_id,
-            source_id
+        let new_source_id =
+            index.index_db.list_fingerprints(vault_id).unwrap()["note.md"].source_id;
+        assert_ne!(
+            new_source_id, old_source_id,
+            "recreating a deleted path must allocate a new SourceId instead of reviving the tombstone"
         );
         let conn = rusqlite::Connection::open(tmp.path().join("profile/state.sqlite")).unwrap();
-        let status: String = conn
+        let old_status: String = conn
             .query_row(
                 "SELECT status FROM source_identity WHERE source_id = ?1",
-                [source_id.to_string()],
+                [old_source_id.to_string()],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(status, "active");
+        let new_status: String = conn
+            .query_row(
+                "SELECT status FROM source_identity WHERE source_id = ?1",
+                [new_source_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_status, "deleted");
+        assert_eq!(new_status, "active");
+    }
+
+    #[test]
+    fn missing_vault_mount_marker_prevents_pruning_and_tombstone_generation() {
+        let (tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        std::fs::write(vault_dir.join("keep.md"), "important note").unwrap();
+        let vault = storage.open_vault(&vault_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        index
+            .scan_vault_incremental(vault.vault_id, &cancel)
+            .unwrap();
+
+        // Simulate an unmounted volume leaving an empty mountpoint directory (no `.weftleaf/vault.json`).
+        std::fs::remove_file(vault_dir.join("keep.md")).unwrap();
+        std::fs::remove_file(
+            vault_dir
+                .join(weftleaf_core::VAULT_MARKER_DIR)
+                .join(weftleaf_core::VAULT_MANIFEST_FILE),
+        )
+        .unwrap();
+
+        for rebuild in [false, true] {
+            let err = index
+                .run_vault_scan(vault.vault_id, rebuild, &cancel)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::SourceUnreadable);
+            assert_eq!(
+                index
+                    .index_status(Some(vault.vault_id))
+                    .unwrap()
+                    .indexed_sources,
+                1,
+                "unverified mount must not prune indexed sources"
+            );
+            let conn = rusqlite::Connection::open(tmp.path().join("profile/state.sqlite")).unwrap();
+            let deleted_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM source_identity WHERE vault_id = ?1 AND status = 'deleted'",
+                    [vault.vault_id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                deleted_count, 0,
+                "unverified mount must not emit tombstones"
+            );
+        }
     }
 
     #[test]

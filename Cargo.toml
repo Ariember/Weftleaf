@@ -43,6 +43,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ttf-parser = "=0.25.1"
 unicode-bidi = "=0.3.18"
+unicode-normalization = "=0.1.26"
 unicode-segmentation = "=1.13.3"
 uuid = { version = "1.29", features = ["serde", "v4"] }
 windows-sys = { version = "0.101", features = [

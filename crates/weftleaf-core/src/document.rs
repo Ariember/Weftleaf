@@ -113,6 +113,42 @@ pub enum SaveDocumentOutcome {
     },
 }
 
+/// Outcome of applying raw remote bytes directly to a vault path (Stage 0 sync downlink entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ApplyRemoteBytesOutcome {
+    /// Remote bytes landed cleanly at the exact requested `relative_path`.
+    Applied {
+        source_id: SourceId,
+        relative_path: String,
+        new_revision: SourceRevision,
+        /// `true` when disk bytes were already identical and no replacement was needed.
+        #[serde(default)]
+        unchanged: bool,
+    },
+    /// Local disk or identity state did not match the remote precondition; the local file was
+    /// left untouched and the remote candidate bytes were preserved in `.weftleaf/recovery/`.
+    Conflict {
+        source_id: SourceId,
+        relative_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<SourceRevision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_revision: Option<SourceRevision>,
+        recovery_ref: String,
+        reason: String,
+    },
+    /// Remote bytes landed on disk, but post-commit backup verification detected an external
+    /// local write during the commit window; the displaced local bytes were preserved in
+    /// `.weftleaf/recovery/`.
+    AppliedWithConflict {
+        source_id: SourceId,
+        relative_path: String,
+        new_revision: SourceRevision,
+        conflicting_backup_ref: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryDraftRequest {
     pub vault_id: VaultId,

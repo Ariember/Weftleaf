@@ -3,31 +3,32 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
 use weftleaf_core::text::validate_document_size;
 use weftleaf_core::{
-    ConfigLoadOutcome, CoreError, CreateDocumentRequest, CreateVaultRequest, DeleteDocumentRequest,
-    DeleteDocumentResponse, DirectoryEntry, DirectoryEntryKind, DirectoryListing,
-    DocumentExternalState, DocumentReadMode, ErrorCode, FULL_INTERACTIVE_MAX_BYTES,
-    FilePreviewCategory, FilePreviewContent, ImportFilesRequest, ImportFilesResponse,
-    ImportedFileEntry, IndexState, LineEnding, LocalImageAsset, LocalImageFormat,
-    MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SOURCES,
-    MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MAX_MEMORY_SNAPSHOTS_PER_ENTRY,
-    MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_TEXT_BYTES,
-    MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES, MemoryActivityAction, MemoryAuthorKind,
-    MemoryId, MemoryScope, OpenedDocument, OpenedFilePreview, OperationId,
-    READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
-    RenameDocumentRequest, RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest,
-    SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SourceId, SourceRevision,
-    TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION,
-    VAULT_MARKER_DIR, VaultId, VaultKind, VaultManifest, VaultStoragePort, VaultSummary,
-    can_open_with_system, decode_preview_text_bytes, decode_utf8_document,
-    detect_image_format_from_bytes_and_path, detect_image_format_strict, effective_description,
-    encode_utf8_document, extension_lower, extract_memory_header, format_file_size,
-    inspect_image_dimensions, inspect_pdf_version, language_label_for_path, mime_hint_for_path,
-    parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
+    ApplyRemoteBytesOutcome, ConfigLoadOutcome, CoreError, CreateDocumentRequest,
+    CreateVaultRequest, DeleteDocumentRequest, DeleteDocumentResponse, DirectoryEntry,
+    DirectoryEntryKind, DirectoryListing, DocumentExternalState, DocumentReadMode, ErrorCode,
+    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, ImportFilesRequest,
+    ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding, LocalImageAsset,
+    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
+    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
+    MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
+    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES,
+    MemoryActivityAction, MemoryAuthorKind, MemoryId, MemoryScope, OpenedDocument,
+    OpenedFilePreview, OperationId, READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest,
+    RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest, RenameDocumentResponse,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SkippedImportEntry, SourceId, SourceRevision, TextEncodingInfo, UserConfig,
+    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind,
+    VaultManifest, VaultStoragePort, VaultSummary, can_open_with_system, compute_path_fold_key,
+    decode_preview_text_bytes, decode_utf8_document, detect_image_format_from_bytes_and_path,
+    detect_image_format_strict, effective_description, encode_utf8_document, extension_lower,
+    extract_memory_header, format_file_size, inspect_image_dimensions, inspect_pdf_version,
+    language_label_for_path, mime_hint_for_path, parse_delimited_table,
+    parse_zip_central_directory, parse_zip_eocd, paths_fold_collide, truncate_preview_text,
     validate_image_dimensions, validate_user_file_stem, validate_vault_kind_and_scope,
 };
 
@@ -37,14 +38,168 @@ use crate::path_security::{
     canonicalize_vault_root, is_reparse_or_symlink, path_is_within_root, resolve_within_vault,
     strip_verbatim_prefix, validate_relative_path, validate_vault_name,
 };
-use crate::state_db::{StateDb, now_unix_ms};
-use crate::win_replace::{
+use crate::safe_replace::{
     ReplacementBackup, move_file_to_trash, rename_file_no_overwrite,
-    replace_existing_file_with_backup,
+    replace_existing_file_with_backup, sync_parent_dir,
 };
+use crate::state_db::{StateDb, now_unix_ms};
 
 const DEFAULT_LIST_LIMIT: usize = 200;
 const MAX_LIST_LIMIT: usize = 500;
+const DEFAULT_ECHO_SUPPRESS_TTL: Duration = Duration::from_secs(10);
+const MAX_ECHO_SUPPRESS_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone)]
+struct EchoEntry {
+    revision: SourceRevision,
+    recorded_at: Instant,
+}
+
+/// Bounded short-lived suppression table recording recently landed remote writes
+/// `(vault_id, path_fold_key) -> (SourceRevision, Instant)` so sync watcher consumers can ignore
+/// OS filesystem echoes without ever suppressing genuine subsequent local edits.
+#[derive(Debug)]
+pub struct RemoteEchoSuppressor {
+    ttl: Duration,
+    max_entries: usize,
+    entries: Mutex<HashMap<(VaultId, String), EchoEntry>>,
+}
+
+impl Default for RemoteEchoSuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteEchoSuppressor {
+    pub fn new() -> Self {
+        Self::with_ttl(DEFAULT_ECHO_SUPPRESS_TTL, MAX_ECHO_SUPPRESS_ENTRIES)
+    }
+
+    pub fn with_ttl(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Records a remote write landing at `(vault_id, relative_path)` with `revision`.
+    pub fn record(&self, vault_id: VaultId, relative_path: &str, revision: &SourceRevision) {
+        let now = Instant::now();
+        let key = (vault_id, compute_path_fold_key(relative_path));
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= self.max_entries {
+            guard.retain(|_, v| now.saturating_duration_since(v.recorded_at) <= self.ttl);
+            if guard.len() >= self.max_entries
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.recorded_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
+            EchoEntry {
+                revision: revision.clone(),
+                recorded_at: now,
+            },
+        );
+    }
+
+    /// Removes a recorded suppression entry if its revision still matches (used when a disk write
+    /// fails before modifying the target).
+    pub fn remove_if_matches(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+        revision: &SourceRevision,
+    ) {
+        let key = (vault_id, compute_path_fold_key(relative_path));
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&key)
+            .is_some_and(|entry| &entry.revision == revision)
+        {
+            guard.remove(&key);
+        }
+    }
+
+    /// Returns `true` iff `(vault_id, relative_path)` has an unexpired remote-write record whose
+    /// revision matches `observed_revision`.
+    ///
+    /// Keeps the entry alive until TTL expiry to cover multi-event OS bursts (e.g. Windows
+    /// `ReadDirectoryChangesW` emitting multiple notifications for one `ReplaceFileW`), while
+    /// immediately evicting the entry if a different revision is observed (genuine local edit).
+    pub fn is_suppressed(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+        observed_revision: &SourceRevision,
+    ) -> bool {
+        let now = Instant::now();
+        let key = (vault_id, compute_path_fold_key(relative_path));
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(&key) else {
+            return false;
+        };
+        if now.saturating_duration_since(entry.recorded_at) > self.ttl {
+            guard.remove(&key);
+            return false;
+        }
+        if &entry.revision == observed_revision {
+            true
+        } else {
+            // Disk moved on to a genuinely new local revision; clear stale suppression immediately.
+            guard.remove(&key);
+            false
+        }
+    }
+
+    /// Background helper that avoids disk I/O unless `(vault_id, relative_path)` currently has an
+    /// active suppression entry, then verifies the file's actual BLAKE3 revision on disk.
+    pub fn should_suppress_path_event(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+        vault_root: &Path,
+    ) -> bool {
+        let now = Instant::now();
+        let key = (vault_id, compute_path_fold_key(relative_path));
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get(&key) else {
+                return false;
+            };
+            if now.saturating_duration_since(entry.recorded_at) > self.ttl {
+                guard.remove(&key);
+                return false;
+            }
+        }
+        let Ok(abs) = resolve_within_vault(vault_root, relative_path, true) else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(&abs) else {
+            return false;
+        };
+        let observed = SourceRevision::from_bytes(&bytes);
+        self.is_suppressed(vault_id, relative_path, &observed)
+    }
+}
 
 #[cfg(test)]
 type BeforeReplaceHook = Arc<dyn Fn(&Path) + Send + Sync>;
@@ -55,6 +210,7 @@ pub struct LocalVaultStorage {
     config_path: PathBuf,
     default_memory_root_dir: PathBuf,
     source_locks: Mutex<HashMap<SourceId, Arc<Mutex<()>>>>,
+    echo_suppressor: Arc<RemoteEchoSuppressor>,
     #[cfg(test)]
     before_replace_hook: Mutex<Option<BeforeReplaceHook>>,
     #[cfg(test)]
@@ -81,6 +237,7 @@ impl LocalVaultStorage {
             config_path,
             default_memory_root_dir,
             source_locks: Mutex::new(HashMap::new()),
+            echo_suppressor: Arc::new(RemoteEchoSuppressor::new()),
             #[cfg(test)]
             before_replace_hook: Mutex::new(None),
             #[cfg(test)]
@@ -90,6 +247,23 @@ impl LocalVaultStorage {
 
     pub fn state_db(&self) -> Arc<StateDb> {
         Arc::clone(&self.state_db)
+    }
+
+    /// Returns the shared short-lived remote-write echo suppressor for watcher/sync integration.
+    pub fn echo_suppressor(&self) -> Arc<RemoteEchoSuppressor> {
+        Arc::clone(&self.echo_suppressor)
+    }
+
+    /// Returns `true` when `(vault_id, relative_path, observed_revision)` matches a recent remote
+    /// downlink write applied via [`Self::apply_remote_bytes`].
+    pub fn is_remote_write_echo(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+        observed_revision: &SourceRevision,
+    ) -> bool {
+        self.echo_suppressor
+            .is_suppressed(vault_id, relative_path, observed_revision)
     }
 
     /// Default unified memory bank root directory (`<Documents>/Weftleaf/Memory` for the default
@@ -346,6 +520,790 @@ impl LocalVaultStorage {
             }
         }
         None
+    }
+
+    /// Applies raw remote bytes from sync downlink directly onto `target_path` for `source_id`.
+    ///
+    /// Reuses `operation_journal`, same-directory temp file `sync_all`, cross-platform safe
+    /// replacement (`ReplaceFileW` / POSIX durable rename), and commit-window external race
+    /// detection. Preserves exact raw bytes (UTF-8 BOM, LF/CRLF/mixed EOL, no trailing newline,
+    /// binary attachments, `.canvas`) and NEVER triggers heading-based automatic file renaming.
+    ///
+    /// Records `(vault_id, target_path, new_revision)` in [`Self::echo_suppressor`] right before
+    /// publishing to disk so watcher echoes are not re-enqueued as local modifications.
+    pub fn apply_remote_bytes(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        target_path: &str,
+        expected_local_rev: Option<&SourceRevision>,
+        bytes: &[u8],
+        op_id: OperationId,
+    ) -> Result<ApplyRemoteBytesOutcome, CoreError> {
+        let lock = self.source_mutex(source_id);
+        let _source_guard = lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::Internal, "source write lock poisoned")
+                .with_operation_id(op_id)
+        })?;
+
+        let vault = self.state_db.get_vault(vault_id)?;
+        let clean_target = validate_relative_path(target_path, false)?;
+        let candidate_revision = SourceRevision::from_bytes(bytes);
+        let recovery_ext = recovery_extension_for_path(&clean_target);
+
+        // Idempotent retry check on `op_id`.
+        if let Some(existing) = self.state_db.lookup_operation(op_id)? {
+            if existing.vault_id != vault_id.to_string()
+                || existing.source_id != Some(source_id.to_string())
+                || existing.op_kind != "apply_remote_bytes"
+                || existing.relative_path != clean_target
+                || existing.expected_revision.as_deref()
+                    != expected_local_rev.map(SourceRevision::as_str)
+                || existing.candidate_revision != candidate_revision.as_str()
+            {
+                return Err(CoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "operation ID belongs to a different remote apply request",
+                )
+                .with_operation_id(op_id));
+            }
+            if matches!(
+                existing.status.as_str(),
+                "committed" | "conflict" | "committed_with_conflict"
+            ) {
+                let json = existing.result_json.ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::Internal,
+                        "remote apply operation has no cached result",
+                    )
+                    .with_operation_id(op_id)
+                })?;
+                return serde_json::from_str::<ApplyRemoteBytesOutcome>(&json).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::Internal,
+                        format!("corrupt cached apply_remote_bytes journal payload: {err}"),
+                    )
+                });
+            }
+            if !matches!(
+                existing.status.as_str(),
+                "failed" | "reconciled_uncommitted"
+            ) {
+                return Err(CoreError::new(
+                    ErrorCode::Busy,
+                    "remote apply outcome is still uncertain; inspect disk and recovery before retrying",
+                )
+                .with_operation_id(op_id));
+            }
+            if let Some(backup) = existing.backup_path
+                && !matches!(Path::new(&backup).try_exists(), Ok(false))
+            {
+                return Err(CoreError::new(
+                    ErrorCode::Busy,
+                    format!(
+                        "previous remote apply left an unverified backup `{backup}`; recovery retained"
+                    ),
+                )
+                .with_operation_id(op_id));
+            }
+        }
+
+        let record_remote_conflict = |filename: &str,
+                                      observed: Option<SourceRevision>,
+                                      reason: String|
+         -> Result<ApplyRemoteBytesOutcome, CoreError> {
+            let recovery_path = Self::write_recovery_file(&vault.root_path, filename, bytes)?;
+            let recovery_ref = recovery_path.to_string_lossy().into_owned();
+            let rec = RecoveryDraftSummary {
+                recovery_id: format!("remote-conflict-{op_id}"),
+                source_id,
+                relative_path: clean_target.clone(),
+                base_revision: expected_local_rev
+                    .cloned()
+                    .unwrap_or_else(|| candidate_revision.clone()),
+                buffer_revision: weftleaf_core::BufferRevision::new(0),
+                kind: RecoveryKind::ConflictCopy,
+                recovery_path: recovery_ref.clone(),
+                saved_at_unix_ms: now_unix_ms(),
+            };
+            let _ = self.state_db.upsert_recovery(&rec, vault_id);
+            let outcome = ApplyRemoteBytesOutcome::Conflict {
+                source_id,
+                relative_path: clean_target.clone(),
+                expected_revision: expected_local_rev.cloned(),
+                observed_revision: observed,
+                recovery_ref,
+                reason,
+            };
+            let _ = self.state_db.record_operation_start(
+                op_id,
+                vault_id,
+                Some(source_id),
+                "apply_remote_bytes",
+                &clean_target,
+                expected_local_rev,
+                &candidate_revision,
+                Some(&rec.recovery_path),
+                None,
+            );
+            let _ = self.state_db.finish_operation(
+                op_id,
+                "conflict",
+                serde_json::to_string(&outcome).ok().as_deref(),
+                Some(ErrorCode::RevisionConflict),
+            );
+            Ok(outcome)
+        };
+
+        // Guard against active path or cross-platform fold-key collision with another SourceId.
+        let fold_key = compute_path_fold_key(&clean_target);
+        let fold_occupants = self
+            .state_db
+            .find_active_source_identities_by_fold_key(vault_id, &fold_key)?;
+        if let Some(other) = fold_occupants.iter().find(|r| r.source_id != source_id) {
+            let observed = resolve_within_vault(&vault.root_path, &other.relative_path, true)
+                .ok()
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| SourceRevision::from_bytes(&b))
+                .or_else(|| other.last_known_revision.clone());
+            return record_remote_conflict(
+                &format!("remote-conflict-{op_id}{recovery_ext}"),
+                observed,
+                format!(
+                    "目标路径 `{clean_target}` 与另一活跃对象 `{}` ({}) 存在路径或折叠键冲突；已保留远端副本",
+                    other.relative_path, other.source_id
+                ),
+            );
+        }
+
+        // Check whether `source_id` is currently active at a different path (remote rename).
+        let previous_active_path = self
+            .state_db
+            .find_source_identity_by_id_with_status(vault_id, source_id)?
+            .filter(|(rec, status)| status == "active" && rec.relative_path != clean_target)
+            .map(|(rec, _)| rec.relative_path);
+
+        let is_case_only_rename = previous_active_path
+            .as_deref()
+            .is_some_and(|old| paths_fold_collide(old, &clean_target));
+
+        let mut abs_target = resolve_within_vault(&vault.root_path, &clean_target, false)?;
+        if let Some(parent) = abs_target.parent()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("failed to create parent directories for `{clean_target}`: {err}"),
+                )
+                .with_operation_id(op_id)
+            })?;
+            abs_target = resolve_within_vault(&vault.root_path, &clean_target, false)?;
+        }
+
+        // Handle remote rename to a distinct path (not case-only same-file rename).
+        if let Some(ref old_rel) = previous_active_path
+            && !is_case_only_rename
+        {
+            let old_abs = resolve_within_vault(&vault.root_path, old_rel, false)?;
+            if abs_target.exists() {
+                let observed = std::fs::read(&abs_target)
+                    .ok()
+                    .map(|b| SourceRevision::from_bytes(&b));
+                return record_remote_conflict(
+                    &format!("remote-conflict-{op_id}{recovery_ext}"),
+                    observed,
+                    format!("远端改名目标 `{clean_target}` 已存在本地文件；未覆盖，已保留远端副本"),
+                );
+            }
+            if old_abs.exists() {
+                let old_bytes = std::fs::read(&old_abs).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::SourceUnreadable,
+                        format!(
+                            "unable to read current file `{old_rel}` before remote rename: {err}"
+                        ),
+                    )
+                    .with_operation_id(op_id)
+                    .with_recoverable(true)
+                })?;
+                let old_rev = SourceRevision::from_bytes(&old_bytes);
+                if let Some(expected) = expected_local_rev
+                    && expected != &old_rev
+                {
+                    return record_remote_conflict(
+                        &format!("remote-conflict-{op_id}{recovery_ext}"),
+                        Some(old_rev),
+                        format!(
+                            "本地文件 `{old_rel}` 已被修改，无法直接应用远端改名；已保留远端副本"
+                        ),
+                    );
+                }
+
+                let pending_recovery = Self::write_recovery_file(
+                    &vault.root_path,
+                    &format!("pending-remote-{op_id}{recovery_ext}"),
+                    bytes,
+                )?;
+                let pending_recovery_str = pending_recovery.to_string_lossy().into_owned();
+                let parent_dir = abs_target.parent().ok_or_else(|| {
+                    CoreError::new(ErrorCode::InvalidPath, "target has no parent directory")
+                        .with_operation_id(op_id)
+                })?;
+                let tmp_path = parent_dir.join(format!(".weftleaf-remote-{op_id}.tmp"));
+
+                self.state_db.record_operation_start(
+                    op_id,
+                    vault_id,
+                    Some(source_id),
+                    "apply_remote_bytes",
+                    &clean_target,
+                    expected_local_rev,
+                    &candidate_revision,
+                    Some(&pending_recovery_str),
+                    None,
+                )?;
+
+                if let Err(err) = write_and_sync(&tmp_path, bytes) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let err = err.with_operation_id(op_id).with_recoverable(true);
+                    let _ = self
+                        .state_db
+                        .finish_operation(op_id, "failed", None, Some(err.code));
+                    return Err(err);
+                }
+
+                self.echo_suppressor
+                    .record(vault_id, &clean_target, &candidate_revision);
+                if let Err(err) = rename_file_no_overwrite(&tmp_path, &abs_target, false) {
+                    self.echo_suppressor.remove_if_matches(
+                        vault_id,
+                        &clean_target,
+                        &candidate_revision,
+                    );
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        let observed = std::fs::read(&abs_target)
+                            .ok()
+                            .map(|b| SourceRevision::from_bytes(&b));
+                        let rec = RecoveryDraftSummary {
+                            recovery_id: format!("remote-conflict-{op_id}"),
+                            source_id,
+                            relative_path: clean_target.clone(),
+                            base_revision: expected_local_rev
+                                .cloned()
+                                .unwrap_or_else(|| candidate_revision.clone()),
+                            buffer_revision: weftleaf_core::BufferRevision::new(0),
+                            kind: RecoveryKind::ConflictCopy,
+                            recovery_path: pending_recovery_str.clone(),
+                            saved_at_unix_ms: now_unix_ms(),
+                        };
+                        let _ = self.state_db.upsert_recovery(&rec, vault_id);
+                        let outcome = ApplyRemoteBytesOutcome::Conflict {
+                            source_id,
+                            relative_path: clean_target,
+                            expected_revision: expected_local_rev.cloned(),
+                            observed_revision: observed,
+                            recovery_ref: pending_recovery_str,
+                            reason: "提交前检测到目标路径被并发创建；已取消覆盖并保留远端副本"
+                                .to_string(),
+                        };
+                        let _ = self.state_db.finish_operation(
+                            op_id,
+                            "conflict",
+                            serde_json::to_string(&outcome).ok().as_deref(),
+                            Some(ErrorCode::RevisionConflict),
+                        );
+                        return Ok(outcome);
+                    }
+                    let core_err = CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("failed to place remote file at `{clean_target}`: {err}"),
+                    )
+                    .with_operation_id(op_id)
+                    .with_recoverable(true);
+                    let _ =
+                        self.state_db
+                            .finish_operation(op_id, "failed", None, Some(core_err.code));
+                    return Err(core_err);
+                }
+                let _ = sync_parent_dir(&abs_target);
+
+                // Check if old path changed during commit window before removing it.
+                let latest_old_bytes = std::fs::read(&old_abs).ok();
+                let _ = std::fs::remove_file(&old_abs);
+                let _ = sync_parent_dir(&old_abs);
+                self.state_db.upsert_remote_source_identity(
+                    vault_id,
+                    source_id,
+                    &clean_target,
+                    &candidate_revision,
+                )?;
+
+                if let Some(ref moved_bytes) = latest_old_bytes
+                    && moved_bytes != &old_bytes
+                {
+                    let preserved_path = Self::write_recovery_file(
+                        &vault.root_path,
+                        &format!("window-conflict-remote-{op_id}{recovery_ext}"),
+                        moved_bytes,
+                    )?;
+                    let preserved_str = preserved_path.to_string_lossy().into_owned();
+                    let rec = RecoveryDraftSummary {
+                        recovery_id: format!("window-conflict-{op_id}"),
+                        source_id,
+                        relative_path: clean_target.clone(),
+                        base_revision: SourceRevision::from_bytes(moved_bytes),
+                        buffer_revision: weftleaf_core::BufferRevision::new(0),
+                        kind: RecoveryKind::ConflictCopy,
+                        recovery_path: preserved_str.clone(),
+                        saved_at_unix_ms: now_unix_ms(),
+                    };
+                    let _ = self.state_db.upsert_recovery(&rec, vault_id);
+                    let outcome = ApplyRemoteBytesOutcome::AppliedWithConflict {
+                        source_id,
+                        relative_path: clean_target,
+                        new_revision: candidate_revision,
+                        conflicting_backup_ref: preserved_str,
+                    };
+                    self.state_db.finish_operation(
+                        op_id,
+                        "committed_with_conflict",
+                        serde_json::to_string(&outcome).ok().as_deref(),
+                        Some(ErrorCode::RevisionConflict),
+                    )?;
+                    let _ = std::fs::remove_file(&pending_recovery);
+                    return Ok(outcome);
+                }
+
+                let outcome = ApplyRemoteBytesOutcome::Applied {
+                    source_id,
+                    relative_path: clean_target,
+                    new_revision: candidate_revision,
+                    unchanged: false,
+                };
+                self.state_db.finish_operation(
+                    op_id,
+                    "committed",
+                    serde_json::to_string(&outcome).ok().as_deref(),
+                    None,
+                )?;
+                let _ = std::fs::remove_file(&pending_recovery);
+                return Ok(outcome);
+            }
+        }
+
+        // Inspect current disk state at `abs_target` (or `old_abs` for case-only rename).
+        let read_path = if is_case_only_rename {
+            resolve_within_vault(
+                &vault.root_path,
+                previous_active_path.as_deref().unwrap_or(&clean_target),
+                false,
+            )?
+        } else {
+            abs_target.clone()
+        };
+
+        let current_disk_bytes = match std::fs::read(&read_path) {
+            Ok(b) => Some(b),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(CoreError::new(
+                    ErrorCode::SourceUnreadable,
+                    format!("unable to read current file before applying remote bytes: {err}"),
+                )
+                .with_operation_id(op_id)
+                .with_recoverable(true));
+            }
+        };
+
+        let Some(disk_bytes) = current_disk_bytes else {
+            // File does not exist locally yet.
+            if expected_local_rev.is_some() {
+                return record_remote_conflict(
+                    &format!("remote-conflict-deleted-{op_id}{recovery_ext}"),
+                    None,
+                    "目标文件已在本地被删除；未静默重建，已保留远端版本到恢复副本".to_string(),
+                );
+            }
+
+            // Fresh remote creation.
+            let pending_recovery = Self::write_recovery_file(
+                &vault.root_path,
+                &format!("pending-remote-{op_id}{recovery_ext}"),
+                bytes,
+            )?;
+            let pending_recovery_str = pending_recovery.to_string_lossy().into_owned();
+            let parent_dir = abs_target.parent().ok_or_else(|| {
+                CoreError::new(ErrorCode::InvalidPath, "document has no parent directory")
+                    .with_operation_id(op_id)
+            })?;
+            let tmp_path = parent_dir.join(format!(".weftleaf-remote-{op_id}.tmp"));
+
+            self.state_db.record_operation_start(
+                op_id,
+                vault_id,
+                Some(source_id),
+                "apply_remote_bytes",
+                &clean_target,
+                None,
+                &candidate_revision,
+                Some(&pending_recovery_str),
+                None,
+            )?;
+
+            if let Err(err) = write_and_sync(&tmp_path, bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                let err = err.with_operation_id(op_id).with_recoverable(true);
+                let _ = self
+                    .state_db
+                    .finish_operation(op_id, "failed", None, Some(err.code));
+                return Err(err);
+            }
+
+            self.echo_suppressor
+                .record(vault_id, &clean_target, &candidate_revision);
+            if let Err(err) = rename_file_no_overwrite(&tmp_path, &abs_target, false) {
+                self.echo_suppressor.remove_if_matches(
+                    vault_id,
+                    &clean_target,
+                    &candidate_revision,
+                );
+                let _ = std::fs::remove_file(&tmp_path);
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let observed = std::fs::read(&abs_target)
+                        .ok()
+                        .map(|b| SourceRevision::from_bytes(&b));
+                    let rec = RecoveryDraftSummary {
+                        recovery_id: format!("remote-conflict-{op_id}"),
+                        source_id,
+                        relative_path: clean_target.clone(),
+                        base_revision: candidate_revision.clone(),
+                        buffer_revision: weftleaf_core::BufferRevision::new(0),
+                        kind: RecoveryKind::ConflictCopy,
+                        recovery_path: pending_recovery_str.clone(),
+                        saved_at_unix_ms: now_unix_ms(),
+                    };
+                    let _ = self.state_db.upsert_recovery(&rec, vault_id);
+                    let outcome = ApplyRemoteBytesOutcome::Conflict {
+                        source_id,
+                        relative_path: clean_target,
+                        expected_revision: None,
+                        observed_revision: observed,
+                        recovery_ref: pending_recovery_str,
+                        reason: "新建远端文件时本地路径已被并发占用；已保留远端副本".to_string(),
+                    };
+                    let _ = self.state_db.finish_operation(
+                        op_id,
+                        "conflict",
+                        serde_json::to_string(&outcome).ok().as_deref(),
+                        Some(ErrorCode::RevisionConflict),
+                    );
+                    return Ok(outcome);
+                }
+                let core_err = CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("failed to finalize new remote file `{clean_target}`: {err}"),
+                )
+                .with_operation_id(op_id)
+                .with_recoverable(true);
+                let _ = self
+                    .state_db
+                    .finish_operation(op_id, "failed", None, Some(core_err.code));
+                return Err(core_err);
+            }
+            let _ = sync_parent_dir(&abs_target);
+
+            self.state_db.upsert_remote_source_identity(
+                vault_id,
+                source_id,
+                &clean_target,
+                &candidate_revision,
+            )?;
+            let outcome = ApplyRemoteBytesOutcome::Applied {
+                source_id,
+                relative_path: clean_target,
+                new_revision: candidate_revision,
+                unchanged: false,
+            };
+            self.state_db.finish_operation(
+                op_id,
+                "committed",
+                serde_json::to_string(&outcome).ok().as_deref(),
+                None,
+            )?;
+            let _ = std::fs::remove_file(&pending_recovery);
+            return Ok(outcome);
+        };
+
+        let observed_revision = SourceRevision::from_bytes(&disk_bytes);
+        let precondition_ok = match expected_local_rev {
+            Some(expected) => expected == &observed_revision,
+            None => candidate_revision == observed_revision,
+        };
+        if !precondition_ok {
+            return record_remote_conflict(
+                &format!("remote-conflict-{op_id}{recovery_ext}"),
+                Some(observed_revision),
+                "本地文件版本与远端预期基线不一致；未覆盖本地文件，已保留远端副本".to_string(),
+            );
+        }
+
+        // Identical bytes already on disk (still handle case-only rename if needed).
+        if candidate_revision == observed_revision {
+            self.state_db.record_operation_start(
+                op_id,
+                vault_id,
+                Some(source_id),
+                "apply_remote_bytes",
+                &clean_target,
+                expected_local_rev,
+                &candidate_revision,
+                None,
+                None,
+            )?;
+            self.echo_suppressor
+                .record(vault_id, &clean_target, &candidate_revision);
+            if is_case_only_rename {
+                rename_file_no_overwrite(&read_path, &abs_target, true).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("failed to apply remote case-only rename: {err}"),
+                    )
+                    .with_operation_id(op_id)
+                })?;
+                let _ = sync_parent_dir(&abs_target);
+            }
+            self.state_db.upsert_remote_source_identity(
+                vault_id,
+                source_id,
+                &clean_target,
+                &observed_revision,
+            )?;
+            let outcome = ApplyRemoteBytesOutcome::Applied {
+                source_id,
+                relative_path: clean_target,
+                new_revision: observed_revision,
+                unchanged: !is_case_only_rename,
+            };
+            self.state_db.finish_operation(
+                op_id,
+                "committed",
+                serde_json::to_string(&outcome).ok().as_deref(),
+                None,
+            )?;
+            return Ok(outcome);
+        }
+
+        // Existing file replacement with journal, same-directory temp sync_all, safe replace,
+        // backup commit-window verification, and echo suppression.
+        let pending_recovery = Self::write_recovery_file(
+            &vault.root_path,
+            &format!("pending-remote-{op_id}{recovery_ext}"),
+            bytes,
+        )?;
+        let pending_recovery_str = pending_recovery.to_string_lossy().into_owned();
+
+        let parent_dir = read_path.parent().ok_or_else(|| {
+            CoreError::new(ErrorCode::InvalidPath, "document has no parent directory")
+                .with_operation_id(op_id)
+        })?;
+        let tmp_path = parent_dir.join(format!(".weftleaf-remote-{op_id}.tmp"));
+        let bak_path = parent_dir.join(format!(".weftleaf-bak-{op_id}.bak"));
+        let bak_str = bak_path.to_string_lossy().into_owned();
+
+        self.state_db.record_operation_start(
+            op_id,
+            vault_id,
+            Some(source_id),
+            "apply_remote_bytes",
+            &clean_target,
+            expected_local_rev,
+            &candidate_revision,
+            Some(&pending_recovery_str),
+            Some(&bak_str),
+        )?;
+
+        if let Err(err) = write_and_sync(&tmp_path, bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            let err = err.with_operation_id(op_id).with_recoverable(true);
+            let _ = self
+                .state_db
+                .finish_operation(op_id, "failed", None, Some(err.code));
+            return Err(err);
+        }
+
+        // Pre-commit re-check immediately before replacement.
+        let precommit_bytes = std::fs::read(&read_path).ok();
+        let precommit_rev = precommit_bytes.as_deref().map(SourceRevision::from_bytes);
+        if precommit_rev.as_ref() != Some(&observed_revision) {
+            let _ = std::fs::remove_file(&tmp_path);
+            let rec = RecoveryDraftSummary {
+                recovery_id: format!("remote-conflict-{op_id}"),
+                source_id,
+                relative_path: clean_target.clone(),
+                base_revision: expected_local_rev
+                    .cloned()
+                    .unwrap_or_else(|| observed_revision.clone()),
+                buffer_revision: weftleaf_core::BufferRevision::new(0),
+                kind: RecoveryKind::ConflictCopy,
+                recovery_path: pending_recovery_str.clone(),
+                saved_at_unix_ms: now_unix_ms(),
+            };
+            let _ = self.state_db.upsert_recovery(&rec, vault_id);
+            let outcome = ApplyRemoteBytesOutcome::Conflict {
+                source_id,
+                relative_path: clean_target,
+                expected_revision: expected_local_rev.cloned(),
+                observed_revision: precommit_rev,
+                recovery_ref: pending_recovery_str,
+                reason: "下行提交前复核检测到本地外部修改；已取消覆盖并保留远端副本".to_string(),
+            };
+            let _ = self.state_db.finish_operation(
+                op_id,
+                "conflict",
+                serde_json::to_string(&outcome).ok().as_deref(),
+                Some(ErrorCode::RevisionConflict),
+            );
+            return Ok(outcome);
+        }
+
+        #[cfg(test)]
+        {
+            let maybe_hook = self.before_replace_hook.lock().ok().and_then(|g| g.clone());
+            if let Some(hook) = maybe_hook {
+                hook(&read_path);
+            }
+        }
+
+        // Register echo suppression BEFORE touching disk so fast OS watcher callbacks never race.
+        self.echo_suppressor
+            .record(vault_id, &clean_target, &candidate_revision);
+
+        if let Err(err) = replace_existing_file_with_backup(&read_path, &tmp_path, &bak_path, op_id)
+        {
+            if matches!(bak_path.try_exists(), Ok(false))
+                && std::fs::read(&read_path).ok().as_deref() == Some(disk_bytes.as_slice())
+            {
+                self.echo_suppressor.remove_if_matches(
+                    vault_id,
+                    &clean_target,
+                    &candidate_revision,
+                );
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = self
+                    .state_db
+                    .finish_operation(op_id, "failed", None, Some(err.code));
+            }
+            return Err(err);
+        }
+
+        if is_case_only_rename {
+            let _ = rename_file_no_overwrite(&read_path, &abs_target, true);
+            let _ = sync_parent_dir(&abs_target);
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = self.after_replace_hook.lock().ok().and_then(|g| g.clone()) {
+            hook(&bak_path);
+        }
+
+        // Post-commit backup verification to detect commit-window external races.
+        let (backup, replaced_backup_bytes) = ReplacementBackup::read(&bak_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("remote apply replaced target but could not verify backup `{bak_str}` ({err}); backup and recovery retained"),
+            )
+            .with_operation_id(op_id)
+            .with_recoverable(true)
+        })?;
+
+        if replaced_backup_bytes != disk_bytes {
+            let bak_rev = SourceRevision::from_bytes(&replaced_backup_bytes);
+            let preserved_path = Self::write_recovery_file(
+                &vault.root_path,
+                &format!("window-conflict-remote-{op_id}{recovery_ext}"),
+                &replaced_backup_bytes,
+            )?;
+            let preserved_str = preserved_path.to_string_lossy().into_owned();
+            let rec = RecoveryDraftSummary {
+                recovery_id: format!("window-conflict-{op_id}"),
+                source_id,
+                relative_path: clean_target.clone(),
+                base_revision: bak_rev,
+                buffer_revision: weftleaf_core::BufferRevision::new(0),
+                kind: RecoveryKind::ConflictCopy,
+                recovery_path: preserved_str.clone(),
+                saved_at_unix_ms: now_unix_ms(),
+            };
+            let _ = self.state_db.upsert_recovery(&rec, vault_id);
+            let _ = self.state_db.upsert_remote_source_identity(
+                vault_id,
+                source_id,
+                &clean_target,
+                &candidate_revision,
+            );
+            let outcome = ApplyRemoteBytesOutcome::AppliedWithConflict {
+                source_id,
+                relative_path: clean_target,
+                new_revision: candidate_revision,
+                conflicting_backup_ref: preserved_str,
+            };
+            self.state_db.finish_operation(
+                op_id,
+                "committed_with_conflict",
+                serde_json::to_string(&outcome).ok().as_deref(),
+                Some(ErrorCode::RevisionConflict),
+            )?;
+            let _ = self
+                .state_db
+                .resolve_recoveries(vault_id, Some(&format!("unfinished-{op_id}")));
+            let _ = std::fs::remove_file(&pending_recovery);
+            return Ok(outcome);
+        }
+
+        // Clean commit — NEVER auto-rename by primary heading.
+        self.state_db.upsert_remote_source_identity(
+            vault_id,
+            source_id,
+            &clean_target,
+            &candidate_revision,
+        )?;
+        let outcome = ApplyRemoteBytesOutcome::Applied {
+            source_id,
+            relative_path: clean_target,
+            new_revision: candidate_revision,
+            unchanged: false,
+        };
+        self.state_db.finish_operation(
+            op_id,
+            "committed",
+            serde_json::to_string(&outcome).ok().as_deref(),
+            None,
+        )?;
+        let _ = backup.remove();
+        let _ = self
+            .state_db
+            .resolve_recoveries(vault_id, Some(&format!("unfinished-{op_id}")));
+        let _ = std::fs::remove_file(&pending_recovery);
+        Ok(outcome)
+    }
+}
+
+/// Preserves the original safe file extension for recovery copies (never forcing `.md` onto
+/// `.canvas` or binary attachments).
+fn recovery_extension_for_path(relative_path: &str) -> String {
+    let (_, _, ext) = split_relative_dir_stem_ext(relative_path);
+    if !ext.is_empty()
+        && ext.len() <= 16
+        && ext.starts_with('.')
+        && ext[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        ext.to_string()
+    } else {
+        ".bin".to_string()
     }
 }
 
@@ -5189,5 +6147,262 @@ mod tests {
                 .unwrap(),
             body
         );
+    }
+
+    #[test]
+    fn apply_remote_bytes_preserves_exact_bytes_skips_heading_rename_and_suppresses_echo() {
+        let (_tmp, storage, vault) = make_storage();
+        let vault_root = PathBuf::from(&vault.root_path);
+
+        // Even when auto-renaming by heading is enabled in user config, remote downlink MUST
+        // strictly keep the remote-specified path.
+        let mut cfg = storage.load_user_config().unwrap().config;
+        cfg.sync_filename_with_title = true;
+        storage.save_user_config(&cfg).unwrap();
+
+        let source_id = SourceId::new();
+        // UTF-8 BOM + mixed CRLF/LF + no trailing newline + H1 title differing from filename.
+        let raw_v1 = b"\xEF\xBB\xBF# Totally Different Heading\r\nLine 1\nLine 2 without newline";
+        let op1 = OperationId::new();
+        let out1 = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                source_id,
+                "notes/original-name.md",
+                None,
+                raw_v1,
+                op1,
+            )
+            .unwrap();
+        let rev_v1 = SourceRevision::from_bytes(raw_v1);
+        assert_eq!(
+            out1,
+            ApplyRemoteBytesOutcome::Applied {
+                source_id,
+                relative_path: "notes/original-name.md".to_string(),
+                new_revision: rev_v1.clone(),
+                unchanged: false,
+            }
+        );
+        assert_eq!(
+            std::fs::read(vault_root.join("notes/original-name.md")).unwrap(),
+            raw_v1
+        );
+        assert!(
+            !vault_root
+                .join("notes/Totally Different Heading.md")
+                .exists(),
+            "remote downlink must never trigger heading-based auto-rename"
+        );
+        assert!(storage.is_remote_write_echo(vault.vault_id, "notes/original-name.md", &rev_v1));
+        assert!(storage.is_remote_write_echo(vault.vault_id, "NOTES/ORIGINAL-NAME.MD", &rev_v1));
+
+        // Idempotent retry returns the exact cached outcome.
+        let retry = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                source_id,
+                "notes/original-name.md",
+                None,
+                raw_v1,
+                op1,
+            )
+            .unwrap();
+        assert_eq!(retry, out1);
+
+        // Different payload reusing the same op_id must be rejected.
+        let bad_retry = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                source_id,
+                "notes/original-name.md",
+                None,
+                b"tampered",
+                op1,
+            )
+            .unwrap_err();
+        assert_eq!(bad_retry.code, ErrorCode::RevisionConflict);
+
+        // Genuine local edit produces a different revision and immediately clears echo suppression.
+        let local_rev = SourceRevision::from_bytes(b"local user edit");
+        assert!(!storage.is_remote_write_echo(
+            vault.vault_id,
+            "notes/original-name.md",
+            &local_rev
+        ));
+        assert!(
+            !storage.is_remote_write_echo(vault.vault_id, "notes/original-name.md", &rev_v1),
+            "observing a newer local revision must evict the stale suppression entry"
+        );
+
+        // Update existing remote file + remote rename preserves SourceId and exact bytes.
+        let raw_v2 = b"\xEF\xBB\xBF# Another Heading\r\nUpdated body";
+        let out2 = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                source_id,
+                "notes/renamed-remotely.md",
+                Some(&rev_v1),
+                raw_v2,
+                OperationId::new(),
+            )
+            .unwrap();
+        let rev_v2 = SourceRevision::from_bytes(raw_v2);
+        assert_eq!(
+            out2,
+            ApplyRemoteBytesOutcome::Applied {
+                source_id,
+                relative_path: "notes/renamed-remotely.md".to_string(),
+                new_revision: rev_v2.clone(),
+                unchanged: false,
+            }
+        );
+        assert!(!vault_root.join("notes/original-name.md").exists());
+        assert_eq!(
+            std::fs::read(vault_root.join("notes/renamed-remotely.md")).unwrap(),
+            raw_v2
+        );
+        assert!(storage.is_remote_write_echo(vault.vault_id, "notes/renamed-remotely.md", &rev_v2));
+    }
+
+    #[test]
+    fn apply_remote_bytes_detects_conflicts_and_commit_window_races_preserving_original_extension()
+    {
+        let (_tmp, storage, vault) = make_storage();
+        let vault_root = PathBuf::from(&vault.root_path);
+
+        // Binary PNG attachment created remotely, then modified locally -> conflict retains `.png`.
+        let png_id = SourceId::new();
+        let png_v1 = b"\x89PNG\r\n\x1a\noriginal-image-bytes";
+        let rev1 = SourceRevision::from_bytes(png_v1);
+        storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                png_id,
+                "assets.v2/photo.png",
+                None,
+                png_v1,
+                OperationId::new(),
+            )
+            .unwrap();
+
+        let local_png = b"\x89PNG\r\n\x1a\nlocal-modified-image";
+        std::fs::write(vault_root.join("assets.v2/photo.png"), local_png).unwrap();
+        let remote_png_v2 = b"\x89PNG\r\n\x1a\nremote-modified-image";
+        let conflict = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                png_id,
+                "assets.v2/photo.png",
+                Some(&rev1),
+                remote_png_v2,
+                OperationId::new(),
+            )
+            .unwrap();
+        match conflict {
+            ApplyRemoteBytesOutcome::Conflict {
+                recovery_ref,
+                observed_revision,
+                ..
+            } => {
+                assert!(
+                    recovery_ref.ends_with(".png"),
+                    "conflict recovery must preserve original `.png` extension: {recovery_ref}"
+                );
+                assert_eq!(
+                    observed_revision,
+                    Some(SourceRevision::from_bytes(local_png))
+                );
+                assert_eq!(std::fs::read(&recovery_ref).unwrap(), remote_png_v2);
+                // Local disk file remains untouched.
+                assert_eq!(
+                    std::fs::read(vault_root.join("assets.v2/photo.png")).unwrap(),
+                    local_png
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Commit-window race on a `.canvas` file -> AppliedWithConflict preserving `.canvas`.
+        let canvas_id = SourceId::new();
+        let canvas_v1 = br#"{"nodes":[{"id":"1"}],"edges":[]}"#;
+        let canvas_rev1 = SourceRevision::from_bytes(canvas_v1);
+        storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                canvas_id,
+                "boards/arch.canvas",
+                None,
+                canvas_v1,
+                OperationId::new(),
+            )
+            .unwrap();
+
+        let raced_local = br#"{"nodes":[{"id":"local-race"}],"edges":[]}"#;
+        storage.set_before_replace_hook(Some(Arc::new(move |target| {
+            std::fs::write(target, raced_local).unwrap();
+        })));
+        let canvas_v2 = br#"{"nodes":[{"id":"remote-v2"}],"edges":[]}"#;
+        let raced_out = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                canvas_id,
+                "boards/arch.canvas",
+                Some(&canvas_rev1),
+                canvas_v2,
+                OperationId::new(),
+            )
+            .unwrap();
+        storage.set_before_replace_hook(None);
+
+        match raced_out {
+            ApplyRemoteBytesOutcome::AppliedWithConflict {
+                conflicting_backup_ref,
+                ..
+            } => {
+                assert!(
+                    conflicting_backup_ref.ends_with(".canvas"),
+                    "window conflict backup must preserve `.canvas` extension: {conflicting_backup_ref}"
+                );
+                assert_eq!(std::fs::read(&conflicting_backup_ref).unwrap(), raced_local);
+                assert_eq!(
+                    std::fs::read(vault_root.join("boards/arch.canvas")).unwrap(),
+                    canvas_v2
+                );
+            }
+            other => panic!("expected AppliedWithConflict, got {other:?}"),
+        }
+
+        // Cross-platform fold-key collision with a different SourceId must NOT overwrite.
+        let other_id = SourceId::new();
+        let fold_conflict = storage
+            .apply_remote_bytes(
+                vault.vault_id,
+                other_id,
+                "BOARDS/ARCH.CANVAS",
+                None,
+                b"other-source-payload",
+                OperationId::new(),
+            )
+            .unwrap();
+        assert!(matches!(
+            fold_conflict,
+            ApplyRemoteBytesOutcome::Conflict { .. }
+        ));
+        assert_eq!(
+            std::fs::read(vault_root.join("boards/arch.canvas")).unwrap(),
+            canvas_v2
+        );
+    }
+
+    #[test]
+    fn remote_echo_suppressor_expires_after_ttl() {
+        let suppressor = RemoteEchoSuppressor::with_ttl(Duration::from_millis(20), 4);
+        let vault_id = VaultId::new();
+        let rev = SourceRevision::from_bytes(b"remote bytes");
+        suppressor.record(vault_id, "a/b.md", &rev);
+        assert!(suppressor.is_suppressed(vault_id, "a/b.md", &rev));
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(!suppressor.is_suppressed(vault_id, "a/b.md", &rev));
     }
 }

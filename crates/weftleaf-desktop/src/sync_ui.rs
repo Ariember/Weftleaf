@@ -11,10 +11,10 @@ use gpui_kit::{
     Styled as _, Window, div, px,
 };
 use weftleaf_core::{
-    AttachmentGovernanceEntry, AttachmentGovernanceReport, DeleteDocumentRequest, OperationId,
-    RecoveryDraftSummary, RecoveryKind, SyncBindingStatus, SyncPairingRequest,
-    SyncSetEnabledRequest, SyncStateKind, SyncUnbindRequest, VaultKind, format_file_size,
-    is_canvas_path, is_markdown_path,
+    AttachmentGovernanceEntry, AttachmentGovernanceFilter, AttachmentGovernanceReport,
+    DeleteDocumentRequest, OperationId, RecoveryDraftSummary, RecoveryKind, SyncBindingStatus,
+    SyncPairingRequest, SyncSetEnabledRequest, SyncStateKind, SyncUnbindRequest, VaultKind,
+    filter_attachment_governance_entries, format_file_size, is_canvas_path, is_markdown_path,
 };
 
 use crate::ai_bindings_ui::format_relative_time_zh;
@@ -24,25 +24,7 @@ use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::view_models::{ActiveOverlay, FilePreviewSession, SettingsSection};
 use crate::views::WeftleafApp;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AttachmentFilter {
-    #[default]
-    All,
-    Duplicates,
-    Unreferenced,
-}
-
-impl AttachmentFilter {
-    pub const ALL: &'static [Self] = &[Self::All, Self::Duplicates, Self::Unreferenced];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部附件",
-            Self::Duplicates => "重复文件",
-            Self::Unreferenced => "未被正文引用",
-        }
-    }
-}
+pub type AttachmentFilter = AttachmentGovernanceFilter;
 
 /// UI state owned by [`WeftleafApp`] for Settings → 云同步 and the status bar indicator.
 pub struct CloudSyncUiState {
@@ -107,14 +89,7 @@ pub fn filter_governance_entries(
     entries: &[AttachmentGovernanceEntry],
     filter: AttachmentFilter,
 ) -> Vec<&AttachmentGovernanceEntry> {
-    entries
-        .iter()
-        .filter(|e| match filter {
-            AttachmentFilter::All => true,
-            AttachmentFilter::Duplicates => e.duplicate_group_size > 1,
-            AttachmentFilter::Unreferenced => e.referenced_by_count == 0,
-        })
-        .collect()
+    filter_attachment_governance_entries(entries, filter)
 }
 
 impl WeftleafApp {
@@ -1491,7 +1466,7 @@ impl WeftleafApp {
                             .xsmall()
                             .when(selected, |b| b.primary())
                             .when(!selected, |b| b.ghost())
-                            .label(f.label())
+                            .label(f.label_zh())
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.sync_ui.attachment_filter = f;
                                 cx.notify();
@@ -1663,28 +1638,34 @@ mod tests {
     fn governance_filter_separates_duplicates_and_unreferenced_cleanly() {
         let entries = vec![
             AttachmentGovernanceEntry {
+                source_id: None,
                 relative_path: "assets/used.png".to_string(),
                 size_bytes: 1000,
                 blake3_hash: "b3:aaa".to_string(),
                 modified_unix_ms: None,
                 referenced_by_count: 2,
                 duplicate_group_size: 1,
+                materialized_locally: true,
             },
             AttachmentGovernanceEntry {
+                source_id: None,
                 relative_path: "assets/dup-a.png".to_string(),
                 size_bytes: 2000,
                 blake3_hash: "b3:bbb".to_string(),
                 modified_unix_ms: None,
                 referenced_by_count: 1,
                 duplicate_group_size: 2,
+                materialized_locally: true,
             },
             AttachmentGovernanceEntry {
+                source_id: None,
                 relative_path: "assets/orphan.pdf".to_string(),
                 size_bytes: 3000,
                 blake3_hash: "b3:ccc".to_string(),
                 modified_unix_ms: None,
                 referenced_by_count: 0,
                 duplicate_group_size: 1,
+                materialized_locally: true,
             },
         ];
 

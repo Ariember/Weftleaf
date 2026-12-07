@@ -45,7 +45,7 @@ use crate::commands::{
     InsertWikilink, InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline,
     InspectorTabProperties, InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview,
     ModeSource, ModeSplit, NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab,
-    OpenAiMemoryBindings, OpenCloudSyncSettings, OpenInNewWindow, OpenSettings,
+    OpenAiMemoryBindings, OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings,
     OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll,
     RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer,
     RevealInSidebar, SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight,
@@ -62,6 +62,7 @@ use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, ribbon_icon_button,
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
+use crate::inbox_ui::QuickCaptureUiState;
 use crate::inline_edit::{InlineBlockEdit, InlineTitleEdit, InlineTitleSurface, note_file_stem};
 use crate::memory_ui::{MemoryGovernanceState, MemorySidebarView, WorkspaceDomain};
 use crate::outline::{
@@ -111,6 +112,7 @@ pub struct StartupOptions {
     pub inspector_open: bool,
     pub mermaid_mode: Option<MermaidDisplayMode>,
     pub open_settings: bool,
+    pub open_quick_capture: bool,
     pub no_tray: bool,
     /// When `true`, opens as a clean standalone popout window without sidebars/ribbon/status bar.
     pub is_popout: bool,
@@ -163,6 +165,7 @@ pub struct WeftleafApp {
     pub(crate) memory_gov: MemoryGovernanceState,
     pub(crate) ai_bindings: AiBindingsState,
     pub(crate) sync_ui: CloudSyncUiState,
+    pub(crate) quick_capture: QuickCaptureUiState,
     pub(crate) vault: Option<VaultSummary>,
     pub(crate) known_vaults: Vec<VaultSummary>,
     pub(crate) known_vaults_loading: bool,
@@ -263,6 +266,7 @@ pub struct WeftleafApp {
     pub(crate) latest_memory_seq: u64,
     pub(crate) latest_ai_bindings_seq: u64,
     pub(crate) latest_sync_seq: u64,
+    pub(crate) latest_inbox_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
@@ -294,6 +298,10 @@ pub struct WeftleafApp {
     pub(crate) _ai_bindings_task: Option<Task<()>>,
     pub(crate) _sync_task: Option<Task<()>>,
     pub(crate) _sync_status_task: Option<Task<()>>,
+    pub(crate) _inbox_list_task: Option<Task<()>>,
+    pub(crate) _inbox_submit_task: Option<Task<()>>,
+    pub(crate) _inbox_paste_task: Option<Task<()>>,
+    pub(crate) _intent_poll_task: Option<Task<()>>,
     _index_task: Option<Task<()>>,
     _link_task: Option<Task<()>>,
     _locate_task: Option<Task<()>>,
@@ -537,6 +545,7 @@ impl WeftleafApp {
                 view.check_active_canvas_external_state(window, cx);
                 view.refresh_index_status(window, cx);
                 view.refresh_sync_status_lightweight(cx);
+                view.poll_pending_desktop_intent(window, cx);
             } else {
                 view.flush_active_document_if_dirty(window, cx);
                 view.flush_active_canvas_if_dirty(window, cx);
@@ -582,7 +591,9 @@ impl WeftleafApp {
         let memory_gov = MemoryGovernanceState::new(window, cx);
         let ai_bindings = AiBindingsState::new(window, cx);
         let sync_ui = CloudSyncUiState::new(window, cx);
+        let quick_capture = QuickCaptureUiState::new(window, cx);
         let open_settings_on_start = startup.open_settings;
+        let open_quick_capture_on_start = startup.open_quick_capture;
         let initial_view_mode = startup.mode.unwrap_or(ViewMode::Source);
         let initial_mermaid = startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram);
         let mut initial_tabs = TabManager::new();
@@ -634,6 +645,7 @@ impl WeftleafApp {
             memory_gov,
             ai_bindings,
             sync_ui,
+            quick_capture,
             known_vaults: Vec::new(),
             known_vaults_loading: false,
             vault_switcher_open: false,
@@ -667,7 +679,13 @@ impl WeftleafApp {
             note_metadata: None,
             pending_navigation: None,
             save_in_flight_continue_nav: false,
-            active_overlay: open_settings_on_start.then_some(ActiveOverlay::Settings),
+            active_overlay: if open_quick_capture_on_start {
+                Some(ActiveOverlay::QuickCapture)
+            } else if open_settings_on_start {
+                Some(ActiveOverlay::Settings)
+            } else {
+                None
+            },
             last_image_click: None,
             settings_section: SettingsSection::default(),
             settings,
@@ -719,6 +737,7 @@ impl WeftleafApp {
             latest_memory_seq: 0,
             latest_ai_bindings_seq: 0,
             latest_sync_seq: 0,
+            latest_inbox_seq: 0,
             _graph_task: None,
             _status_task: None,
             _startup_task: None,
@@ -746,6 +765,10 @@ impl WeftleafApp {
             _ai_bindings_task: None,
             _sync_task: None,
             _sync_status_task: None,
+            _inbox_list_task: None,
+            _inbox_submit_task: None,
+            _inbox_paste_task: None,
+            _intent_poll_task: None,
             _index_task: None,
             _link_task: None,
             _locate_task: None,
@@ -850,6 +873,9 @@ impl WeftleafApp {
                 if let Some(path) = vault_to_open {
                     view.open_vault_path(path, window, cx);
                 }
+                if matches!(view.active_overlay, Some(ActiveOverlay::QuickCapture)) {
+                    view.focus_quick_capture_body(window, cx);
+                }
                 view.refresh_known_vaults(window, cx);
                 if !view.is_popout {
                     view.start_update_scheduler(window, cx);
@@ -889,6 +915,7 @@ impl WeftleafApp {
                             {
                                 view.refresh_sync_status_lightweight(cx);
                             }
+                            view.poll_pending_desktop_intent(window, cx);
                         }
                     })
                     .is_ok();
@@ -1591,11 +1618,15 @@ impl WeftleafApp {
                         };
                         view.memory_gov.clear();
                         view.sync_ui.clear_for_vault_switch();
+                        view.quick_capture.clear_for_vault_switch();
                         if !view.is_popout {
                             view.user_config.last_vault_path = Some(vault.root_path.clone());
                             view.persist_user_config(cx);
                         }
                         view.vault = Some(vault);
+                        if matches!(view.active_overlay, Some(ActiveOverlay::QuickCapture)) {
+                            view.refresh_inbox_notes(cx);
+                        }
                         view.refresh_sync_status_lightweight(cx);
                         view.current_dir.clear();
                         view.file_tree.reset();
@@ -4369,6 +4400,27 @@ impl WeftleafApp {
                     view.create_untitled_note(window, cx);
                 })),
             )
+            .when(self.workspace_domain == WorkspaceDomain::Notes, |el| {
+                el.child(
+                    ribbon_icon_button(
+                        "rb-quick-capture",
+                        WeftleafIcon::SquarePen,
+                        "离线闪念收件箱 (Ctrl+Shift+N)",
+                    )
+                    .disabled(!has_vault)
+                    .selected(matches!(
+                        self.active_overlay,
+                        Some(ActiveOverlay::QuickCapture)
+                    ))
+                    .when(
+                        matches!(self.active_overlay, Some(ActiveOverlay::QuickCapture)),
+                        |b| b.text_color(p.icon_active),
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_quick_capture(window, cx);
+                    })),
+                )
+            })
             .child(
                 ribbon_icon_button(
                     "rb-quick-open",
@@ -6304,6 +6356,9 @@ impl Render for WeftleafApp {
             }))
             .on_action(cx.listener(|view, _: &QuickOpen, window, cx| {
                 view.open_quick_open(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenQuickCapture, window, cx| {
+                view.open_quick_capture(window, cx);
             }))
             .on_action(cx.listener(|view, _: &GlobalSearch, window, cx| {
                 view.open_global_search(None, window, cx);

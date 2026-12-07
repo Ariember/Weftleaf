@@ -713,3 +713,200 @@ async fn non_tray_idle_shutdown_exits_cleanly_even_with_active_sse() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn desktop_offline_quick_capture_syncs_lossless_attachments_and_filtered_governance() {
+    use weftleaf_core::{
+        AttachmentGovernanceFilter, AttachmentGovernanceSort, CaptureQuickNoteRequest,
+        ListInboxNotesRequest, QuickNoteInlineImage,
+    };
+
+    let server = TestServer::start().await;
+    let remote_vault = server
+        .db
+        .create_vault("离线闪念同步库")
+        .expect("remote vault");
+    let code_a = server
+        .db
+        .create_pairing_code(vec![remote_vault.vault_id], 300)
+        .unwrap()
+        .code;
+    let code_b = server
+        .db
+        .create_pairing_code(vec![remote_vault.vault_id], 300)
+        .unwrap()
+        .code;
+
+    let tmp_a = tempfile::tempdir().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+    let profile_a = ProfilePaths::resolve(Some(&tmp_a.path().join("profile"))).unwrap();
+    let profile_b = ProfilePaths::resolve(Some(&tmp_b.path().join("profile"))).unwrap();
+    let vault_dir_a = tmp_a.path().join("vault-a");
+    let vault_dir_b = tmp_b.path().join("vault-b");
+    std::fs::create_dir_all(&vault_dir_a).unwrap();
+    std::fs::create_dir_all(&vault_dir_b).unwrap();
+
+    let _daemon_a = DaemonProcessGuard::spawn(&profile_a, 60);
+    let _daemon_b = DaemonProcessGuard::spawn(&profile_b, 60);
+    let mut conn_a = wait_connect(&profile_a, ClientKind::Desktop).await;
+    let mut conn_b = wait_connect(&profile_b, ClientKind::Desktop).await;
+
+    let va = conn_a
+        .client
+        .open_vault(vault_dir_a.to_string_lossy().into_owned())
+        .await
+        .expect("open vault A");
+    let vb = conn_b
+        .client
+        .open_vault(vault_dir_b.to_string_lossy().into_owned())
+        .await
+        .expect("open vault B");
+
+    // 1. Capture offline BEFORE pairing with cloud sync!
+    let external_pdf = tmp_a.path().join("spec-excerpt.bin");
+    let external_bytes = b"lossless-offline-attachment-bytes-0123456789";
+    std::fs::write(&external_pdf, external_bytes).unwrap();
+    let pasted_png = minimal_png_bytes(0x7F);
+    let op_id = OperationId::new();
+
+    let req = CaptureQuickNoteRequest {
+        vault_id: va.vault_id,
+        inbox_folder: "Inbox".to_string(),
+        title: Some("断网闪念记录".to_string()),
+        text: "先离线写下想法，联网后自动同步。".to_string(),
+        source_url: Some("https://weftleaf.local/offline".to_string()),
+        tags: vec!["闪念".to_string(), "离线".to_string()],
+        attachment_paths: vec![external_pdf.to_string_lossy().into_owned()],
+        inline_images: vec![QuickNoteInlineImage {
+            bytes: pasted_png.clone(),
+            format: LocalImageFormat::Png,
+            suggested_name: Some("clip.png".to_string()),
+        }],
+        operation_id: op_id,
+    };
+
+    let captured = conn_a
+        .client
+        .capture_quick_note(req.clone())
+        .await
+        .expect("offline capture quick note");
+    assert!(!captured.replayed);
+    assert_eq!(captured.imported_attachments.len(), 2);
+    assert!(captured.document.relative_path.starts_with("Inbox/"));
+
+    // Idempotent replay with identical OperationId never duplicates note or attachments.
+    let replayed = conn_a
+        .client
+        .capture_quick_note(req)
+        .await
+        .expect("idempotent replay");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.document.source_id, captured.document.source_id);
+
+    // Offline inbox listing works immediately via daemon IPC.
+    let listed = conn_a
+        .client
+        .list_inbox_notes(ListInboxNotesRequest {
+            vault_id: va.vault_id,
+            inbox_folder: Some("Inbox".to_string()),
+            limit: Some(20),
+        })
+        .await
+        .expect("list inbox notes");
+    assert_eq!(listed.total_count, 1);
+    assert_eq!(listed.notes[0].title, "断网闪念记录");
+    assert_eq!(listed.notes[0].attachment_count, 2);
+
+    // 2. Add a duplicate copy of `spec-excerpt.bin` and a `.canvas` file referencing it,
+    // then verify cross-platform filtered attachment governance over IPC!
+    std::fs::write(
+        vault_dir_a.join("Inbox/assets/dup-copy.bin"),
+        external_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        vault_dir_a.join("board.canvas"),
+        r#"{"nodes":[{"id":"n1","type":"file","file":"Inbox/assets/dup-copy.bin","x":0,"y":0,"width":200,"height":120}],"edges":[]}"#,
+    )
+    .unwrap();
+
+    let gov_all = conn_a
+        .client
+        .inspect_attachment_governance_filtered(
+            va.vault_id,
+            AttachmentGovernanceFilter::All,
+            AttachmentGovernanceSort::SizeDesc,
+            Some(50),
+        )
+        .await
+        .expect("inspect governance all");
+    assert_eq!(gov_all.vault_attachment_count, 3);
+    assert_eq!(gov_all.duplicate_attachment_count, 2);
+    assert_eq!(
+        gov_all.duplicate_reclaimable_bytes,
+        external_bytes.len() as u64
+    );
+    // All 3 attachments are referenced (2 by quick note MD, 1 by `board.canvas`)!
+    assert_eq!(gov_all.unreferenced_attachment_count, 0);
+
+    let gov_dups = conn_a
+        .client
+        .inspect_attachment_governance_filtered(
+            va.vault_id,
+            AttachmentGovernanceFilter::Duplicates,
+            AttachmentGovernanceSort::PathAsc,
+            Some(50),
+        )
+        .await
+        .expect("inspect governance duplicates");
+    assert_eq!(gov_dups.entries.len(), 2);
+    assert!(gov_dups.entries.iter().all(|e| e.duplicate_group_size == 2));
+
+    // 3. Pair BOTH daemons AFTER offline capture -> note & lossless PNG automatically sync to B!
+    conn_a
+        .client
+        .pair_sync_vault(SyncPairingRequest {
+            vault_id: va.vault_id,
+            server_url: server.base_url.clone(),
+            pairing_code: code_a,
+            device_name: Some("DesktopInboxA".to_string()),
+            remote_vault_id: None,
+        })
+        .await
+        .expect("pair A");
+    conn_b
+        .client
+        .pair_sync_vault(SyncPairingRequest {
+            vault_id: vb.vault_id,
+            server_url: server.base_url.clone(),
+            pairing_code: code_b,
+            device_name: Some("DesktopInboxB".to_string()),
+            remote_vault_id: None,
+        })
+        .await
+        .expect("pair B");
+
+    conn_a
+        .client
+        .trigger_sync_now(va.vault_id)
+        .await
+        .expect("sync A");
+    conn_b
+        .client
+        .trigger_sync_now(vb.vault_id)
+        .await
+        .expect("sync B");
+
+    let synced_note_b = vault_dir_b.join(&captured.document.relative_path);
+    let synced_png_b = vault_dir_b.join(&captured.imported_attachments[1].vault_relative_path);
+    assert_eq!(
+        std::fs::read(&synced_note_b).expect("synced inbox note on B"),
+        std::fs::read(vault_dir_a.join(&captured.document.relative_path)).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(&synced_png_b).expect("synced lossless png on B"),
+        pasted_png
+    );
+
+    server.stop().await;
+}

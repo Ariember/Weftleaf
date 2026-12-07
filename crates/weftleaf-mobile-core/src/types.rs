@@ -1088,6 +1088,37 @@ pub struct QuickNoteResult {
     pub replayed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ListInboxNotesInput {
+    pub vault_id: String,
+    #[uniffi(default = None)]
+    pub inbox_folder: Option<String>,
+    #[uniffi(default = None)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InboxNoteSummaryDto {
+    pub source_id: Option<String>,
+    pub relative_path: String,
+    pub title: String,
+    pub snippet: String,
+    pub created_at: Option<String>,
+    pub source_url: Option<String>,
+    pub tags: Vec<String>,
+    pub attachment_count: u64,
+    pub modified_unix_ms: Option<i64>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InboxNotesPageDto {
+    pub vault_id: String,
+    pub inbox_folder: String,
+    pub notes: Vec<InboxNoteSummaryDto>,
+    pub total_count: u64,
+}
+
 /// Disk-usage breakdown across persistent vs evictable sandbox zones (ANDROID_SPEC §02 & §03.2).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct StorageBreakdownDto {

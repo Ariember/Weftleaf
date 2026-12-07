@@ -4,30 +4,31 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ActivityId, AiClientSummary, AttachmentGovernanceReport, ClearSyncCacheResponse, ClientId,
-    ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
-    CreateDocumentRequest, CreateVaultRequest, CreatedAiClient, DaemonStatus,
-    DeleteDocumentRequest, DeleteDocumentResponse, DirectoryListing, DocumentExternalState,
-    EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest, ImportFilesResponse,
-    IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest, LocalImageAsset,
-    LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail,
-    MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus, MoveMemoryRequest,
-    MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectSummary,
-    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
-    RelocateProjectRequest, RenameDocumentRequest, RenameDocumentResponse, ResolveLinkRequest,
-    ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SetMemoryProtectedRequest, SourceId, SourceRevision, SyncBindingStatus,
-    SyncPairingRequest, SyncSetEnabledRequest, SyncTriggerReport, SyncUnbindRequest, TagSummary,
-    UndoMemoryActivityResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
+    AttachmentGovernanceSort, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
+    ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
+    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
+    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent, DirectoryListing,
+    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListInboxNotesRequest,
+    ListInboxNotesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
+    MemoryScope, MemoryStorageStatus, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
+    RecoveryDraftRequest, RecoveryDraftSummary, RelocateProjectRequest, RenameDocumentRequest,
+    RenameDocumentResponse, ResolveLinkRequest, ResolvedLink, RollbackMemoryRequest,
+    RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
+    SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SetMemoryProtectedRequest, SourceId,
+    SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
+    SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse, UserConfig,
+    VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
-    CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INDEX,
-    CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_SYNC, CAPABILITY_VAULT,
-    CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
-    ServiceRequest, ServiceResponse, ensure_daemon,
+    CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INBOX,
+    CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_SYNC,
+    CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse,
+    ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
@@ -45,6 +46,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_GRAPH,
     CAPABILITY_MEMORY_V2,
     CAPABILITY_SYNC,
+    CAPABILITY_INBOX,
 ];
 
 /// Returns which desktop-required capabilities are absent from the daemon's handshake list.
@@ -899,11 +901,49 @@ impl ServiceClientHandle {
         vault_id: VaultId,
     ) -> Result<AttachmentGovernanceReport, CoreError> {
         match self
-            .await_call(ServiceRequest::InspectAttachmentGovernance { vault_id })
+            .await_call(ServiceRequest::InspectAttachmentGovernance {
+                vault_id,
+                filter: AttachmentGovernanceFilter::All,
+                sort: AttachmentGovernanceSort::SizeDesc,
+                limit: None,
+            })
             .await?
         {
             ServiceResponse::AttachmentGovernanceLoaded(report) => Ok(*report),
             other => Err(protocol_mismatch("AttachmentGovernanceLoaded", other)),
+        }
+    }
+
+    pub async fn capture_quick_note(
+        &self,
+        req: CaptureQuickNoteRequest,
+    ) -> Result<CaptureQuickNoteResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::CaptureQuickNote(req))
+            .await?
+        {
+            ServiceResponse::QuickNoteCaptured(resp) => Ok(*resp),
+            other => Err(protocol_mismatch("QuickNoteCaptured", other)),
+        }
+    }
+
+    pub async fn list_inbox_notes(
+        &self,
+        req: ListInboxNotesRequest,
+    ) -> Result<ListInboxNotesResponse, CoreError> {
+        match self.await_call(ServiceRequest::ListInboxNotes(req)).await? {
+            ServiceResponse::InboxNotesListed(resp) => Ok(resp),
+            other => Err(protocol_mismatch("InboxNotesListed", other)),
+        }
+    }
+
+    pub async fn take_pending_desktop_intent(&self) -> Result<Option<DesktopUiIntent>, CoreError> {
+        match self
+            .await_call(ServiceRequest::TakePendingDesktopIntent)
+            .await?
+        {
+            ServiceResponse::PendingDesktopIntent(intent) => Ok(intent),
+            other => Err(protocol_mismatch("PendingDesktopIntent", other)),
         }
     }
 
@@ -1021,9 +1061,9 @@ async fn send_request_with_reconnect(
         ServiceRequest::ImportFiles(_) | ServiceRequest::PairSyncVault(_) => {
             Duration::from_secs(60)
         }
-        ServiceRequest::InspectAttachmentGovernance { .. } | ServiceRequest::UnbindSyncVault(_) => {
-            Duration::from_secs(30)
-        }
+        ServiceRequest::InspectAttachmentGovernance { .. }
+        | ServiceRequest::UnbindSyncVault(_)
+        | ServiceRequest::CaptureQuickNote(_) => Duration::from_secs(30),
         _ => Duration::from_secs(10),
     };
     let required_cap = request.required_capability();
@@ -1105,6 +1145,8 @@ fn request_is_read_only(request: &ServiceRequest) -> bool {
             | ServiceRequest::GetSyncStatus { .. }
             | ServiceRequest::ListSyncStatuses
             | ServiceRequest::InspectAttachmentGovernance { .. }
+            | ServiceRequest::ListInboxNotes(_)
+            | ServiceRequest::TakePendingDesktopIntent
     )
 }
 
@@ -1171,6 +1213,7 @@ mod tests {
                 CAPABILITY_GRAPH,
                 CAPABILITY_MEMORY_V2,
                 CAPABILITY_SYNC,
+                CAPABILITY_INBOX,
             ]
         );
 

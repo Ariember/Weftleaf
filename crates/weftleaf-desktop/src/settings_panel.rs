@@ -230,6 +230,7 @@ pub struct SettingsViewState {
     pub active_release_notes: bool,
     pub font_search_input: Entity<InputState>,
     pub shortcut_search_input: Entity<InputState>,
+    pub inbox_folder_input: Entity<InputState>,
     pub shortcut_filter_mode: ShortcutFilterMode,
     pub shortcut_recording_command: Option<&'static str>,
     pub shortcut_hotkey_filter_listening: bool,
@@ -256,6 +257,12 @@ impl SettingsViewState {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索已安装的系统字体…"));
         let shortcut_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键或命令…"));
+        let initial_inbox_folder = initial.inbox_folder.clone();
+        let inbox_folder_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("默认 Inbox")
+                .default_value(initial_inbox_folder)
+        });
 
         let initial_update_mode = AutoUpdateMode::from_config_str(&initial.update_auto_mode);
         let initial_mode_idx = AutoUpdateMode::ALL
@@ -588,6 +595,7 @@ impl SettingsViewState {
             active_release_notes: false,
             font_search_input,
             shortcut_search_input,
+            inbox_folder_input,
             shortcut_filter_mode: ShortcutFilterMode::All,
             shortcut_recording_command: None,
             shortcut_hotkey_filter_listening: false,
@@ -610,6 +618,9 @@ impl SettingsViewState {
     }
 
     pub fn sync_from_config(&self, cfg: &UserConfig, window: &mut Window, cx: &mut App) {
+        self.inbox_folder_input.update(cx, |input, cx| {
+            input.set_value(&cfg.inbox_folder, window, cx)
+        });
         let mode = AutoUpdateMode::from_config_str(&cfg.update_auto_mode);
         self.select_update_mode
             .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
@@ -2419,6 +2430,82 @@ impl WeftleafApp {
                 })),
             );
 
+        let inbox_folder_control = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(160.0))
+                    .child(Input::new(&self.settings.inbox_folder_input).small()),
+            )
+            .child(
+                Button::new("set-inbox-folder-apply")
+                    .small()
+                    .ghost()
+                    .label("保存")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        let raw = view
+                            .settings
+                            .inbox_folder_input
+                            .read(cx)
+                            .value()
+                            .to_string();
+                        let clean = weftleaf_core::normalize_inbox_folder(&raw);
+                        view.user_config.inbox_folder = clean.clone();
+                        view.settings
+                            .inbox_folder_input
+                            .update(cx, |input, cx| input.set_value(&clean, window, cx));
+                        view.apply_runtime_preferences(window, cx);
+                        view.refresh_inbox_notes(cx);
+                        view.info_notice = Some(format!("闪念收件箱目录已更新为 `{clean}/`"));
+                        cx.notify();
+                    })),
+            );
+
+        let global_hotkey_switch = Switch::new("set-global-quick-capture")
+            .checked(cfg.global_quick_capture_enabled)
+            .color(p.accent)
+            .accessibility_label("启用 Windows 全局闪念热键")
+            .on_change(cx.listener(|view, checked: &bool, window, cx| {
+                view.user_config.global_quick_capture_enabled = *checked;
+                view.apply_runtime_preferences(window, cx);
+            }));
+
+        const GLOBAL_HOTKEY_PRESETS: &[(&str, &str)] = &[
+            ("alt-shift-n", "Alt+Shift+N"),
+            ("ctrl-alt-n", "Ctrl+Alt+N"),
+            ("ctrl-alt-space", "Ctrl+Alt+Space"),
+        ];
+        let active_global_hk = cfg.global_quick_capture_hotkey.as_str();
+        let global_hotkey_presets = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .children(
+                GLOBAL_HOTKEY_PRESETS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(canon, label))| {
+                        let selected = active_global_hk == canon;
+                        Button::new(("set-global-hk-preset", i))
+                            .xsmall()
+                            .when(selected, |b| b.primary())
+                            .when(!selected, |b| b.ghost())
+                            .disabled(!cfg.global_quick_capture_enabled)
+                            .label(label)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.user_config.global_quick_capture_hotkey = canon.to_string();
+                                view.apply_runtime_preferences(window, cx);
+                                cx.notify();
+                            }))
+                    }),
+            );
+
         let mut stack = div()
             .flex()
             .flex_col()
@@ -2433,6 +2520,31 @@ impl WeftleafApp {
                     vault_actions,
                     p,
                 )],
+            ))
+            .child(settings_section_card(
+                "离线闪念收件箱",
+                Some("断网直写本地 .md 与原图，绑定云同步后联网自动同步"),
+                p,
+                vec![
+                    setting_row(
+                        "收件箱相对目录",
+                        "闪念笔记写入该目录，粘贴或附加的原图保存至其下的 assets/ 目录（默认 Inbox）。",
+                        inbox_folder_control,
+                        p,
+                    ),
+                    setting_row(
+                        "启用 Windows 全局闪念热键",
+                        "在托盘后台运行时响应系统级快捷键，从任意窗口一键唤出离线闪念收件箱。",
+                        global_hotkey_switch,
+                        p,
+                    ),
+                    setting_row(
+                        "全局热键组合",
+                        "若被其他软件占用可在以下安全组合间切换；应用内亦支持自定义 Ctrl+Shift+N。",
+                        global_hotkey_presets,
+                        p,
+                    ),
+                ],
             ))
             .child(settings_section_card(
                 "实时保存",
@@ -4808,7 +4920,7 @@ mod tests {
 
         assert_eq!(all.len(), SHORTCUT_COMMANDS.len());
         assert_eq!(assigned.len() + unassigned.len(), all.len());
-        assert_eq!(assigned.len(), 17);
+        assert_eq!(assigned.len(), 18);
         assert!(unassigned.len() >= 40);
         assert!(custom.is_empty());
 

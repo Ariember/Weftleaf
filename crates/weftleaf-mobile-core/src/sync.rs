@@ -29,8 +29,8 @@ use weftleaf_core::{
 use weftleaf_storage::path_security::{resolve_within_vault, validate_relative_path};
 use weftleaf_storage::safe_replace::sync_parent_dir;
 use weftleaf_storage::{
-    LocalVaultIndex, LocalVaultStorage, SyncBindingRecord, VaultFileKind, VaultScanScope,
-    scan_vault_files,
+    AttachmentGovernanceQuery, LocalVaultIndex, LocalVaultStorage, RemoteAttachmentSnapshot,
+    SyncBindingRecord, VaultFileKind, VaultScanScope, scan_vault_files,
 };
 use weftleaf_sync::{
     AttachmentSyncPolicy, ChangeKind, ENC_MODE_PLAIN_V1, LocalVaultSyncAdapter, MaterializedState,
@@ -41,12 +41,13 @@ use weftleaf_sync::{
 use crate::error::MobileError;
 use crate::layout::SandboxLayout;
 use crate::sync_types::{
+    AttachmentGovernanceEntryDto, AttachmentGovernanceInput, AttachmentGovernanceReportDto,
     AttachmentMetaDto, AttachmentStateDto, AttachmentSyncPolicyDto, BindVaultSyncInput,
-    ConflictResolutionDto, DownloadAttachmentInput, DownloadAttachmentResultDto,
-    ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput, PairDeviceOutcome, PairingQrInfo,
-    RecoveryPreviewDto, RemoteVaultInfo, ResolveConflictInput, ResolveConflictOutcome,
-    RunSyncPassInput, SyncOutboxEntryDto, SyncPassSummaryDto, SyncStateDto, UnbindVaultSyncInput,
-    VaultSyncStatusDto,
+    ClearSyncCacheResultDto, ConflictResolutionDto, DownloadAttachmentInput,
+    DownloadAttachmentResultDto, ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput,
+    PairDeviceOutcome, PairingQrInfo, RecoveryPreviewDto, RemoteVaultInfo, ResolveConflictInput,
+    ResolveConflictOutcome, RunSyncPassInput, SyncOutboxEntryDto, SyncPassSummaryDto, SyncStateDto,
+    UnbindVaultSyncInput, UnpinAttachmentInput, VaultSyncStatusDto,
 };
 use crate::types::{ImportedAttachmentDto, RecoveryKindDto, SyncBadgeDto};
 
@@ -1061,12 +1062,18 @@ impl MobileSyncCoordinator {
                         detail: format!("无法读取恢复副本 `{}`: {err}", rec.recovery_path),
                     }
                 })?;
+                let current_local_rev = self
+                    .adapter
+                    .read_local_file(vault_id, &rec.relative_path)
+                    .ok()
+                    .flatten()
+                    .map(|existing| SourceRevision::from_bytes(&existing));
                 let op_id = OperationId::new();
                 let apply = self.storage.apply_remote_bytes(
                     vault_id,
                     rec.source_id,
                     &rec.relative_path,
-                    None,
+                    current_local_rev.as_ref(),
                     &bytes,
                     op_id,
                 )?;
@@ -1385,18 +1392,20 @@ impl MobileSyncCoordinator {
             if let Ok(Some(transfer)) = self.adapter.get_transfer(&transfer_id) {
                 let partial_bytes = std::fs::metadata(&transfer.temp_file_path)
                     .map(|m| m.len())
-                    .unwrap_or(transfer.completed_bytes);
-                return Ok(AttachmentMetaDto {
-                    vault_id: vault_id.to_string(),
-                    source_id: obj.source_id.to_string(),
-                    relative_path: rel_path,
-                    state: AttachmentStateDto::RemoteOnly,
-                    byte_length,
-                    blob_id,
-                    local_path: None,
-                    has_partial_download: partial_bytes > 0,
-                    downloaded_bytes: partial_bytes,
-                });
+                    .unwrap_or(0);
+                if partial_bytes > 0 {
+                    return Ok(AttachmentMetaDto {
+                        vault_id: vault_id.to_string(),
+                        source_id: obj.source_id.to_string(),
+                        relative_path: rel_path,
+                        state: AttachmentStateDto::RemoteOnly,
+                        byte_length,
+                        blob_id,
+                        local_path: None,
+                        has_partial_download: true,
+                        downloaded_bytes: partial_bytes,
+                    });
+                }
             }
         }
 
@@ -1427,6 +1436,84 @@ impl MobileSyncCoordinator {
             return Err(MobileError::cancelled("attachment download cancelled"));
         }
 
+        let mut obj = self
+            .adapter
+            .get_object(vault_id, source_id)?
+            .ok_or_else(|| MobileError::not_found(format!("未找到远端附件 {source_id}")))?;
+        if obj.base_deleted {
+            return Err(MobileError::not_found("该远端附件已被删除"));
+        }
+        let rel_path = obj
+            .base_path
+            .clone()
+            .ok_or_else(|| MobileError::not_found("远端附件缺少路径信息"))?;
+        let blob_id = obj
+            .base_blob_id
+            .clone()
+            .ok_or_else(|| MobileError::not_found("远端附件缺少内容摘要"))?;
+        let total_bytes = obj.base_byte_length.unwrap_or(0);
+        let vault = self.storage.state_db().get_vault(vault_id)?;
+        let vault_abs = resolve_within_vault(&vault.root_path, &rel_path, false)?;
+
+        // Fast-path 1: Already pinned and verified in persistent `filesDir/vaults/` (0 network bytes).
+        if vault_abs.is_file()
+            && obj.materialized_state != MaterializedState::MetadataOnly
+            && stream_hash_file(&vault_abs)
+                .map(|rev| rev.as_str() == blob_id)
+                .unwrap_or(false)
+        {
+            return Ok(DownloadAttachmentResultDto {
+                vault_id: vault_id.to_string(),
+                source_id: source_id.to_string(),
+                completed: true,
+                state: AttachmentStateDto::Pinned,
+                local_path: Some(vault_abs.to_string_lossy().into_owned()),
+                downloaded_bytes: total_bytes,
+                total_bytes,
+            });
+        }
+
+        // Fast-path 2: Already verified in evictable `cacheDir/blobs/` (0 network bytes; works offline!).
+        let cache_path = self.cache_blob_path(vault_id, &blob_id);
+        if cache_path.is_file()
+            && stream_hash_file(&cache_path)
+                .map(|rev| rev.as_str() == blob_id)
+                .unwrap_or(false)
+        {
+            if !req.pin_offline {
+                return Ok(DownloadAttachmentResultDto {
+                    vault_id: vault_id.to_string(),
+                    source_id: source_id.to_string(),
+                    completed: true,
+                    state: AttachmentStateDto::Cached,
+                    local_path: Some(cache_path.to_string_lossy().into_owned()),
+                    downloaded_bytes: total_bytes,
+                    total_bytes,
+                });
+            }
+
+            let pinned_path = self.promote_cached_blob_to_pinned(
+                vault_id,
+                source_id,
+                &mut obj,
+                &rel_path,
+                &blob_id,
+                &cache_path,
+                &vault_abs,
+            )?;
+            let transfer_id = format!("dl-{vault_id}-{source_id}-{blob_id}");
+            let _ = self.adapter.delete_transfer(&transfer_id);
+            return Ok(DownloadAttachmentResultDto {
+                vault_id: vault_id.to_string(),
+                source_id: source_id.to_string(),
+                completed: true,
+                state: AttachmentStateDto::Pinned,
+                local_path: Some(pinned_path.to_string_lossy().into_owned()),
+                downloaded_bytes: total_bytes,
+                total_bytes,
+            });
+        }
+
         let binding = self
             .storage
             .state_db()
@@ -1441,29 +1528,40 @@ impl MobileSyncCoordinator {
             ));
         };
 
-        let obj = self
-            .adapter
-            .get_object(vault_id, source_id)?
-            .ok_or_else(|| MobileError::not_found(format!("未找到远端附件 {source_id}")))?;
-        let total_bytes = obj.base_byte_length.unwrap_or(0);
         let client = SyncHttpClient::new(&server_url, Some(token))?;
         let sync_engine = Arc::clone(&self.engine);
+        let transfer_id = format!("dl-{vault_id}-{source_id}-{blob_id}");
 
         let result = self.block_on(async {
-            sync_engine
-                .download_attachment(
-                    vault_id,
-                    source_id,
-                    &client,
-                    req.pin_offline,
-                    req.max_bytes_this_call,
-                )
-                .await
+            let dl_fut = sync_engine.download_attachment(
+                vault_id,
+                source_id,
+                &client,
+                req.pin_offline,
+                req.max_bytes_this_call,
+            );
+            tokio::pin!(dl_fut);
+            let mut poll_interval = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tokio::select! {
+                    res = &mut dl_fut => break res,
+                    _ = poll_interval.tick() => {
+                        if engine_shutdown.load(Ordering::SeqCst)
+                            || external_cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+                        {
+                            break Err(SyncError::Cancelled);
+                        }
+                    }
+                }
+            }
         });
 
         match result {
             Ok(Some(final_path)) => {
                 state.auth_required.store(false, Ordering::SeqCst);
+                if req.pin_offline {
+                    self.cleanup_redundant_cache_blob(vault_id, source_id, &blob_id, &cache_path);
+                }
                 Ok(DownloadAttachmentResultDto {
                     vault_id: vault_id.to_string(),
                     source_id: source_id.to_string(),
@@ -1490,11 +1588,153 @@ impl MobileSyncCoordinator {
                     total_bytes,
                 })
             }
+            Err(SyncError::Cancelled) => {
+                if let Ok(Some(mut tr)) = self.adapter.get_transfer(&transfer_id) {
+                    tr.completed_bytes = std::fs::metadata(&tr.temp_file_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    tr.status = weftleaf_sync::TransferStatus::Paused;
+                    tr.updated_at_ms = now_unix_ms();
+                    let _ = self.adapter.upsert_transfer(&tr);
+                }
+                Err(MobileError::cancelled("attachment download cancelled"))
+            }
             Err(SyncError::Unauthorized(msg)) => {
                 state.auth_required.store(true, Ordering::SeqCst);
                 Err(MobileError::unauthorized(msg))
             }
             Err(err) => Err(MobileError::from(err)),
+        }
+    }
+
+    /// Safely unpins an already-synced offline attachment from persistent `filesDir/vaults/`.
+    ///
+    /// Hard invariants:
+    /// - Refuses to unpin any file that is unsynced, has pending/conflict outbox changes, or whose
+    ///   local disk bytes diverge from the synced `base_blob_id`.
+    /// - Persists `materialized_state = MetadataOnly` in `state.sqlite` BEFORE removing the
+    ///   persistent vault copy so subsequent sync passes NEVER infer a remote delete.
+    pub(crate) fn unpin_attachment(
+        &self,
+        req: UnpinAttachmentInput,
+    ) -> Result<AttachmentMetaDto, MobileError> {
+        let vault_id = parse_vault_id(&req.vault_id)?;
+        let source_id = parse_source_id(&req.source_id)?;
+        let vault = self.storage.state_db().get_vault(vault_id)?;
+
+        let mut obj = self
+            .adapter
+            .get_object(vault_id, source_id)?
+            .filter(|o| !o.base_deleted)
+            .ok_or_else(|| {
+                MobileError::permission_denied(
+                    "该附件尚未完成云端同步，禁止取消固定或移除本机原件",
+                )
+            })?;
+        let rel_path = obj
+            .base_path
+            .clone()
+            .ok_or_else(|| MobileError::not_found("同步对象缺少附件路径"))?;
+        if is_eager_mobile_path(&rel_path) {
+            return Err(MobileError::permission_denied(
+                "Markdown 与 Canvas 文档不支持取消固定离线",
+            ));
+        }
+        let blob_id = obj.base_blob_id.clone().ok_or_else(|| {
+            MobileError::permission_denied("该附件缺少远端内容摘要，禁止取消固定")
+        })?;
+
+        let has_pending_outbox = self
+            .adapter
+            .list_outbox(vault_id)?
+            .into_iter()
+            .any(|item| item.source_id == source_id);
+        if has_pending_outbox {
+            return Err(MobileError::permission_denied(
+                "该附件存在待同步变更，请先完成云同步后再取消固定",
+            ));
+        }
+
+        let vault_abs = resolve_within_vault(&vault.root_path, &rel_path, false)?;
+        if vault_abs.is_file() {
+            let disk_rev = stream_hash_file(&vault_abs)?;
+            if disk_rev.as_str() != blob_id {
+                return Err(MobileError::permission_denied(
+                    "本机附件内容与云端已同步版本不一致，禁止取消固定以保护未上传修改",
+                ));
+            }
+            if req.keep_cached_copy {
+                let cache_path = self.cache_blob_path(vault_id, &blob_id);
+                if !cache_path.is_file() {
+                    stream_copy_atomic(&vault_abs, &cache_path)?;
+                }
+            }
+        }
+
+        // CRITICAL ORDERING: mark `MetadataOnly` in SQLite BEFORE removing the persistent file.
+        obj.materialized_state = MaterializedState::MetadataOnly;
+        obj.updated_at_ms = now_unix_ms();
+        self.adapter.upsert_object(&obj)?;
+
+        if vault_abs.is_file() {
+            std::fs::remove_file(&vault_abs).map_err(|err| {
+                MobileError::permission_denied(format!("移除持久区固定副本失败: {err}"))
+            })?;
+            let _ = sync_parent_dir(&vault_abs);
+        }
+
+        self.inspect_attachment(vault_id, source_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_cached_blob_to_pinned(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        obj: &mut weftleaf_sync::SyncObject,
+        rel_path: &str,
+        blob_id: &str,
+        cache_path: &Path,
+        vault_abs: &Path,
+    ) -> Result<PathBuf, MobileError> {
+        stream_copy_atomic(cache_path, vault_abs)?;
+        let rev = SourceRevision::parse(blob_id.to_string())?;
+        let _ = self.storage.state_db().get_or_create_source_identity(
+            vault_id,
+            rel_path,
+            Some(&rev),
+        )?;
+        obj.materialized_state = MaterializedState::Pinned;
+        obj.updated_at_ms = now_unix_ms();
+        self.adapter.upsert_object(obj)?;
+        self.cleanup_redundant_cache_blob(vault_id, source_id, blob_id, cache_path);
+        Ok(vault_abs.to_path_buf())
+    }
+
+    fn cleanup_redundant_cache_blob(
+        &self,
+        vault_id: VaultId,
+        pinned_source_id: SourceId,
+        blob_id: &str,
+        cache_path: &Path,
+    ) {
+        if !cache_path.is_file() {
+            return;
+        }
+        let shared_by_other_lazy = self
+            .adapter
+            .list_objects(vault_id)
+            .map(|objs| {
+                objs.into_iter().any(|o| {
+                    o.source_id != pinned_source_id
+                        && !o.base_deleted
+                        && o.materialized_state == MaterializedState::MetadataOnly
+                        && o.base_blob_id.as_deref() == Some(blob_id)
+                })
+            })
+            .unwrap_or(true);
+        if !shared_by_other_lazy {
+            let _ = std::fs::remove_file(cache_path);
         }
     }
 
@@ -1579,6 +1819,111 @@ impl MobileSyncCoordinator {
             byte_len,
             revision: revision.to_string(),
             is_image,
+        })
+    }
+
+    /// Runs the cross-platform shared attachment & evictable local cache governance analyzer
+    /// (`CLOUD_SYNC_SPEC` §01.4, §07.3).
+    ///
+    /// Strictly separates `cacheDir/{blobs,thumbnails}/<vault_id>` from persistent Vault originals
+    /// and optionally folds lazy 0 B `RemoteOnly` sync objects into duplicate & reference analysis
+    /// without downloading a single byte.
+    pub(crate) fn inspect_attachment_governance(
+        &self,
+        req: AttachmentGovernanceInput,
+    ) -> Result<AttachmentGovernanceReportDto, MobileError> {
+        let vault_id = parse_vault_id(&req.vault_id)?;
+        let vid_str = vault_id.to_string();
+        let evictable_cache_dirs = vec![
+            self.layout.blobs_dir.join(&vid_str),
+            self.layout.thumbnails_dir.join(&vid_str),
+        ];
+
+        let mut remote_only_attachments = Vec::new();
+        if req.include_remote_only {
+            for obj in self.adapter.list_objects(vault_id)? {
+                if obj.base_deleted {
+                    continue;
+                }
+                let Some(path) = obj.base_path else {
+                    continue;
+                };
+                if is_eager_mobile_path(&path) {
+                    continue;
+                }
+                let Some(blob_id) = obj.base_blob_id else {
+                    continue;
+                };
+                remote_only_attachments.push(RemoteAttachmentSnapshot {
+                    source_id: obj.source_id,
+                    relative_path: path,
+                    size_bytes: obj.base_byte_length.unwrap_or(0),
+                    blake3_hash: blob_id,
+                    modified_unix_ms: Some(obj.updated_at_ms),
+                });
+            }
+        }
+
+        let query = AttachmentGovernanceQuery {
+            evictable_cache_dirs,
+            remote_only_attachments,
+            filter: req.filter.unwrap_or_default().into(),
+            sort: req.sort.unwrap_or_default().into(),
+            limit: req.limit.map(|n| n as usize),
+        };
+        let report = self
+            .storage
+            .inspect_attachment_governance_with_query(vault_id, &query)?;
+
+        Ok(AttachmentGovernanceReportDto {
+            vault_id: report.vault_id.to_string(),
+            evictable_cache_bytes: report.evictable_cache_bytes,
+            evictable_cache_files: report.evictable_cache_files as u64,
+            vault_attachment_bytes: report.vault_attachment_bytes,
+            vault_attachment_count: report.vault_attachment_count as u64,
+            remote_only_attachment_count: report.remote_only_attachment_count as u64,
+            remote_only_attachment_bytes: report.remote_only_attachment_bytes,
+            total_analyzed_attachments: report.total_analyzed_attachments as u64,
+            duplicate_reclaimable_bytes: report.duplicate_reclaimable_bytes,
+            duplicate_attachment_count: report.duplicate_attachment_count as u64,
+            unreferenced_attachment_count: report.unreferenced_attachment_count as u64,
+            unreferenced_attachment_bytes: report.unreferenced_attachment_bytes,
+            filter_applied: report.filter_applied.into(),
+            entries: report
+                .entries
+                .into_iter()
+                .map(|e| AttachmentGovernanceEntryDto {
+                    source_id: e.source_id.map(|id| id.to_string()),
+                    relative_path: e.relative_path,
+                    size_bytes: e.size_bytes,
+                    blake3_hash: e.blake3_hash,
+                    modified_unix_ms: e.modified_unix_ms,
+                    referenced_by_count: e.referenced_by_count as u64,
+                    duplicate_group_size: e.duplicate_group_size as u64,
+                    materialized_locally: e.materialized_locally,
+                })
+                .collect(),
+            truncated: report.truncated,
+        })
+    }
+
+    /// Clears only evictable local sync cache files under `cacheDir/{blobs,thumbnails}/<vault_id>`.
+    /// Never touches Vault originals, `state.sqlite`, recovery copies, or pending outbox staging.
+    pub(crate) fn clear_evictable_sync_cache(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<ClearSyncCacheResultDto, MobileError> {
+        let _vault = self.storage.state_db().get_vault(vault_id)?;
+        let vid_str = vault_id.to_string();
+        let cache_dirs = vec![
+            self.layout.blobs_dir.join(&vid_str),
+            self.layout.thumbnails_dir.join(&vid_str),
+        ];
+        let res = LocalVaultStorage::clear_evictable_cache_dirs(vault_id, &cache_dirs)?;
+        Ok(ClearSyncCacheResultDto {
+            vault_id: res.vault_id.to_string(),
+            freed_bytes: res.freed_bytes,
+            removed_files: res.removed_files as u64,
         })
     }
 
@@ -1699,6 +2044,80 @@ fn stream_copy_and_hash(
 
     let rev = SourceRevision::parse(format!("b3:{}", hasher.finalize().to_hex()))?;
     Ok((total, rev))
+}
+
+fn stream_hash_file(path: &Path) -> Result<SourceRevision, MobileError> {
+    let mut reader = File::open(path).map_err(|err| MobileError::SourceUnreadable {
+        detail: format!("无法打开文件 `{}`: {err}", path.display()),
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; IMPORT_STREAM_BUF_BYTES];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| MobileError::SourceUnreadable {
+                detail: format!("读取文件失败 `{}`: {err}", path.display()),
+            })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    SourceRevision::parse(format!("b3:{}", hasher.finalize().to_hex())).map_err(MobileError::from)
+}
+
+fn stream_copy_atomic(src_path: &Path, dest_path: &Path) -> Result<(), MobileError> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            MobileError::permission_denied(format!("无法创建目标目录: {err}"))
+        })?;
+    }
+    let file_name = dest_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "blob".to_string());
+    let tmp_path = dest_path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+    let mut reader = File::open(src_path).map_err(|err| MobileError::SourceUnreadable {
+        detail: format!("无法读取源文件 `{}`: {err}", src_path.display()),
+    })?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| MobileError::permission_denied(format!("创建临时文件失败: {err}")))?;
+    let mut buf = vec![0u8; IMPORT_STREAM_BUF_BYTES];
+    let copy_res = (|| -> Result<(), MobileError> {
+        loop {
+            let n = reader.read(&mut buf).map_err(|err| {
+                MobileError::SourceUnreadable {
+                    detail: format!("读取源文件失败: {err}"),
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|err| MobileError::internal(format!("写入临时文件失败: {err}")))?;
+        }
+        writer
+            .sync_all()
+            .map_err(|err| MobileError::internal(format!("刷盘临时文件失败: {err}")))?;
+        Ok(())
+    })();
+    drop(writer);
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(MobileError::permission_denied(format!(
+            "原子替换目标附件失败: {err}"
+        )));
+    }
+    let _ = sync_parent_dir(dest_path);
+    Ok(())
 }
 
 fn is_image_ext(path: &str) -> bool {

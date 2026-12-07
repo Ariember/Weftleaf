@@ -1,10 +1,10 @@
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use weftleaf_core::{
-    SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest, SyncUnbindRequest, VaultId,
-    format_file_size,
+    AttachmentGovernanceFilter, AttachmentGovernanceSort, SyncBindingStatus, SyncPairingRequest,
+    SyncSetEnabledRequest, SyncUnbindRequest, VaultId, format_file_size,
 };
 use weftleaf_protocol::ProfilePaths;
 
@@ -86,6 +86,15 @@ pub(crate) enum SyncCommands {
         /// Local Notes vault UUID or directory path.
         #[arg(long)]
         vault: String,
+        /// Optional entry filter (`all`, `duplicates`, `unreferenced`).
+        #[arg(long, value_enum, default_value_t = CliGovernanceFilter::All)]
+        filter: CliGovernanceFilter,
+        /// Optional entry sort (`size`, `path`, `modified`).
+        #[arg(long, value_enum, default_value_t = CliGovernanceSort::Size)]
+        sort: CliGovernanceSort,
+        /// Maximum attachment entries to return (default 200).
+        #[arg(long)]
+        limit: Option<usize>,
         /// Emit structured JSON output.
         #[arg(long)]
         json: bool,
@@ -99,6 +108,40 @@ pub(crate) enum SyncCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliGovernanceFilter {
+    All,
+    Duplicates,
+    Unreferenced,
+}
+
+impl From<CliGovernanceFilter> for AttachmentGovernanceFilter {
+    fn from(value: CliGovernanceFilter) -> Self {
+        match value {
+            CliGovernanceFilter::All => Self::All,
+            CliGovernanceFilter::Duplicates => Self::Duplicates,
+            CliGovernanceFilter::Unreferenced => Self::Unreferenced,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliGovernanceSort {
+    Size,
+    Path,
+    Modified,
+}
+
+impl From<CliGovernanceSort> for AttachmentGovernanceSort {
+    fn from(value: CliGovernanceSort) -> Self {
+        match value {
+            CliGovernanceSort::Size => Self::SizeDesc,
+            CliGovernanceSort::Path => Self::PathAsc,
+            CliGovernanceSort::Modified => Self::ModifiedDesc,
+        }
+    }
 }
 
 pub(crate) async fn run_sync_cmd(profile: &ProfilePaths, action: SyncCommands) -> ExitCode {
@@ -284,12 +327,21 @@ pub(crate) async fn run_sync_cmd(profile: &ProfilePaths, action: SyncCommands) -
                 }
             }
         }
-        SyncCommands::Storage { vault, json } => {
+        SyncCommands::Storage {
+            vault,
+            filter,
+            sort,
+            limit,
+            json,
+        } => {
             let vault_id = match resolve_vault_arg(&mut client, &vault).await {
                 Ok(id) => id,
                 Err(code) => return code,
             };
-            match client.inspect_attachment_governance(vault_id).await {
+            match client
+                .inspect_attachment_governance_filtered(vault_id, filter.into(), sort.into(), limit)
+                .await
+            {
                 Ok(report) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&report));

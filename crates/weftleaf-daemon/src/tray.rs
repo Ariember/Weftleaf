@@ -13,12 +13,31 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tracing::{info, warn};
-use weftleaf_core::{CoreError, ErrorCode};
+use weftleaf_core::{
+    CoreError, DEFAULT_GLOBAL_QUICK_CAPTURE_HOTKEY, ErrorCode, format_keystroke_compact,
+    normalize_global_hotkey, parse_keystroke,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenMainWindow,
+    OpenQuickCapture,
     QuitAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayHotkeyConfig {
+    pub enabled: bool,
+    pub keystroke: String,
+}
+
+impl Default for TrayHotkeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keystroke: DEFAULT_GLOBAL_QUICK_CAPTURE_HOTKEY.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +52,63 @@ pub fn format_tray_open_label(desktop_window_open: bool) -> &'static str {
     } else {
         "打开 Weftleaf 主界面"
     }
+}
+
+pub fn format_tray_quick_capture_label(hotkey: Option<&str>) -> String {
+    match hotkey
+        .and_then(normalize_global_hotkey)
+        .map(|k| format_keystroke_compact(&k))
+        .filter(|s| !s.is_empty())
+    {
+        Some(hint) => format!("快速记录闪念…\t{hint}"),
+        None => "快速记录闪念…".to_string(),
+    }
+}
+
+/// Parses a canonical keystroke string (e.g. `"alt-shift-n"`) into Win32 `(modifiers, virtual_key)`
+/// suitable for `RegisterHotKey`.
+///
+/// Modifier bits match Win32 constants: `MOD_ALT=0x0001`, `MOD_CONTROL=0x0002`, `MOD_SHIFT=0x0004`,
+/// `MOD_NOREPEAT=0x4000`.
+pub fn parse_win32_hotkey(raw: &str) -> Option<(u32, u32)> {
+    let canon = normalize_global_hotkey(raw)?;
+    let parsed = parse_keystroke(&canon)?;
+    let mut mods = 0x4000u32; // MOD_NOREPEAT
+    if parsed.alt {
+        mods |= 0x0001; // MOD_ALT
+    }
+    if parsed.ctrl {
+        mods |= 0x0002; // MOD_CONTROL
+    }
+    if parsed.shift {
+        mods |= 0x0004; // MOD_SHIFT
+    }
+    if mods == 0x4000 {
+        return None;
+    }
+
+    let key = parsed.key.as_str();
+    let vk: u32 = if key == "space" {
+        0x20
+    } else if key.len() == 1 {
+        let b = key.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            (b - b'a' + b'A') as u32
+        } else if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            b as u32
+        } else {
+            return None;
+        }
+    } else {
+        let rest = key.strip_prefix('f')?;
+        let num: u32 = rest.parse().ok()?;
+        if (1..=12).contains(&num) {
+            0x70 + (num - 1) // VK_F1..VK_F12
+        } else {
+            return None;
+        }
+    };
+    Some((mods, vk))
 }
 
 pub fn format_tray_status_label(active_clients: u32) -> String {
@@ -85,6 +161,7 @@ mod win_impl {
 
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
@@ -98,15 +175,18 @@ mod win_impl {
         RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOW, SetForegroundWindow,
         SetMenuDefaultItem, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
         TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-        WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
-        WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY,
+        WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     const TRAY_ICON_ID: u32 = 1;
+    const HOTKEY_QUICK_CAPTURE_ID: i32 = 1;
     const WM_APP_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_APP_TRAY_QUIT: u32 = WM_APP + 2;
+    const WM_APP_TRAY_RECONFIGURE_HOTKEY: u32 = WM_APP + 3;
 
     const CMD_OPEN_MAIN: usize = 1001;
+    const CMD_QUICK_CAPTURE: usize = 1004;
     const CMD_STATUS_INFO: usize = 1002;
     const CMD_QUIT_ALL: usize = 1003;
 
@@ -126,11 +206,14 @@ mod win_impl {
     struct TrayWindowState {
         action_tx: mpsc::UnboundedSender<TrayAction>,
         status_provider: Arc<dyn Fn() -> TrayStatusSnapshot + Send + Sync>,
+        hotkey_config: Arc<std::sync::Mutex<TrayHotkeyConfig>>,
+        hotkey_registered: bool,
         taskbar_created_msg: u32,
         icon: HICON,
         owns_icon: bool,
         icon_added: bool,
         last_open_click: Option<Instant>,
+        last_quick_capture: Option<Instant>,
     }
 
     impl TrayWindowState {
@@ -172,6 +255,51 @@ mod win_impl {
             self.icon_added = false;
         }
 
+        fn apply_hotkey(&mut self, hwnd: HWND) {
+            if self.hotkey_registered {
+                unsafe {
+                    UnregisterHotKey(hwnd, HOTKEY_QUICK_CAPTURE_ID);
+                }
+                self.hotkey_registered = false;
+            }
+            let cfg = self
+                .hotkey_config
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if !cfg.enabled {
+                return;
+            }
+            let Some((mods, vk)) = parse_win32_hotkey(&cfg.keystroke) else {
+                warn!(hotkey = %cfg.keystroke, "skipping invalid global quick-capture hotkey");
+                return;
+            };
+            let ok = unsafe { RegisterHotKey(hwnd, HOTKEY_QUICK_CAPTURE_ID, mods, vk) } != 0;
+            if ok {
+                self.hotkey_registered = true;
+                info!(
+                    hotkey = %cfg.keystroke,
+                    "registered Windows global quick-capture hotkey"
+                );
+            } else {
+                let err = unsafe { GetLastError() };
+                warn!(
+                    hotkey = %cfg.keystroke,
+                    os_error = err,
+                    "failed to register Windows global quick-capture hotkey (likely occupied by another app)"
+                );
+            }
+        }
+
+        fn clear_hotkey(&mut self, hwnd: HWND) {
+            if self.hotkey_registered {
+                unsafe {
+                    UnregisterHotKey(hwnd, HOTKEY_QUICK_CAPTURE_ID);
+                }
+                self.hotkey_registered = false;
+            }
+        }
+
         fn trigger_open_debounced(&mut self) {
             let now = Instant::now();
             if let Some(prev) = self.last_open_click
@@ -183,6 +311,17 @@ mod win_impl {
             let _ = self.action_tx.send(TrayAction::OpenMainWindow);
         }
 
+        fn trigger_quick_capture_debounced(&mut self) {
+            let now = Instant::now();
+            if let Some(prev) = self.last_quick_capture
+                && now.duration_since(prev) < OPEN_CLICK_DEBOUNCE
+            {
+                return;
+            }
+            self.last_quick_capture = Some(now);
+            let _ = self.action_tx.send(TrayAction::OpenQuickCapture);
+        }
+
         fn show_context_menu(&self, hwnd: HWND) {
             // SAFETY: Standard Win32 popup menu creation and synchronous TrackPopupMenuEx lifecycle.
             unsafe {
@@ -192,12 +331,26 @@ mod win_impl {
                 }
 
                 let snap = (self.status_provider)();
+                let hk_cfg = self
+                    .hotkey_config
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 let open_label = encode_wide_null(format_tray_open_label(snap.desktop_window_open));
+                let quick_capture_label = encode_wide_null(&format_tray_quick_capture_label(
+                    hk_cfg.enabled.then_some(hk_cfg.keystroke.as_str()),
+                ));
                 let status_label = encode_wide_null(&format_tray_status_label(snap.active_clients));
                 let quit_label = encode_wide_null("退出 Weftleaf");
 
                 AppendMenuW(menu, MF_STRING, CMD_OPEN_MAIN, open_label.as_ptr());
                 SetMenuDefaultItem(menu, CMD_OPEN_MAIN as u32, 0);
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_QUICK_CAPTURE,
+                    quick_capture_label.as_ptr(),
+                );
                 AppendMenuW(
                     menu,
                     MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -224,6 +377,9 @@ mod win_impl {
                 match chosen as usize {
                     CMD_OPEN_MAIN => {
                         let _ = self.action_tx.send(TrayAction::OpenMainWindow);
+                    }
+                    CMD_QUICK_CAPTURE => {
+                        let _ = self.action_tx.send(TrayAction::OpenQuickCapture);
                     }
                     CMD_QUIT_ALL => {
                         let _ = self.action_tx.send(TrayAction::QuitAll);
@@ -257,10 +413,27 @@ mod win_impl {
         if msg == WM_APP_TRAY_QUIT {
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
+                state.clear_hotkey(hwnd);
                 state.remove_icon(hwnd);
             }
             unsafe {
                 DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+
+        if msg == WM_APP_TRAY_RECONFIGURE_HOTKEY {
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.apply_hotkey(hwnd);
+            }
+            return 0;
+        }
+
+        if msg == WM_HOTKEY && wparam as i32 == HOTKEY_QUICK_CAPTURE_ID {
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.trigger_quick_capture_debounced();
             }
             return 0;
         }
@@ -280,6 +453,7 @@ mod win_impl {
         if msg == WM_DESTROY {
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
+                state.clear_hotkey(hwnd);
                 state.remove_icon(hwnd);
             }
             unsafe {
@@ -347,6 +521,7 @@ mod win_impl {
 
     pub struct TrayHandle {
         hwnd: isize,
+        hotkey_config: Arc<std::sync::Mutex<TrayHotkeyConfig>>,
         join_handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -355,20 +530,30 @@ mod win_impl {
             instance_key: &str,
             action_tx: mpsc::UnboundedSender<TrayAction>,
             status_provider: Arc<dyn Fn() -> TrayStatusSnapshot + Send + Sync>,
+            initial_hotkey: TrayHotkeyConfig,
         ) -> Result<Self, String> {
             let class_name = format!("WeftleafDaemonTray_{instance_key}");
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<isize, String>>(1);
+            let hotkey_config = Arc::new(std::sync::Mutex::new(initial_hotkey));
+            let hotkey_for_thread = Arc::clone(&hotkey_config);
 
             let join_handle = std::thread::Builder::new()
                 .name("weftleafd-tray".to_string())
                 .spawn(move || {
-                    run_tray_thread(&class_name, action_tx, status_provider, ready_tx);
+                    run_tray_thread(
+                        &class_name,
+                        action_tx,
+                        status_provider,
+                        hotkey_for_thread,
+                        ready_tx,
+                    );
                 })
                 .map_err(|err| format!("failed to spawn tray thread: {err}"))?;
 
             match ready_rx.recv() {
                 Ok(Ok(hwnd)) => Ok(Self {
                     hwnd,
+                    hotkey_config,
                     join_handle: Some(join_handle),
                 }),
                 Ok(Err(err)) => {
@@ -378,6 +563,18 @@ mod win_impl {
                 Err(_) => {
                     let _ = join_handle.join();
                     Err("tray thread exited before initialization completed".to_string())
+                }
+            }
+        }
+
+        pub fn update_global_hotkey(&self, config: TrayHotkeyConfig) {
+            {
+                let mut guard = self.hotkey_config.lock().unwrap_or_else(|p| p.into_inner());
+                *guard = config;
+            }
+            if self.hwnd != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd as HWND, WM_APP_TRAY_RECONFIGURE_HOTKEY, 0, 0);
                 }
             }
         }
@@ -406,6 +603,7 @@ mod win_impl {
         class_name: &str,
         action_tx: mpsc::UnboundedSender<TrayAction>,
         status_provider: Arc<dyn Fn() -> TrayStatusSnapshot + Send + Sync>,
+        hotkey_config: Arc<std::sync::Mutex<TrayHotkeyConfig>>,
         ready_tx: std::sync::mpsc::SyncSender<Result<isize, String>>,
     ) {
         let class_wide = encode_wide_null(class_name);
@@ -457,16 +655,20 @@ mod win_impl {
             let state = Box::new(TrayWindowState {
                 action_tx,
                 status_provider,
+                hotkey_config,
+                hotkey_registered: false,
                 taskbar_created_msg,
                 icon,
                 owns_icon,
                 icon_added: false,
                 last_open_click: None,
+                last_quick_capture: None,
             });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
             (*state_ptr).add_icon(hwnd);
+            (*state_ptr).apply_hotkey(hwnd);
 
             let _ = ready_tx.send(Ok(hwnd as isize));
 
@@ -566,6 +768,14 @@ mod win_impl {
 
     /// Launches the adjacent `weftleaf.exe` pointing at `profile_dir`.
     pub fn launch_desktop_ui(profile_dir: &Path) -> Result<u32, CoreError> {
+        launch_desktop_ui_with_args(profile_dir, &[])
+    }
+
+    /// Launches the adjacent `weftleaf.exe` pointing at `profile_dir` with optional extra flags.
+    pub fn launch_desktop_ui_with_args(
+        profile_dir: &Path,
+        extra_args: &[&str],
+    ) -> Result<u32, CoreError> {
         let current = std::env::current_exe().map_err(|err| {
             CoreError::new(
                 ErrorCode::Internal,
@@ -573,10 +783,11 @@ mod win_impl {
             )
         })?;
         let desktop_exe = resolve_adjacent_desktop_exe_from(&current)?;
-        let args = vec![
+        let mut args = vec![
             "--profile-dir".to_string(),
             profile_dir.to_string_lossy().into_owned(),
         ];
+        args.extend(extra_args.iter().map(|s| (*s).to_string()));
         let (pid, _broke_away) =
             weftleaf_protocol::win_ipc::spawn_detached_no_inherit(&desktop_exe, &args)?;
         Ok(pid)
@@ -585,7 +796,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    TrayHandle, focus_desktop_windows, launch_desktop_ui, request_close_desktop_windows,
+    TrayHandle, focus_desktop_windows, launch_desktop_ui, launch_desktop_ui_with_args,
+    request_close_desktop_windows,
 };
 
 #[cfg(test)]
@@ -596,12 +808,34 @@ mod tests {
     fn tray_labels_reflect_live_state() {
         assert_eq!(format_tray_open_label(false), "打开 Weftleaf 主界面");
         assert_eq!(format_tray_open_label(true), "显示 Weftleaf 主界面");
+        assert_eq!(
+            format_tray_quick_capture_label(Some("alt-shift-n")),
+            "快速记录闪念…\tAlt+Shift+N"
+        );
+        assert_eq!(format_tray_quick_capture_label(None), "快速记录闪念…");
         assert_eq!(format_tray_status_label(0), "AI 记忆服务后台待命中");
         assert_eq!(
             format_tray_status_label(2),
             "AI 记忆服务运行中（2 个活跃连接）"
         );
         assert!(tray_tooltip_text().encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn parse_win32_hotkey_maps_modifiers_and_keys() {
+        assert_eq!(
+            parse_win32_hotkey("alt-shift-n"),
+            Some((0x4000 | 0x0001 | 0x0004, b'N' as u32))
+        );
+        assert_eq!(
+            parse_win32_hotkey("ctrl-alt-space"),
+            Some((0x4000 | 0x0002 | 0x0001, 0x20))
+        );
+        assert_eq!(
+            parse_win32_hotkey("ctrl-f9"),
+            Some((0x4000 | 0x0002, 0x70 + 8))
+        );
+        assert_eq!(parse_win32_hotkey("n"), None);
     }
 
     #[test]

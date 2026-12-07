@@ -19,6 +19,7 @@ actions!(
         OpenVaultDialog,
         ToggleSidebar,
         QuickOpen,
+        OpenQuickCapture,
         GlobalSearch,
         CommandPalette,
         TogglePreviewMode,
@@ -175,6 +176,14 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         "quick open file note jump search 快速打开 跳转 搜索",
         &["ctrl-p", "ctrl-k"],
         QuickOpen
+    ),
+    shortcut_cmd!(
+        "quick_capture",
+        Navigation,
+        "打开离线闪念收件箱",
+        "quick capture inbox fleeting thought note 闪念 收件箱 速记 灵感",
+        &["ctrl-shift-n"],
+        OpenQuickCapture
     ),
     shortcut_cmd!(
         "global_search",
@@ -1093,7 +1102,7 @@ mod tests {
             }
         }
 
-        assert_eq!(default_assigned, 17);
+        assert_eq!(default_assigned, 18);
         assert!(
             default_unassigned >= 40,
             "expected rich set of default-unassigned commands, got {default_unassigned}"

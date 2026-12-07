@@ -10,6 +10,7 @@ mod graph_sim;
 mod graph_view;
 mod icons;
 mod image_paste;
+mod inbox_ui;
 mod inline_edit;
 mod memory_ui;
 mod outline;
@@ -136,6 +137,10 @@ struct Args {
     #[arg(long)]
     settings: bool,
 
+    /// Open the offline fleeting-thought inbox overlay immediately on startup.
+    #[arg(long)]
+    quick_capture: bool,
+
     /// Do not activate Windows system tray resident mode on the background daemon.
     #[arg(long)]
     no_tray: bool,
@@ -187,6 +192,7 @@ fn main() {
         inspector_open: args.inspector,
         mermaid_mode: args.mermaid_mode.map(Into::into),
         open_settings: args.settings,
+        open_quick_capture: args.quick_capture,
         no_tray: args.no_tray,
         is_popout: false,
         open_empty_tab: false,

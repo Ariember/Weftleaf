@@ -14,19 +14,21 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 use weftleaf_core::{
-    AuthContext, CoreError, DaemonInstanceId, DaemonStatus, DiagnosticsReport, ErrorCode,
-    HealthInfo, IndexState, SaveDocumentOutcome, SessionProjectContext, VaultIndexPort,
+    AuthContext, CoreError, DaemonInstanceId, DaemonStatus, DesktopUiIntent, DiagnosticsReport,
+    ErrorCode, HealthInfo, IndexState, SaveDocumentOutcome, SessionProjectContext, VaultIndexPort,
     VaultMemoryPort, VaultStoragePort,
 };
 use weftleaf_protocol::{
     ClientKind, DAEMON_CAPABILITIES, Envelope, HandshakeResponse, MessagePayload,
     PROTOCOL_MAJOR_VERSION, ProfilePaths, ServiceRequest, ServiceResponse, read_frame, write_frame,
 };
-use weftleaf_storage::{LocalMemoryService, LocalVaultIndex, LocalVaultStorage};
+use weftleaf_storage::{
+    AttachmentGovernanceQuery, LocalMemoryService, LocalVaultIndex, LocalVaultStorage,
+};
 
 use crate::indexer_worker::IndexerCoordinator;
 use crate::sync_worker::SyncCoordinator;
-use crate::tray::{TrayAction, TrayStatusSnapshot};
+use crate::tray::{TrayAction, TrayHotkeyConfig, TrayStatusSnapshot};
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,6 +78,7 @@ struct DaemonState {
     policy_epoch: AtomicU64,
     next_conn_id: AtomicU64,
     desktop_clients: std::sync::Mutex<HashMap<u64, u32>>,
+    pending_desktop_intent: std::sync::Mutex<Option<DesktopUiIntent>>,
     #[cfg(windows)]
     tray_handle: std::sync::Mutex<Option<tray::TrayHandle>>,
     tray_action_tx: mpsc::UnboundedSender<TrayAction>,
@@ -120,6 +123,7 @@ impl DaemonState {
             policy_epoch: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(0),
             desktop_clients: std::sync::Mutex::new(HashMap::new()),
+            pending_desktop_intent: std::sync::Mutex::new(None),
             #[cfg(windows)]
             tray_handle: std::sync::Mutex::new(None),
             tray_action_tx,
@@ -197,10 +201,20 @@ impl DaemonState {
                     }
                 });
 
+            let initial_hotkey = self
+                .storage
+                .load_user_config()
+                .map(|loaded| TrayHotkeyConfig {
+                    enabled: loaded.config.global_quick_capture_enabled,
+                    keystroke: loaded.config.global_quick_capture_hotkey,
+                })
+                .unwrap_or_default();
+
             match tray::TrayHandle::start(
                 &self.profile.instance_key,
                 self.tray_action_tx.clone(),
                 status_provider,
+                initial_hotkey,
             ) {
                 Ok(handle) => {
                     *slot = Some(handle);
@@ -239,6 +253,36 @@ impl DaemonState {
             info!("weftleafd exited Windows system tray resident mode");
         }
         self.activity_notify.notify_waiters();
+    }
+
+    #[cfg(windows)]
+    fn update_tray_hotkey(&self, enabled: bool, keystroke: &str) {
+        let slot = self
+            .tray_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = slot.as_ref() {
+            handle.update_global_hotkey(TrayHotkeyConfig {
+                enabled,
+                keystroke: keystroke.to_string(),
+            });
+        }
+    }
+
+    fn set_pending_desktop_intent(&self, intent: DesktopUiIntent) {
+        let mut slot = self
+            .pending_desktop_intent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(intent);
+    }
+
+    fn take_pending_desktop_intent(&self) -> Option<DesktopUiIntent> {
+        let mut slot = self
+            .pending_desktop_intent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.take()
     }
 
     fn current_idle_timeout_secs(&self) -> u64 {
@@ -740,6 +784,40 @@ async fn run_windows_server(
                                     }
                                 });
                             }
+                            TrayAction::OpenQuickCapture => {
+                                if tray_state.shutting_down.load(Ordering::SeqCst) {
+                                    continue;
+                                }
+                                let pids = tray_state.active_desktop_pids();
+                                let profile_dir = tray_state.profile.profile_dir.clone();
+                                let intent_state = Arc::clone(&tray_state);
+                                tokio::task::spawn_blocking(move || {
+                                    if !pids.is_empty() && tray::focus_desktop_windows(&pids) {
+                                        intent_state.set_pending_desktop_intent(
+                                            DesktopUiIntent::OpenQuickCapture,
+                                        );
+                                        info!(
+                                            ?pids,
+                                            "queued OpenQuickCapture intent for running desktop window"
+                                        );
+                                    } else {
+                                        match tray::launch_desktop_ui_with_args(
+                                            &profile_dir,
+                                            &["--quick-capture"],
+                                        ) {
+                                            Ok(pid) => info!(
+                                                pid,
+                                                profile = %profile_dir.display(),
+                                                "launched Weftleaf desktop in quick-capture mode"
+                                            ),
+                                            Err(err) => warn!(
+                                                error = %err,
+                                                "failed to launch Weftleaf desktop for quick-capture"
+                                            ),
+                                        }
+                                    }
+                                });
+                            }
                             TrayAction::QuitAll => {
                                 if tray_state.shutting_down.swap(true, Ordering::SeqCst) {
                                     continue;
@@ -1171,6 +1249,16 @@ async fn handle_envelope(
                 None,
             );
         }
+        ServiceRequest::TakePendingDesktopIntent => {
+            let intent = state.take_pending_desktop_intent();
+            return (
+                Envelope::new(
+                    request_id,
+                    MessagePayload::Response(ServiceResponse::PendingDesktopIntent(intent)),
+                ),
+                None,
+            );
+        }
         ServiceRequest::ShutdownDaemon => {
             if !state.shutting_down.swap(true, Ordering::SeqCst) {
                 info!(request_id = %request_id, "received explicit IPC ShutdownDaemon request");
@@ -1495,6 +1583,11 @@ fn dispatch_storage_request(
             #[cfg(windows)]
             if !clean.close_to_tray && state.is_tray_active() {
                 state.stop_tray();
+            } else if state.is_tray_active() {
+                state.update_tray_hotkey(
+                    clean.global_quick_capture_enabled,
+                    &clean.global_quick_capture_hotkey,
+                );
             }
             Ok(ServiceResponse::UserConfigSaved)
         }
@@ -1752,11 +1845,41 @@ fn dispatch_storage_request(
             let status = state.sync.set_sync_enabled(toggle_req)?;
             Ok(ServiceResponse::SyncStatusLoaded(Box::new(status)))
         }
-        ServiceRequest::InspectAttachmentGovernance { vault_id } => {
+        ServiceRequest::CaptureQuickNote(capture_req) => {
+            let vault_id = capture_req.vault_id;
+            let index = state.indexer.as_ref().map(|c| c.index());
+            let resp = weftleaf_storage::execute_capture_quick_note(
+                &state.local_storage,
+                index.as_ref().map(|arc| arc.as_ref()),
+                &capture_req,
+            )?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(vault_id, resp.document.relative_path.clone());
+            }
+            state.sync.notify_local_change(vault_id);
+            Ok(ServiceResponse::QuickNoteCaptured(Box::new(resp)))
+        }
+        ServiceRequest::ListInboxNotes(list_req) => {
+            let resp = weftleaf_storage::list_inbox_notes(&state.local_storage, &list_req)?;
+            Ok(ServiceResponse::InboxNotesListed(resp))
+        }
+        ServiceRequest::InspectAttachmentGovernance {
+            vault_id,
+            filter,
+            sort,
+            limit,
+        } => {
             let cache_dirs = vec![state.profile.sync_cache_dir().join(vault_id.to_string())];
+            let query = AttachmentGovernanceQuery {
+                evictable_cache_dirs: cache_dirs,
+                remote_only_attachments: Vec::new(),
+                filter,
+                sort,
+                limit,
+            };
             let report = state
                 .local_storage
-                .inspect_attachment_governance(vault_id, &cache_dirs)?;
+                .inspect_attachment_governance_with_query(vault_id, &query)?;
             Ok(ServiceResponse::AttachmentGovernanceLoaded(Box::new(
                 report,
             )))
@@ -1771,6 +1894,7 @@ fn dispatch_storage_request(
         | ServiceRequest::RebuildIndex { .. }
         | ServiceRequest::TriggerIndexScan { .. }
         | ServiceRequest::SetTrayMode { .. }
+        | ServiceRequest::TakePendingDesktopIntent
         | ServiceRequest::ShutdownDaemon
         | ServiceRequest::PairSyncVault(_)
         | ServiceRequest::TriggerSyncNow { .. }

@@ -19,7 +19,7 @@ use weftleaf_mobile_core::{
     CreateDocumentInput, DownloadAttachmentInput, LineEndingDto, MobileEngine, MobileEngineConfig,
     MobileError, PairDeviceInput, QuickNoteInput, ResolveConflictInput, RunSyncPassInput,
     SaveDocumentInput, SaveDocumentResult, SearchVaultRequest, SyncBadgeDto, SyncStateDto,
-    SyncTriggerDto, TextEncodingDto, UnbindVaultSyncInput,
+    SyncTriggerDto, TextEncodingDto, UnbindVaultSyncInput, UnpinAttachmentInput,
 };
 use weftleaf_server::{AppState, BlobStore, LocalBlobStore, ServerDb, build_router};
 use weftleaf_sync::{PAIRING_QR_VERSION, PairingQrPayload};
@@ -973,6 +973,372 @@ async fn revoked_401_preserves_outbox_conflict_center_resolves_and_unbind_preser
             .join(&qn.document.relative_path)
             .exists()
     );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_platform_attachment_governance_analyzes_lazy_remote_and_cache_safely() {
+    use weftleaf_mobile_core::{
+        AttachmentGovernanceFilterDto, AttachmentGovernanceInput, AttachmentGovernanceSortDto,
+        ListInboxNotesInput,
+    };
+
+    let server = TestServer::start().await;
+    let (remote_vid, server_id, code_a) = server.create_vault_and_pair_code("跨端治理库");
+    let code_b = server.issue_pair_code_for(remote_vid);
+
+    let sb_a = MobileSandbox::new();
+    let sb_b = MobileSandbox::new();
+    let peer_a = sb_a.open_engine();
+    let mobile = sb_b.open_engine();
+
+    let vault_a = peer_a
+        .create_local_vault("DesktopPeer".to_string())
+        .expect("vault a");
+    let vault_b = mobile
+        .create_local_vault("AndroidPeer".to_string())
+        .expect("vault b");
+    pair_and_bind(
+        &peer_a,
+        &vault_a.vault_id,
+        &server.base_url,
+        &server_id,
+        &code_a,
+        "DesktopPeer",
+    );
+    pair_and_bind(
+        &mobile,
+        &vault_b.vault_id,
+        &server.base_url,
+        &server_id,
+        &code_b,
+        "AndroidPeer",
+    );
+
+    // Peer A uploads two duplicate attachments (one referenced by Markdown, one unreferenced).
+    let shared_bytes = vec![0xABu8; 4096];
+    let tmp_a = sb_a.cache_dir.join("dup_a.bin");
+    let tmp_b = sb_a.cache_dir.join("dup_b.bin");
+    std::fs::write(&tmp_a, &shared_bytes).unwrap();
+    std::fs::write(&tmp_b, &shared_bytes).unwrap();
+
+    peer_a
+        .import_local_file(weftleaf_mobile_core::ImportLocalFileInput {
+            vault_id: vault_a.vault_id.clone(),
+            source_temp_path: tmp_a.to_string_lossy().into_owned(),
+            target_relative_path: "assets/dup_a.bin".to_string(),
+            auto_rename_on_conflict: false,
+        })
+        .expect("import dup_a");
+    peer_a
+        .import_local_file(weftleaf_mobile_core::ImportLocalFileInput {
+            vault_id: vault_a.vault_id.clone(),
+            source_temp_path: tmp_b.to_string_lossy().into_owned(),
+            target_relative_path: "assets/dup_b.bin".to_string(),
+            auto_rename_on_conflict: false,
+        })
+        .expect("import dup_b");
+    peer_a
+        .create_document(CreateDocumentInput {
+            vault_id: vault_a.vault_id.clone(),
+            target_path: "notes/ref.md".to_string(),
+            initial_text: "# 引用测试\n\n[文件](../assets/dup_a.bin)\n".to_string(),
+            operation_id: None,
+            auto_rename_on_conflict: false,
+        })
+        .expect("create doc");
+
+    peer_a
+        .run_sync_pass(
+            RunSyncPassInput {
+                vault_id: vault_a.vault_id.clone(),
+                trigger: Some(SyncTriggerDto::Manual),
+                deadline_ms: None,
+                attachment_policy: Some(AttachmentSyncPolicyDto::Eager),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("push a");
+
+    // Mobile pulls lazily (0 B of dup_a/dup_b materialized in vault_root).
+    let pull = mobile
+        .run_sync_pass(
+            RunSyncPassInput {
+                vault_id: vault_b.vault_id.clone(),
+                trigger: Some(SyncTriggerDto::Foreground),
+                deadline_ms: None,
+                attachment_policy: Some(AttachmentSyncPolicyDto::Lazy),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("lazy pull");
+    assert_eq!(pull.lazy_metadata_only, 2);
+
+    // Download one attachment to evictable cache (not pinned) + capture a local quick note with original attachment.
+    let atts = mobile
+        .list_vault_attachments(vault_b.vault_id.clone())
+        .expect("list atts");
+    let dup_a = atts
+        .iter()
+        .find(|a| a.relative_path == "assets/dup_a.bin")
+        .unwrap();
+    mobile
+        .download_attachment(
+            DownloadAttachmentInput {
+                vault_id: vault_b.vault_id.clone(),
+                source_id: dup_a.source_id.clone(),
+                pin_offline: false,
+                max_bytes_this_call: None,
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("download to cache");
+
+    let local_shot = sb_b.cache_dir.join("shot.png");
+    std::fs::write(&local_shot, b"local-original-shot-bytes").unwrap();
+    let captured = mobile
+        .capture_quick_note(QuickNoteInput {
+            vault_id: vault_b.vault_id.clone(),
+            inbox_folder: "Inbox".to_string(),
+            title: Some("移动端闪念".to_string()),
+            text: "离线捕获原图".to_string(),
+            source_url: None,
+            tags: vec!["mobile".to_string()],
+            attachment_temp_paths: vec![local_shot.to_string_lossy().into_owned()],
+            operation_id: None,
+        })
+        .expect("capture quick note");
+
+    // Shared `list_inbox_notes` works offline.
+    let inbox_page = mobile
+        .list_inbox_notes(ListInboxNotesInput {
+            vault_id: vault_b.vault_id.clone(),
+            inbox_folder: None,
+            limit: Some(10),
+        })
+        .expect("list inbox");
+    assert_eq!(inbox_page.total_count, 1);
+    assert_eq!(inbox_page.notes[0].title, "移动端闪念");
+    assert_eq!(inbox_page.notes[0].attachment_count, 1);
+
+    // Shared cross-platform governance inspection sees BOTH local original AND 0 B remote-only duplicates!
+    let gov = mobile
+        .inspect_attachment_governance(AttachmentGovernanceInput {
+            vault_id: vault_b.vault_id.clone(),
+            filter: Some(AttachmentGovernanceFilterDto::All),
+            sort: Some(AttachmentGovernanceSortDto::SizeDesc),
+            limit: Some(50),
+            include_remote_only: true,
+        })
+        .expect("inspect governance");
+
+    assert_eq!(gov.evictable_cache_bytes, 4096);
+    assert_eq!(gov.evictable_cache_files, 1);
+    assert_eq!(gov.vault_attachment_count, 1);
+    assert_eq!(
+        gov.vault_attachment_bytes,
+        b"local-original-shot-bytes".len() as u64
+    );
+    assert_eq!(gov.remote_only_attachment_count, 2);
+    assert_eq!(gov.remote_only_attachment_bytes, 8192);
+    assert_eq!(gov.total_analyzed_attachments, 3);
+    assert_eq!(gov.duplicate_attachment_count, 2);
+    assert_eq!(gov.duplicate_reclaimable_bytes, 4096);
+    assert_eq!(gov.unreferenced_attachment_count, 1);
+
+    // Clearing evictable sync cache frees cached blob but NEVER deletes local vault original!
+    let cleared = mobile
+        .clear_evictable_sync_cache(vault_b.vault_id.clone())
+        .expect("clear cache");
+    assert_eq!(cleared.freed_bytes, 4096);
+    assert_eq!(cleared.removed_files, 1);
+    assert!(
+        PathBuf::from(&vault_b.root_path)
+            .join(&captured.imported_attachments[0].vault_relative_path)
+            .exists(),
+        "clearing evictable sync cache must never delete Vault originals"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_pin_from_cache_and_safe_unpin_never_deletes_remote_or_unsynced() {
+    let server = TestServer::start().await;
+    let (remote_vid, server_id, code_a) = server.create_vault_and_pair_code("M3 固定与取消固定库");
+    let code_b = server.issue_pair_code_for(remote_vid);
+
+    let sb_a = MobileSandbox::new();
+    let engine_a = sb_a.open_engine();
+    let vault_a = engine_a.create_local_vault("设备A".to_string()).unwrap();
+    pair_and_bind(&engine_a, &vault_a.vault_id, &server.base_url, &server_id, &code_a, "A");
+
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+    let src_tmp = sb_a._root.path().join("photo-m3.png");
+    std::fs::write(&src_tmp, &payload).unwrap();
+    let imported = engine_a
+        .import_local_file(weftleaf_mobile_core::ImportLocalFileInput {
+            vault_id: vault_a.vault_id.clone(),
+            source_temp_path: src_tmp.to_string_lossy().into_owned(),
+            target_relative_path: "assets/photo-m3.png".to_string(),
+            auto_rename_on_conflict: true,
+        })
+        .expect("import local file");
+
+    // Unsynced LocalPending attachment MUST NOT be unpinned!
+    let refuse_unsynced = engine_a.unpin_attachment(UnpinAttachmentInput {
+        vault_id: vault_a.vault_id.clone(),
+        source_id: imported.source_id.clone().expect("source_id"),
+        keep_cached_copy: false,
+    });
+    assert!(
+        matches!(refuse_unsynced, Err(MobileError::PermissionDenied { .. })),
+        "unsynced LocalPending attachment must refuse unpin: {refuse_unsynced:?}"
+    );
+
+    engine_a
+        .run_sync_pass(
+            RunSyncPassInput {
+                vault_id: vault_a.vault_id.clone(),
+                trigger: Some(SyncTriggerDto::Manual),
+                deadline_ms: None,
+                attachment_policy: Some(AttachmentSyncPolicyDto::Lazy),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("push attachment from A");
+
+    let sb_b = MobileSandbox::new();
+    let engine_b = sb_b.open_engine();
+    let vault_b = engine_b.create_local_vault("设备B".to_string()).unwrap();
+    let token_b =
+        pair_and_bind(&engine_b, &vault_b.vault_id, &server.base_url, &server_id, &code_b, "B");
+
+    engine_b
+        .run_sync_pass(
+            RunSyncPassInput {
+                vault_id: vault_b.vault_id.clone(),
+                trigger: Some(SyncTriggerDto::Manual),
+                deadline_ms: None,
+                attachment_policy: Some(AttachmentSyncPolicyDto::Lazy),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("lazy sync B");
+
+    let list_b = engine_b.list_vault_attachments(vault_b.vault_id.clone()).unwrap();
+    assert_eq!(list_b.len(), 1);
+    assert_eq!(list_b[0].state, AttachmentStateDto::RemoteOnly);
+    let sid = list_b[0].source_id.clone();
+
+    // Download into evictable cache first.
+    let cached = engine_b
+        .download_attachment(
+            DownloadAttachmentInput {
+                vault_id: vault_b.vault_id.clone(),
+                source_id: sid.clone(),
+                pin_offline: false,
+                max_bytes_this_call: None,
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("cache download");
+    assert_eq!(cached.state, AttachmentStateDto::Cached);
+
+    // Clear auth token to prove pinning from cache works 100% offline with 0 network traffic!
+    engine_b.clear_vault_auth(vault_b.vault_id.clone()).unwrap();
+    let pinned_offline = engine_b
+        .download_attachment(
+            DownloadAttachmentInput {
+                vault_id: vault_b.vault_id.clone(),
+                source_id: sid.clone(),
+                pin_offline: true,
+                max_bytes_this_call: None,
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("offline pin from cache");
+    assert!(pinned_offline.completed);
+    assert_eq!(pinned_offline.state, AttachmentStateDto::Pinned);
+    let pinned_path = PathBuf::from(pinned_offline.local_path.expect("pinned path"));
+    assert!(pinned_path.starts_with(&sb_b.files_dir));
+    assert_eq!(std::fs::read(&pinned_path).unwrap(), payload);
+
+    // Unpin keeping cached copy -> removes persistent vault file, keeps evictable cache copy.
+    let after_unpin_cached = engine_b
+        .unpin_attachment(UnpinAttachmentInput {
+            vault_id: vault_b.vault_id.clone(),
+            source_id: sid.clone(),
+            keep_cached_copy: true,
+        })
+        .expect("unpin keep cached");
+    assert_eq!(after_unpin_cached.state, AttachmentStateDto::Cached);
+    assert!(!pinned_path.exists());
+    assert!(PathBuf::from(after_unpin_cached.local_path.expect("cached path")).starts_with(&sb_b.cache_dir));
+
+    // Re-hydrate auth & run sync: MUST NOT infer a remote delete!
+    engine_b.configure_vault_auth(vault_b.vault_id.clone(), token_b).unwrap();
+    let sync_after_unpin = engine_b
+        .run_sync_pass(
+            RunSyncPassInput {
+                vault_id: vault_b.vault_id.clone(),
+                trigger: Some(SyncTriggerDto::BackgroundWork),
+                deadline_ms: None,
+                attachment_policy: Some(AttachmentSyncPolicyDto::Lazy),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("sync after unpin");
+    assert_eq!(sync_after_unpin.enqueued_deletes, 0);
+    assert_eq!(sync_after_unpin.pushed_commits, 0);
+
+    // Pin again offline from cache, then unpin with keep_cached_copy = false -> RemoteOnly.
+    let re_pinned = engine_b
+        .download_attachment(
+            DownloadAttachmentInput {
+                vault_id: vault_b.vault_id.clone(),
+                source_id: sid.clone(),
+                pin_offline: true,
+                max_bytes_this_call: None,
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("re-pin from cache");
+    assert_eq!(re_pinned.state, AttachmentStateDto::Pinned);
+    let after_unpin_remote = engine_b
+        .unpin_attachment(UnpinAttachmentInput {
+            vault_id: vault_b.vault_id.clone(),
+            source_id: sid.clone(),
+            keep_cached_copy: false,
+        })
+        .expect("unpin to remote_only");
+    assert_eq!(after_unpin_remote.state, AttachmentStateDto::RemoteOnly);
+    assert!(after_unpin_remote.local_path.is_none());
+
+    let sync_after_unpin2 = engine_b
+        .run_sync_pass(
+            RunSyncPassInput {
+                vault_id: vault_b.vault_id.clone(),
+                trigger: Some(SyncTriggerDto::BackgroundWork),
+                deadline_ms: None,
+                attachment_policy: Some(AttachmentSyncPolicyDto::Lazy),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .expect("sync after unpin to remote_only");
+    assert_eq!(sync_after_unpin2.enqueued_deletes, 0);
+    assert_eq!(sync_after_unpin2.pushed_commits, 0);
 
     server.stop().await;
 }

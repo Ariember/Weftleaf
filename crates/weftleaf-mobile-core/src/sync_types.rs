@@ -274,6 +274,18 @@ pub struct DownloadAttachmentResultDto {
     pub total_bytes: u64,
 }
 
+/// Request to safely unpin an already-synced offline attachment from persistent `filesDir/vaults`,
+/// without ever triggering a remote delete or deleting unsynced local files.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UnpinAttachmentInput {
+    pub vault_id: String,
+    pub source_id: String,
+    /// When `true` (default), keeps a copy in evictable `cacheDir/blobs` so previews stay instant
+    /// until LRU cache cleanup; when `false`, transitions directly to `RemoteOnly`.
+    #[uniffi(default = true)]
+    pub keep_cached_copy: bool,
+}
+
 /// Imports a local file by temp path handle into the vault (streaming, no large FFI ByteArray).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ImportLocalFileInput {
@@ -282,4 +294,109 @@ pub struct ImportLocalFileInput {
     pub target_relative_path: String,
     #[uniffi(default = false)]
     pub auto_rename_on_conflict: bool,
+}
+
+/// Filter for cross-platform attachment governance inspection (CLOUD_SYNC_SPEC §07.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum AttachmentGovernanceFilterDto {
+    #[default]
+    All,
+    Duplicates,
+    Unreferenced,
+}
+
+impl From<AttachmentGovernanceFilterDto> for weftleaf_core::AttachmentGovernanceFilter {
+    fn from(value: AttachmentGovernanceFilterDto) -> Self {
+        match value {
+            AttachmentGovernanceFilterDto::All => Self::All,
+            AttachmentGovernanceFilterDto::Duplicates => Self::Duplicates,
+            AttachmentGovernanceFilterDto::Unreferenced => Self::Unreferenced,
+        }
+    }
+}
+
+impl From<weftleaf_core::AttachmentGovernanceFilter> for AttachmentGovernanceFilterDto {
+    fn from(value: weftleaf_core::AttachmentGovernanceFilter) -> Self {
+        match value {
+            weftleaf_core::AttachmentGovernanceFilter::All => Self::All,
+            weftleaf_core::AttachmentGovernanceFilter::Duplicates => Self::Duplicates,
+            weftleaf_core::AttachmentGovernanceFilter::Unreferenced => Self::Unreferenced,
+        }
+    }
+}
+
+/// Sort order for cross-platform attachment governance entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum AttachmentGovernanceSortDto {
+    #[default]
+    SizeDesc,
+    PathAsc,
+    ModifiedDesc,
+}
+
+impl From<AttachmentGovernanceSortDto> for weftleaf_core::AttachmentGovernanceSort {
+    fn from(value: AttachmentGovernanceSortDto) -> Self {
+        match value {
+            AttachmentGovernanceSortDto::SizeDesc => Self::SizeDesc,
+            AttachmentGovernanceSortDto::PathAsc => Self::PathAsc,
+            AttachmentGovernanceSortDto::ModifiedDesc => Self::ModifiedDesc,
+        }
+    }
+}
+
+/// Request to run the cross-platform shared attachment space governance analyzer.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentGovernanceInput {
+    pub vault_id: String,
+    #[uniffi(default = None)]
+    pub filter: Option<AttachmentGovernanceFilterDto>,
+    #[uniffi(default = None)]
+    pub sort: Option<AttachmentGovernanceSortDto>,
+    #[uniffi(default = None)]
+    pub limit: Option<u32>,
+    /// When `true` (default), includes lazy `RemoteOnly` attachment metadata (0 B downloaded)
+    /// in duplicate and reference analysis.
+    #[uniffi(default = true)]
+    pub include_remote_only: bool,
+}
+
+/// Single attachment entry produced by the shared cross-platform governance analyzer.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentGovernanceEntryDto {
+    pub source_id: Option<String>,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub blake3_hash: String,
+    pub modified_unix_ms: Option<i64>,
+    pub referenced_by_count: u64,
+    pub duplicate_group_size: u64,
+    pub materialized_locally: bool,
+}
+
+/// Cross-platform attachment & evictable local cache governance summary (CLOUD_SYNC_SPEC §01.4, §07.3).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentGovernanceReportDto {
+    pub vault_id: String,
+    pub evictable_cache_bytes: u64,
+    pub evictable_cache_files: u64,
+    pub vault_attachment_bytes: u64,
+    pub vault_attachment_count: u64,
+    pub remote_only_attachment_count: u64,
+    pub remote_only_attachment_bytes: u64,
+    pub total_analyzed_attachments: u64,
+    pub duplicate_reclaimable_bytes: u64,
+    pub duplicate_attachment_count: u64,
+    pub unreferenced_attachment_count: u64,
+    pub unreferenced_attachment_bytes: u64,
+    pub filter_applied: AttachmentGovernanceFilterDto,
+    pub entries: Vec<AttachmentGovernanceEntryDto>,
+    pub truncated: bool,
+}
+
+/// Result of clearing evictable local sync cache for a vault (never touches Vault originals).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ClearSyncCacheResultDto {
+    pub vault_id: String,
+    pub freed_bytes: u64,
+    pub removed_files: u64,
 }

@@ -955,6 +955,7 @@ impl std::fmt::Debug for ImageLightboxState {
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     QuickOpen,
+    QuickCapture,
     GlobalSearch,
     CommandPalette,
     Settings,

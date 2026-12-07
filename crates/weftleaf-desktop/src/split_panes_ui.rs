@@ -564,6 +564,7 @@ impl WeftleafApp {
             inspector_open: false,
             mermaid_mode: Some(mermaid_mode),
             open_settings: false,
+            open_quick_capture: false,
             no_tray: true,
             is_popout: true,
             open_empty_tab: target.is_empty(),

@@ -4,13 +4,15 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 use weftleaf_core::{
-    ActivityId, AiClientSummary, AttachmentGovernanceReport, BacklinkEntry, ClearSyncCacheResponse,
-    ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
-    CreateDocumentRequest, CreateVaultRequest, CreatedAiClient, DaemonStatus,
-    DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport, DirectoryListing,
-    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ForgetMemoryRequest,
-    ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
-    IndexStatus, ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest,
+    ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
+    AttachmentGovernanceSort, BacklinkEntry, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
+    ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
+    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
+    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
+    ErrorCode, ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListInboxNotesRequest,
+    ListInboxNotesResponse, ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest,
     LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry,
     MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
     MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
@@ -1225,9 +1227,30 @@ impl IpcClient {
         &mut self,
         vault_id: VaultId,
     ) -> Result<AttachmentGovernanceReport, CoreError> {
+        self.inspect_attachment_governance_filtered(
+            vault_id,
+            AttachmentGovernanceFilter::All,
+            AttachmentGovernanceSort::SizeDesc,
+            None,
+        )
+        .await
+    }
+
+    pub async fn inspect_attachment_governance_filtered(
+        &mut self,
+        vault_id: VaultId,
+        filter: AttachmentGovernanceFilter,
+        sort: AttachmentGovernanceSort,
+        limit: Option<usize>,
+    ) -> Result<AttachmentGovernanceReport, CoreError> {
         match self
             .send_request_with_timeout(
-                ServiceRequest::InspectAttachmentGovernance { vault_id },
+                ServiceRequest::InspectAttachmentGovernance {
+                    vault_id,
+                    filter,
+                    sort,
+                    limit,
+                },
                 Duration::from_secs(30),
             )
             .await?
@@ -1236,6 +1259,56 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected AttachmentGovernanceLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn capture_quick_note(
+        &mut self,
+        req: CaptureQuickNoteRequest,
+    ) -> Result<CaptureQuickNoteResponse, CoreError> {
+        match self
+            .send_request_with_timeout(
+                ServiceRequest::CaptureQuickNote(req),
+                Duration::from_secs(30),
+            )
+            .await?
+        {
+            ServiceResponse::QuickNoteCaptured(resp) => Ok(*resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected QuickNoteCaptured response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_inbox_notes(
+        &mut self,
+        req: ListInboxNotesRequest,
+    ) -> Result<ListInboxNotesResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListInboxNotes(req))
+            .await?
+        {
+            ServiceResponse::InboxNotesListed(resp) => Ok(resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected InboxNotesListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn take_pending_desktop_intent(
+        &mut self,
+    ) -> Result<Option<DesktopUiIntent>, CoreError> {
+        match self
+            .send_request(ServiceRequest::TakePendingDesktopIntent)
+            .await?
+        {
+            ServiceResponse::PendingDesktopIntent(intent) => Ok(intent),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected PendingDesktopIntent response, got {other:?}"),
             )),
         }
     }

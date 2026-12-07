@@ -18,23 +18,25 @@ pub mod types;
 pub use engine::{MobileCancelToken, MobileEngine};
 pub use error::MobileError;
 pub use sync_types::{
-    AttachmentMetaDto, AttachmentStateDto, AttachmentSyncPolicyDto, BindVaultSyncInput,
+    AttachmentGovernanceEntryDto, AttachmentGovernanceFilterDto, AttachmentGovernanceInput,
+    AttachmentGovernanceReportDto, AttachmentGovernanceSortDto, AttachmentMetaDto,
+    AttachmentStateDto, AttachmentSyncPolicyDto, BindVaultSyncInput, ClearSyncCacheResultDto,
     ConflictResolutionDto, DownloadAttachmentInput, DownloadAttachmentResultDto,
     ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput, PairDeviceOutcome, PairingQrInfo,
     RecoveryPreviewDto, RemoteVaultInfo, ResolveConflictInput, ResolveConflictOutcome,
     RunSyncPassInput, SyncOutboxEntryDto, SyncPassSummaryDto, SyncStateDto, SyncTriggerDto,
-    UnbindVaultSyncInput, VaultSyncStatusDto,
+    UnbindVaultSyncInput, UnpinAttachmentInput, VaultSyncStatusDto,
 };
 pub use types::{
     BacklinkEntryDto, ByteSpanDto, CreateDocumentInput, DeleteDocumentInput, DeleteDocumentResult,
     DocumentReadModeDto, DocumentView, EntryKindDto, EntryPage, EntrySortOrder,
     ExternalStateResult, ExtractedLinkDto, HeadingEntryDto, ImportedAttachmentDto,
-    IndexRebuildReportDto, IndexStateDto, IndexStatusDto, LineEndingDto, LinkKindDto,
-    LinkResolutionStatusDto, ListEntriesRequest, LocateOutcome, LocateSourceInput,
-    MobileEngineConfig, MobileEngineInfo, MobileVaultSummary, NoteMetadataDto, QuickNoteInput,
-    QuickNoteResult, QuickOpenInput, QuickOpenItemDto, RecoveryDraftInput, RecoveryItem,
-    RecoveryKindDto, RenameDocumentInput, RenameDocumentResult, ResolvedLinkDto,
-    ResolvedLinkTargetDto, SaveDocumentInput, SaveDocumentResult, SearchHitDto, SearchPage,
-    SearchVaultRequest, SourceRangeDto, StorageBreakdownDto, SyncBadgeDto, TagSummaryDto,
-    TextEncodingDto, VaultEntryItem, VaultKindDto,
+    InboxNoteSummaryDto, InboxNotesPageDto, IndexRebuildReportDto, IndexStateDto, IndexStatusDto,
+    LineEndingDto, LinkKindDto, LinkResolutionStatusDto, ListEntriesRequest, ListInboxNotesInput,
+    LocateOutcome, LocateSourceInput, MobileEngineConfig, MobileEngineInfo, MobileVaultSummary,
+    NoteMetadataDto, QuickNoteInput, QuickNoteResult, QuickOpenInput, QuickOpenItemDto,
+    RecoveryDraftInput, RecoveryItem, RecoveryKindDto, RenameDocumentInput, RenameDocumentResult,
+    ResolvedLinkDto, ResolvedLinkTargetDto, SaveDocumentInput, SaveDocumentResult, SearchHitDto,
+    SearchPage, SearchVaultRequest, SourceRangeDto, StorageBreakdownDto, SyncBadgeDto,
+    TagSummaryDto, TextEncodingDto, VaultEntryItem, VaultKindDto,
 };

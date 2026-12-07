@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::quick_note::{
+    DEFAULT_GLOBAL_QUICK_CAPTURE_HOTKEY, DEFAULT_INBOX_FOLDER, normalize_global_hotkey,
+    normalize_inbox_folder,
+};
 use crate::shortcuts::ShortcutSettings;
 use crate::update::{AutoUpdateMode, UpdateDownloadSource};
 
@@ -208,6 +212,12 @@ pub struct UserConfig {
     pub recovery_drafts_enabled: bool,
     /// Keep lightweight `weftleafd` resident in the Windows system tray when the desktop window closes.
     pub close_to_tray: bool,
+    /// Vault-relative directory where offline fleeting thoughts (`闪念收件箱`) are stored.
+    pub inbox_folder: String,
+    /// Register the Windows system-wide hotkey to open the offline fleeting-thought inbox from any app.
+    pub global_quick_capture_enabled: bool,
+    /// Canonical keystroke for the Windows global quick-capture hotkey (default `"alt-shift-n"`).
+    pub global_quick_capture_hotkey: String,
     pub idle_shutdown_secs: u64,
     pub update_auto_mode: String,
     pub update_download_source: String,
@@ -270,6 +280,9 @@ impl Default for UserConfig {
             sync_filename_with_title: true,
             recovery_drafts_enabled: true,
             close_to_tray: true,
+            inbox_folder: DEFAULT_INBOX_FOLDER.to_string(),
+            global_quick_capture_enabled: true,
+            global_quick_capture_hotkey: DEFAULT_GLOBAL_QUICK_CAPTURE_HOTKEY.to_string(),
             idle_shutdown_secs: 60,
             update_auto_mode: AutoUpdateMode::default().as_config_str().to_string(),
             update_download_source: UpdateDownloadSource::default().as_config_str().to_string(),
@@ -374,6 +387,10 @@ impl UserConfig {
             .clamp(AUTO_SAVE_DELAY_MS_MIN, AUTO_SAVE_DELAY_MS_MAX);
         self.memory_root_dir = normalize_optional_font(self.memory_root_dir.take());
         sanitize_allowed_project_roots(&mut self.allowed_project_roots);
+        self.inbox_folder = normalize_inbox_folder(&self.inbox_folder);
+        self.global_quick_capture_hotkey =
+            normalize_global_hotkey(&self.global_quick_capture_hotkey)
+                .unwrap_or_else(|| DEFAULT_GLOBAL_QUICK_CAPTURE_HOTKEY.to_string());
 
         if let Some(w) = self.window_width
             && (!w.is_finite() || w < 300.0)

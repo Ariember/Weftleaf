@@ -21,22 +21,25 @@ use weftleaf_storage::{LocalVaultIndex, LocalVaultStorage};
 
 use crate::error::MobileError;
 use crate::layout::SandboxLayout;
-use crate::quick_note::execute_capture_quick_note;
+use crate::quick_note::{execute_capture_quick_note, execute_list_inbox_notes};
 use crate::sync::MobileSyncCoordinator;
 use crate::sync_types::{
-    AttachmentMetaDto, BindVaultSyncInput, DownloadAttachmentInput, DownloadAttachmentResultDto,
-    ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput, PairDeviceOutcome, PairingQrInfo,
-    RecoveryPreviewDto, ResolveConflictInput, ResolveConflictOutcome, RunSyncPassInput,
-    SyncOutboxEntryDto, SyncPassSummaryDto, UnbindVaultSyncInput, VaultSyncStatusDto,
+    AttachmentGovernanceInput, AttachmentGovernanceReportDto, AttachmentMetaDto,
+    BindVaultSyncInput, ClearSyncCacheResultDto, DownloadAttachmentInput,
+    DownloadAttachmentResultDto, ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput,
+    PairDeviceOutcome, PairingQrInfo, RecoveryPreviewDto, ResolveConflictInput,
+    ResolveConflictOutcome, RunSyncPassInput, SyncOutboxEntryDto, SyncPassSummaryDto,
+    UnbindVaultSyncInput, UnpinAttachmentInput, VaultSyncStatusDto,
 };
 use crate::types::{
     CreateDocumentInput, DeleteDocumentInput, DeleteDocumentResult, DocumentView, EntryKindDto,
-    EntryPage, EntrySortOrder, ExternalStateResult, ImportedAttachmentDto, IndexRebuildReportDto,
-    IndexStatusDto, ListEntriesRequest, LocateOutcome, LocateSourceInput, MobileEngineConfig,
-    MobileEngineInfo, MobileVaultSummary, NoteMetadataDto, QuickNoteInput, QuickNoteResult,
-    QuickOpenInput, QuickOpenItemDto, RecoveryDraftInput, RecoveryItem, RenameDocumentInput,
-    RenameDocumentResult, SaveDocumentInput, SaveDocumentResult, SearchPage, SearchVaultRequest,
-    StorageBreakdownDto, SyncBadgeDto, TagSummaryDto, VaultEntryItem,
+    EntryPage, EntrySortOrder, ExternalStateResult, ImportedAttachmentDto, InboxNotesPageDto,
+    IndexRebuildReportDto, IndexStatusDto, ListEntriesRequest, ListInboxNotesInput, LocateOutcome,
+    LocateSourceInput, MobileEngineConfig, MobileEngineInfo, MobileVaultSummary, NoteMetadataDto,
+    QuickNoteInput, QuickNoteResult, QuickOpenInput, QuickOpenItemDto, RecoveryDraftInput,
+    RecoveryItem, RenameDocumentInput, RenameDocumentResult, SaveDocumentInput, SaveDocumentResult,
+    SearchPage, SearchVaultRequest, StorageBreakdownDto, SyncBadgeDto, TagSummaryDto,
+    VaultEntryItem,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -692,6 +695,17 @@ impl MobileEngine {
         Ok(result)
     }
 
+    /// Lists recent fleeting-thought notes inside `<inbox_folder>`, sorted newest-first,
+    /// working 100% offline directly from vault storage.
+    pub fn list_inbox_notes(
+        &self,
+        req: ListInboxNotesInput,
+    ) -> Result<InboxNotesPageDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&req.vault_id)?;
+        execute_list_inbox_notes(&self.storage, vid, &req)
+    }
+
     // ── Cloud Sync, Pairing, Conflict Center & Lazy Attachments (Stage 3) ────
 
     /// Parses and validates a `weftleaf-server pair --qr` JSON payload.
@@ -845,6 +859,15 @@ impl MobileEngine {
         self.sync.download_attachment(req, flag, &self.shutdown)
     }
 
+    /// Safely unpins a synced attachment from persistent `filesDir/vaults/` without triggering remote delete.
+    pub fn unpin_attachment(
+        &self,
+        req: UnpinAttachmentInput,
+    ) -> Result<AttachmentMetaDto, MobileError> {
+        self.ensure_open()?;
+        self.sync.unpin_attachment(req)
+    }
+
     /// Streams a local file by temp path handle into the vault without passing large byte arrays over FFI.
     pub fn import_local_file(
         &self,
@@ -852,6 +875,28 @@ impl MobileEngine {
     ) -> Result<ImportedAttachmentDto, MobileError> {
         self.ensure_open()?;
         self.sync.import_local_file(req)
+    }
+
+    /// Runs the cross-platform shared attachment space governance analyzer (`CLOUD_SYNC_SPEC` §07.3),
+    /// strictly separating evictable `cacheDir` files from Vault originals while analyzing duplicates
+    /// and Markdown/Canvas reference counts (including 0 B remote-only lazy attachments).
+    pub fn inspect_attachment_governance(
+        &self,
+        req: AttachmentGovernanceInput,
+    ) -> Result<AttachmentGovernanceReportDto, MobileError> {
+        self.ensure_open()?;
+        self.sync.inspect_attachment_governance(req)
+    }
+
+    /// Clears only evictable local sync cache files for `vault_id` (`cacheDir/{blobs,thumbnails}`).
+    /// Never deletes Vault originals, `state.sqlite`, recovery copies, or pending outbox staging.
+    pub fn clear_evictable_sync_cache(
+        &self,
+        vault_id: String,
+    ) -> Result<ClearSyncCacheResultDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.clear_evictable_sync_cache(vid)
     }
 
     // ── Dual-Zone Sandbox Storage Governance ──────────────────────────────────

@@ -4,6 +4,7 @@ pub mod indexer;
 pub mod memory_db;
 pub mod memory_store;
 pub mod path_security;
+pub mod quick_note;
 pub mod safe_replace;
 pub mod state_db;
 pub mod storage;
@@ -15,8 +16,11 @@ pub mod watcher;
 pub use index_db::{INDEX_PARSER_VERSION, INDEX_SCHEMA_VERSION, IndexDb};
 pub use indexer::LocalVaultIndex;
 pub use memory_store::LocalMemoryService;
+pub use quick_note::{execute_capture_quick_note, list_inbox_notes};
 pub use state_db::STATE_SCHEMA_VERSION;
-pub use storage::{LocalVaultStorage, RemoteEchoSuppressor};
+pub use storage::{
+    AttachmentGovernanceQuery, LocalVaultStorage, RemoteAttachmentSnapshot, RemoteEchoSuppressor,
+};
 pub use sync_db::{SyncBindingRecord, SyncObjectRecord, SyncOutboxRecord, SyncTransferRecord};
 pub use vault_scanner::{
     ScannedVaultFile, VaultFileKind, VaultScanReport, VaultScanScope, classify_vault_file_kind,

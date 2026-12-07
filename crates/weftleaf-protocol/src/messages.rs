@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    ActivityId, AiClientSummary, AttachmentGovernanceReport, BacklinkEntry, ClearSyncCacheResponse,
-    ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
-    CreateDocumentRequest, CreateVaultRequest, CreatedAiClient, DaemonInstanceId, DaemonStatus,
-    DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport, DirectoryListing,
-    DocumentExternalState, EnsureMemoryPartitionRequest, ForgetMemoryRequest, ForgetMemoryResponse,
-    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
+    AttachmentGovernanceSort, BacklinkEntry, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
+    ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
+    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
+    DaemonInstanceId, DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent,
+    DiagnosticsReport, DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
+    ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse,
+    IndexRebuildReport, IndexStatus, ListInboxNotesRequest, ListInboxNotesResponse,
     ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset,
     LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail,
     MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus, MoveMemoryRequest,
@@ -46,6 +48,7 @@ pub const CAPABILITY_MEMORY_V2: &str = "memory_v2";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 pub const CAPABILITY_SYNC: &str = "sync";
+pub const CAPABILITY_INBOX: &str = "inbox";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -71,6 +74,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_CONNECTION_AUTH,
     CAPABILITY_TRAY_LIFECYCLE,
     CAPABILITY_SYNC,
+    CAPABILITY_INBOX,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +262,11 @@ pub enum ServiceRequest {
     SetTrayMode {
         enabled: bool,
     },
+    TakePendingDesktopIntent,
     ShutdownDaemon,
+    // Offline fleeting-thought inbox (DesktopAdmin only)
+    CaptureQuickNote(CaptureQuickNoteRequest),
+    ListInboxNotes(ListInboxNotesRequest),
     // Stage 2: Cloud Sync & Attachment Space Governance (DesktopAdmin only)
     GetSyncStatus {
         vault_id: VaultId,
@@ -272,6 +280,12 @@ pub enum ServiceRequest {
     UnbindSyncVault(SyncUnbindRequest),
     InspectAttachmentGovernance {
         vault_id: VaultId,
+        #[serde(default)]
+        filter: AttachmentGovernanceFilter,
+        #[serde(default)]
+        sort: AttachmentGovernanceSort,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     ClearSyncCache {
         vault_id: VaultId,
@@ -352,7 +366,10 @@ impl ServiceRequest {
             | Self::RollbackMemory(_)
             | Self::ListMemoryActivities { .. }
             | Self::UndoMemoryActivity { .. } => CAPABILITY_MEMORY_V2,
-            Self::SetTrayMode { .. } | Self::ShutdownDaemon => CAPABILITY_TRAY_LIFECYCLE,
+            Self::SetTrayMode { .. } | Self::TakePendingDesktopIntent | Self::ShutdownDaemon => {
+                CAPABILITY_TRAY_LIFECYCLE
+            }
+            Self::CaptureQuickNote(_) | Self::ListInboxNotes(_) => CAPABILITY_INBOX,
             Self::GetSyncStatus { .. }
             | Self::ListSyncStatuses
             | Self::PairSyncVault(_)
@@ -427,7 +444,11 @@ pub enum ServiceResponse {
     MemoryActivitiesListed(Vec<MemoryActivityEntry>),
     MemoryActivityUndone(UndoMemoryActivityResponse),
     TrayModeUpdated { tray_active: bool },
+    PendingDesktopIntent(Option<DesktopUiIntent>),
     ShutdownScheduled,
+    // Offline fleeting-thought inbox responses
+    QuickNoteCaptured(Box<CaptureQuickNoteResponse>),
+    InboxNotesListed(ListInboxNotesResponse),
     // Stage 2: Cloud Sync & Attachment Space Governance responses
     SyncStatusLoaded(Box<SyncBindingStatus>),
     SyncStatusesListed(Vec<SyncBindingStatus>),
@@ -542,7 +563,24 @@ mod tests {
                 limit: 10,
             },
             ServiceRequest::SetTrayMode { enabled: true },
+            ServiceRequest::TakePendingDesktopIntent,
             ServiceRequest::ShutdownDaemon,
+            ServiceRequest::CaptureQuickNote(CaptureQuickNoteRequest {
+                vault_id: VaultId::new(),
+                inbox_folder: "Inbox".to_string(),
+                title: None,
+                text: "test".to_string(),
+                source_url: None,
+                tags: Vec::new(),
+                attachment_paths: Vec::new(),
+                inline_images: Vec::new(),
+                operation_id: weftleaf_core::OperationId::new(),
+            }),
+            ServiceRequest::ListInboxNotes(ListInboxNotesRequest {
+                vault_id: VaultId::new(),
+                inbox_folder: None,
+                limit: None,
+            }),
             ServiceRequest::ListSyncStatuses,
             ServiceRequest::GetSyncStatus {
                 vault_id: VaultId::new(),
@@ -552,6 +590,9 @@ mod tests {
             },
             ServiceRequest::InspectAttachmentGovernance {
                 vault_id: VaultId::new(),
+                filter: AttachmentGovernanceFilter::All,
+                sort: AttachmentGovernanceSort::SizeDesc,
+                limit: None,
             },
             ServiceRequest::ClearSyncCache {
                 vault_id: VaultId::new(),

@@ -1,3 +1,4 @@
+mod inbox_cmd;
 mod mcp_bridge;
 mod memory_cmd;
 mod sync_cmd;
@@ -14,6 +15,7 @@ use weftleaf_protocol::{
     try_connect_existing,
 };
 
+use crate::inbox_cmd::InboxCommands;
 use crate::mcp_bridge::McpCommands;
 use crate::memory_cmd::{AgentCommands, ClientCommands, MemoryCommands, VaultCommands};
 use crate::sync_cmd::SyncCommands;
@@ -122,6 +124,11 @@ enum Commands {
         #[command(subcommand)]
         action: SyncCommands,
     },
+    /// Capture or list offline fleeting-thought inbox notes via weftleafd.
+    Inbox {
+        #[command(subcommand)]
+        action: InboxCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -215,6 +222,7 @@ fn main() -> ExitCode {
             }
             Commands::Mcp { action } => mcp_bridge::run_mcp_cmd(&profile, action).await,
             Commands::Sync { action } => sync_cmd::run_sync_cmd(&profile, action).await,
+            Commands::Inbox { action } => inbox_cmd::run_inbox_cmd(&profile, action).await,
         }
     })
 }

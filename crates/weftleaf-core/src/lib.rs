@@ -12,6 +12,7 @@ pub mod memory;
 pub mod model;
 pub mod path_fold;
 pub mod ports;
+pub mod quick_note;
 pub mod shortcuts;
 pub mod status;
 pub mod sync;
@@ -100,6 +101,13 @@ pub use path_fold::{
     find_distinct_path_fold_conflict, find_path_fold_conflict, paths_fold_collide,
 };
 pub use ports::{VaultIndexPort, VaultMemoryPort, VaultStoragePort};
+pub use quick_note::{
+    CaptureQuickNoteRequest, CaptureQuickNoteResponse, DEFAULT_GLOBAL_QUICK_CAPTURE_HOTKEY,
+    DEFAULT_INBOX_FOLDER, DEFAULT_INBOX_LIST_LIMIT, DesktopUiIntent, InboxNoteSummary,
+    ListInboxNotesRequest, ListInboxNotesResponse, MAX_INBOX_LIST_LIMIT,
+    MAX_QUICK_NOTE_INLINE_IMAGES, QuickNoteImportedAttachment, QuickNoteInlineImage,
+    normalize_global_hotkey, normalize_inbox_folder,
+};
 pub use shortcuts::{
     ParsedKeystroke, SHORTCUT_MAX_BINDINGS_PER_COMMAND, SHORTCUT_MAX_OVERRIDE_ENTRIES,
     ShortcutSettings, canonicalize_keystroke, format_keystroke_compact, format_keystroke_display,
@@ -107,9 +115,11 @@ pub use shortcuts::{
 };
 pub use status::{DaemonStatus, DiagnosticsReport, HealthInfo};
 pub use sync::{
-    AttachmentGovernanceEntry, AttachmentGovernanceReport, ClearSyncCacheResponse,
-    MAX_ATTACHMENT_GOVERNANCE_ENTRIES, SyncBindingStatus, SyncPairingRequest,
-    SyncSetEnabledRequest, SyncStateKind, SyncTriggerReport, SyncUnbindRequest,
+    AttachmentGovernanceEntry, AttachmentGovernanceFilter, AttachmentGovernanceReport,
+    AttachmentGovernanceSort, ClearSyncCacheResponse, MAX_ATTACHMENT_GOVERNANCE_ENTRIES,
+    SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest, SyncStateKind, SyncTriggerReport,
+    SyncUnbindRequest, attachment_entry_matches_filter, filter_attachment_governance_entries,
+    sort_attachment_governance_entries,
 };
 pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,

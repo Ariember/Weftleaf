@@ -55,6 +55,27 @@ struct EchoEntry {
     recorded_at: Instant,
 }
 
+/// Metadata snapshot of a remote-only (`MetadataOnly`) lazy attachment tracked by `weftleaf-sync`,
+/// enabling cross-platform attachment governance analysis on mobile with 0 B downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAttachmentSnapshot {
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub blake3_hash: String,
+    pub modified_unix_ms: Option<i64>,
+}
+
+/// Query options for cross-platform attachment & local cache governance analysis.
+#[derive(Debug, Clone, Default)]
+pub struct AttachmentGovernanceQuery {
+    pub evictable_cache_dirs: Vec<PathBuf>,
+    pub remote_only_attachments: Vec<RemoteAttachmentSnapshot>,
+    pub filter: weftleaf_core::AttachmentGovernanceFilter,
+    pub sort: weftleaf_core::AttachmentGovernanceSort,
+    pub limit: Option<usize>,
+}
+
 /// Bounded short-lived suppression table recording recently landed remote writes
 /// `(vault_id, path_fold_key) -> (SourceRevision, Instant)` so sync watcher consumers can ignore
 /// OS filesystem echoes without ever suppressing genuine subsequent local edits.
@@ -3333,18 +3354,41 @@ impl LocalVaultStorage {
     }
 
     /// Inspects evictable local sync cache size versus first-class Vault attachment originals,
-    /// identifying duplicate content groups and Markdown-unreferenced attachments without ever
+    /// identifying duplicate content groups and Markdown/Canvas-unreferenced attachments without ever
     /// modifying or auto-deleting user files.
     pub fn inspect_attachment_governance(
         &self,
         vault_id: VaultId,
         evictable_cache_dirs: &[PathBuf],
     ) -> Result<weftleaf_core::AttachmentGovernanceReport, CoreError> {
+        self.inspect_attachment_governance_with_query(
+            vault_id,
+            &AttachmentGovernanceQuery {
+                evictable_cache_dirs: evictable_cache_dirs.to_vec(),
+                ..AttachmentGovernanceQuery::default()
+            },
+        )
+    }
+
+    /// Cross-platform shared attachment space governance analyzer (`CLOUD_SYNC_SPEC` §01.4, §07.3).
+    ///
+    /// Shared by Desktop (`weftleafd`), CLI, and Mobile (`weftleaf-mobile-core`):
+    /// - Strictly separates `evictable_cache_dirs` from first-class Vault originals.
+    /// - Detects attachment references in BOTH Markdown (`.md`) and JSON Canvas (`.canvas`) files.
+    /// - Optionally merges `remote_only_attachments` (mobile 0 B lazy `MetadataOnly` sync objects)
+    ///   using their synced BLAKE3 hashes and byte lengths without downloading a single byte.
+    /// - Computes vault-wide summary totals BEFORE applying `query.filter`, `query.sort`, and `query.limit`.
+    pub fn inspect_attachment_governance_with_query(
+        &self,
+        vault_id: VaultId,
+        query: &AttachmentGovernanceQuery,
+    ) -> Result<weftleaf_core::AttachmentGovernanceReport, CoreError> {
         use std::collections::{HashMap, HashSet};
         use std::sync::atomic::AtomicBool;
         use weftleaf_core::{
-            AttachmentGovernanceEntry, AttachmentGovernanceReport,
-            MAX_ATTACHMENT_GOVERNANCE_ENTRIES,
+            AttachmentGovernanceEntry, AttachmentGovernanceReport, CanvasDocument, CanvasNodeKind,
+            MAX_ATTACHMENT_GOVERNANCE_ENTRIES, attachment_entry_matches_filter,
+            compute_path_fold_key, sort_attachment_governance_entries,
         };
 
         let vault = self.state_db.get_vault(vault_id)?;
@@ -3358,17 +3402,21 @@ impl LocalVaultStorage {
 
         let mut evictable_cache_bytes = 0u64;
         let mut evictable_cache_files = 0usize;
-        for dir in evictable_cache_dirs {
+        for dir in &query.evictable_cache_dirs {
             let (bytes, files) = measure_dir_files(dir);
             evictable_cache_bytes = evictable_cache_bytes.saturating_add(bytes);
             evictable_cache_files = evictable_cache_files.saturating_add(files);
         }
 
-        // Collect normalized target paths and basenames referenced by all Markdown notes in vault.
+        // Collect normalized target paths and basenames referenced by all Markdown and Canvas files.
         let mut exact_ref_counts: HashMap<String, usize> = HashMap::new();
         let mut basename_ref_counts: HashMap<String, usize> = HashMap::new();
         for entry in &scan.files {
-            if entry.kind != crate::vault_scanner::VaultFileKind::Markdown {
+            if !matches!(
+                entry.kind,
+                crate::vault_scanner::VaultFileKind::Markdown
+                    | crate::vault_scanner::VaultFileKind::Canvas
+            ) {
                 continue;
             }
             let Ok(abs) = resolve_within_vault(&vault.root_path, &entry.relative_path, true) else {
@@ -3382,9 +3430,36 @@ impl LocalVaultStorage {
                 .rsplit_once('/')
                 .map(|(d, _)| d)
                 .unwrap_or("");
-            let mut note_exact: HashSet<String> = HashSet::new();
-            let mut note_base: HashSet<String> = HashSet::new();
-            for raw_target in extract_attachment_reference_targets(&text) {
+            let mut doc_exact: HashSet<String> = HashSet::new();
+            let mut doc_base: HashSet<String> = HashSet::new();
+
+            let raw_targets: Vec<String> = match entry.kind {
+                crate::vault_scanner::VaultFileKind::Markdown => {
+                    extract_attachment_reference_targets(&text)
+                }
+                crate::vault_scanner::VaultFileKind::Canvas => {
+                    let mut targets = Vec::new();
+                    if let Ok(canvas) = CanvasDocument::parse(&text) {
+                        for node in &canvas.nodes {
+                            match &node.kind {
+                                CanvasNodeKind::File { file, .. } => {
+                                    if !file.trim().is_empty() {
+                                        targets.push(file.clone());
+                                    }
+                                }
+                                CanvasNodeKind::Text { text } => {
+                                    targets.extend(extract_attachment_reference_targets(text));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    targets
+                }
+                crate::vault_scanner::VaultFileKind::Attachment => Vec::new(),
+            };
+
+            for raw_target in raw_targets {
                 let decoded = decode_percent_basic(raw_target.trim());
                 let trimmed = decoded
                     .split('#')
@@ -3405,33 +3480,37 @@ impl LocalVaultStorage {
                 }
                 let resolved = resolve_markdown_relative_ref(note_dir, &trimmed);
                 if !resolved.is_empty() {
-                    note_exact.insert(resolved.to_ascii_lowercase());
+                    doc_exact.insert(resolved.to_ascii_lowercase());
                 }
                 if let Some(base) = trimmed.rsplit('/').next()
                     && !base.is_empty()
                 {
-                    note_base.insert(base.to_ascii_lowercase());
+                    doc_base.insert(base.to_ascii_lowercase());
                 }
             }
-            for exact in note_exact {
+            for exact in doc_exact {
                 *exact_ref_counts.entry(exact).or_insert(0) += 1;
             }
-            for base in note_base {
+            for base in doc_base {
                 *basename_ref_counts.entry(base).or_insert(0) += 1;
             }
         }
 
         struct RawAtt {
+            source_id: Option<SourceId>,
             relative_path: String,
             size_bytes: u64,
             blake3_hash: String,
             modified_unix_ms: Option<i64>,
             referenced_by_count: usize,
+            materialized_locally: bool,
         }
 
         let mut attachments = Vec::new();
+        let mut seen_fold_paths: HashSet<String> = HashSet::new();
         let mut hash_groups: HashMap<String, (usize, u64)> = HashMap::new();
         let mut vault_attachment_bytes = 0u64;
+        let mut vault_attachment_count = 0usize;
 
         for entry in &scan.files {
             if entry.kind != crate::vault_scanner::VaultFileKind::Attachment {
@@ -3455,6 +3534,12 @@ impl LocalVaultStorage {
             let Ok(hash) = stream_blake3_file(&abs) else {
                 continue;
             };
+            let source_id = self
+                .state_db
+                .find_source_identity_by_path(vault_id, &entry.relative_path)
+                .ok()
+                .flatten()
+                .map(|id| id.source_id);
             let lower_rel = entry.relative_path.to_ascii_lowercase();
             let lower_base = entry
                 .relative_path
@@ -3466,15 +3551,56 @@ impl LocalVaultStorage {
             let base_refs = basename_ref_counts.get(&lower_base).copied().unwrap_or(0);
             let referenced_by_count = exact_refs.max(base_refs);
 
+            seen_fold_paths.insert(compute_path_fold_key(&entry.relative_path));
             vault_attachment_bytes = vault_attachment_bytes.saturating_add(size_bytes);
+            vault_attachment_count += 1;
             let group = hash_groups.entry(hash.clone()).or_insert((0, size_bytes));
             group.0 += 1;
             attachments.push(RawAtt {
+                source_id,
                 relative_path: entry.relative_path.clone(),
                 size_bytes,
                 blake3_hash: hash,
                 modified_unix_ms,
                 referenced_by_count,
+                materialized_locally: true,
+            });
+        }
+
+        // Merge remote-only lazy attachment metadata (0 B downloaded) when supplied (e.g. mobile).
+        let mut remote_only_attachment_count = 0usize;
+        let mut remote_only_attachment_bytes = 0u64;
+        for remote in &query.remote_only_attachments {
+            let fold = compute_path_fold_key(&remote.relative_path);
+            if !seen_fold_paths.insert(fold) {
+                continue;
+            }
+            let lower_rel = remote.relative_path.to_ascii_lowercase();
+            let lower_base = remote
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&remote.relative_path)
+                .to_ascii_lowercase();
+            let exact_refs = exact_ref_counts.get(&lower_rel).copied().unwrap_or(0);
+            let base_refs = basename_ref_counts.get(&lower_base).copied().unwrap_or(0);
+            let referenced_by_count = exact_refs.max(base_refs);
+
+            remote_only_attachment_count += 1;
+            remote_only_attachment_bytes =
+                remote_only_attachment_bytes.saturating_add(remote.size_bytes);
+            let group = hash_groups
+                .entry(remote.blake3_hash.clone())
+                .or_insert((0, remote.size_bytes));
+            group.0 += 1;
+            attachments.push(RawAtt {
+                source_id: Some(remote.source_id),
+                relative_path: remote.relative_path.clone(),
+                size_bytes: remote.size_bytes,
+                blake3_hash: remote.blake3_hash.clone(),
+                modified_unix_ms: remote.modified_unix_ms,
+                referenced_by_count,
+                materialized_locally: false,
             });
         }
 
@@ -3490,35 +3616,38 @@ impl LocalVaultStorage {
 
         let mut unreferenced_attachment_count = 0usize;
         let mut unreferenced_attachment_bytes = 0u64;
+        let total_analyzed_attachments = attachments.len();
         let mut entries: Vec<AttachmentGovernanceEntry> = attachments
             .into_iter()
-            .map(|a| {
+            .filter_map(|a| {
                 if a.referenced_by_count == 0 {
                     unreferenced_attachment_count += 1;
                     unreferenced_attachment_bytes =
                         unreferenced_attachment_bytes.saturating_add(a.size_bytes);
                 }
                 let group_size = hash_groups.get(&a.blake3_hash).map_or(1, |(c, _)| *c);
-                AttachmentGovernanceEntry {
+                let entry = AttachmentGovernanceEntry {
+                    source_id: a.source_id,
                     relative_path: a.relative_path,
                     size_bytes: a.size_bytes,
                     blake3_hash: a.blake3_hash,
                     modified_unix_ms: a.modified_unix_ms,
                     referenced_by_count: a.referenced_by_count,
                     duplicate_group_size: group_size,
-                }
+                    materialized_locally: a.materialized_locally,
+                };
+                attachment_entry_matches_filter(&entry, query.filter).then_some(entry)
             })
             .collect();
 
-        entries.sort_by(|a, b| {
-            b.size_bytes
-                .cmp(&a.size_bytes)
-                .then_with(|| a.relative_path.cmp(&b.relative_path))
-        });
-        let vault_attachment_count = entries.len();
-        let truncated = entries.len() > MAX_ATTACHMENT_GOVERNANCE_ENTRIES;
+        sort_attachment_governance_entries(&mut entries, query.sort);
+        let cap = query
+            .limit
+            .unwrap_or(MAX_ATTACHMENT_GOVERNANCE_ENTRIES)
+            .clamp(1, MAX_ATTACHMENT_GOVERNANCE_ENTRIES);
+        let truncated = entries.len() > cap;
         if truncated {
-            entries.truncate(MAX_ATTACHMENT_GOVERNANCE_ENTRIES);
+            entries.truncate(cap);
         }
 
         Ok(AttachmentGovernanceReport {
@@ -3527,10 +3656,14 @@ impl LocalVaultStorage {
             evictable_cache_files,
             vault_attachment_bytes,
             vault_attachment_count,
+            remote_only_attachment_count,
+            remote_only_attachment_bytes,
+            total_analyzed_attachments,
             duplicate_reclaimable_bytes,
             duplicate_attachment_count,
             unreferenced_attachment_count,
             unreferenced_attachment_bytes,
+            filter_applied: query.filter,
             entries,
             truncated,
         })
@@ -6856,5 +6989,116 @@ mod tests {
         assert!(suppressor.is_suppressed(vault_id, "a/b.md", &rev));
         std::thread::sleep(Duration::from_millis(35));
         assert!(!suppressor.is_suppressed(vault_id, "a/b.md", &rev));
+    }
+
+    #[test]
+    fn attachment_governance_detects_canvas_refs_and_remote_only_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let vault_root = tmp.path().join("vault");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(vault_root.join("assets")).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let storage =
+            LocalVaultStorage::open(&profile.join("state.sqlite"), profile.join("config.toml"))
+                .unwrap();
+        let vault = storage.open_vault(&vault_root).unwrap();
+
+        // Local attachment referenced ONLY from a `.canvas` whiteboard.
+        let shared_payload = b"identical-attachment-bytes-1234567890";
+        std::fs::write(vault_root.join("assets/diagram.png"), shared_payload).unwrap();
+        // Local unreferenced attachment.
+        std::fs::write(vault_root.join("assets/orphan.bin"), b"orphan-data").unwrap();
+        // Evictable cache file.
+        std::fs::write(cache_dir.join("cached.blob"), b"0123456789").unwrap();
+        // Canvas referencing `assets/diagram.png` via a file node.
+        std::fs::write(
+            vault_root.join("board.canvas"),
+            r#"{"nodes":[{"id":"n1","type":"file","file":"assets/diagram.png","x":0,"y":0,"width":200,"height":120}],"edges":[]}"#,
+        )
+        .unwrap();
+
+        let shared_hash = format!("b3:{}", blake3::hash(shared_payload).to_hex());
+        let remote_id = SourceId::new();
+        let report = storage
+            .inspect_attachment_governance_with_query(
+                vault.vault_id,
+                &AttachmentGovernanceQuery {
+                    evictable_cache_dirs: vec![cache_dir],
+                    remote_only_attachments: vec![RemoteAttachmentSnapshot {
+                        source_id: remote_id,
+                        relative_path: "assets/diagram-copy.png".to_string(),
+                        size_bytes: shared_payload.len() as u64,
+                        blake3_hash: shared_hash,
+                        modified_unix_ms: Some(1_700_000_000_000),
+                    }],
+                    filter: weftleaf_core::AttachmentGovernanceFilter::All,
+                    sort: weftleaf_core::AttachmentGovernanceSort::SizeDesc,
+                    limit: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(report.evictable_cache_bytes, 10);
+        assert_eq!(report.evictable_cache_files, 1);
+        assert_eq!(report.vault_attachment_count, 2);
+        assert_eq!(
+            report.vault_attachment_bytes,
+            (shared_payload.len() + "orphan-data".len()) as u64
+        );
+        assert_eq!(report.remote_only_attachment_count, 1);
+        assert_eq!(
+            report.remote_only_attachment_bytes,
+            shared_payload.len() as u64
+        );
+        assert_eq!(report.total_analyzed_attachments, 3);
+        assert_eq!(report.duplicate_attachment_count, 2);
+        assert_eq!(
+            report.duplicate_reclaimable_bytes,
+            shared_payload.len() as u64
+        );
+        // `assets/diagram.png` is referenced by `board.canvas`; `orphan.bin` and `diagram-copy.png` are unreferenced.
+        assert_eq!(report.unreferenced_attachment_count, 2);
+
+        let diagram = report
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "assets/diagram.png")
+            .unwrap();
+        assert_eq!(diagram.referenced_by_count, 1);
+        assert_eq!(diagram.duplicate_group_size, 2);
+        assert!(diagram.materialized_locally);
+
+        let remote_copy = report
+            .entries
+            .iter()
+            .find(|e| e.relative_path == "assets/diagram-copy.png")
+            .unwrap();
+        assert_eq!(remote_copy.source_id, Some(remote_id));
+        assert!(!remote_copy.materialized_locally);
+        assert_eq!(remote_copy.duplicate_group_size, 2);
+
+        // Filtered query keeps vault-wide summary totals while filtering `entries`.
+        let dup_only = storage
+            .inspect_attachment_governance_with_query(
+                vault.vault_id,
+                &AttachmentGovernanceQuery {
+                    remote_only_attachments: vec![RemoteAttachmentSnapshot {
+                        source_id: remote_id,
+                        relative_path: "assets/diagram-copy.png".to_string(),
+                        size_bytes: shared_payload.len() as u64,
+                        blake3_hash: format!("b3:{}", blake3::hash(shared_payload).to_hex()),
+                        modified_unix_ms: None,
+                    }],
+                    filter: weftleaf_core::AttachmentGovernanceFilter::Duplicates,
+                    ..AttachmentGovernanceQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dup_only.total_analyzed_attachments, 3);
+        assert_eq!(dup_only.entries.len(), 2);
+        assert!(dup_only.entries.iter().all(|e| e.duplicate_group_size > 1));
     }
 }

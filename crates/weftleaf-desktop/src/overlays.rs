@@ -34,6 +34,7 @@ const LIGHTBOX_MAX_UPSCALE: f32 = 2.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommandId {
     QuickOpen,
+    QuickCapture,
     GlobalSearch,
     NewNote,
     NewCanvas,
@@ -85,6 +86,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         shortcut_id: "quick_open",
         label: "快速打开笔记或标题",
         keywords: "quick open file note jump search 快速打开 跳转 搜索",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::QuickCapture,
+        shortcut_id: "quick_capture",
+        label: "打开离线闪念收件箱",
+        keywords: "quick capture inbox fleeting thought note 闪念 收件箱 速记 灵感",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::GlobalSearch,
@@ -339,6 +346,7 @@ impl WeftleafApp {
         self.active_overlay = None;
         match cmd {
             PaletteCommandId::QuickOpen => self.open_quick_open(window, cx),
+            PaletteCommandId::QuickCapture => self.open_quick_capture(window, cx),
             PaletteCommandId::GlobalSearch => self.open_global_search(None, window, cx),
             PaletteCommandId::NewNote => self.create_untitled_note(window, cx),
             PaletteCommandId::NewCanvas => self.create_untitled_canvas(window, cx),
@@ -412,6 +420,7 @@ impl WeftleafApp {
             overlay,
             ActiveOverlay::Settings
                 | ActiveOverlay::VaultManager
+                | ActiveOverlay::QuickCapture
                 | ActiveOverlay::RenameDocument { .. }
                 | ActiveOverlay::ConfirmDeleteDocument { .. }
                 | ActiveOverlay::ExportPdf(_)
@@ -419,6 +428,7 @@ impl WeftleafApp {
         // Re-key the entrance per overlay kind so switching surfaces replays it.
         let enter_key: &'static str = match overlay {
             ActiveOverlay::QuickOpen => "overlay-enter-quick-open",
+            ActiveOverlay::QuickCapture => "overlay-enter-quick-capture",
             ActiveOverlay::GlobalSearch => "overlay-enter-search",
             ActiveOverlay::CommandPalette => "overlay-enter-palette",
             ActiveOverlay::Settings => "overlay-enter-settings",
@@ -432,6 +442,7 @@ impl WeftleafApp {
         };
         let card = match overlay {
             ActiveOverlay::QuickOpen => self.render_quick_open_card(p, cx),
+            ActiveOverlay::QuickCapture => self.render_quick_capture_card(p, cx),
             ActiveOverlay::GlobalSearch => self.render_global_search_card(p, cx),
             ActiveOverlay::CommandPalette => self.render_command_palette_card(p, cx),
             ActiveOverlay::Settings => self.render_settings_modal_card(p, cx),

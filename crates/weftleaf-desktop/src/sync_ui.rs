@@ -2,7 +2,7 @@
 //! & Local Cache Space Governance (Stage 2, CLOUD_SYNC_SPEC §05, §07.1, §07.3, §08).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -37,6 +37,10 @@ pub struct CloudSyncUiState {
     pub attachment_filter: AttachmentFilter,
     pub server_url_input: Entity<InputState>,
     pub pairing_code_input: Entity<InputState>,
+    /// Multi-line field for `weftleaf-server pair --qr` JSON, so it stays readable.
+    pub pairing_json_input: Entity<TextareaState>,
+    /// Pairing form mode: `true` = paste JSON, `false` = one-time code + server URL.
+    pub pair_with_json: bool,
     pub device_name_input: Entity<InputState>,
     pub confirm_unbind: bool,
     pub revoke_remote_on_unbind: bool,
@@ -50,12 +54,14 @@ pub struct CloudSyncUiState {
 impl CloudSyncUiState {
     pub fn new(window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
         let server_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("服务端地址，例如 https://sync.example.com（粘贴配对 JSON 时可留空）")
+            InputState::new(window, cx).placeholder("服务端地址，例如 https://sync.example.com")
         });
-        let pairing_code_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("粘贴一次性配对码或 `weftleaf-server pair --qr` 输出的 JSON")
+        let pairing_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴一次性配对码"));
+        let pairing_json_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 14)
+                .placeholder("粘贴 `weftleaf-server pair --qr` 输出的 JSON")
         });
         let device_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选设备名称（留空则自动使用本机主机名）")
@@ -67,6 +73,8 @@ impl CloudSyncUiState {
             attachment_filter: AttachmentFilter::All,
             server_url_input,
             pairing_code_input,
+            pairing_json_input,
+            pair_with_json: true,
             device_name_input,
             confirm_unbind: false,
             revoke_remote_on_unbind: true,
@@ -220,20 +228,34 @@ impl WeftleafApp {
             return;
         };
         let vault_id = vault.vault_id;
-        let server_url = self
-            .sync_ui
-            .server_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let pairing_code = self
-            .sync_ui
-            .pairing_code_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let with_json = self.sync_ui.pair_with_json;
+        // JSON already carries the server URL; an empty URL lets the daemon use it.
+        let (server_url, pairing_code) = if with_json {
+            (
+                String::new(),
+                self.sync_ui
+                    .pairing_json_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            )
+        } else {
+            (
+                self.sync_ui
+                    .server_url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                self.sync_ui
+                    .pairing_code_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            )
+        };
         let raw_dev = self
             .sync_ui
             .device_name_input
@@ -244,8 +266,11 @@ impl WeftleafApp {
         let device_name = (!raw_dev.is_empty()).then_some(raw_dev);
 
         if pairing_code.is_empty() {
-            self.sync_ui.error_message =
-                Some("请先粘贴一次性配对码或服务端输出的配对 JSON".to_string());
+            self.sync_ui.error_message = Some(if with_json {
+                "请先粘贴服务端输出的配对 JSON".to_string()
+            } else {
+                "请先粘贴一次性配对码".to_string()
+            });
             cx.notify();
             return;
         }
@@ -272,6 +297,9 @@ impl WeftleafApp {
                         view.sync_ui.status = Some(status);
                         view.sync_ui
                             .pairing_code_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        view.sync_ui
+                            .pairing_json_input
                             .update(cx, |i, cx| i.set_value("", window, cx));
                         view.sync_ui.notice_message =
                             Some("已完成设备配对并启动云同步（已执行首次冷启动同步）".to_string());
@@ -752,6 +780,7 @@ impl WeftleafApp {
         let busy = self.sync_ui.busy;
         let bound_status = self.sync_ui.status.as_ref().filter(|st| st.bound);
         let mono = resolve_mono_font(&self.user_config, cx);
+        let with_json = self.sync_ui.pair_with_json;
 
         if let Some(st) = bound_status {
             let state_color = match st.state {
@@ -1023,7 +1052,7 @@ impl WeftleafApp {
                 "sync-pair-cmd-copy",
                 "命令",
                 "weftleaf-server pair --vault <name> --qr".to_string(),
-                mono,
+                mono.clone(),
                 p,
                 cx,
             )))
@@ -1042,18 +1071,60 @@ impl WeftleafApp {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(form_field(
-                        "配对码或配对 JSON",
-                        "粘贴命令输出即可；JSON 已包含服务端地址",
-                        Input::new(&self.sync_ui.pairing_code_input).small(),
-                        p,
-                    ))
-                    .child(form_field(
-                        "服务端地址",
-                        "仅粘贴纯配对码时需要",
-                        Input::new(&self.sync_ui.server_url_input).small(),
-                        p,
-                    ))
+                    .child(
+                        Segmented::new("sync-pair-mode", p)
+                            .compact()
+                            .item(
+                                "配对 JSON",
+                                cx.listener(|view, _, _, cx| {
+                                    view.sync_ui.pair_with_json = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .item(
+                                "配对码",
+                                cx.listener(|view, _, _, cx| {
+                                    view.sync_ui.pair_with_json = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .selected(Some(if with_json { 0 } else { 1 })),
+                    )
+                    .when(with_json, |d| {
+                        let json_input = self.sync_ui.pairing_json_input.clone();
+                        d.child(form_field(
+                            "配对 JSON",
+                            "粘贴 --qr 命令输出，已包含服务端地址",
+                            Textarea::new(&self.sync_ui.pairing_json_input)
+                                .small()
+                                .w_full()
+                                .font_family(mono.clone())
+                                .on_paste(move |clipboard, window, cx| {
+                                    let Some(pretty) =
+                                        clipboard.text().and_then(|t| pretty_json(&t))
+                                    else {
+                                        return false;
+                                    };
+                                    json_input.update(cx, |i, cx| i.set_value(pretty, window, cx));
+                                    true
+                                }),
+                            p,
+                        ))
+                    })
+                    .when(!with_json, |d| {
+                        d.child(form_field(
+                            "一次性配对码",
+                            "服务端 pair 命令输出的配对码",
+                            Input::new(&self.sync_ui.pairing_code_input).small(),
+                            p,
+                        ))
+                        .child(form_field(
+                            "服务端地址",
+                            "例如 https://sync.example.com",
+                            Input::new(&self.sync_ui.server_url_input).small(),
+                            p,
+                        ))
+                    })
                     .child(form_field(
                         "本机设备名称",
                         "可选，便于在服务端识别与撤销",
@@ -1847,6 +1918,12 @@ fn step_title(step: u8, title: &'static str, p: WeftleafPalette) -> Div {
 }
 
 /// Label + hint line above an input.
+/// Pretty-prints pasted pairing JSON; `None` keeps the default paste for non-JSON text.
+fn pretty_json(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    serde_json::to_string_pretty(&value).ok()
+}
+
 fn form_field(
     label: &'static str,
     hint: &'static str,

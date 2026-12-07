@@ -276,8 +276,8 @@ cargo build --workspace --release --locked
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 当前已落地的进程拓扑、Crate 边界与安全写入/索引数据流 |
 | [docs/DEPENDENCY_BASELINE.md](docs/DEPENDENCY_BASELINE.md) | 锁定依赖、Feature 边界与 CLI/Core 隔离校验 |
 | [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) | 逐项交付状态与真机验收清单 |
-| [docs/verification/](docs/verification/) | 验证报告集（[S0+S1](docs/verification/s0-s1-verification.md)、[S2](docs/verification/s2-verification.md)、[LaTeX/高亮](docs/verification/markdown-latex-highlight-verification.md)、[Mermaid](docs/verification/mermaid-rendering-verification.md)、[关系图谱](docs/verification/graph-verification.md)、[设置面板](docs/verification/settings-panel-verification.md)、[实时保存](docs/verification/realtime-save-verification.md)） |
-| [docs/adr/](docs/adr/) | 架构决策记录（ADR-001 至 ADR-009） |
+| [docs/verification/](docs/verification/) | 关键验证与性能基准报告（[S2 性能基线与验证](docs/verification/s2-verification.md)、[s2-benchmark.json](docs/verification/s2-benchmark.json)、[S4 MCP 闭环验证](docs/verification/s4-phase2-verification.md)） |
+| [docs/adr/](docs/adr/) | 架构决策记录（ADR-001 至 ADR-010） |
 
 ---
 

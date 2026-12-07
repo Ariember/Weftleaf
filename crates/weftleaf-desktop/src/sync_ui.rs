@@ -7,8 +7,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use weftleaf_core::{
     AttachmentGovernanceEntry, AttachmentGovernanceFilter, AttachmentGovernanceReport,
@@ -18,9 +18,12 @@ use weftleaf_core::{
 };
 
 use crate::ai_bindings_ui::format_relative_time_zh;
-use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon};
-use crate::settings_panel::{pill_badge, settings_section_card};
-use crate::theme::{WeftleafPalette, radius, ui_rem};
+use crate::icons::{
+    WeftleafIcon, icon_size, labeled_icon_button, sized_icon, status_bar_icon_button,
+};
+use crate::settings_panel::{pill_badge, settings_section_card, status_pill};
+use crate::theme::{WeftleafPalette, radius, resolve_mono_font, ui_rem};
+use crate::ui::Segmented;
 use crate::view_models::{ActiveOverlay, FilePreviewSession, SettingsSection};
 use crate::views::WeftleafApp;
 
@@ -650,44 +653,12 @@ impl WeftleafApp {
 
         if let Some(err) = &self.sync_ui.error_message {
             sections.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(radius::MD)
-                    .bg(p.status_err.opacity(0.12))
-                    .border_1()
-                    .border_color(p.status_err.opacity(0.35))
-                    .text_size(ui_rem(12.5))
-                    .text_color(p.status_err)
-                    .child(sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE))
-                    .child(div().min_w_0().flex_1().child(err.clone()))
-                    .into_any_element(),
+                banner(WeftleafIcon::TriangleAlert, err.clone(), p.status_err).into_any_element(),
             );
         }
 
         if let Some(notice) = &self.sync_ui.notice_message {
-            sections.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(radius::MD)
-                    .bg(p.accent_soft)
-                    .border_1()
-                    .border_color(p.accent.opacity(0.3))
-                    .text_size(ui_rem(12.5))
-                    .text_color(p.accent)
-                    .child(sized_icon(WeftleafIcon::Check, icon_size::BADGE))
-                    .child(div().min_w_0().flex_1().child(notice.clone()))
-                    .into_any_element(),
-            );
+            sections.push(banner(WeftleafIcon::Check, notice.clone(), p.accent).into_any_element());
         }
 
         let Some(vault) = self.vault.as_ref() else {
@@ -780,49 +751,73 @@ impl WeftleafApp {
     ) -> AnyElement {
         let busy = self.sync_ui.busy;
         let bound_status = self.sync_ui.status.as_ref().filter(|st| st.bound);
+        let mono = resolve_mono_font(&self.user_config, cx);
 
         if let Some(st) = bound_status {
-            let (badge_bg, badge_fg) = match st.state {
-                SyncStateKind::Idle => (p.status_ok.opacity(0.16), p.status_ok),
-                SyncStateKind::Syncing => (p.accent_soft, p.accent),
-                SyncStateKind::Paused => (p.selected_bg, p.text_secondary),
-                SyncStateKind::AuthRequired | SyncStateKind::Error => {
-                    (p.status_err.opacity(0.16), p.status_err)
-                }
-                SyncStateKind::Unbound => (p.selected_bg, p.text_secondary),
+            let state_color = match st.state {
+                SyncStateKind::Idle => p.status_ok,
+                SyncStateKind::Syncing => p.accent,
+                SyncStateKind::Paused | SyncStateKind::Unbound => p.text_secondary,
+                SyncStateKind::AuthRequired | SyncStateKind::Error => p.status_err,
             };
-            let sse_badge = if st.sse_connected {
-                pill_badge("SSE 实时通道已连接", p.status_ok.opacity(0.15), p.status_ok)
+            let channel_badge = if st.sse_connected {
+                status_pill("实时通道", p.status_ok)
             } else {
-                pill_badge("轮询兜底模式", p.selected_bg, p.text_secondary)
+                status_pill("轮询兜底", p.text_secondary)
             };
-
-            let server_url_str = st.server_url.clone().unwrap_or_else(|| "—".to_string());
-            let remote_vault_str = st
-                .remote_vault_id
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "—".to_string());
-            let device_id_str = st.device_id.clone().unwrap_or_else(|| "—".to_string());
             let last_sync_str = st
                 .last_synced_at_ms
                 .map(format_relative_time_zh)
                 .unwrap_or_else(|| "尚未完成".to_string());
 
-            let header_row = div()
+            let hero_row = div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 .px(px(20.0))
-                .py(px(14.0))
+                .py(px(16.0))
+                .child(icon_tile(WeftleafIcon::Network, state_color))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
                         .min_w_0()
                         .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rem(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(vault_name.to_string()),
+                                )
+                                .child(status_pill(st.state.label_zh(), state_color))
+                                .child(channel_badge),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child(format!("上次同步：{last_sync_str}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(14.0))
                         .child(
                             div()
                                 .flex()
@@ -831,30 +826,20 @@ impl WeftleafApp {
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(ui_rem(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(format!("笔记库「{vault_name}」")),
+                                        .text_size(ui_rem(12.0))
+                                        .text_color(p.text_secondary)
+                                        .child("自动同步"),
                                 )
-                                .child(pill_badge(st.state.label_zh(), badge_bg, badge_fg))
-                                .child(sse_badge),
+                                .child(
+                                    Switch::new("sync-enabled-switch")
+                                        .checked(st.sync_enabled)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                            view.toggle_cloud_sync_enabled(*checked, cx);
+                                        })),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_size(ui_rem(12.0))
-                                .text_color(p.text_secondary)
-                                .child(format!(
-                                    "服务端：{server_url_str} · 游标 #{} · 上次同步：{last_sync_str}",
-                                    st.applied_cursor
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
+                        .child(div().w(px(1.0)).h(px(20.0)).bg(p.border_subtle))
                         .child(
                             labeled_icon_button(
                                 "sync-now-btn",
@@ -866,44 +851,84 @@ impl WeftleafApp {
                             .primary()
                             .small()
                             .disabled(busy || !st.sync_enabled)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.trigger_cloud_sync_now(window, cx);
-                            })),
-                        )
-                        .child(
-                            Switch::new("sync-enabled-switch")
-                                .checked(st.sync_enabled)
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                                    view.toggle_cloud_sync_enabled(*checked, cx);
-                                })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.trigger_cloud_sync_now(window, cx);
+                                },
+                            )),
                         ),
                 )
                 .into_any_element();
 
-            let details_row = div()
+            let conflicts = st.conflict_outbox_count;
+            let stats_row = div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .px(px(20.0))
+                .py(px(14.0))
+                .child(stat_tile(
+                    "待发队列",
+                    format!("{} 条", st.pending_outbox_count),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "待处理冲突",
+                    format!("{conflicts} 条"),
+                    (conflicts > 0).then_some(p.status_warn),
+                    p,
+                ))
+                .child(stat_tile(
+                    "同步游标",
+                    format!("#{}", st.applied_cursor),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "加密模式",
+                    st.enc_mode
+                        .clone()
+                        .unwrap_or_else(|| "plain_v1".to_string()),
+                    None,
+                    p,
+                ))
+                .into_any_element();
+
+            let dash = || "—".to_string();
+            let kv = [
+                ("服务端地址", st.server_url.clone().unwrap_or_else(dash)),
+                (
+                    "远端库 ID",
+                    st.remote_vault_id
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(dash),
+                ),
+                ("设备 ID", st.device_id.clone().unwrap_or_else(dash)),
+            ];
+            let mut details = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(2.0))
                 .px(px(20.0))
-                .py(px(12.0))
-                .text_size(ui_rem(12.0))
-                .text_color(p.text_secondary)
-                .child(format!(
-                    "待发 Outbox：{} 条 · 冲突待处理：{} 条 · 加密模式：{}",
-                    st.pending_outbox_count,
-                    st.conflict_outbox_count,
-                    st.enc_mode.as_deref().unwrap_or("plain_v1")
-                ))
-                .child(format!("远端库 ID：{remote_vault_str}"))
-                .child(format!("设备 ID：{device_id_str}"))
+                .py(px(10.0));
+            for (i, (label, value)) in kv.into_iter().enumerate() {
+                details = details.child(copyable_kv_row(
+                    ("sync-kv-copy", i),
+                    label,
+                    value,
+                    mono.clone(),
+                    p,
+                    cx,
+                ));
+            }
+            let details_row = details
                 .when_some(st.last_error.clone(), |el, err| {
-                    el.child(
-                        div()
-                            .mt(px(4.0))
-                            .text_color(p.status_err)
-                            .child(format!("最近同步错误：{err}")),
-                    )
+                    el.child(div().pt(px(8.0)).child(banner(
+                        WeftleafIcon::TriangleAlert,
+                        format!("最近同步错误：{err}"),
+                        p.status_err,
+                    )))
                 })
                 .into_any_element();
 
@@ -965,7 +990,7 @@ impl WeftleafApp {
                         .into_any_element()
                 } else {
                     Button::new("sync-unbind-trigger")
-                        .ghost()
+                        .outline()
                         .small()
                         .label("解除绑定…")
                         .disabled(busy)
@@ -981,90 +1006,77 @@ impl WeftleafApp {
                 "云同步状态",
                 Some("本地文件优先 · 后台自动防抖同步"),
                 p,
-                vec![header_row, details_row, unbind_row],
+                vec![hero_row, stats_row, details_row, unbind_row],
             )
             .into_any_element();
         }
 
-        // Unbound state: show explicit privacy notice + pairing form.
-        let privacy_row = div()
-            .px(px(20.0))
-            .py(px(12.0))
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(radius::SM)
-                    .bg(p.sidebar_bg)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(ui_rem(12.0))
-                    .text_color(p.text_secondary)
-                    .child("隐私边界说明：一期为显式开启的「可信自托管模式」（HTTPS 传输 + 可撤销设备令牌 + Vault 级隔离），自托管服务器管理员可读库内数据；二期将按协议预留支持端到端加密（E2EE）。"),
-            )
-            .into_any_element();
-
-        let form_row = div()
+        // Unbound state: guided pairing steps + explicit privacy notice.
+        let step_server = div()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .px(px(20.0))
             .py(px(14.0))
+            .child(step_title(1, "在服务端生成一次性配对码", p))
+            .child(div().ml(px(30.0)).child(copyable_kv_row(
+                "sync-pair-cmd-copy",
+                "命令",
+                "weftleaf-server pair --vault <name> --qr".to_string(),
+                mono,
+                p,
+                cx,
+            )))
+            .into_any_element();
+
+        let step_form = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .child(step_title(2, "填写配对信息", p))
             .child(
                 div()
+                    .ml(px(30.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("自托管服务端地址"),
-                    )
-                    .child(Input::new(&self.sync_ui.server_url_input).small()),
+                    .gap(px(12.0))
+                    .child(form_field(
+                        "配对码或配对 JSON",
+                        "粘贴命令输出即可；JSON 已包含服务端地址",
+                        Input::new(&self.sync_ui.pairing_code_input).small(),
+                        p,
+                    ))
+                    .child(form_field(
+                        "服务端地址",
+                        "仅粘贴纯配对码时需要",
+                        Input::new(&self.sync_ui.server_url_input).small(),
+                        p,
+                    ))
+                    .child(form_field(
+                        "本机设备名称",
+                        "可选，便于在服务端识别与撤销",
+                        Input::new(&self.sync_ui.device_name_input).small(),
+                        p,
+                    )),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("一次性配对码或配对 JSON"),
-                    )
-                    .child(Input::new(&self.sync_ui.pairing_code_input).small()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("本机设备名称（可选）"),
-                    )
-                    .child(Input::new(&self.sync_ui.device_name_input).small()),
-            )
+            .into_any_element();
+
+        let step_submit = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(14.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .pt(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(11.5))
-                            .text_color(p.text_secondary)
-                            .child(format!("目标本地库：{vault_name}")),
-                    )
+                    .gap(px(12.0))
+                    .child(step_title(3, "配对并开启同步", p))
                     .child(
                         labeled_icon_button(
                             "sync-pair-submit",
@@ -1081,13 +1093,27 @@ impl WeftleafApp {
                         })),
                     ),
             )
+            .child(
+                div()
+                    .ml(px(30.0))
+                    .text_size(ui_rem(11.5))
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "目标本地库：{vault_name} · 配对后立即执行首次同步"
+                    )),
+            )
+            .child(div().ml(px(30.0)).child(banner(
+                WeftleafIcon::Eye,
+                "隐私边界：一期为显式开启的「可信自托管模式」（HTTPS 传输 + 可撤销设备令牌 + Vault 级隔离），自托管服务器管理员可读库内数据；二期将按协议预留支持端到端加密（E2EE）。".to_string(),
+                p.text_secondary,
+            )))
             .into_any_element();
 
         settings_section_card(
             "配对自托管同步服务",
-            Some("在服务端运行 `weftleaf-server pair --vault <name> --qr` 获取一次性配对码"),
+            Some("三步完成，本地笔记始终保留"),
             p,
-            vec![privacy_row, form_row],
+            vec![step_server, step_form, step_submit],
         )
         .into_any_element()
     }
@@ -1102,20 +1128,14 @@ impl WeftleafApp {
 
         if recoveries.is_empty() {
             rows.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .text_color(p.text_secondary)
-                            .child("当前没有待处理的同步冲突或恢复副本。多端改不同段落会自动无损合并，有歧义冲突与二进制冲突将保留原扩展名副本在此列出。"),
-                    )
-                    .into_any_element(),
+                empty_state(
+                    WeftleafIcon::Check,
+                    p.status_ok,
+                    "没有待处理的冲突",
+                    "多端修改不同段落会自动无损合并；有歧义的文本冲突与二进制冲突会保留原扩展名副本在此列出。",
+                    p,
+                )
+                .into_any_element(),
             );
         } else {
             rows.push(
@@ -1132,9 +1152,8 @@ impl WeftleafApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(pill_badge(
+                            .child(status_pill(
                                 format!("{} 条待处理", recoveries.len()),
-                                p.status_warn.opacity(0.16),
                                 p.status_warn,
                             ))
                             .child(
@@ -1145,10 +1164,15 @@ impl WeftleafApp {
                             ),
                     )
                     .child(
-                        Button::new("sync-resolve-all-recoveries")
-                            .ghost()
-                            .small()
-                            .label("全部标记已解决")
+                        labeled_icon_button(
+                            "sync-resolve-all-recoveries",
+                            WeftleafIcon::Check,
+                            "全部标记已解决",
+                            icon_size::BUTTON_LABEL,
+                            false,
+                        )
+                        .outline()
+                        .small()
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.resolve_recovery_from_center(None, window, cx);
                             })),
@@ -1162,11 +1186,9 @@ impl WeftleafApp {
                     RecoveryKind::Draft => "未保存草稿",
                     RecoveryKind::UnfinishedOperation => "未完成写入恢复",
                 };
-                let (kind_bg, kind_fg) = match rec.kind {
-                    RecoveryKind::ConflictCopy | RecoveryKind::UnfinishedOperation => {
-                        (p.status_warn.opacity(0.16), p.status_warn)
-                    }
-                    RecoveryKind::Draft => (p.accent_soft, p.accent),
+                let kind_color = match rec.kind {
+                    RecoveryKind::ConflictCopy | RecoveryKind::UnfinishedOperation => p.status_warn,
+                    RecoveryKind::Draft => p.accent,
                 };
                 let rel_path = rec.relative_path.clone();
                 let rec_id_preview = rec.recovery_id.clone();
@@ -1199,7 +1221,7 @@ impl WeftleafApp {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .child(pill_badge(kind_label, kind_bg, kind_fg))
+                                        .child(status_pill(kind_label, kind_color))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -1227,43 +1249,64 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    Button::new(("rec-open-orig", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("原文件")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("rec-open-orig", idx),
+                                        WeftleafIcon::FileText,
+                                        "原文件",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.open_recovery_original_path(
                                                 rel_path.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new(("rec-preview-copy", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("预览副本")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("rec-preview-copy", idx),
+                                        WeftleafIcon::Eye,
+                                        "预览副本",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.open_recovery_preview_now(
                                                 rec_id_preview.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new(("rec-resolve-one", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("已解决")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("rec-resolve-one", idx),
+                                        WeftleafIcon::Check,
+                                        "已解决",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .outline()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.resolve_recovery_from_center(
                                                 Some(rec_id_resolve.clone()),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                         .into_any_element(),
@@ -1295,27 +1338,36 @@ impl WeftleafApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px(px(20.0))
-                    .py(px(14.0))
+                    .gap(px(12.0))
+                    .pr(px(20.0))
                     .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .text_color(p.text_secondary)
-                            .child(if self.sync_ui.governance_loading {
+                        empty_state(
+                            WeftleafIcon::Database,
+                            p.accent,
+                            "附件与缓存占用",
+                            if self.sync_ui.governance_loading {
                                 "正在统计本机同步缓存与库内附件原件占用…"
                             } else {
-                                "点击刷新扫描当前笔记库的附件与缓存占用。"
-                            }),
+                                "扫描当前笔记库的附件原件与本机缓存占用。"
+                            },
+                            p,
+                        )
+                        .flex_1(),
                     )
                     .child(
-                        Button::new("gov-refresh-empty")
-                            .ghost()
-                            .small()
-                            .label("重新扫描")
-                            .loading(self.sync_ui.governance_loading)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.refresh_cloud_sync_panel(cx);
-                            })),
+                        labeled_icon_button(
+                            "gov-refresh-empty",
+                            WeftleafIcon::RefreshCw,
+                            "扫描",
+                            icon_size::BUTTON_LABEL,
+                            false,
+                        )
+                        .outline()
+                        .small()
+                        .loading(self.sync_ui.governance_loading)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.refresh_cloud_sync_panel(cx);
+                        })),
                     )
                     .into_any_element(),
             );
@@ -1361,7 +1413,7 @@ impl WeftleafApp {
                             )
                             .child(
                                 Button::new("gov-clear-cache")
-                                    .ghost()
+                                    .outline()
                                     .xsmall()
                                     .label("清理缓存")
                                     .disabled(busy || gov.evictable_cache_files == 0)
@@ -1454,25 +1506,23 @@ impl WeftleafApp {
             .gap(px(10.0))
             .px(px(20.0))
             .py(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(AttachmentFilter::ALL.iter().enumerate().map(|(i, &f)| {
-                        let selected = f == active_filter;
-                        Button::new(("gov-filter", i))
-                            .xsmall()
-                            .when(selected, |b| b.primary())
-                            .when(!selected, |b| b.ghost())
-                            .label(f.label_zh())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.sync_ui.attachment_filter = f;
-                                cx.notify();
-                            }))
-                    })),
-            )
+            .child(div().flex().flex_row().items_center().gap(px(6.0)).child({
+                let mut seg = Segmented::new("gov-filter", p).compact();
+                for &f in AttachmentFilter::ALL.iter() {
+                    seg = seg.item(
+                        f.label_zh(),
+                        cx.listener(move |view, _, _, cx| {
+                            view.sync_ui.attachment_filter = f;
+                            cx.notify();
+                        }),
+                    );
+                }
+                seg.selected(
+                    AttachmentFilter::ALL
+                        .iter()
+                        .position(|&f| f == active_filter),
+                )
+            }))
             .child(
                 div()
                     .text_size(ui_rem(11.5))
@@ -1501,11 +1551,7 @@ impl WeftleafApp {
                 let ref_badge = if item.referenced_by_count == 0 {
                     pill_badge("未被正文引用", p.selected_bg, p.text_secondary)
                 } else {
-                    pill_badge(
-                        format!("被 {} 篇引用", item.referenced_by_count),
-                        p.accent_soft,
-                        p.accent,
-                    )
+                    status_pill(format!("被 {} 篇引用", item.referenced_by_count), p.accent)
                 };
 
                 rows.push(
@@ -1541,9 +1587,8 @@ impl WeftleafApp {
                                         )
                                         .child(ref_badge)
                                         .when(item.duplicate_group_size > 1, |el| {
-                                            el.child(pill_badge(
+                                            el.child(status_pill(
                                                 format!("重复 ×{}", item.duplicate_group_size),
-                                                p.status_warn.opacity(0.16),
                                                 p.status_warn,
                                             ))
                                         }),
@@ -1566,11 +1611,17 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    Button::new(("gov-preview", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("预览")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("gov-preview", idx),
+                                        WeftleafIcon::Eye,
+                                        "预览",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.close_active_overlay(window, cx);
                                             view.open_file_preview_now(
                                                 preview_path.clone(),
@@ -1578,21 +1629,29 @@ impl WeftleafApp {
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new(("gov-trash", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("移入回收站")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("gov-trash", idx),
+                                        WeftleafIcon::Archive,
+                                        "移入回收站",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.trash_attachment_from_governance(
                                                 trash_path.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                         .into_any_element(),
@@ -1628,6 +1687,238 @@ impl WeftleafApp {
         )
         .into_any_element()
     }
+}
+
+/// Tinted inline message box (errors, notices, privacy hints).
+fn banner(icon: WeftleafIcon, text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(radius::MD)
+        .bg(color.opacity(0.08))
+        .border_1()
+        .border_color(color.opacity(0.24))
+        .text_size(ui_rem(12.0))
+        .text_color(color)
+        .child(
+            div()
+                .flex_none()
+                .pt(px(1.0))
+                .child(sized_icon(icon, icon_size::BADGE)),
+        )
+        .child(div().min_w_0().flex_1().child(text.into()))
+}
+
+/// Rounded tinted square holding a section icon (status hero, empty states).
+fn icon_tile(icon: WeftleafIcon, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(40.0))
+        .rounded(radius::MD)
+        .bg(color.opacity(0.12))
+        .text_color(color)
+        .child(sized_icon(icon, 20.0))
+}
+
+/// Compact metric tile: small caption above a bold value.
+fn stat_tile(
+    label: &'static str,
+    value: impl Into<SharedString>,
+    emphasis: Option<Hsla>,
+    p: WeftleafPalette,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(radius::MD)
+        .bg(emphasis.map_or(p.sidebar_bg, |c| c.opacity(0.08)))
+        .border_1()
+        .border_color(emphasis.map_or(p.border_subtle, |c| c.opacity(0.3)))
+        .child(
+            div()
+                .text_size(ui_rem(11.5))
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(ui_rem(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(emphasis.unwrap_or(p.text_primary))
+                .child(value.into()),
+        )
+}
+
+/// `label   value-in-mono   [copy]` row; copying a placeholder dash is disabled.
+fn copyable_kv_row(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    value: String,
+    mono: SharedString,
+    p: WeftleafPalette,
+    cx: &mut Context<WeftleafApp>,
+) -> AnyElement {
+    let copy_value = value.clone();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .py(px(3.0))
+        .child(
+            div()
+                .flex_none()
+                .w(px(76.0))
+                .text_size(ui_rem(12.0))
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(radius::SM)
+                .bg(p.sidebar_bg)
+                .border_1()
+                .border_color(p.border_subtle)
+                .truncate()
+                .font_family(mono)
+                .text_size(ui_rem(12.0))
+                .text_color(p.text_primary)
+                .child(value.clone()),
+        )
+        .child(
+            status_bar_icon_button(id, WeftleafIcon::Copy, format!("复制{label}"))
+                .disabled(value == "—")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
+                    view.sync_ui.notice_message = Some(format!("已复制{label}"));
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+/// Numbered step heading for the pairing guide.
+fn step_title(step: u8, title: &'static str, p: WeftleafPalette) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(20.0))
+                .rounded_full()
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.accent.opacity(0.3))
+                .text_size(ui_rem(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.accent)
+                .child(step.to_string()),
+        )
+        .child(
+            div()
+                .text_size(ui_rem(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .child(title),
+        )
+}
+
+/// Label + hint line above an input.
+fn form_field(
+    label: &'static str,
+    hint: &'static str,
+    input: impl IntoElement,
+    p: WeftleafPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(ui_rem(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui_rem(11.5))
+                        .text_color(p.text_secondary)
+                        .child(hint),
+                ),
+        )
+        .child(input)
+}
+
+/// Centered-left empty state with an icon tile, title and explanation.
+fn empty_state(
+    icon: WeftleafIcon,
+    color: Hsla,
+    title: &'static str,
+    description: &'static str,
+    p: WeftleafPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .px(px(20.0))
+        .py(px(16.0))
+        .child(icon_tile(icon, color))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(ui_rem(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.text_secondary)
+                        .child(description),
+                ),
+        )
 }
 
 #[cfg(test)]

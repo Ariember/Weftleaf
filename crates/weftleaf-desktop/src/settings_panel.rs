@@ -4781,15 +4781,32 @@ pub(crate) fn pill_badge(
     bg: gpui_kit::Hsla,
     fg: gpui_kit::Hsla,
 ) -> Div {
+    pill_shell(bg, fg).child(label.into())
+}
+
+fn pill_shell(bg: gpui_kit::Hsla, fg: gpui_kit::Hsla) -> Div {
     div()
         .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
         .px(px(8.0))
         .py(px(2.0))
         .rounded_full()
         .bg(bg)
-        .text_size(ui_rem(11.5))
+        .border_1()
+        .border_color(fg.opacity(0.18))
+        .text_size(ui_rem(11.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+}
+
+/// Tinted pill with a leading status dot, e.g. 「● 已同步」.
+pub(crate) fn status_pill(label: impl Into<SharedString>, color: gpui_kit::Hsla) -> Div {
+    pill_shell(color.opacity(0.12), color)
+        .gap(px(5.0))
+        .pl(px(7.0))
+        .child(div().flex_none().size(px(6.0)).rounded_full().bg(color))
         .child(label.into())
 }
 

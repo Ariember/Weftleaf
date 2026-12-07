@@ -59,3 +59,9 @@ cargo test -p weftleaf-core -p weftleaf-storage -p weftleaf-protocol -p weftleaf
 - **Windows 桌面 GUI 前台人工交互与视觉复核**：`weftleaf.exe` 已编译通过且 138 项单测全绿，但「设置 → 云同步」面板的视觉排版、输入框中文 IME 粘贴、底部状态栏同步胶囊点击跳转、冲突副本内置预览切换、附件移入回收站及多档 DPI（100%/150%/200%）表现尚未在真机前台窗口人工逐项点检。
 - **大规模规模压测**：10,000 篇 Markdown + 10 GiB 附件的离线启动与双端同步 p95 延迟基线尚未实测。
 - **HTTPS 反代与 `linux/arm64` 多架构构建**：本次远程 Linux 实测覆盖 `linux/amd64` Docker 容器与 SSH 隧道链路，公网 TLS/Caddy 反代（含 SSE 长连接保活）与 ARM64 镜像构建待后续发布阶段实测。
+
+## 2026-12-07 设置 → 云同步界面样式优化
+
+- 改动：`pill_badge` 加细描边并垂直居中，新增带状态圆点的 `status_pill`；云同步状态卡改为「状态头 + 4 项指标卡 + 可复制的等宽键值行」，自动同步开关有文字标签；未绑定时改为三步配对引导（服务端命令可一键复制，配对码移到第一位，每个字段带提示）；冲突中心与附件治理加了空状态、带图标的按钮，筛选改用 `Segmented`。
+- 已验证：`cargo build/clippy -D warnings/test -p weftleaf-desktop --locked` 均通过（139 passed）。
+- 未验证：Windows 真机 GUI 视觉/DPI 与窄窗口下 4 张指标卡的布局。

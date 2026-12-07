@@ -26,7 +26,7 @@ use weftleaf_core::{
 };
 use weftleaf_protocol::ProfilePaths;
 
-use crate::icons::{WeftleafIcon, labeled_icon_button};
+use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon};
 use crate::settings_panel::{pill_badge, settings_section_card};
 use crate::theme::{WeftleafPalette, radius, ui_rem};
 use crate::view_models::{ActiveOverlay, SettingsSection};
@@ -470,6 +470,34 @@ impl WeftleafApp {
         let memory_enabled = storage.is_none_or(|s| s.memory_enabled);
 
         let mut root = div().flex().flex_col().gap(px(18.0));
+
+        root = root.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(radius::MD)
+                .bg(p.status_warn_bg)
+                .border_1()
+                .border_color(p.status_warn_border)
+                .child(
+                    sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE)
+                        .text_color(p.status_warn),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_warn)
+                        .child(
+                            "AI 与记忆功能仍在开发中，当前仅供体验测试，界面、接口与配置格式可能随版本调整。",
+                        ),
+                ),
+        );
 
         if let Some(err) = &self.ai_bindings.error_message {
             root = root.child(

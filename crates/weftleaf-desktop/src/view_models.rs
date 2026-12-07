@@ -932,6 +932,14 @@ impl SettingsSection {
             Self::Shortcuts => "全局快捷键开关、自定义组合键绑定、冲突检测与按条件筛选",
         }
     }
+
+    pub const fn status_badge(self) -> Option<&'static str> {
+        match self {
+            Self::CloudSync => Some("Beta"),
+            Self::AiAndMemory => Some("开发中"),
+            _ => None,
+        }
+    }
 }
 
 /// Payload for the full-window image lightbox modal preview.

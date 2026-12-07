@@ -948,10 +948,21 @@ impl WeftleafApp {
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(ui_rem(20.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text_primary)
-                        .child(section.label()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(ui_rem(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(section.label()),
+                        )
+                        .when_some(section.status_badge(), |el, badge| {
+                            let (bg, border, fg) = section_badge_colors(section, p);
+                            el.child(pill_badge(badge, bg, fg).border_1().border_color(border))
+                        }),
                 )
                 .child(
                     div()
@@ -1180,6 +1191,23 @@ impl WeftleafApp {
                         .text_color(text_color)
                         .child(sec.label()),
                 )
+                .when_some(sec.status_badge(), |el, badge| {
+                    let (bg, border, fg) = section_badge_colors(sec, p);
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(ui_rem(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(badge),
+                    )
+                })
                 .when(
                     sec == SettingsSection::About && self.update_state.has_actionable_update(),
                     |el| el.child(div().flex_none().size(px(7.0)).rounded_full().bg(p.accent)),
@@ -4738,6 +4766,16 @@ where
     control.selected(selected)
 }
 
+fn section_badge_colors(
+    sec: SettingsSection,
+    p: WeftleafPalette,
+) -> (gpui_kit::Hsla, gpui_kit::Hsla, gpui_kit::Hsla) {
+    match sec {
+        SettingsSection::CloudSync => (p.accent_soft, p.accent.opacity(0.35), p.accent),
+        _ => (p.status_warn_bg, p.status_warn_border, p.status_warn),
+    }
+}
+
 pub(crate) fn pill_badge(
     label: impl Into<SharedString>,
     bg: gpui_kit::Hsla,
@@ -4877,6 +4915,16 @@ mod tests {
         }
         assert_eq!(SettingsSection::ALL.len(), 8);
         assert_eq!(SettingsSection::default(), SettingsSection::Appearance);
+        assert_eq!(SettingsSection::CloudSync.status_badge(), Some("Beta"));
+        assert_eq!(SettingsSection::AiAndMemory.status_badge(), Some("开发中"));
+        for &sec in SettingsSection::ALL {
+            if !matches!(
+                sec,
+                SettingsSection::CloudSync | SettingsSection::AiAndMemory
+            ) {
+                assert_eq!(sec.status_badge(), None);
+            }
+        }
     }
 
     #[test]

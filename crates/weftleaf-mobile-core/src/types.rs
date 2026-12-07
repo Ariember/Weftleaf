@@ -1,10 +1,10 @@
 use weftleaf_core::{
     BacklinkEntry, DirectoryEntryKind, DocumentExternalState, DocumentReadMode, ExtractedLink,
     HeadingEntry, IndexRebuildReport, IndexState, IndexStatus, LineEnding, LinkKind,
-    LinkResolutionStatus, LocateSourceResponse, NoteMetadata, OpenedDocument, QuickOpenItem,
-    RecoveryDraftSummary, RecoveryKind, RenameDocumentResponse, ResolvedLink, ResolvedLinkTarget,
-    SaveDocumentOutcome, SearchHit, SearchNotesResponse, SourceRange, TagSummary, TextEncodingInfo,
-    VaultKind, VaultSummary,
+    LinkResolutionStatus, LocateSourceResponse, MemoryScope, NoteMetadata, OpenedDocument,
+    QuickOpenItem, RecoveryDraftSummary, RecoveryKind, RenameDocumentResponse, ResolvedLink,
+    ResolvedLinkTarget, SaveDocumentOutcome, SearchHit, SearchNotesResponse, SourceRange,
+    TagSummary, TextEncodingInfo, VaultKind, VaultSummary,
 };
 
 /// Engine startup configuration matching Android `MobileEngineConfig` (ANDROID_SPEC §03.2).
@@ -63,6 +63,30 @@ impl From<VaultKind> for VaultKindDto {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MemoryScopeDto {
+    Global,
+    Project,
+}
+
+impl From<MemoryScope> for MemoryScopeDto {
+    fn from(value: MemoryScope) -> Self {
+        match value {
+            MemoryScope::Global => Self::Global,
+            MemoryScope::Project => Self::Project,
+        }
+    }
+}
+
+impl From<MemoryScopeDto> for MemoryScope {
+    fn from(value: MemoryScopeDto) -> Self {
+        match value {
+            MemoryScopeDto::Global => Self::Global,
+            MemoryScopeDto::Project => Self::Project,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobileVaultSummary {
     pub vault_id: String,
@@ -71,6 +95,7 @@ pub struct MobileVaultSummary {
     pub available: bool,
     pub has_marker: bool,
     pub kind: VaultKindDto,
+    pub memory_scope: Option<MemoryScopeDto>,
 }
 
 impl From<VaultSummary> for MobileVaultSummary {
@@ -82,6 +107,7 @@ impl From<VaultSummary> for MobileVaultSummary {
             available: value.available,
             has_marker: value.has_marker,
             kind: value.kind.into(),
+            memory_scope: value.memory_scope.map(Into::into),
         }
     }
 }

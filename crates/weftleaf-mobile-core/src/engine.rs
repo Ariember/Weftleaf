@@ -21,8 +21,17 @@ use weftleaf_storage::{LocalVaultIndex, LocalVaultStorage};
 
 use crate::error::MobileError;
 use crate::layout::SandboxLayout;
+use crate::memory_view::{
+    ListMemoryCardsInput, MemoryCardDetailDto, MemoryCardPageDto, ensure_notes_vault_writable,
+    execute_list_memory_cards, execute_read_memory_card,
+};
 use crate::quick_note::{execute_capture_quick_note, execute_list_inbox_notes};
 use crate::sync::MobileSyncCoordinator;
+use crate::vault_archive::{
+    ExportVaultZipInput, ExportVaultZipResult, ImportVaultDirectoryInput, ImportVaultResult,
+    ImportVaultZipInput, execute_export_vault_to_zip, execute_import_vault_from_directory,
+    execute_import_vault_from_zip,
+};
 use crate::sync_types::{
     AttachmentGovernanceInput, AttachmentGovernanceReportDto, AttachmentMetaDto,
     BindVaultSyncInput, ClearSyncCacheResultDto, DownloadAttachmentInput,
@@ -306,6 +315,7 @@ impl MobileEngine {
     pub fn create_document(&self, req: CreateDocumentInput) -> Result<DocumentView, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
+        ensure_notes_vault_writable(&self.storage, vid, "create_document")?;
         let op_id = parse_optional_operation_id(req.operation_id.as_deref())?;
 
         let opened = self.storage.create_document(CreateDocumentRequest {
@@ -330,6 +340,7 @@ impl MobileEngine {
     pub fn save_document(&self, req: SaveDocumentInput) -> Result<SaveDocumentResult, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
+        ensure_notes_vault_writable(&self.storage, vid, "save_document")?;
         let sid = parse_source_id(&req.source_id)?;
         let expected_revision = SourceRevision::parse(req.expected_revision)?;
         let op_id = parse_optional_operation_id(req.operation_id.as_deref())?;
@@ -424,6 +435,7 @@ impl MobileEngine {
     ) -> Result<RenameDocumentResult, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
+        ensure_notes_vault_writable(&self.storage, vid, "rename_document")?;
         let expected_revision = match req.expected_revision {
             Some(raw) => Some(SourceRevision::parse(raw)?),
             None => None,
@@ -456,6 +468,7 @@ impl MobileEngine {
     ) -> Result<DeleteDocumentResult, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
+        ensure_notes_vault_writable(&self.storage, vid, "delete_document")?;
         let op_id = parse_optional_operation_id(req.operation_id.as_deref())?;
 
         let resp = self.storage.delete_document(DeleteDocumentRequest {
@@ -660,6 +673,7 @@ impl MobileEngine {
     pub fn capture_quick_note(&self, req: QuickNoteInput) -> Result<QuickNoteResult, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
+        ensure_notes_vault_writable(&self.storage, vid, "capture_quick_note")?;
         let op_id = parse_optional_operation_id(req.operation_id.as_deref())?;
         let mut result = execute_capture_quick_note(&self.storage, &self.index, vid, op_id, &req)?;
 
@@ -874,6 +888,8 @@ impl MobileEngine {
         req: ImportLocalFileInput,
     ) -> Result<ImportedAttachmentDto, MobileError> {
         self.ensure_open()?;
+        let vid = parse_vault_id(&req.vault_id)?;
+        ensure_notes_vault_writable(&self.storage, vid, "import_local_file")?;
         self.sync.import_local_file(req)
     }
 
@@ -932,6 +948,95 @@ impl MobileEngine {
         };
         self.layout
             .evict_evictable_media_cache(sub.as_deref(), target_free_bytes)
+    }
+
+    // ── Sandbox ZIP Export / Local Import (M4) ───────────────────────────────
+
+    /// Exports a sandbox vault (all `.md`, `.canvas`, and materialized/cached attachments)
+    /// into a standard UTF-8 ZIP archive via streaming file handles without altering raw bytes.
+    pub fn export_vault_to_zip(
+        &self,
+        req: ExportVaultZipInput,
+        cancel: Option<Arc<MobileCancelToken>>,
+    ) -> Result<ExportVaultZipResult, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&req.vault_id)?;
+        let fallback_cancel = AtomicBool::new(false);
+        let flag = cancel
+            .as_deref()
+            .map(MobileCancelToken::as_atomic)
+            .unwrap_or(&fallback_cancel);
+        execute_export_vault_to_zip(&self.storage, &self.layout, vid, &req, flag)
+    }
+
+    /// Imports a standard ZIP archive into a new or existing sandbox vault through the sole Rust
+    /// writer, preserving raw bytes (BOM/CRLF), preventing Zip Slip/Bomb, registering source
+    /// identities, enqueuing cloud sync outbox when bound, and refreshing FTS5 search index.
+    pub fn import_vault_from_zip(
+        &self,
+        req: ImportVaultZipInput,
+        cancel: Option<Arc<MobileCancelToken>>,
+    ) -> Result<ImportVaultResult, MobileError> {
+        self.ensure_open()?;
+        let fallback_cancel = AtomicBool::new(false);
+        let flag = cancel
+            .as_deref()
+            .map(MobileCancelToken::as_atomic)
+            .unwrap_or(&fallback_cancel);
+        execute_import_vault_from_zip(
+            &self.storage,
+            &self.index,
+            &self.sync,
+            &self.layout,
+            &req,
+            flag,
+        )
+    }
+
+    /// Imports a staged local directory into a new or existing sandbox vault through the sole Rust
+    /// writer with the same safety, conflict policy, outbox, and FTS5 guarantees as ZIP import.
+    pub fn import_vault_from_directory(
+        &self,
+        req: ImportVaultDirectoryInput,
+        cancel: Option<Arc<MobileCancelToken>>,
+    ) -> Result<ImportVaultResult, MobileError> {
+        self.ensure_open()?;
+        let fallback_cancel = AtomicBool::new(false);
+        let flag = cancel
+            .as_deref()
+            .map(MobileCancelToken::as_atomic)
+            .unwrap_or(&fallback_cancel);
+        execute_import_vault_from_directory(
+            &self.storage,
+            &self.index,
+            &self.sync,
+            &self.layout,
+            &req,
+            flag,
+        )
+    }
+
+    // ── Read-Only Memory Card View (VaultKind::Memory, M4) ───────────────────
+
+    /// Lists paginated read-only memory cards for a `VaultKind::Memory` vault.
+    pub fn list_memory_cards(
+        &self,
+        req: ListMemoryCardsInput,
+    ) -> Result<MemoryCardPageDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&req.vault_id)?;
+        execute_list_memory_cards(&self.storage, vid, &req)
+    }
+
+    /// Reads a single memory card in strictly read-only mode, returning parsed header and body.
+    pub fn read_memory_card(
+        &self,
+        vault_id: String,
+        relative_path: String,
+    ) -> Result<MemoryCardDetailDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        execute_read_memory_card(&self.storage, vid, &relative_path)
     }
 }
 

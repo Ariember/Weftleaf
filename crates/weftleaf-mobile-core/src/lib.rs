@@ -10,13 +10,18 @@ uniffi::setup_scaffolding!();
 pub mod engine;
 pub mod error;
 pub mod layout;
+pub mod memory_view;
 mod quick_note;
 mod sync;
 pub mod sync_types;
 pub mod types;
+pub mod vault_archive;
 
 pub use engine::{MobileCancelToken, MobileEngine};
 pub use error::MobileError;
+pub use memory_view::{
+    ListMemoryCardsInput, MemoryCardDetailDto, MemoryCardPageDto, MemoryCardSummaryDto,
+};
 pub use sync_types::{
     AttachmentGovernanceEntryDto, AttachmentGovernanceFilterDto, AttachmentGovernanceInput,
     AttachmentGovernanceReportDto, AttachmentGovernanceSortDto, AttachmentMetaDto,
@@ -33,10 +38,15 @@ pub use types::{
     ExternalStateResult, ExtractedLinkDto, HeadingEntryDto, ImportedAttachmentDto,
     InboxNoteSummaryDto, InboxNotesPageDto, IndexRebuildReportDto, IndexStateDto, IndexStatusDto,
     LineEndingDto, LinkKindDto, LinkResolutionStatusDto, ListEntriesRequest, ListInboxNotesInput,
-    LocateOutcome, LocateSourceInput, MobileEngineConfig, MobileEngineInfo, MobileVaultSummary,
-    NoteMetadataDto, QuickNoteInput, QuickNoteResult, QuickOpenInput, QuickOpenItemDto,
-    RecoveryDraftInput, RecoveryItem, RecoveryKindDto, RenameDocumentInput, RenameDocumentResult,
-    ResolvedLinkDto, ResolvedLinkTargetDto, SaveDocumentInput, SaveDocumentResult, SearchHitDto,
-    SearchPage, SearchVaultRequest, SourceRangeDto, StorageBreakdownDto, SyncBadgeDto,
-    TagSummaryDto, TextEncodingDto, VaultEntryItem, VaultKindDto,
+    LocateOutcome, LocateSourceInput, MemoryScopeDto, MobileEngineConfig, MobileEngineInfo,
+    MobileVaultSummary, NoteMetadataDto, QuickNoteInput, QuickNoteResult, QuickOpenInput,
+    QuickOpenItemDto, RecoveryDraftInput, RecoveryItem, RecoveryKindDto, RenameDocumentInput,
+    RenameDocumentResult, ResolvedLinkDto, ResolvedLinkTargetDto, SaveDocumentInput,
+    SaveDocumentResult, SearchHitDto, SearchPage, SearchVaultRequest, SourceRangeDto,
+    StorageBreakdownDto, SyncBadgeDto, TagSummaryDto, TextEncodingDto, VaultEntryItem,
+    VaultKindDto,
+};
+pub use vault_archive::{
+    ExportVaultZipInput, ExportVaultZipResult, ImportConflictPolicyDto, ImportVaultDirectoryInput,
+    ImportVaultResult, ImportVaultZipInput,
 };

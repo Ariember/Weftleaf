@@ -13,6 +13,7 @@ on:
       - "Cargo.lock"
       - ".dockerignore"
       - "crates/weftleaf-core/**"
+      - "crates/weftleaf-storage/**"
       - "crates/weftleaf-sync/**"
       - "crates/weftleaf-server/**"
       - "packaging/server/**"
@@ -73,7 +74,7 @@ jobs:
           elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
               CHANGED="$(git diff --name-only HEAD~1 HEAD)"
-              if echo "${CHANGED}" | grep -Eq '^(Cargo\.(toml|lock)|\.dockerignore|crates/weftleaf-(core|sync|server)/|packaging/server/|\.github/workflows/server-docker\.yml)'; then
+              if echo "${CHANGED}" | grep -Eq '^(Cargo\.(toml|lock)|\.dockerignore|crates/weftleaf-(core|storage|sync|server)/|packaging/server/|\.github/workflows/server-docker\.yml)'; then
                 RUN_CI="true"
               fi
             else

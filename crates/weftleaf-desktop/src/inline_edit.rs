@@ -1371,13 +1371,15 @@ fn highlight_line_prefixes(
     }
 
     // 3. Footnote definition `[^id]:`
-    if cur + 3 < line_end && bytes[cur] == b'[' && bytes[cur + 1] == b'^' {
-        if let Some(rel) = text[cur + 2..line_end].find("]:") {
-            let close = cur + 2 + rel;
-            push_decoration(out, cur..cur + 2, fg_style(colors.md_syntax));
-            push_decoration(out, close..close + 2, fg_style(colors.md_syntax));
-            return close + 2;
-        }
+    if cur + 3 < line_end
+        && bytes[cur] == b'['
+        && bytes[cur + 1] == b'^'
+        && let Some(rel) = text[cur + 2..line_end].find("]:")
+    {
+        let close = cur + 2 + rel;
+        push_decoration(out, cur..cur + 2, fg_style(colors.md_syntax));
+        push_decoration(out, close..close + 2, fg_style(colors.md_syntax));
+        return close + 2;
     }
 
     // 4. Unordered list marker (`- `, `* `, `+ `)
@@ -1487,15 +1489,16 @@ fn highlight_inline_markdown_and_latex(
                     i = close_start + 2;
                     continue;
                 }
-            } else if i + 1 < end && !matches!(bytes[i + 1], b' ' | b'\t') {
-                if let Some(close_pos) = find_closing_single_dollar(bytes, i + 1, end) {
-                    push_decoration(out, i..i + 1, fg_style(colors.latex_delim));
-                    push_decoration(out, i + 1..close_pos, bg_style(colors.latex_bg));
-                    highlight_latex_body(text, i + 1, close_pos, colors, out);
-                    push_decoration(out, close_pos..close_pos + 1, fg_style(colors.latex_delim));
-                    i = close_pos + 1;
-                    continue;
-                }
+            } else if i + 1 < end
+                && !matches!(bytes[i + 1], b' ' | b'\t')
+                && let Some(close_pos) = find_closing_single_dollar(bytes, i + 1, end)
+            {
+                push_decoration(out, i..i + 1, fg_style(colors.latex_delim));
+                push_decoration(out, i + 1..close_pos, bg_style(colors.latex_bg));
+                highlight_latex_body(text, i + 1, close_pos, colors, out);
+                push_decoration(out, close_pos..close_pos + 1, fg_style(colors.latex_delim));
+                i = close_pos + 1;
+                continue;
             }
             i += 1;
             continue;
@@ -1567,27 +1570,28 @@ fn highlight_inline_markdown_and_latex(
                 b'~' | b'=' => run_len == 2,
                 _ => false,
             };
-            if valid_delim && i + run_len < end && !matches!(bytes[i + run_len], b' ' | b'\t') {
-                if let Some(close_pos) =
+            if valid_delim
+                && i + run_len < end
+                && !matches!(bytes[i + run_len], b' ' | b'\t')
+                && let Some(close_pos) =
                     find_closing_inline_delim(bytes, i + run_len, end, b, run_len)
-                {
-                    push_decoration(out, i..i + run_len, fg_style(colors.md_syntax));
-                    highlight_inline_markdown_and_latex(
-                        text,
-                        i + run_len,
-                        close_pos,
-                        is_table_row,
-                        colors,
-                        out,
-                    );
-                    push_decoration(
-                        out,
-                        close_pos..close_pos + run_len,
-                        fg_style(colors.md_syntax),
-                    );
-                    i = close_pos + run_len;
-                    continue;
-                }
+            {
+                push_decoration(out, i..i + run_len, fg_style(colors.md_syntax));
+                highlight_inline_markdown_and_latex(
+                    text,
+                    i + run_len,
+                    close_pos,
+                    is_table_row,
+                    colors,
+                    out,
+                );
+                push_decoration(
+                    out,
+                    close_pos..close_pos + run_len,
+                    fg_style(colors.md_syntax),
+                );
+                i = close_pos + run_len;
+                continue;
             }
             i += run_len;
             continue;
@@ -1718,11 +1722,11 @@ fn find_closing_inline_delim(
                 continue;
             }
         }
-        if bytes[i] == b'$' {
-            if let Some(close) = find_closing_single_dollar(bytes, i + 1, end) {
-                i = close + 1;
-                continue;
-            }
+        if bytes[i] == b'$'
+            && let Some(close) = find_closing_single_dollar(bytes, i + 1, end)
+        {
+            i = close + 1;
+            continue;
         }
         if bytes[i] == delim {
             let count = bytes[i..end].iter().take_while(|&&c| c == delim).count();

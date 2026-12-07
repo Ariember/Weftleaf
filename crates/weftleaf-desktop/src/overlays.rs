@@ -1203,12 +1203,20 @@ impl WeftleafApp {
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let title = if is_markdown {
+        let is_memory_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == weftleaf_core::VaultKind::Memory);
+        let title = if is_memory_vault && is_markdown {
+            "重命名记忆条目"
+        } else if is_markdown {
             "重命名笔记"
         } else {
             "重命名文件"
         };
-        let subtitle = if is_markdown {
+        let subtitle = if is_memory_vault && is_markdown {
+            "将同时更新记忆文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
+        } else if is_markdown {
             "将同时更新文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
         } else {
             "将修改当前文件名称，保留原有目录与扩展名。"
@@ -1298,14 +1306,20 @@ impl WeftleafApp {
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        let is_memory_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.kind == weftleaf_core::VaultKind::Memory);
         let file_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
         let display_name = crate::views::display_note_name(file_name);
-        let target_note = if cfg!(windows) {
+        let target_note = if is_memory_vault {
+            "记忆条目将移至记忆回收站，可在侧栏「回收站」中恢复。"
+        } else if cfg!(windows) {
             "文件将移至系统回收站，可在回收站中恢复。"
         } else {
             "删除后将从本地磁盘移除该文件，并关闭对应的已打开标签页。"
         };
-        let confirm_label = if cfg!(windows) {
+        let confirm_label = if is_memory_vault || cfg!(windows) {
             "移至回收站"
         } else {
             "确认删除"

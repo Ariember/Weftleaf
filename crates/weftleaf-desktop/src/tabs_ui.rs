@@ -938,12 +938,7 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.vault.is_none()
-            || self
-                .vault
-                .as_ref()
-                .is_some_and(|v| v.kind == VaultKind::Memory)
-        {
+        if self.vault.is_none() {
             return;
         }
         self.dismiss_inline_block_edit();
@@ -1012,15 +1007,6 @@ impl WeftleafApp {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
-        if self
-            .vault
-            .as_ref()
-            .is_some_and(|v| v.kind == VaultKind::Memory)
-        {
-            self.info_notice = Some("记忆库条目不支持直接重命名".to_string());
-            cx.notify();
-            return;
-        }
 
         // If renaming the currently active dirty Markdown note, flush it first (with title-sync
         // disabled so save doesn't race with our explicit rename) and pass its resulting revision.
@@ -1229,6 +1215,19 @@ impl WeftleafApp {
                             view.run_sidebar_filter(window, cx);
                         }
                         view.schedule_post_save_index_refresh(vault_id, window, cx);
+                        if view
+                            .vault
+                            .as_ref()
+                            .is_some_and(|v| v.vault_id == vault_id && v.kind == VaultKind::Memory)
+                        {
+                            view.refresh_memory_workspace_lists(cx);
+                            if let Some(session) = view.session.as_ref()
+                                && session.relative_path.eq_ignore_ascii_case(&new_rel)
+                            {
+                                let sid = session.source_id;
+                                view.refresh_active_memory_detail(vault_id, sid, window, cx);
+                            }
+                        }
 
                         let display =
                             display_note_name(new_rel.rsplit('/').next().unwrap_or(&new_rel));
@@ -1254,12 +1253,7 @@ impl WeftleafApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.vault.is_none()
-            || self
-                .vault
-                .as_ref()
-                .is_some_and(|v| v.kind == VaultKind::Memory)
-        {
+        if self.vault.is_none() {
             return;
         }
         self.dismiss_inline_block_edit();
@@ -1328,8 +1322,23 @@ impl WeftleafApp {
                         }
                         view.schedule_post_save_index_refresh(vault_id, window, cx);
 
+                        let is_memory_vault = view
+                            .vault
+                            .as_ref()
+                            .is_some_and(|v| v.vault_id == vault_id && v.kind == VaultKind::Memory);
+                        if is_memory_vault {
+                            if view.memory_gov.active_detail.as_ref().is_some_and(|d| {
+                                d.entry.relative_path.eq_ignore_ascii_case(&rel)
+                            }) {
+                                view.memory_gov.clear();
+                            }
+                            view.refresh_memory_workspace_lists(cx);
+                        }
+
                         let display = display_note_name(rel.rsplit('/').next().unwrap_or(&rel));
-                        view.info_notice = Some(if deleted.moved_to_trash {
+                        view.info_notice = Some(if is_memory_vault && deleted.moved_to_trash {
+                            format!("已移入记忆回收站：{display}，可在侧栏「回收站」恢复")
+                        } else if deleted.moved_to_trash {
                             format!("已移至回收站：{display}")
                         } else {
                             format!("已删除：{display}")
@@ -1392,12 +1401,6 @@ impl WeftleafApp {
         let is_favorited = app
             .upgrade()
             .is_some_and(|e| e.read(cx).is_path_favorited(&relative_path));
-        let is_memory_vault = app.upgrade().is_some_and(|e| {
-            e.read(cx)
-                .vault
-                .as_ref()
-                .is_some_and(|v| v.kind == VaultKind::Memory)
-        });
         let has_vault_root = vault_root.is_some();
 
         // ── Group 1: Open targets ──
@@ -1538,7 +1541,7 @@ impl WeftleafApp {
         }
 
         // ── Group 6: Rename & Delete ──
-        let can_manage = has_vault_root && !is_memory_vault;
+        let can_manage = has_vault_root;
         popup = popup.separator();
         {
             let app = app.clone();
@@ -2954,6 +2957,7 @@ pub(crate) struct TabContextMenuState {
     pub relative_path: Option<String>,
     pub vault_root: Option<String>,
     pub allow_system_open: bool,
+    #[allow(dead_code)]
     pub is_memory_vault: bool,
 }
 
@@ -2987,11 +2991,11 @@ impl TabContextMenuState {
     }
 
     pub(crate) fn can_rename(&self) -> bool {
-        self.relative_path.is_some() && self.vault_root.is_some() && !self.is_memory_vault
+        self.relative_path.is_some() && self.vault_root.is_some()
     }
 
     pub(crate) fn can_delete(&self) -> bool {
-        self.relative_path.is_some() && self.vault_root.is_some() && !self.is_memory_vault
+        self.relative_path.is_some() && self.vault_root.is_some()
     }
 
     pub(crate) fn can_export_pdf(&self) -> bool {
@@ -3026,6 +3030,7 @@ pub(crate) struct NoteMoreMenuState {
     pub relative_path: String,
     pub vault_root: Option<String>,
     pub allow_system_open: bool,
+    #[allow(dead_code)]
     pub is_memory_vault: bool,
 }
 
@@ -3075,11 +3080,11 @@ impl NoteMoreMenuState {
     }
 
     pub(crate) fn can_rename(&self) -> bool {
-        !self.relative_path.is_empty() && self.vault_root.is_some() && !self.is_memory_vault
+        !self.relative_path.is_empty() && self.vault_root.is_some()
     }
 
     pub(crate) fn can_delete(&self) -> bool {
-        !self.relative_path.is_empty() && self.vault_root.is_some() && !self.is_memory_vault
+        !self.relative_path.is_empty() && self.vault_root.is_some()
     }
 
     pub(crate) fn can_export_pdf(&self) -> bool {
@@ -3280,8 +3285,8 @@ mod tests {
             is_memory_vault: true,
             ..note_state.clone()
         };
-        assert!(!memory_note.can_rename());
-        assert!(!memory_note.can_delete());
+        assert!(memory_note.can_rename());
+        assert!(memory_note.can_delete());
         assert!(memory_note.can_export_pdf());
 
         let readonly_pinned_note = TabContextMenuState {
@@ -3353,8 +3358,8 @@ mod tests {
             is_memory_vault: true,
             ..note.clone()
         };
-        assert!(!mem_note.can_rename());
-        assert!(!mem_note.can_delete());
+        assert!(mem_note.can_rename());
+        assert!(mem_note.can_delete());
 
         let readonly_fav = NoteMoreMenuState {
             is_readonly: true,

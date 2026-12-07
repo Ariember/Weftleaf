@@ -1494,13 +1494,6 @@ impl VaultStoragePort for LocalVaultStorage {
         req: RenameDocumentRequest,
     ) -> Result<RenameDocumentResponse, CoreError> {
         let vault = self.state_db.get_vault(req.vault_id)?;
-        if vault.kind == VaultKind::Memory {
-            return Err(CoreError::new(
-                ErrorCode::PermissionDenied,
-                "记忆库条目文件名由系统管理，不支持直接重命名",
-            )
-            .with_operation_id(req.operation_id));
-        }
 
         let old_rel = validate_relative_path(&req.relative_path, false)?;
         let old_abs = resolve_within_vault(&vault.root_path, &old_rel, true)?;
@@ -1727,6 +1720,75 @@ impl VaultStoragePort for LocalVaultStorage {
             }
         }
 
+        if vault.kind == VaultKind::Memory && is_markdown_path(&new_rel) {
+            let mem_entry = existing_identity
+                .as_ref()
+                .and_then(|id| self.state_db.get_memory_entry_by_source(id.source_id).ok().flatten())
+                .or_else(|| {
+                    self.state_db
+                        .get_memory_entry_by_path(req.vault_id, &old_rel)
+                        .ok()
+                        .flatten()
+                });
+            if let Some(mem) = mem_entry {
+                let (new_title, new_desc) = if let Some(ref text) = updated_content {
+                    let header = extract_memory_header(text);
+                    (
+                        header.h1_title.clone().unwrap_or_else(|| clean_stem.clone()),
+                        Some(effective_description(&header)),
+                    )
+                } else {
+                    (clean_stem.clone(), None)
+                };
+                let _ = self.state_db.rename_memory_entry(
+                    mem.memory_id,
+                    &new_rel,
+                    &new_title,
+                    new_desc.as_deref(),
+                    &rev_for_db,
+                );
+                let scope = vault.memory_scope.unwrap_or(MemoryScope::Project);
+                let scope_label = match scope {
+                    MemoryScope::Global => "全局记忆".to_string(),
+                    MemoryScope::Project => self
+                        .state_db
+                        .find_project_by_memory_vault(req.vault_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.name)
+                        .unwrap_or_else(|| "项目记忆".to_string()),
+                };
+                let summary_zh = format!(
+                    "你在 {scope_label} 重命名了〈{}〉→〈{new_title}〉",
+                    mem.title
+                );
+                let _ = self
+                    .state_db
+                    .insert_memory_activity(crate::memory_db::InsertActivityParams {
+                        memory_id: mem.memory_id,
+                        short_id: &mem.short_id,
+                        title: &new_title,
+                        action: MemoryActivityAction::HumanEdit,
+                        actor_kind: MemoryAuthorKind::Human,
+                        client_id: None,
+                        client_name: None,
+                        from_vault_id: Some(req.vault_id),
+                        to_vault_id: Some(req.vault_id),
+                        from_scope: Some(scope),
+                        to_scope: Some(scope),
+                        from_project_name: (scope == MemoryScope::Project)
+                            .then_some(scope_label.as_str()),
+                        to_project_name: (scope == MemoryScope::Project)
+                            .then_some(scope_label.as_str()),
+                        from_relative_path: Some(&old_rel),
+                        to_relative_path: Some(&new_rel),
+                        before_snapshot_path: None,
+                        after_revision: Some(&rev_for_db),
+                        summary_zh: &summary_zh,
+                    });
+            }
+        }
+
         info!(
             vault_id = %req.vault_id,
             from = %old_rel,
@@ -1749,13 +1811,6 @@ impl VaultStoragePort for LocalVaultStorage {
         req: DeleteDocumentRequest,
     ) -> Result<DeleteDocumentResponse, CoreError> {
         let vault = self.state_db.get_vault(req.vault_id)?;
-        if vault.kind == VaultKind::Memory {
-            return Err(CoreError::new(
-                ErrorCode::PermissionDenied,
-                "记忆库条目请通过记忆工作区的「移入回收站」操作管理",
-            )
-            .with_operation_id(req.operation_id));
-        }
 
         let rel = validate_relative_path(&req.relative_path, false)?;
         let abs_path = resolve_within_vault(&vault.root_path, &rel, true)?;

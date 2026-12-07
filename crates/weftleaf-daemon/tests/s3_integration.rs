@@ -15,9 +15,10 @@ use std::time::Duration;
 use tempfile::TempDir;
 use weftleaf_core::{
     AiClientPreset, ConfigureMemoryStorageRequest, CreateAiClientRequest, CreateDocumentRequest,
-    ErrorCode, ListMemoriesRequest, ListMemoryEntriesRequest, MemoryActivityAction, MemoryScope,
-    MoveMemoryRequest, OperationId, ReadMemoryRequest, RememberRequest,
-    ResolveSessionProjectRequest, SetMemoryProtectedRequest, VaultKind,
+    DeleteDocumentRequest, EnsureMemoryPartitionRequest, ErrorCode, ListMemoriesRequest,
+    ListMemoryEntriesRequest, MemoryActivityAction, MemoryScope, MoveMemoryRequest, OperationId,
+    ReadMemoryRequest, RememberRequest, RenameDocumentRequest, ResolveSessionProjectRequest,
+    SetMemoryProtectedRequest, VaultKind,
 };
 use weftleaf_protocol::{
     CAPABILITY_CONNECTION_AUTH, CAPABILITY_MEMORY, CAPABILITY_MEMORY_V2, ClientKind, ProfilePaths,
@@ -521,4 +522,113 @@ async fn memory_v2_protection_move_trash_undo_and_real_cli_flow() {
         .unwrap();
     assert_eq!(active_after_undo.len(), 1);
     assert_eq!(active_after_undo[0].short_id, short_id);
+}
+
+#[tokio::test]
+async fn memory_entry_rename_and_delete_via_document_api() {
+    let tmp = TempDir::new().unwrap();
+    let profile_dir = tmp.path().join("profile");
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = spawn_test_daemon(&profile_dir);
+    let mut admin = wait_for_admin_client(&profile).await;
+
+    let global_vault = admin
+        .client
+        .ensure_memory_partition(EnsureMemoryPartitionRequest {
+            scope: MemoryScope::Global,
+            name: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(global_vault.kind, VaultKind::Memory);
+
+    let created = admin
+        .client
+        .create_document(CreateDocumentRequest {
+            vault_id: global_vault.vault_id,
+            relative_path: "新记忆条目.md".to_string(),
+            content: "---\ndescription: 一句话说明\n---\n\n# 新记忆条目\n\n正文内容。\n".to_string(),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: true,
+        })
+        .await
+        .unwrap();
+
+    // 1. Rename via standard RenameDocument IPC: updates filename, H1 heading, and memory_entries.
+    let renamed = admin
+        .client
+        .rename_document(RenameDocumentRequest {
+            vault_id: global_vault.vault_id,
+            relative_path: created.relative_path.clone(),
+            new_name: "编码规范".to_string(),
+            sync_primary_heading: true,
+            expected_revision: Some(created.revision.clone()),
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(renamed.new_relative_path, "编码规范.md");
+    assert!(renamed.heading_updated);
+    assert!(
+        renamed
+            .updated_content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("# 编码规范")
+    );
+
+    let active_entries = admin
+        .client
+        .list_memory_entries(ListMemoryEntriesRequest {
+            vault_id: Some(global_vault.vault_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_entries.len(), 1);
+    assert_eq!(active_entries[0].relative_path, "编码规范.md");
+    assert_eq!(active_entries[0].title, "编码规范");
+    let memory_id = active_entries[0].memory_id;
+
+    // 2. Delete via standard DeleteDocument IPC: routes tracked memory entry to Memory Trash.
+    let deleted = admin
+        .client
+        .delete_document(DeleteDocumentRequest {
+            vault_id: global_vault.vault_id,
+            relative_path: "编码规范.md".to_string(),
+            move_to_trash: true,
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert!(deleted.moved_to_trash);
+    assert_eq!(deleted.relative_path, "编码规范.md");
+
+    let active_after_delete = admin
+        .client
+        .list_memory_entries(ListMemoryEntriesRequest {
+            vault_id: Some(global_vault.vault_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(active_after_delete.is_empty());
+
+    let trashed_after_delete = admin
+        .client
+        .list_memory_entries(ListMemoryEntriesRequest {
+            vault_id: Some(global_vault.vault_id),
+            include_trashed: true,
+            only_trashed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(trashed_after_delete.len(), 1);
+    assert_eq!(trashed_after_delete[0].memory_id, memory_id);
+
+    // 3. Restoring from Memory Trash brings the renamed entry back cleanly.
+    let restored = admin.client.restore_memory(memory_id).await.unwrap();
+    assert_eq!(restored.relative_path, "编码规范.md");
+    assert_eq!(restored.title, "编码规范");
 }

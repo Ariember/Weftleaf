@@ -103,6 +103,17 @@ pub fn filter_governance_entries(
     filter_attachment_governance_entries(entries, filter)
 }
 
+pub(crate) fn sync_cursor_advanced(
+    prev: Option<&SyncBindingStatus>,
+    next: &SyncBindingStatus,
+) -> bool {
+    prev.is_some_and(|old| {
+        old.bound
+            && next.bound
+            && (old.applied_cursor != next.applied_cursor || old.vault_epoch != next.vault_epoch)
+    })
+}
+
 impl WeftleafApp {
     /// Opens Settings directly to the **云同步** section and loads live status, conflicts, and
     /// attachment space governance data from `weftleafd`.
@@ -137,6 +148,47 @@ impl WeftleafApp {
                 if let Ok(st) = status_res {
                     view.unresolved_recoveries = st.unresolved_recovery_count;
                     view.sync_ui.status = Some(st);
+                    cx.notify();
+                }
+            });
+        });
+        self._sync_status_task = Some(task);
+    }
+
+    /// Window-aware lightweight sync poll: whenever the daemon's `applied_cursor` or `vault_epoch`
+    /// advances, refreshes the file tree and reloads the active document/canvas (including remote
+    /// renames) so side-by-side or background windows update automatically.
+    pub(crate) fn refresh_sync_status_lightweight_in_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        if vault.kind != VaultKind::Notes {
+            self.sync_ui.status = None;
+            return;
+        }
+        let vault_id = vault.vault_id;
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let status_res = client.get_sync_status(vault_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
+                    return;
+                }
+                if let Ok(st) = status_res {
+                    let advanced = sync_cursor_advanced(view.sync_ui.status.as_ref(), &st);
+                    view.unresolved_recoveries = st.unresolved_recovery_count;
+                    view.sync_ui.status = Some(st);
+                    if advanced {
+                        view.refresh_file_tree(window, cx);
+                        view.check_active_document_external_state_with_rename_check(
+                            window, cx, true,
+                        );
+                        view.check_active_canvas_external_state(window, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -2048,5 +2100,73 @@ mod tests {
         let unref = filter_governance_entries(&entries, AttachmentFilter::Unreferenced);
         assert_eq!(unref.len(), 1);
         assert_eq!(unref[0].relative_path, "assets/orphan.pdf");
+    }
+
+    #[test]
+    fn sync_cursor_advanced_detects_cursor_and_epoch_changes() {
+        let base = SyncBindingStatus {
+            vault_id: weftleaf_core::VaultId::new(),
+            bound: true,
+            state: SyncStateKind::Idle,
+            sync_enabled: true,
+            server_url: Some("https://paper.ariember.com".to_string()),
+            server_id: Some("srv_1".to_string()),
+            remote_vault_id: Some(weftleaf_core::VaultId::new()),
+            device_id: Some("dev_1".to_string()),
+            vault_epoch: Some("ep_1".to_string()),
+            enc_mode: Some("plain_v1".to_string()),
+            applied_cursor: 5,
+            sse_connected: true,
+            pending_outbox_count: 0,
+            conflict_outbox_count: 0,
+            unresolved_recovery_count: 0,
+            last_synced_at_ms: None,
+            last_error: None,
+        };
+        assert!(!sync_cursor_advanced(None, &base));
+        assert!(!sync_cursor_advanced(Some(&base), &base));
+
+        let mut next_cursor = base.clone();
+        next_cursor.applied_cursor = 6;
+        assert!(sync_cursor_advanced(Some(&base), &next_cursor));
+
+        let mut next_epoch = base.clone();
+        next_epoch.vault_epoch = Some("ep_2".to_string());
+        assert!(sync_cursor_advanced(Some(&base), &next_epoch));
+
+        let mut unbound = base.clone();
+        unbound.bound = false;
+        assert!(!sync_cursor_advanced(Some(&unbound), &next_cursor));
+    }
+
+    #[test]
+    fn window_size_changed_ignores_move_only_and_subpixel_jitter() {
+        use crate::views::window_size_changed;
+
+        assert!(window_size_changed(None, None, 1280.0, 800.0));
+        assert!(!window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1280.0,
+            800.0
+        ));
+        assert!(!window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1280.4,
+            799.6
+        ));
+        assert!(window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1281.0,
+            800.0
+        ));
+        assert!(window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1280.0,
+            798.5
+        ));
     }
 }

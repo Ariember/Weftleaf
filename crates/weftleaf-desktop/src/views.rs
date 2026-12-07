@@ -95,7 +95,18 @@ use crate::view_models::{
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
 const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const WINDOW_BOUNDS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+
+pub(crate) fn window_size_changed(
+    prev_w: Option<f32>,
+    prev_h: Option<f32>,
+    w: f32,
+    h: f32,
+) -> bool {
+    prev_w.is_none_or(|prev| (prev - w).abs() >= 1.0)
+        || prev_h.is_none_or(|prev| (prev - h).abs() >= 1.0)
+}
 /// Guard against pathological nesting when rendering expanded folders.
 const MAX_TREE_DEPTH: usize = 32;
 /// Upper bound on directories expanded in a single "expand all" pass so very
@@ -592,7 +603,7 @@ impl WeftleafApp {
                 view.check_active_document_external_state(window, cx);
                 view.check_active_canvas_external_state(window, cx);
                 view.refresh_index_status(window, cx);
-                view.refresh_sync_status_lightweight(cx);
+                view.refresh_sync_status_lightweight_in_window(window, cx);
                 view.poll_pending_desktop_intent(window, cx);
             } else {
                 view.flush_active_document_if_dirty(window, cx);
@@ -614,10 +625,18 @@ impl WeftleafApp {
             let bounds = window.bounds();
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if w > 300.0 && h > 200.0 {
+            if w > 300.0
+                && h > 200.0
+                && window_size_changed(
+                    view.user_config.window_width,
+                    view.user_config.window_height,
+                    w,
+                    h,
+                )
+            {
                 view.user_config.window_width = Some(w);
                 view.user_config.window_height = Some(h);
-                view.persist_user_config(cx);
+                view.schedule_persist_user_config(cx);
             }
         });
 
@@ -967,9 +986,19 @@ impl WeftleafApp {
                             if view.vault.is_some()
                                 && view.sync_ui.status.as_ref().is_some_and(|st| st.bound)
                             {
-                                view.refresh_sync_status_lightweight(cx);
+                                view.refresh_sync_status_lightweight_in_window(window, cx);
                             }
                             view.poll_pending_desktop_intent(window, cx);
+                        } else if view.vault.is_some()
+                            && view
+                                .sync_ui
+                                .status
+                                .as_ref()
+                                .is_some_and(|st| st.bound && st.sync_enabled)
+                        {
+                            // Keep side-by-side / unfocused windows in sync when remote changes
+                            // advance the daemon's applied_cursor via SSE or background polling.
+                            view.refresh_sync_status_lightweight_in_window(window, cx);
                         }
                     })
                     .is_ok();
@@ -1039,6 +1068,26 @@ impl WeftleafApp {
         let client = self.service_client.clone();
         let cfg = self.user_config.clone();
         let task = cx.spawn(async move |this, cx| {
+            if let Err(err) = client.save_user_config(cfg).await {
+                let _ = this.update(cx, |view, cx| {
+                    view.banner_error = Some(err);
+                    cx.notify();
+                });
+            }
+        });
+        self._config_save_task = Some(task);
+    }
+
+    /// Debounced variant of [`Self::persist_user_config`] for high-frequency events such as
+    /// window resizing, preventing rapid IPC bursts from overflowing the bounded client queue.
+    pub(crate) fn schedule_persist_user_config(&mut self, cx: &mut Context<Self>) {
+        self.user_config.sanitize();
+        let client = self.service_client.clone();
+        let cfg = self.user_config.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(WINDOW_BOUNDS_PERSIST_DEBOUNCE)
+                .await;
             if let Err(err) = client.save_user_config(cfg).await {
                 let _ = this.update(cx, |view, cx| {
                     view.banner_error = Some(err);
@@ -3843,6 +3892,15 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.check_active_document_external_state_with_rename_check(window, cx, false);
+    }
+
+    pub(crate) fn check_active_document_external_state_with_rename_check(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        check_rename: bool,
+    ) {
         let Some(session) = &self.session else {
             return;
         };
@@ -3863,8 +3921,86 @@ impl WeftleafApp {
                 return;
             };
 
+            let locate_current_path = |client: crate::service_client::ServiceClientHandle,
+                                       known_rev: SourceRevision| async move {
+                let req = LocateSourceRequest {
+                    vault_id,
+                    source_id,
+                    expected_revision: known_rev,
+                    range: SourceRange {
+                        start_byte: 0,
+                        end_byte: 0,
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    expected_heading: None,
+                };
+                match client.locate_source(req).await {
+                    Ok(LocateSourceResponse::Current { relative_path, .. }) => Some(relative_path),
+                    Ok(LocateSourceResponse::StaleRevision {
+                        relative_path,
+                        deleted: false,
+                        ..
+                    }) => Some(relative_path),
+                    _ => None,
+                }
+            };
+
             match ext_state {
-                DocumentExternalState::Unchanged { .. } => {}
+                DocumentExternalState::Unchanged { .. } => {
+                    if !check_rename {
+                        return;
+                    }
+                    let Some(located_path) =
+                        locate_current_path(client.clone(), known_rev.clone()).await
+                    else {
+                        return;
+                    };
+                    if located_path == rel_path {
+                        return;
+                    }
+                    let is_dirty = this
+                        .update(cx, |view, _| {
+                            view.session
+                                .as_ref()
+                                .filter(|s| {
+                                    s.source_id == source_id
+                                        && s.base_revision == known_rev
+                                        && !matches!(s.save_state, SaveState::Saving)
+                                })
+                                .map(|s| s.dirty)
+                        })
+                        .ok()
+                        .flatten();
+                    if is_dirty == Some(false)
+                        && let Ok(reloaded) = client.open_document(vault_id, located_path).await
+                    {
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            if let Some(current) = &view.session
+                                && current.source_id == source_id
+                                && current.base_revision == known_rev
+                                && !current.dirty
+                                && !matches!(current.save_state, SaveState::Saving)
+                            {
+                                let text = reloaded.content.clone();
+                                let new_rev = reloaded.revision.clone();
+                                view.dismiss_inline_block_edit();
+                                let reloaded_session = EditorSession::from_opened(reloaded);
+                                view.sync_active_tab_document(&reloaded_session);
+                                view.sync_saved_source_all_panes(source_id, &new_rev, None, cx);
+                                view.session = Some(reloaded_session);
+                                view.editor.reload_preserving_cursor(
+                                    source_id, new_rev, &text, window, cx,
+                                );
+                                view.info_notice = Some(
+                                    "检测到文档在外部重命名，已自动跟随新路径".to_string(),
+                                );
+                                view.refresh_active_note_metadata(window, cx);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
                 DocumentExternalState::ModifiedExternally {
                     observed_revision, ..
                 } => {
@@ -3885,7 +4021,25 @@ impl WeftleafApp {
 
                     match is_dirty {
                         Some(false) => {
-                            if let Ok(reloaded) = client.open_document(vault_id, rel_path).await {
+                            let reloaded = match client
+                                .open_document(vault_id, rel_path.clone())
+                                .await
+                            {
+                                Ok(doc) => Ok(doc),
+                                Err(_) => {
+                                    if let Some(located_path) =
+                                        locate_current_path(client.clone(), known_rev.clone()).await
+                                    {
+                                        client.open_document(vault_id, located_path).await
+                                    } else {
+                                        Err(CoreError::new(
+                                            weftleaf_core::ErrorCode::NotFound,
+                                            "renamed document path unavailable",
+                                        ))
+                                    }
+                                }
+                            };
+                            if let Ok(reloaded) = reloaded {
                                 let _ = this.update_in(cx, |view, window, cx| {
                                     if let Some(current) = &view.session
                                         && current.source_id == source_id
@@ -3938,6 +4092,51 @@ impl WeftleafApp {
                     }
                 }
                 DocumentExternalState::DeletedExternally => {
+                    if let Some(located_path) =
+                        locate_current_path(client.clone(), known_rev.clone()).await
+                        && located_path != rel_path
+                    {
+                        let is_dirty = this
+                            .update(cx, |view, _| {
+                                view.session
+                                    .as_ref()
+                                    .filter(|s| {
+                                        s.source_id == source_id
+                                            && !matches!(s.save_state, SaveState::Saving)
+                                    })
+                                    .map(|s| s.dirty)
+                            })
+                            .ok()
+                            .flatten();
+                        if is_dirty == Some(false)
+                            && let Ok(reloaded) = client.open_document(vault_id, located_path).await
+                        {
+                            let _ = this.update_in(cx, |view, window, cx| {
+                                if let Some(current) = &view.session
+                                    && current.source_id == source_id
+                                    && !current.dirty
+                                    && !matches!(current.save_state, SaveState::Saving)
+                                {
+                                    let text = reloaded.content.clone();
+                                    let new_rev = reloaded.revision.clone();
+                                    view.dismiss_inline_block_edit();
+                                    let reloaded_session = EditorSession::from_opened(reloaded);
+                                    view.sync_active_tab_document(&reloaded_session);
+                                    view.sync_saved_source_all_panes(source_id, &new_rev, None, cx);
+                                    view.session = Some(reloaded_session);
+                                    view.editor.reload_preserving_cursor(
+                                        source_id, new_rev, &text, window, cx,
+                                    );
+                                    view.info_notice = Some(
+                                        "检测到文档在外部重命名，已自动跟随新路径".to_string(),
+                                    );
+                                    view.refresh_active_note_metadata(window, cx);
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                    }
                     let _ = this.update_in(cx, |view, window, cx| {
                         if let Some(session) = view.session.as_mut()
                             && session.source_id == source_id

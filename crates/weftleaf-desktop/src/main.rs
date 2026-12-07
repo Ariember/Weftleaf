@@ -4,6 +4,7 @@ mod ai_bindings_ui;
 mod canvas_state;
 mod canvas_view;
 mod commands;
+mod doc_ops;
 mod editor_adapter;
 mod file_preview_view;
 mod graph_sim;

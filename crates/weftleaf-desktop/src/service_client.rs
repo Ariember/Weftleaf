@@ -7,18 +7,22 @@ use weftleaf_core::{
     ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
     AttachmentGovernanceSort, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
     ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
-    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
-    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent, DirectoryListing,
-    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListInboxNotesRequest,
-    ListInboxNotesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
-    MemoryScope, MemoryStorageStatus, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, RelocateProjectRequest, RenameDocumentRequest,
-    RenameDocumentResponse, ResolveLinkRequest, ResolvedLink, RollbackMemoryRequest,
-    RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
-    SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SetMemoryProtectedRequest, SourceId,
+    CreateAiClientRequest, CreateDocumentRequest, CreateDocumentSnapshotRequest,
+    CreateVaultRequest, CreatedAiClient, DaemonStatus, DeleteDocumentRequest,
+    DeleteDocumentResponse, DesktopUiIntent, DirectoryListing, DocumentExternalState,
+    DocumentHistoryResponse, DocumentSnapshotDetail, DocumentSnapshotSummary,
+    EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest, ImportFilesResponse,
+    IndexRebuildReport, IndexStatus, ListInboxNotesRequest, ListInboxNotesResponse,
+    ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest, LocateSourceResponse,
+    MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope,
+    MemoryStorageStatus, MergeDocumentsRequest, MergeDocumentsResponse, MoveDocumentRequest,
+    MoveDocumentResponse, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument,
+    OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest,
+    RecoveryDraftSummary, RelocateProjectRequest, RenameDocumentRequest, RenameDocumentResponse,
+    ResolveLinkRequest, ResolvedLink, RestoreDocumentSnapshotRequest,
+    RestoreDocumentSnapshotResponse, RollbackMemoryRequest, RollbackMemoryResponse,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SetMemoryProtectedRequest, SnapshotId, SourceId,
     SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
     SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse, UserConfig,
     VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary,
@@ -560,6 +564,96 @@ impl ServiceClientHandle {
         match self.await_call(ServiceRequest::RenameDocument(req)).await? {
             ServiceResponse::DocumentRenamed(res) => Ok(*res),
             other => Err(protocol_mismatch("DocumentRenamed", other)),
+        }
+    }
+
+    pub async fn list_vault_directories(&self, vault_id: VaultId) -> Result<Vec<String>, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListVaultDirectories { vault_id })
+            .await?
+        {
+            ServiceResponse::VaultDirectoriesListed(dirs) => Ok(dirs),
+            other => Err(protocol_mismatch("VaultDirectoriesListed", other)),
+        }
+    }
+
+    pub async fn move_document(
+        &self,
+        req: MoveDocumentRequest,
+    ) -> Result<MoveDocumentResponse, CoreError> {
+        match self.await_call(ServiceRequest::MoveDocument(req)).await? {
+            ServiceResponse::DocumentMoved(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentMoved", other)),
+        }
+    }
+
+    pub async fn merge_documents(
+        &self,
+        req: MergeDocumentsRequest,
+    ) -> Result<MergeDocumentsResponse, CoreError> {
+        match self.await_call(ServiceRequest::MergeDocuments(req)).await? {
+            ServiceResponse::DocumentsMerged(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentsMerged", other)),
+        }
+    }
+
+    pub async fn list_document_history(
+        &self,
+        vault_id: VaultId,
+        relative_path: String,
+    ) -> Result<DocumentHistoryResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListDocumentHistory {
+                vault_id,
+                relative_path,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentHistoryListed(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentHistoryListed", other)),
+        }
+    }
+
+    pub async fn read_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    ) -> Result<DocumentSnapshotDetail, CoreError> {
+        match self
+            .await_call(ServiceRequest::ReadDocumentSnapshot {
+                vault_id,
+                snapshot_id,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotLoaded(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentSnapshotLoaded", other)),
+        }
+    }
+
+    pub async fn create_document_snapshot(
+        &self,
+        req: CreateDocumentSnapshotRequest,
+    ) -> Result<DocumentSnapshotSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::CreateDocumentSnapshot(req))
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotCreated(res) => Ok(res),
+            other => Err(protocol_mismatch("DocumentSnapshotCreated", other)),
+        }
+    }
+
+    pub async fn restore_document_snapshot(
+        &self,
+        req: RestoreDocumentSnapshotRequest,
+    ) -> Result<RestoreDocumentSnapshotResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::RestoreDocumentSnapshot(req))
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotRestored(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentSnapshotRestored", other)),
         }
     }
 
@@ -1117,8 +1211,11 @@ fn request_is_read_only(request: &ServiceRequest) -> bool {
             | ServiceRequest::GetDiagnostics
             | ServiceRequest::ListVaults
             | ServiceRequest::ListDirectory { .. }
+            | ServiceRequest::ListVaultDirectories { .. }
             | ServiceRequest::OpenDocument { .. }
             | ServiceRequest::CheckDocumentState { .. }
+            | ServiceRequest::ListDocumentHistory { .. }
+            | ServiceRequest::ReadDocumentSnapshot { .. }
             | ServiceRequest::ListRecoveries { .. }
             | ServiceRequest::LoadUserConfig
             | ServiceRequest::GetIndexStatus { .. }

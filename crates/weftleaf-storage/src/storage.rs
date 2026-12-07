@@ -9,27 +9,32 @@ use tracing::{info, warn};
 use weftleaf_core::text::validate_document_size;
 use weftleaf_core::{
     ApplyRemoteBytesOutcome, ConfigLoadOutcome, CoreError, CreateDocumentRequest,
-    CreateVaultRequest, DeleteDocumentRequest, DeleteDocumentResponse, DirectoryEntry,
-    DirectoryEntryKind, DirectoryListing, DocumentExternalState, DocumentReadMode, ErrorCode,
-    FULL_INTERACTIVE_MAX_BYTES, FilePreviewCategory, FilePreviewContent, ImportFilesRequest,
-    ImportFilesResponse, ImportedFileEntry, IndexState, LineEnding, LocalImageAsset,
-    LocalImageFormat, MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_IMPORT_DEPTH, MAX_IMPORT_FILE_BYTES,
-    MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
+    CreateDocumentSnapshotRequest, CreateVaultRequest, DOCUMENT_AUTO_SNAPSHOT_MIN_INTERVAL_MS,
+    DeleteDocumentRequest, DeleteDocumentResponse, DirectoryEntry, DirectoryEntryKind,
+    DirectoryListing, DocumentExternalState, DocumentHistoryResponse, DocumentReadMode,
+    DocumentSnapshotDetail, DocumentSnapshotSummary, ErrorCode, FULL_INTERACTIVE_MAX_BYTES,
+    FilePreviewCategory, FilePreviewContent, ImportFilesRequest, ImportFilesResponse,
+    ImportedFileEntry, IndexState, LineEnding, LocalImageAsset, LocalImageFormat,
+    MAX_ARCHIVE_PREVIEW_ENTRIES, MAX_DOCUMENT_SNAPSHOTS_PER_SOURCE, MAX_IMPORT_DEPTH,
+    MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES,
     MAX_MEMORY_SNAPSHOTS_PER_ENTRY, MAX_PREVIEW_HASH_BYTES, MAX_PREVIEW_IMAGE_BYTES,
     MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, MAX_PREVIEW_TEXT_SLICE_BYTES,
-    MemoryActivityAction, MemoryAuthorKind, MemoryId, MemoryScope, OpenedDocument,
+    MemoryActivityAction, MemoryAuthorKind, MemoryId, MemoryScope, MergeDocumentsRequest,
+    MergeDocumentsResponse, MoveDocumentRequest, MoveDocumentResponse, OpenedDocument,
     OpenedFilePreview, OperationId, READ_ONLY_HARD_MAX_BYTES, RecoveryDraftRequest,
     RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest, RenameDocumentResponse,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SkippedImportEntry, SourceId, SourceRevision, TextEncodingInfo, UserConfig,
-    VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind,
-    VaultManifest, VaultStoragePort, VaultSummary, can_open_with_system, compute_path_fold_key,
+    RestoreDocumentSnapshotRequest, RestoreDocumentSnapshotResponse, SaveDocumentOutcome,
+    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SkippedImportEntry, SnapshotId,
+    SourceId, SourceRevision, TextEncodingInfo, UserConfig, VAULT_MANIFEST_FILE,
+    VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR, VaultId, VaultKind, VaultManifest,
+    VaultStoragePort, VaultSummary, can_open_with_system, compute_path_fold_key,
     decode_preview_text_bytes, decode_utf8_document, detect_image_format_from_bytes_and_path,
     detect_image_format_strict, effective_description, encode_utf8_document, extension_lower,
     extract_memory_header, format_file_size, inspect_image_dimensions, inspect_pdf_version,
     language_label_for_path, mime_hint_for_path, parse_delimited_table,
     parse_zip_central_directory, parse_zip_eocd, paths_fold_collide, truncate_preview_text,
-    validate_image_dimensions, validate_user_file_stem, validate_vault_kind_and_scope,
+    validate_image_dimensions, validate_relative_folder_path, validate_user_file_stem,
+    validate_vault_kind_and_scope,
 };
 
 use crate::config_store;
@@ -352,6 +357,97 @@ impl LocalVaultStorage {
             )
         })?;
         Ok(dir)
+    }
+
+    fn ensure_history_dir(vault_root: &Path) -> Result<PathBuf, CoreError> {
+        let dir = vault_root.join(VAULT_MARKER_DIR).join("history");
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed to create version history directory: {err}"),
+            )
+        })?;
+        Ok(dir)
+    }
+
+    fn write_history_file(
+        vault_root: &Path,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, CoreError> {
+        let history_dir = Self::ensure_history_dir(vault_root)?;
+        let dest = history_dir.join(filename);
+        let tmp = history_dir.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4()));
+
+        write_and_sync(&tmp, bytes)?;
+        if dest.exists() {
+            let bak = history_dir.join(format!(".{filename}.{}.bak", uuid::Uuid::new_v4()));
+            replace_existing_file_with_backup(&dest, &tmp, &bak, OperationId::new())?;
+            let _ = std::fs::remove_file(&bak);
+        } else {
+            std::fs::rename(&tmp, &dest).map_err(|err| {
+                let _ = std::fs::remove_file(&tmp);
+                CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("failed to finalize history snapshot file: {err}"),
+                )
+            })?;
+        }
+        Ok(dest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_document_snapshot_internal(
+        &self,
+        vault_root: &Path,
+        vault_id: VaultId,
+        source_id: SourceId,
+        relative_path: &str,
+        revision: &SourceRevision,
+        bytes: &[u8],
+        reason: &str,
+        apply_auto_throttle: bool,
+    ) -> Result<Option<DocumentSnapshotSummary>, CoreError> {
+        if bytes.len() as u64 > READ_ONLY_HARD_MAX_BYTES {
+            return Ok(None);
+        }
+        if apply_auto_throttle
+            && let Some(latest) = self.state_db.latest_document_snapshot(vault_id, source_id)?
+        {
+            if latest.revision == *revision {
+                return Ok(None);
+            }
+            if latest.reason == "auto_save"
+                && now_unix_ms().saturating_sub(latest.created_at_ms)
+                    < DOCUMENT_AUTO_SNAPSHOT_MIN_INTERVAL_MS
+            {
+                return Ok(None);
+            }
+        }
+
+        let ext = recovery_extension_for_path(relative_path);
+        let snap_name = format!(
+            "snap-{}-{}-{}{ext}",
+            source_id,
+            now_unix_ms(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let snap_path = Self::write_history_file(vault_root, &snap_name, bytes)?;
+        let snap_str = snap_path.to_string_lossy().into_owned();
+        let (summary, pruned) = self.state_db.insert_document_snapshot(
+            vault_id,
+            source_id,
+            relative_path,
+            revision,
+            bytes.len() as u64,
+            &snap_str,
+            reason,
+            MAX_DOCUMENT_SNAPSHOTS_PER_SOURCE,
+        )?;
+        for old_path in pruned {
+            let _ = std::fs::remove_file(old_path);
+        }
+        Ok(Some(summary))
     }
 
     /// Ensures `<vault_root>/.weftleaf/vault.json` exists and records this folder as a Weftleaf
@@ -1358,6 +1454,25 @@ fn join_relative_dir_stem_ext(dir_prefix: &str, stem: &str, ext: &str) -> String
     }
 }
 
+/// Appends `source` Markdown content to the end of `target` without rewriting either text,
+/// inserting a single blank line separator when both sides are non-empty.
+fn merge_markdown_contents(target: &str, source: &str) -> String {
+    if target.is_empty() {
+        return source.to_string();
+    }
+    if source.is_empty() {
+        return target.to_string();
+    }
+    let sep = if target.ends_with("\n\n") {
+        ""
+    } else if target.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{target}{sep}{source}")
+}
+
 /// If `content` starts with `# <old_stem>` on its first line, rewrites that heading to
 /// `# <new_stem>` while preserving the rest of the document byte-for-byte.
 fn rewrite_initial_h1_heading(content: &str, old_stem: &str, new_stem: &str) -> String {
@@ -1584,6 +1699,69 @@ impl VaultStoragePort for LocalVaultStorage {
             total_count,
             next_offset,
         })
+    }
+
+    fn list_vault_directories(&self, vault_id: VaultId) -> Result<Vec<String>, CoreError> {
+        const MAX_DIRS: usize = 5_000;
+        const MAX_DEPTH: usize = 16;
+
+        let vault = self.state_db.get_vault(vault_id)?;
+        let mut result = vec![String::new()];
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((String::new(), 0usize));
+
+        while let Some((rel_dir, depth)) = queue.pop_front() {
+            if depth >= MAX_DEPTH || result.len() >= MAX_DIRS {
+                break;
+            }
+            let Ok(abs_dir) = resolve_within_vault(&vault.root_path, &rel_dir, true) else {
+                continue;
+            };
+            let Ok(read_dir) = std::fs::read_dir(&abs_dir) else {
+                continue;
+            };
+            let mut children = Vec::new();
+            for entry_res in read_dir {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case(VAULT_MARKER_DIR)
+                    || name.eq_ignore_ascii_case(".git")
+                    || name.starts_with(".weftleaf-")
+                {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+                    continue;
+                }
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                if resolve_within_vault(&vault.root_path, &child_rel, true).is_err() {
+                    continue;
+                }
+                children.push(child_rel);
+            }
+            children.sort_by_key(|p| p.to_ascii_lowercase());
+            for child in children {
+                if result.len() >= MAX_DIRS {
+                    break;
+                }
+                result.push(child.clone());
+                queue.push_back((child, depth + 1));
+            }
+        }
+
+        if result.len() > 1 {
+            result[1..].sort_by_key(|p| p.to_ascii_lowercase());
+        }
+        Ok(result)
     }
 
     fn open_document(
@@ -2180,6 +2358,19 @@ impl VaultStoragePort for LocalVaultStorage {
                 }
             }
         }
+
+        // Preserve bounded pre-save snapshot for local version history (throttled for rapid
+        // auto-saves after the initial snapshot is captured).
+        let _ = self.capture_document_snapshot_internal(
+            &vault.root_path,
+            req.vault_id,
+            req.source_id,
+            &identity.relative_path,
+            &observed_revision,
+            &disk_bytes,
+            "auto_save",
+            true,
+        );
 
         // Step 3: Persist recovery copy & operation journal intent before touching target.
         let pending_recovery = Self::write_recovery_file(
@@ -2793,6 +2984,484 @@ impl VaultStoragePort for LocalVaultStorage {
         })
     }
 
+    fn move_document(&self, req: MoveDocumentRequest) -> Result<MoveDocumentResponse, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        let old_rel = validate_relative_path(&req.relative_path, false)?;
+        let old_abs = resolve_within_vault(&vault.root_path, &old_rel, true)?;
+        let meta = std::fs::symlink_metadata(&old_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取待移动文件属性: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持移动普通文件，不支持目录或符号链接",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let target_dir = validate_relative_folder_path(&req.target_dir).map_err(|msg| {
+            CoreError::new(ErrorCode::InvalidPath, msg).with_operation_id(req.operation_id)
+        })?;
+        let file_name = old_rel.rsplit('/').next().unwrap_or(&old_rel);
+        let new_rel_raw = if target_dir.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{target_dir}/{file_name}")
+        };
+        let new_rel = validate_relative_path(&new_rel_raw, false)?;
+
+        let existing_identity = self
+            .state_db
+            .find_source_identity_by_path(req.vault_id, &old_rel)?;
+        let _source_lock_guard = existing_identity
+            .as_ref()
+            .map(|id| self.source_mutex(id.source_id));
+        let _locked = match _source_lock_guard.as_ref() {
+            Some(lock) => Some(lock.lock().map_err(|_| {
+                CoreError::new(ErrorCode::Internal, "source lock poisoned")
+                    .with_operation_id(req.operation_id)
+            })?),
+            None => None,
+        };
+
+        let mut observed_revision: Option<SourceRevision> = None;
+        if let Some(expected) = &req.expected_revision {
+            let disk_bytes = std::fs::read(&old_abs).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::SourceUnreadable,
+                    format!("无法读取待移动文件内容: {err}"),
+                )
+                .with_operation_id(req.operation_id)
+            })?;
+            let rev = SourceRevision::from_bytes(&disk_bytes);
+            if expected != &rev {
+                return Err(CoreError::new(
+                    ErrorCode::RevisionConflict,
+                    "文件已被外部修改，请先刷新后再移动",
+                )
+                .with_operation_id(req.operation_id)
+                .with_recoverable(true));
+            }
+            observed_revision = Some(rev);
+        }
+
+        if new_rel.eq_ignore_ascii_case(&old_rel) {
+            return Ok(MoveDocumentResponse {
+                source_id: existing_identity.map(|id| id.source_id),
+                old_relative_path: old_rel,
+                new_relative_path: new_rel,
+                new_revision: observed_revision,
+                created_dir: false,
+            });
+        }
+
+        let mut created_dir = false;
+        if !target_dir.is_empty() {
+            let target_dir_abs = resolve_within_vault(&vault.root_path, &target_dir, false)?;
+            match std::fs::symlink_metadata(&target_dir_abs) {
+                Ok(dir_meta) => {
+                    if !dir_meta.is_dir() || is_reparse_or_symlink(&dir_meta) {
+                        return Err(CoreError::new(
+                            ErrorCode::InvalidPath,
+                            format!("目标路径 `{target_dir}` 不是有效文件夹"),
+                        )
+                        .with_operation_id(req.operation_id));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !req.create_missing_dirs {
+                        return Err(CoreError::new(
+                            ErrorCode::NotFound,
+                            format!("目标文件夹不存在：{target_dir}"),
+                        )
+                        .with_operation_id(req.operation_id)
+                        .with_recoverable(true));
+                    }
+                    let mut cur = vault.root_path.clone();
+                    for seg in target_dir.split('/') {
+                        cur.push(seg);
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(seg_meta) => {
+                                if !seg_meta.is_dir() || is_reparse_or_symlink(&seg_meta) {
+                                    return Err(CoreError::new(
+                                        ErrorCode::InvalidPath,
+                                        format!("无法在 `{target_dir}` 创建目录：路径中存在同名文件或符号链接"),
+                                    )
+                                    .with_operation_id(req.operation_id));
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                std::fs::create_dir(&cur).map_err(|create_err| {
+                                    CoreError::new(
+                                        ErrorCode::PermissionDenied,
+                                        format!("创建目标目录 `{target_dir}` 失败: {create_err}"),
+                                    )
+                                    .with_operation_id(req.operation_id)
+                                    .with_recoverable(true)
+                                })?;
+                                created_dir = true;
+                            }
+                            Err(e) => {
+                                return Err(CoreError::new(
+                                    ErrorCode::SourceUnreadable,
+                                    format!("检查目标目录失败: {e}"),
+                                )
+                                .with_operation_id(req.operation_id));
+                            }
+                        }
+                    }
+                    let _ = resolve_within_vault(&vault.root_path, &target_dir, true)?;
+                }
+                Err(err) => {
+                    return Err(CoreError::new(
+                        ErrorCode::SourceUnreadable,
+                        format!("无法检查目标文件夹: {err}"),
+                    )
+                    .with_operation_id(req.operation_id));
+                }
+            }
+        }
+
+        let new_abs = resolve_within_vault(&vault.root_path, &new_rel, false)?;
+        if new_abs.exists() {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                format!("目标文件夹已存在同名文件：{new_rel}"),
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true));
+        }
+
+        rename_file_no_overwrite(&old_abs, &new_abs, false).map_err(|err| {
+            let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                ErrorCode::RevisionConflict
+            } else {
+                ErrorCode::PermissionDenied
+            };
+            CoreError::new(code, format!("移动文件失败: {err}"))
+                .with_operation_id(req.operation_id)
+                .with_recoverable(true)
+        })?;
+
+        let rev_for_db = observed_revision
+            .clone()
+            .or_else(|| {
+                existing_identity
+                    .as_ref()
+                    .and_then(|i| i.last_known_revision.clone())
+            })
+            .unwrap_or_else(|| {
+                std::fs::read(&new_abs)
+                    .map(|b| SourceRevision::from_bytes(&b))
+                    .unwrap_or_else(|_| SourceRevision::from_bytes(b""))
+            });
+
+        if let Some(ref identity) = existing_identity
+            && let Err(err) = self.state_db.rename_source_path(
+                req.vault_id,
+                identity.source_id,
+                &new_rel,
+                &rev_for_db,
+            )
+        {
+            let _ = rename_file_no_overwrite(&new_abs, &old_abs, false);
+            return Err(err.with_operation_id(req.operation_id));
+        }
+
+        if vault.kind == VaultKind::Memory && is_markdown_path(&new_rel) {
+            let mem_entry = existing_identity
+                .as_ref()
+                .and_then(|id| {
+                    self.state_db
+                        .get_memory_entry_by_source(id.source_id)
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    self.state_db
+                        .get_memory_entry_by_path(req.vault_id, &old_rel)
+                        .ok()
+                        .flatten()
+                });
+            if let Some(mem) = mem_entry {
+                let _ = self.state_db.rename_memory_entry(
+                    mem.memory_id,
+                    &new_rel,
+                    &mem.title,
+                    None,
+                    &rev_for_db,
+                );
+            }
+        }
+
+        info!(
+            vault_id = %req.vault_id,
+            from = %old_rel,
+            to = %new_rel,
+            created_dir,
+            "moved document"
+        );
+        Ok(MoveDocumentResponse {
+            source_id: existing_identity.map(|id| id.source_id),
+            old_relative_path: old_rel,
+            new_relative_path: new_rel,
+            new_revision: observed_revision.or(Some(rev_for_db)),
+            created_dir,
+        })
+    }
+
+    fn merge_documents(
+        &self,
+        req: MergeDocumentsRequest,
+    ) -> Result<MergeDocumentsResponse, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        let source_rel = validate_relative_path(&req.source_relative_path, false)?;
+        let target_rel = validate_relative_path(&req.target_relative_path, false)?;
+
+        if source_rel.eq_ignore_ascii_case(&target_rel) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "不能将笔记合并到自身",
+            )
+            .with_operation_id(req.operation_id));
+        }
+        if !is_markdown_path(&source_rel) || !is_markdown_path(&target_rel) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持合并 Markdown 笔记（.md / .markdown）",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let source_abs = resolve_within_vault(&vault.root_path, &source_rel, true)?;
+        let target_abs = resolve_within_vault(&vault.root_path, &target_rel, true)?;
+
+        let source_meta = std::fs::symlink_metadata(&source_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取源笔记属性: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        let target_meta = std::fs::symlink_metadata(&target_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取目标笔记属性: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        if !source_meta.is_file()
+            || is_reparse_or_symlink(&source_meta)
+            || !target_meta.is_file()
+            || is_reparse_or_symlink(&target_meta)
+        {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "源笔记和目标笔记均须为普通文件（不支持目录或符号链接）",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let source_identity = self
+            .state_db
+            .get_or_create_source_identity(req.vault_id, &source_rel, None)?;
+        let target_identity = self
+            .state_db
+            .get_or_create_source_identity(req.vault_id, &target_rel, None)?;
+
+        let (first_id, second_id) = if source_identity.source_id.to_string()
+            <= target_identity.source_id.to_string()
+        {
+            (source_identity.source_id, target_identity.source_id)
+        } else {
+            (target_identity.source_id, source_identity.source_id)
+        };
+        let lock_first = self.source_mutex(first_id);
+        let _guard_first = lock_first.lock().map_err(|_| {
+            CoreError::new(ErrorCode::Internal, "source lock poisoned")
+                .with_operation_id(req.operation_id)
+        })?;
+        let lock_second = (second_id != first_id).then(|| self.source_mutex(second_id));
+        let _guard_second = match lock_second.as_ref() {
+            Some(lock) => Some(lock.lock().map_err(|_| {
+                CoreError::new(ErrorCode::Internal, "source lock poisoned")
+                    .with_operation_id(req.operation_id)
+            })?),
+            None => None,
+        };
+
+        let source_bytes = std::fs::read(&source_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取源笔记内容: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        let target_bytes = std::fs::read(&target_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取目标笔记内容: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+
+        let source_rev = SourceRevision::from_bytes(&source_bytes);
+        let target_rev = SourceRevision::from_bytes(&target_bytes);
+        if let Some(expected) = &req.expected_source_revision
+            && expected != &source_rev
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                "源笔记已被外部修改，请先刷新后再合并",
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true));
+        }
+        if let Some(expected) = &req.expected_target_revision
+            && expected != &target_rev
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                "目标笔记已被外部修改，请先刷新后再合并",
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true));
+        }
+
+        validate_document_size(source_bytes.len() as u64)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+        validate_document_size(target_bytes.len() as u64)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+
+        let source_decoded = decode_utf8_document(&source_bytes)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+        let target_decoded = decode_utf8_document(&target_bytes)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+        if !matches!(target_decoded.read_mode, DocumentReadMode::Editable) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "目标笔记当前处于只读保护状态（过大或混合换行），请先处理后再合并",
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true));
+        }
+
+        let merged_text = merge_markdown_contents(
+            &target_decoded.editor_text,
+            &source_decoded.editor_text,
+        );
+        let merged_bytes = encode_utf8_document(&merged_text, target_decoded.encoding, None)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+        validate_document_size(merged_bytes.len() as u64)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+        let new_target_rev = SourceRevision::from_bytes(&merged_bytes);
+
+        let _ = self.capture_document_snapshot_internal(
+            &vault.root_path,
+            req.vault_id,
+            target_identity.source_id,
+            &target_rel,
+            &target_rev,
+            &target_bytes,
+            "before_merge",
+            false,
+        );
+        let _ = self.capture_document_snapshot_internal(
+            &vault.root_path,
+            req.vault_id,
+            source_identity.source_id,
+            &source_rel,
+            &source_rev,
+            &source_bytes,
+            "before_merge",
+            false,
+        );
+
+        let target_parent = target_abs.parent().ok_or_else(|| {
+            CoreError::new(ErrorCode::InvalidPath, "目标笔记缺少父目录")
+                .with_operation_id(req.operation_id)
+        })?;
+        let tmp_path = target_parent.join(format!(".weftleaf-merge-{}.tmp", req.operation_id));
+        let bak_path = target_parent.join(format!(".weftleaf-merge-{}.bak", req.operation_id));
+        if let Err(err) = write_and_sync(&tmp_path, &merged_bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err
+                .with_operation_id(req.operation_id)
+                .with_recoverable(true));
+        }
+        if let Err(err) = replace_existing_file_with_backup(
+            &target_abs,
+            &tmp_path,
+            &bak_path,
+            req.operation_id,
+        ) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        match ReplacementBackup::read(&bak_path) {
+            Ok((backup, _)) => {
+                let _ = backup.remove();
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&bak_path);
+            }
+        }
+
+        let _ = self
+            .state_db
+            .update_source_revision(target_identity.source_id, &new_target_rev);
+        let _ = self
+            .state_db
+            .resolve_drafts_for_source(target_identity.source_id);
+
+        let (mut source_deleted, mut source_moved_to_trash) = (false, false);
+        if req.delete_source {
+            let clean_source = strip_verbatim_prefix(source_abs);
+            match move_file_to_trash(&clean_source) {
+                Ok(trashed) => {
+                    source_deleted = true;
+                    source_moved_to_trash = trashed;
+                    let _ = self
+                        .state_db
+                        .mark_source_deleted_by_path(req.vault_id, &source_rel);
+                    let _ = self
+                        .state_db
+                        .resolve_drafts_for_source(source_identity.source_id);
+                }
+                Err(err) => {
+                    warn!(
+                        vault_id = %req.vault_id,
+                        source = %source_rel,
+                        error = %err,
+                        "merged target successfully, but moving source note to trash failed"
+                    );
+                }
+            }
+        }
+
+        info!(
+            vault_id = %req.vault_id,
+            source = %source_rel,
+            target = %target_rel,
+            source_deleted,
+            "merged documents"
+        );
+        Ok(MergeDocumentsResponse {
+            target_source_id: target_identity.source_id,
+            target_relative_path: target_rel,
+            target_new_revision: new_target_rev,
+            target_updated_content: merged_text,
+            source_source_id: Some(source_identity.source_id),
+            source_relative_path: source_rel,
+            source_deleted,
+            source_moved_to_trash,
+        })
+    }
+
     fn delete_document(
         &self,
         req: DeleteDocumentRequest,
@@ -2866,6 +3535,332 @@ impl VaultStoragePort for LocalVaultStorage {
             source_id: existing_identity.map(|id| id.source_id),
             relative_path: rel,
             moved_to_trash,
+        })
+    }
+
+    fn list_document_history(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<DocumentHistoryResponse, CoreError> {
+        let vault = self.state_db.get_vault(vault_id)?;
+        let rel = validate_relative_path(relative_path, false)?;
+        let abs_path = resolve_within_vault(&vault.root_path, &rel, true)?;
+        let meta = std::fs::symlink_metadata(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取文档属性: {err}"),
+            )
+        })?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持查看普通文件的版本历史",
+            ));
+        }
+
+        let size_bytes = meta.len();
+        let file = File::open(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法打开文档读取历史: {err}"),
+            )
+        })?;
+        let disk_bytes = read_document_bytes(file)?;
+        let current_revision = SourceRevision::from_bytes(&disk_bytes);
+        let identity = self.state_db.get_or_create_source_identity(
+            vault_id,
+            &rel,
+            Some(&current_revision),
+        )?;
+        let (current_content, read_only) = match decode_utf8_document(&disk_bytes) {
+            Ok(decoded) => (
+                decoded.editor_text,
+                !matches!(decoded.read_mode, DocumentReadMode::Editable),
+            ),
+            Err(_) => (String::new(), true),
+        };
+        let snapshots = self.state_db.list_document_snapshots(
+            vault_id,
+            identity.source_id,
+            MAX_DOCUMENT_SNAPSHOTS_PER_SOURCE,
+        )?;
+        Ok(DocumentHistoryResponse {
+            vault_id,
+            source_id: identity.source_id,
+            relative_path: rel,
+            current_revision,
+            current_content,
+            current_size_bytes: size_bytes,
+            read_only,
+            snapshots,
+        })
+    }
+
+    fn read_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    ) -> Result<DocumentSnapshotDetail, CoreError> {
+        let vault = self.state_db.get_vault(vault_id)?;
+        let Some((summary, snapshot_path_str)) =
+            self.state_db.get_document_snapshot(vault_id, snapshot_id)?
+        else {
+            return Err(CoreError::new(
+                ErrorCode::NotFound,
+                format!("未找到版本快照：{snapshot_id}"),
+            ));
+        };
+
+        let history_root = Self::ensure_history_dir(&vault.root_path)?;
+        let canon_history = canonicalize_vault_root(&history_root)?;
+        let snap_abs = PathBuf::from(&snapshot_path_str);
+        let canon_snap = strip_verbatim_prefix(std::fs::canonicalize(&snap_abs).map_err(|err| {
+            CoreError::new(
+                ErrorCode::NotFound,
+                format!("版本快照文件已缺失或不可读: {err}"),
+            )
+        })?);
+        if !path_is_within_root(&canon_snap, &canon_history) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "版本快照路径超出允许的历史目录边界",
+            ));
+        }
+
+        let bytes = std::fs::read(&canon_snap).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("读取版本快照失败: {err}"),
+            )
+        })?;
+        let decoded = decode_utf8_document(&bytes)?;
+        Ok(DocumentSnapshotDetail {
+            summary,
+            content: decoded.editor_text,
+        })
+    }
+
+    fn create_document_snapshot(
+        &self,
+        req: CreateDocumentSnapshotRequest,
+    ) -> Result<DocumentSnapshotSummary, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        let rel = validate_relative_path(&req.relative_path, false)?;
+        let abs_path = resolve_within_vault(&vault.root_path, &rel, true)?;
+        let meta = std::fs::symlink_metadata(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取文档属性: {err}"),
+            )
+        })?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持为普通文件创建版本快照",
+            ));
+        }
+        let file = File::open(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法打开文档创建快照: {err}"),
+            )
+        })?;
+        let disk_bytes = read_document_bytes(file)?;
+        let revision = SourceRevision::from_bytes(&disk_bytes);
+        let identity = self
+            .state_db
+            .get_or_create_source_identity(req.vault_id, &rel, Some(&revision))?;
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("manual");
+        let Some(summary) = self.capture_document_snapshot_internal(
+            &vault.root_path,
+            req.vault_id,
+            identity.source_id,
+            &rel,
+            &revision,
+            &disk_bytes,
+            reason,
+            false,
+        )?
+        else {
+            return Err(CoreError::new(
+                ErrorCode::TooLarge,
+                "文件超过版本快照大小限制，无法创建快照",
+            ));
+        };
+        Ok(summary)
+    }
+
+    fn restore_document_snapshot(
+        &self,
+        req: RestoreDocumentSnapshotRequest,
+    ) -> Result<RestoreDocumentSnapshotResponse, CoreError> {
+        let vault = self.state_db.get_vault(req.vault_id)?;
+        let rel = validate_relative_path(&req.relative_path, false)?;
+        let abs_path = resolve_within_vault(&vault.root_path, &rel, true)?;
+        let meta = std::fs::symlink_metadata(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("无法读取文档属性: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "仅支持恢复普通文件的历史版本",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let Some((snap_summary, snapshot_path_str)) =
+            self.state_db
+                .get_document_snapshot(req.vault_id, req.snapshot_id)?
+        else {
+            return Err(CoreError::new(
+                ErrorCode::NotFound,
+                format!("未找到版本快照：{}", req.snapshot_id),
+            )
+            .with_operation_id(req.operation_id));
+        };
+
+        let history_root = Self::ensure_history_dir(&vault.root_path)?;
+        let canon_history = canonicalize_vault_root(&history_root)?;
+        let canon_snap = strip_verbatim_prefix(
+            std::fs::canonicalize(Path::new(&snapshot_path_str)).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::NotFound,
+                    format!("版本快照文件已缺失或不可读: {err}"),
+                )
+                .with_operation_id(req.operation_id)
+            })?,
+        );
+        if !path_is_within_root(&canon_snap, &canon_history) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "版本快照路径超出允许的历史目录边界",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let identity = self
+            .state_db
+            .get_or_create_source_identity(req.vault_id, &rel, None)?;
+        if snap_summary.source_id != identity.source_id {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "所选版本快照不属于当前文档",
+            )
+            .with_operation_id(req.operation_id));
+        }
+
+        let lock = self.source_mutex(identity.source_id);
+        let _guard = lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::Internal, "source lock poisoned")
+                .with_operation_id(req.operation_id)
+        })?;
+
+        let current_bytes = std::fs::read(&abs_path).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("读取当前文档内容失败: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        let current_rev = SourceRevision::from_bytes(&current_bytes);
+        if let Some(expected) = &req.expected_revision
+            && expected != &current_rev
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                "当前文档已被外部修改，请先刷新后再恢复历史版本",
+            )
+            .with_operation_id(req.operation_id)
+            .with_recoverable(true));
+        }
+
+        let snapshot_bytes = std::fs::read(&canon_snap).map_err(|err| {
+            CoreError::new(
+                ErrorCode::SourceUnreadable,
+                format!("读取版本快照失败: {err}"),
+            )
+            .with_operation_id(req.operation_id)
+        })?;
+        let decoded = decode_utf8_document(&snapshot_bytes)
+            .map_err(|err| err.with_operation_id(req.operation_id))?;
+        let new_rev = SourceRevision::from_bytes(&snapshot_bytes);
+
+        let backup_snapshot_id = if current_rev != new_rev {
+            self.capture_document_snapshot_internal(
+                &vault.root_path,
+                req.vault_id,
+                identity.source_id,
+                &rel,
+                &current_rev,
+                &current_bytes,
+                "before_restore",
+                false,
+            )
+            .ok()
+            .flatten()
+            .map(|s| s.snapshot_id)
+        } else {
+            None
+        };
+
+        if current_rev != new_rev {
+            let parent = abs_path.parent().ok_or_else(|| {
+                CoreError::new(ErrorCode::InvalidPath, "目标文件缺少父目录")
+                    .with_operation_id(req.operation_id)
+            })?;
+            let tmp_path = parent.join(format!(".weftleaf-restore-{}.tmp", req.operation_id));
+            let bak_path = parent.join(format!(".weftleaf-restore-{}.bak", req.operation_id));
+            if let Err(err) = write_and_sync(&tmp_path, &snapshot_bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err
+                    .with_operation_id(req.operation_id)
+                    .with_recoverable(true));
+            }
+            if let Err(err) = replace_existing_file_with_backup(
+                &abs_path,
+                &tmp_path,
+                &bak_path,
+                req.operation_id,
+            ) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            match ReplacementBackup::read(&bak_path) {
+                Ok((backup, _)) => {
+                    let _ = backup.remove();
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&bak_path);
+                }
+            }
+            let _ = self
+                .state_db
+                .update_source_revision(identity.source_id, &new_rev);
+            let _ = self.state_db.resolve_drafts_for_source(identity.source_id);
+        }
+
+        info!(
+            vault_id = %req.vault_id,
+            relative_path = %rel,
+            snapshot_id = %req.snapshot_id,
+            "restored document snapshot"
+        );
+        Ok(RestoreDocumentSnapshotResponse {
+            source_id: identity.source_id,
+            relative_path: rel,
+            new_revision: new_rev,
+            restored_content: decoded.editor_text,
+            backup_snapshot_id,
         })
     }
 
@@ -7100,5 +8095,216 @@ mod tests {
         assert_eq!(dup_only.total_analyzed_attachments, 3);
         assert_eq!(dup_only.entries.len(), 2);
         assert!(dup_only.entries.iter().all(|e| e.duplicate_group_size > 1));
+    }
+
+    #[test]
+    fn move_document_supports_subfolders_dir_creation_conflict_and_preserves_source_id() {
+        let (_dir, storage, vault) = make_storage();
+        let created = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "inbox/draft.md".to_string(),
+                content: "# Draft\n\nBody".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+
+        let dirs = storage.list_vault_directories(vault.vault_id).unwrap();
+        assert_eq!(dirs, vec!["".to_string(), "inbox".to_string()]);
+
+        let missing_err = storage
+            .move_document(MoveDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "inbox/draft.md".to_string(),
+                target_dir: "Archive/2026".to_string(),
+                expected_revision: Some(created.revision.clone()),
+                create_missing_dirs: false,
+                operation_id: OperationId::new(),
+            })
+            .unwrap_err();
+        assert_eq!(missing_err.code, ErrorCode::NotFound);
+
+        let moved = storage
+            .move_document(MoveDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "inbox/draft.md".to_string(),
+                target_dir: "Archive/2026".to_string(),
+                expected_revision: Some(created.revision.clone()),
+                create_missing_dirs: true,
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+        assert_eq!(moved.source_id, Some(created.source_id));
+        assert_eq!(moved.new_relative_path, "Archive/2026/draft.md");
+        assert!(moved.created_dir);
+
+        storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "draft.md".to_string(),
+                content: "# Root Draft".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+        let conflict = storage
+            .move_document(MoveDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "Archive/2026/draft.md".to_string(),
+                target_dir: String::new(),
+                expected_revision: None,
+                create_missing_dirs: false,
+                operation_id: OperationId::new(),
+            })
+            .unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::RevisionConflict);
+
+        let illegal = storage
+            .move_document(MoveDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "Archive/2026/draft.md".to_string(),
+                target_dir: ".weftleaf/history".to_string(),
+                expected_revision: None,
+                create_missing_dirs: true,
+                operation_id: OperationId::new(),
+            })
+            .unwrap_err();
+        assert_eq!(illegal.code, ErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn merge_documents_preserves_target_encoding_creates_snapshot_and_handles_self_merge() {
+        let (_dir, storage, vault) = make_storage();
+        let target_path = PathBuf::from(&vault.root_path).join("target.md");
+        let mut target_raw = vec![0xEF, 0xBB, 0xBF];
+        target_raw.extend_from_slice(b"# Target\r\n\r\nLine 1\r\n");
+        std::fs::write(&target_path, &target_raw).unwrap();
+
+        let source_doc = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "source.md".to_string(),
+                content: "# Source\n\nMerged body".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+
+        let self_err = storage
+            .merge_documents(MergeDocumentsRequest {
+                vault_id: vault.vault_id,
+                source_relative_path: "target.md".to_string(),
+                target_relative_path: "target.md".to_string(),
+                expected_source_revision: None,
+                expected_target_revision: None,
+                delete_source: false,
+                operation_id: OperationId::new(),
+            })
+            .unwrap_err();
+        assert_eq!(self_err.code, ErrorCode::InvalidPath);
+
+        let merged = storage
+            .merge_documents(MergeDocumentsRequest {
+                vault_id: vault.vault_id,
+                source_relative_path: "source.md".to_string(),
+                target_relative_path: "target.md".to_string(),
+                expected_source_revision: Some(source_doc.revision.clone()),
+                expected_target_revision: None,
+                delete_source: false,
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+        assert!(!merged.source_deleted);
+        assert_eq!(
+            merged.target_updated_content,
+            "# Target\n\nLine 1\n\n# Source\n\nMerged body"
+        );
+        let disk_after = std::fs::read(&target_path).unwrap();
+        assert!(disk_after.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(disk_after.windows(2).any(|w| w == b"\r\n"));
+
+        let history = storage
+            .list_document_history(vault.vault_id, "target.md")
+            .unwrap();
+        assert_eq!(history.snapshots.len(), 1);
+        assert_eq!(history.snapshots[0].reason, "before_merge");
+    }
+
+    #[test]
+    fn version_history_captures_auto_save_follows_move_and_restores_with_backup() {
+        let (_dir, storage, vault) = make_storage();
+        let created = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "note.md".to_string(),
+                content: "# V1\n\nInitial".to_string(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: false,
+            })
+            .unwrap();
+
+        let SaveDocumentOutcome::Saved {
+            new_revision: v2_rev,
+            ..
+        } = storage
+            .save_document(SaveDocumentRequest {
+                vault_id: vault.vault_id,
+                source_id: created.source_id,
+                expected_revision: created.revision.clone(),
+                content: "# V2\n\nEdited".to_string(),
+                encoding: created.encoding,
+                operation_id: OperationId::new(),
+                options: Default::default(),
+            })
+            .unwrap()
+        else {
+            panic!("expected Saved outcome");
+        };
+
+        storage
+            .move_document(MoveDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "note.md".to_string(),
+                target_dir: "Moved".to_string(),
+                expected_revision: Some(v2_rev.clone()),
+                create_missing_dirs: true,
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+
+        let history = storage
+            .list_document_history(vault.vault_id, "Moved/note.md")
+            .unwrap();
+        assert_eq!(history.snapshots.len(), 1);
+        assert_eq!(history.snapshots[0].reason, "auto_save");
+        assert_eq!(history.current_content, "# V2\n\nEdited");
+
+        let detail = storage
+            .read_document_snapshot(vault.vault_id, history.snapshots[0].snapshot_id)
+            .unwrap();
+        assert_eq!(detail.content, "# V1\n\nInitial");
+
+        let restored = storage
+            .restore_document_snapshot(RestoreDocumentSnapshotRequest {
+                vault_id: vault.vault_id,
+                relative_path: "Moved/note.md".to_string(),
+                snapshot_id: history.snapshots[0].snapshot_id,
+                expected_revision: Some(v2_rev),
+                operation_id: OperationId::new(),
+            })
+            .unwrap();
+        assert_eq!(restored.restored_content, "# V1\n\nInitial");
+        assert!(restored.backup_snapshot_id.is_some());
+
+        let after_history = storage
+            .list_document_history(vault.vault_id, "Moved/note.md")
+            .unwrap();
+        assert_eq!(after_history.snapshots.len(), 2);
+        assert_eq!(after_history.snapshots[0].reason, "before_restore");
+        let backup_detail = storage
+            .read_document_snapshot(vault.vault_id, after_history.snapshots[0].snapshot_id)
+            .unwrap();
+        assert_eq!(backup_detail.content, "# V2\n\nEdited");
     }
 }

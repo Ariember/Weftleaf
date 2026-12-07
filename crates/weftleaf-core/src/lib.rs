@@ -40,10 +40,15 @@ pub use config::{
     UserConfig, normalize_favorite_relative_path,
 };
 pub use document::{
-    ApplyRemoteBytesOutcome, CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse,
-    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, OpenedDocument,
-    RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest,
-    RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest, validate_user_file_stem,
+    ApplyRemoteBytesOutcome, CreateDocumentRequest, CreateDocumentSnapshotRequest,
+    DOCUMENT_AUTO_SNAPSHOT_MIN_INTERVAL_MS, DeleteDocumentRequest, DeleteDocumentResponse,
+    DocumentExternalState, DocumentHistoryResponse, DocumentReadMode, DocumentSnapshotDetail,
+    DocumentSnapshotSummary, DocumentWriteOptions, MAX_DOCUMENT_SNAPSHOTS_PER_SOURCE,
+    MergeDocumentsRequest, MergeDocumentsResponse, MoveDocumentRequest, MoveDocumentResponse,
+    OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
+    RenameDocumentRequest, RenameDocumentResponse, RestoreDocumentSnapshotRequest,
+    RestoreDocumentSnapshotResponse, SaveDocumentOutcome, SaveDocumentRequest,
+    validate_relative_folder_path, validate_user_file_stem,
 };
 pub use error::{CoreError, ErrorCode};
 pub use file_preview::{

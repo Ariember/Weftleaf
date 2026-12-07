@@ -5,9 +5,10 @@ use std::sync::Arc;
 use gpui_kit::{Image, ImageFormat};
 use weftleaf_core::{
     BufferRevision, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DocumentReadMode,
-    DocumentWriteOptions, ErrorCode, FilePreviewContent, ImageDimensions, LineEnding,
-    LocalImageFormat, OpenedDocument, OpenedFilePreview, OperationId, RecoveryDraftSummary,
-    ResolvedLinkTarget, SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, VaultId,
+    DocumentSnapshotSummary, DocumentWriteOptions, ErrorCode, FilePreviewContent, ImageDimensions,
+    LineEnding, LocalImageFormat, OpenedDocument, OpenedFilePreview, OperationId, QuickOpenItem,
+    RecoveryDraftSummary, ResolvedLinkTarget, SaveDocumentRequest, SnapshotId, SourceId,
+    SourceRevision, TextEncodingInfo, VaultId,
 };
 
 use crate::icons::WeftleafIcon;
@@ -961,6 +962,51 @@ impl std::fmt::Debug for ImageLightboxState {
 }
 
 #[derive(Debug, Clone)]
+pub struct MoveDocumentModalState {
+    pub relative_path: String,
+    pub current_dir: String,
+    pub folders: Vec<String>,
+    pub selected: usize,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeNoteModalState {
+    pub source_relative_path: String,
+    pub candidates: Vec<QuickOpenItem>,
+    pub selected: usize,
+    pub delete_source: bool,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionHistoryViewMode {
+    Preview,
+    Diff,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionHistoryModalState {
+    pub relative_path: String,
+    pub current_revision: Option<SourceRevision>,
+    pub current_content: String,
+    pub read_only: bool,
+    pub snapshots: Vec<DocumentSnapshotSummary>,
+    pub selected_id: Option<SnapshotId>,
+    pub selected_content: Option<String>,
+    pub loading_list: bool,
+    pub loading_snapshot: bool,
+    pub busy: bool,
+    pub view_mode: VersionHistoryViewMode,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     QuickOpen,
     QuickCapture,
@@ -982,6 +1028,9 @@ pub enum ActiveOverlay {
         is_markdown: bool,
         error: Option<String>,
     },
+    MoveDocument(MoveDocumentModalState),
+    MergeNote(MergeNoteModalState),
+    VersionHistory(VersionHistoryModalState),
     ConfirmDeleteDocument {
         relative_path: String,
     },

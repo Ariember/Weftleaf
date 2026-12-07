@@ -8407,6 +8407,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "tokio",
  "tracing",

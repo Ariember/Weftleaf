@@ -231,6 +231,8 @@ pub struct WeftleafApp {
     pub(crate) command_input: Entity<InputState>,
     pub(crate) command_selected: usize,
     pub(crate) rename_modal_input: Entity<InputState>,
+    pub(crate) move_modal_input: Entity<InputState>,
+    pub(crate) merge_modal_input: Entity<InputState>,
     pub(crate) pdf_export_prefs: PdfExportPrefs,
     pub(crate) pdf_last_export_dir: Option<std::path::PathBuf>,
     pub(crate) pdf_export_seq: u64,
@@ -267,6 +269,7 @@ pub struct WeftleafApp {
     pub(crate) latest_ai_bindings_seq: u64,
     pub(crate) latest_sync_seq: u64,
     pub(crate) latest_inbox_seq: u64,
+    pub(crate) latest_doc_ops_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
@@ -281,6 +284,7 @@ pub struct WeftleafApp {
     _sidebar_filter_task: Option<Task<()>>,
     _tags_task: Option<Task<()>>,
     pub(crate) _doc_task: Option<Task<()>>,
+    pub(crate) _doc_ops_task: Option<Task<()>>,
     pub(crate) _file_op_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     pub(crate) _auto_save_task: Option<Task<()>>,
@@ -355,6 +359,12 @@ impl WeftleafApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令名称或快捷键筛选…"));
         let rename_modal_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的名称…"));
+        let move_modal_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("筛选文件夹，或输入新目录路径（如 归档/2026）…")
+        });
+        let merge_modal_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索要并入的目标笔记…"));
 
         let sidebar_filter_sub = cx.subscribe_in(
             &sidebar_filter_input,
@@ -519,6 +529,44 @@ impl WeftleafApp {
                         Some(ActiveOverlay::RenameDocument { .. })
                     ) {
                         view.confirm_rename_dialog(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let move_modal_sub = cx.subscribe_in(
+            &move_modal_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(ActiveOverlay::MoveDocument(state)) = view.active_overlay.as_mut() {
+                        state.selected = 0;
+                        state.error = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if matches!(view.active_overlay, Some(ActiveOverlay::MoveDocument(_))) {
+                        view.confirm_move_document_selected(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let merge_modal_sub = cx.subscribe_in(
+            &merge_modal_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if matches!(view.active_overlay, Some(ActiveOverlay::MergeNote(_))) {
+                        view.refresh_merge_note_candidates(window, cx);
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if matches!(view.active_overlay, Some(ActiveOverlay::MergeNote(_))) {
+                        view.confirm_merge_note_selected(window, cx);
                     }
                 }
                 _ => {}
@@ -708,6 +756,8 @@ impl WeftleafApp {
             command_input,
             command_selected: 0,
             rename_modal_input,
+            move_modal_input,
+            merge_modal_input,
             pdf_export_prefs: PdfExportPrefs::default(),
             pdf_last_export_dir: None,
             pdf_export_seq: 0,
@@ -738,6 +788,7 @@ impl WeftleafApp {
             latest_ai_bindings_seq: 0,
             latest_sync_seq: 0,
             latest_inbox_seq: 0,
+            latest_doc_ops_seq: 0,
             _graph_task: None,
             _status_task: None,
             _startup_task: None,
@@ -748,6 +799,7 @@ impl WeftleafApp {
             _sidebar_filter_task: None,
             _tags_task: None,
             _doc_task: None,
+            _doc_ops_task: None,
             _file_op_task: None,
             _save_task: None,
             _auto_save_task: None,
@@ -783,6 +835,8 @@ impl WeftleafApp {
                 search_sub,
                 command_sub,
                 rename_modal_sub,
+                move_modal_sub,
+                merge_modal_sub,
                 appearance_sub,
                 activation_sub,
                 bounds_sub,

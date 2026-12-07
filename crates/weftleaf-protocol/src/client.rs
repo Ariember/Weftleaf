@@ -7,25 +7,29 @@ use weftleaf_core::{
     ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
     AttachmentGovernanceSort, BacklinkEntry, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
     ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
-    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
-    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
-    ErrorCode, ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListInboxNotesRequest,
-    ListInboxNotesResponse, ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry,
-    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
-    MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
-    ProjectSummary, QuickOpenItem, QuickOpenRequest, ReadMemoryRequest, ReadMemoryResponse,
-    RecoveryDraftRequest, RecoveryDraftSummary, RelocateProjectRequest, RememberRequest,
-    RememberResponse, RenameDocumentRequest, RenameDocumentResponse, RequestId, ResolveLinkRequest,
-    ResolveSessionProjectRequest, ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest,
-    SourceId, SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
-    SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse,
-    UpdateMemoryRequest, UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId,
-    VaultKind, VaultSummary,
+    CreateAiClientRequest, CreateDocumentRequest, CreateDocumentSnapshotRequest,
+    CreateVaultRequest, CreatedAiClient, DaemonStatus, DeleteDocumentRequest,
+    DeleteDocumentResponse, DesktopUiIntent, DiagnosticsReport, DirectoryListing,
+    DocumentExternalState, DocumentHistoryResponse, DocumentSnapshotDetail,
+    DocumentSnapshotSummary, EnsureMemoryPartitionRequest, ErrorCode, ForgetMemoryRequest,
+    ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
+    IndexStatus, ListInboxNotesRequest, ListInboxNotesResponse, ListMemoriesRequest,
+    ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
+    MemoryScope, MemoryStorageStatus, MergeDocumentsRequest, MergeDocumentsResponse,
+    MoveDocumentRequest, MoveDocumentResponse, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
+    ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest, RecoveryDraftSummary,
+    RelocateProjectRequest, RememberRequest, RememberResponse, RenameDocumentRequest,
+    RenameDocumentResponse, RequestId, ResolveLinkRequest, ResolveSessionProjectRequest,
+    ResolvedLink, RestoreDocumentSnapshotRequest, RestoreDocumentSnapshotResponse,
+    RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse,
+    SessionProjectContext, SetMemoryProtectedRequest, SnapshotId, SourceId, SourceRevision,
+    SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest, SyncTriggerReport,
+    SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse, UpdateMemoryRequest,
+    UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -340,6 +344,123 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected DocumentRenamed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_vault_directories(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<Vec<String>, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListVaultDirectories { vault_id })
+            .await?
+        {
+            ServiceResponse::VaultDirectoriesListed(dirs) => Ok(dirs),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected VaultDirectoriesListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn move_document(
+        &mut self,
+        req: MoveDocumentRequest,
+    ) -> Result<MoveDocumentResponse, CoreError> {
+        match self.send_request(ServiceRequest::MoveDocument(req)).await? {
+            ServiceResponse::DocumentMoved(res) => Ok(*res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentMoved response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn merge_documents(
+        &mut self,
+        req: MergeDocumentsRequest,
+    ) -> Result<MergeDocumentsResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::MergeDocuments(req))
+            .await?
+        {
+            ServiceResponse::DocumentsMerged(res) => Ok(*res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentsMerged response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_document_history(
+        &mut self,
+        vault_id: VaultId,
+        relative_path: String,
+    ) -> Result<DocumentHistoryResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::ListDocumentHistory {
+                vault_id,
+                relative_path,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentHistoryListed(res) => Ok(*res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentHistoryListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn read_document_snapshot(
+        &mut self,
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    ) -> Result<DocumentSnapshotDetail, CoreError> {
+        match self
+            .send_request(ServiceRequest::ReadDocumentSnapshot {
+                vault_id,
+                snapshot_id,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotLoaded(res) => Ok(*res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentSnapshotLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn create_document_snapshot(
+        &mut self,
+        req: CreateDocumentSnapshotRequest,
+    ) -> Result<DocumentSnapshotSummary, CoreError> {
+        match self
+            .send_request(ServiceRequest::CreateDocumentSnapshot(req))
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotCreated(res) => Ok(res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentSnapshotCreated response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn restore_document_snapshot(
+        &mut self,
+        req: RestoreDocumentSnapshotRequest,
+    ) -> Result<RestoreDocumentSnapshotResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::RestoreDocumentSnapshot(req))
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotRestored(res) => Ok(*res),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected DocumentSnapshotRestored response, got {other:?}"),
             )),
         }
     }

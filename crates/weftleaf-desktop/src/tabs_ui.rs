@@ -1473,11 +1473,20 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup.item(
-            PopupMenuItem::new("将文件移动到...")
-                .icon(sized_icon(WeftleafIcon::FolderMove, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("将文件移动到...")
+                    .icon(sized_icon(WeftleafIcon::FolderMove, 14.0))
+                    .disabled(!has_vault_root)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_move_document_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
         {
             let app = app.clone();
             let rel = relative_path.clone();
@@ -1497,11 +1506,20 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup.item(
-            PopupMenuItem::new("将该笔记合并到...")
-                .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("将该笔记合并到...")
+                    .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
+                    .disabled(!is_md || !has_vault_root)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_merge_note_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
         {
             let app = app.clone();
             let rel = relative_path.clone();
@@ -1530,11 +1548,21 @@ impl WeftleafApp {
         );
 
         // ── Group 4: Version history ──
-        popup = popup.separator().item(
-            PopupMenuItem::new("打开版本历史")
-                .icon(sized_icon(WeftleafIcon::History, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            let can_history = has_vault_root && (is_md || weftleaf_core::is_canvas_path(&rel));
+            popup = popup.separator().item(
+                PopupMenuItem::new("打开版本历史")
+                    .icon(sized_icon(WeftleafIcon::History, 14.0))
+                    .disabled(!can_history)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_version_history_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
 
         // ── Group 5: OS integration ──
         popup = popup.separator();
@@ -1943,11 +1971,22 @@ impl WeftleafApp {
                 .icon(sized_icon(WeftleafIcon::Bookmark, 14.0))
                 .disabled(true),
         );
-        popup = popup.item(
-            PopupMenuItem::new("将该笔记合并到...")
-                .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel_merge = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("将该笔记合并到...")
+                    .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
+                    .disabled(!state.can_merge())
+                    .on_click(move |_, window, cx| {
+                        if let Some(rel) = rel_merge.clone() {
+                            let _ = app.update(cx, |view, cx| {
+                                view.open_merge_note_dialog(rel, window, cx);
+                            });
+                        }
+                    }),
+            );
+        }
         popup = popup.item(
             PopupMenuItem::new("增加笔记属性")
                 .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
@@ -2014,11 +2053,22 @@ impl WeftleafApp {
 
         // ── Section 7: History & Open Current Note Views ──
         popup = popup.separator();
-        popup = popup.item(
-            PopupMenuItem::new("打开版本历史")
-                .icon(sized_icon(WeftleafIcon::History, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel_hist = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("打开版本历史")
+                    .icon(sized_icon(WeftleafIcon::History, 14.0))
+                    .disabled(!state.can_open_version_history())
+                    .on_click(move |_, window, cx| {
+                        if let Some(rel) = rel_hist.clone() {
+                            let _ = app.update(cx, |view, cx| {
+                                view.open_version_history_dialog(rel, window, cx);
+                            });
+                        }
+                    }),
+            );
+        }
         if state.can_open_note_views() {
             popup = build_open_note_views_submenu(popup, app.clone(), Some(tab_id), window, cx);
         } else {
@@ -2233,11 +2283,20 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup.item(
-            PopupMenuItem::new("将文件移动到...")
-                .icon(sized_icon(WeftleafIcon::FolderMove, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
+                PopupMenuItem::new("将文件移动到...")
+                    .icon(sized_icon(WeftleafIcon::FolderMove, 14.0))
+                    .disabled(!state.can_move())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_move_document_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
         {
             let app = app.clone();
             let rel = state.relative_path.clone();
@@ -2252,17 +2311,25 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup
-            .item(
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.item(
                 PopupMenuItem::new("将该笔记合并到...")
                     .icon(sized_icon(WeftleafIcon::GitMerge, 14.0))
-                    .disabled(true),
-            )
-            .item(
-                PopupMenuItem::new("增加笔记属性")
-                    .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
-                    .disabled(true),
+                    .disabled(!state.can_merge())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_merge_note_dialog(rel.clone(), window, cx);
+                        });
+                    }),
             );
+        }
+        popup = popup.item(
+            PopupMenuItem::new("增加笔记属性")
+                .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
+                .disabled(true),
+        );
         {
             let app = app.clone();
             popup = popup.item(
@@ -2326,11 +2393,20 @@ impl WeftleafApp {
         }
 
         // ── Section 5: History & Open Current Note Views ──
-        popup = popup.separator().item(
-            PopupMenuItem::new("打开版本历史")
-                .icon(sized_icon(WeftleafIcon::History, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            let rel = state.relative_path.clone();
+            popup = popup.separator().item(
+                PopupMenuItem::new("打开版本历史")
+                    .icon(sized_icon(WeftleafIcon::History, 14.0))
+                    .disabled(!state.can_open_version_history())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_version_history_dialog(rel.clone(), window, cx);
+                        });
+                    }),
+            );
+        }
         popup = build_open_note_views_submenu(popup, app.clone(), None, window, cx);
 
         // ── Section 6: External Apps & Sidebar Reveal ──
@@ -2856,6 +2932,18 @@ impl TabContextMenuState {
     pub(crate) fn can_export_pdf(&self) -> bool {
         self.is_note && self.relative_path.is_some()
     }
+
+    pub(crate) fn can_merge(&self) -> bool {
+        self.is_note && self.relative_path.is_some() && self.vault_root.is_some()
+    }
+
+    pub(crate) fn can_open_version_history(&self) -> bool {
+        self.vault_root.is_some()
+            && self
+                .relative_path
+                .as_deref()
+                .is_some_and(|p| is_markdown_path(p) || weftleaf_core::is_canvas_path(p))
+    }
 }
 
 /// Extracts the editable stem of any vault file (stripping `.md`/`.markdown`/`.canvas` or last extension).
@@ -2945,6 +3033,20 @@ impl NoteMoreMenuState {
 
     pub(crate) fn can_export_pdf(&self) -> bool {
         !self.relative_path.is_empty()
+    }
+
+    pub(crate) fn can_move(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some()
+    }
+
+    pub(crate) fn can_merge(&self) -> bool {
+        !self.relative_path.is_empty()
+            && self.vault_root.is_some()
+            && is_markdown_path(&self.relative_path)
+    }
+
+    pub(crate) fn can_open_version_history(&self) -> bool {
+        !self.relative_path.is_empty() && self.vault_root.is_some()
     }
 }
 
@@ -3139,6 +3241,8 @@ mod tests {
         assert!(note_state.can_rename());
         assert!(note_state.can_delete());
         assert!(note_state.can_export_pdf());
+        assert!(note_state.can_merge());
+        assert!(note_state.can_open_version_history());
 
         let memory_note = TabContextMenuState {
             is_memory_vault: true,
@@ -3181,6 +3285,8 @@ mod tests {
         assert!(!empty_tab.can_rename());
         assert!(!empty_tab.can_delete());
         assert!(!empty_tab.can_export_pdf());
+        assert!(!empty_tab.can_merge());
+        assert!(!empty_tab.can_open_version_history());
 
         let exe_preview = TabContextMenuState {
             relative_path: Some("tools/demo.exe".to_string()),
@@ -3215,6 +3321,9 @@ mod tests {
         assert!(note.can_rename());
         assert!(note.can_delete());
         assert!(note.can_export_pdf());
+        assert!(note.can_move());
+        assert!(note.can_merge());
+        assert!(note.can_open_version_history());
 
         let mem_note = NoteMoreMenuState {
             is_memory_vault: true,

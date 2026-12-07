@@ -1,9 +1,17 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    BufferRevision, IndexState, LineEnding, OperationId, SourceId, SourceRevision,
+    BufferRevision, IndexState, LineEnding, OperationId, SnapshotId, SourceId, SourceRevision,
     TextEncodingInfo, VaultId,
 };
+
+/// Maximum number of local version-history snapshots retained per document source.
+pub const MAX_DOCUMENT_SNAPSHOTS_PER_SOURCE: usize = 50;
+
+/// Minimum interval (ms) between automatic pre-save snapshots once a document already has
+/// at least one recorded snapshot. Explicit milestones (first edit, before merge, before
+/// restore, manual) are always recorded immediately.
+pub const DOCUMENT_AUTO_SNAPSHOT_MIN_INTERVAL_MS: i64 = 15_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -223,6 +231,129 @@ pub struct DeleteDocumentResponse {
     pub moved_to_trash: bool,
 }
 
+/// Request to move a file to another folder inside the same vault without renaming its filename.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveDocumentRequest {
+    pub vault_id: VaultId,
+    pub relative_path: String,
+    /// Target vault-relative folder (`""` for vault root, or e.g. `"Notes/2026"`).
+    pub target_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<SourceRevision>,
+    #[serde(default)]
+    pub create_missing_dirs: bool,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveDocumentResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_revision: Option<SourceRevision>,
+    #[serde(default)]
+    pub created_dir: bool,
+}
+
+/// Request to merge a source Markdown note into the end of a target Markdown note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDocumentsRequest {
+    pub vault_id: VaultId,
+    pub source_relative_path: String,
+    pub target_relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_source_revision: Option<SourceRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<SourceRevision>,
+    /// When true, moves the merged source note to the OS Recycle Bin (or Memory Trash) after
+    /// the target note is durably written.
+    #[serde(default = "default_true")]
+    pub delete_source: bool,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDocumentsResponse {
+    pub target_source_id: SourceId,
+    pub target_relative_path: String,
+    pub target_new_revision: SourceRevision,
+    /// LF-normalized updated content of the target note so open editors can reload cleanly.
+    pub target_updated_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_source_id: Option<SourceId>,
+    pub source_relative_path: String,
+    pub source_deleted: bool,
+    pub source_moved_to_trash: bool,
+}
+
+/// Metadata summary of a persisted local document version snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentSnapshotSummary {
+    pub snapshot_id: SnapshotId,
+    pub vault_id: VaultId,
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub revision: SourceRevision,
+    pub size_bytes: u64,
+    pub reason: String,
+    pub created_at_ms: i64,
+}
+
+/// Response listing version history snapshots for a single vault document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentHistoryResponse {
+    pub vault_id: VaultId,
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub current_revision: SourceRevision,
+    /// Current LF-normalized document text for side-by-side / unified diff comparison.
+    pub current_content: String,
+    pub current_size_bytes: u64,
+    pub read_only: bool,
+    pub snapshots: Vec<DocumentSnapshotSummary>,
+}
+
+/// Decoded content of a single persisted version snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentSnapshotDetail {
+    pub summary: DocumentSnapshotSummary,
+    /// LF-normalized snapshot text.
+    pub content: String,
+}
+
+/// Request to create an explicit manual version snapshot of the current on-disk document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDocumentSnapshotRequest {
+    pub vault_id: VaultId,
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request to restore a document to a previous local version snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreDocumentSnapshotRequest {
+    pub vault_id: VaultId,
+    pub relative_path: String,
+    pub snapshot_id: SnapshotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<SourceRevision>,
+    pub operation_id: OperationId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreDocumentSnapshotResponse {
+    pub source_id: SourceId,
+    pub relative_path: String,
+    pub new_revision: SourceRevision,
+    /// LF-normalized restored document content so open editors can reload cleanly.
+    pub restored_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_snapshot_id: Option<SnapshotId>,
+}
+
 const MAX_USER_FILE_STEM_CHARS: usize = 120;
 
 const WINDOWS_RESERVED_STEMS: &[&str] = &[
@@ -259,6 +390,32 @@ pub fn validate_user_file_stem(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+/// Validates a user-entered vault-relative folder path (e.g. `""`, `"/"`, `"Notes/2026"`).
+/// Returns `""` for the vault root, or a normalized `/`-separated relative directory path.
+pub fn validate_relative_folder_path(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_matches('/');
+    if stripped.is_empty() || stripped == "." {
+        return Ok(String::new());
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            return Err("目录路径不能包含连续斜杠或空目录名");
+        }
+        if seg.eq_ignore_ascii_case(".weftleaf") || seg.eq_ignore_ascii_case(".git") {
+            return Err("不能移动到内部目录（.weftleaf / .git）");
+        }
+        let clean = validate_user_file_stem(seg)?;
+        parts.push(clean);
+    }
+    if parts.len() > 24 {
+        return Err("目录层级过深（最多 24 层）");
+    }
+    Ok(parts.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +438,21 @@ mod tests {
         assert!(validate_user_file_stem("..").is_err());
         assert!(validate_user_file_stem("CON").is_err());
         assert!(validate_user_file_stem("nul.txt").is_err());
+    }
+
+    #[test]
+    fn validate_relative_folder_path_normalizes_and_rejects_unsafe_segments() {
+        assert_eq!(validate_relative_folder_path("").unwrap(), "");
+        assert_eq!(validate_relative_folder_path(" / ").unwrap(), "");
+        assert_eq!(validate_relative_folder_path(".").unwrap(), "");
+        assert_eq!(
+            validate_relative_folder_path("  Notes\\2026/信息论  ").unwrap(),
+            "Notes/2026/信息论"
+        );
+        assert!(validate_relative_folder_path("../escape").is_err());
+        assert!(validate_relative_folder_path(".weftleaf/history").is_err());
+        assert!(validate_relative_folder_path(".git/objects").is_err());
+        assert!(validate_relative_folder_path("a//b").is_err());
+        assert!(validate_relative_folder_path("Notes/CON").is_err());
     }
 }

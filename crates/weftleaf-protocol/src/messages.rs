@@ -3,25 +3,29 @@ use weftleaf_core::{
     ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
     AttachmentGovernanceSort, BacklinkEntry, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
     ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
-    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
-    DaemonInstanceId, DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent,
-    DiagnosticsReport, DirectoryListing, DocumentExternalState, EnsureMemoryPartitionRequest,
-    ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse,
-    IndexRebuildReport, IndexStatus, ListInboxNotesRequest, ListInboxNotesResponse,
-    ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset,
-    LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail,
-    MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus, MoveMemoryRequest,
-    MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectSummary,
-    QuickOpenItem, QuickOpenRequest, ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest,
-    RecoveryDraftSummary, RelocateProjectRequest, RememberRequest, RememberResponse,
-    RenameDocumentRequest, RenameDocumentResponse, RequestId, ResolveLinkRequest,
-    ResolveSessionProjectRequest, ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse,
-    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
-    SearchNotesRequest, SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest,
-    SourceId, SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
-    SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse,
-    UpdateMemoryRequest, UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId,
-    VaultKind, VaultSummary,
+    CreateAiClientRequest, CreateDocumentRequest, CreateDocumentSnapshotRequest,
+    CreateVaultRequest, CreatedAiClient, DaemonInstanceId, DaemonStatus, DeleteDocumentRequest,
+    DeleteDocumentResponse, DesktopUiIntent, DiagnosticsReport, DirectoryListing,
+    DocumentExternalState, DocumentHistoryResponse, DocumentSnapshotDetail,
+    DocumentSnapshotSummary, EnsureMemoryPartitionRequest, ForgetMemoryRequest,
+    ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
+    IndexStatus, ListInboxNotesRequest, ListInboxNotesResponse, ListMemoriesRequest,
+    ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
+    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
+    MemoryScope, MemoryStorageStatus, MergeDocumentsRequest, MergeDocumentsResponse,
+    MoveDocumentRequest, MoveDocumentResponse, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
+    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
+    ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest, RecoveryDraftSummary,
+    RelocateProjectRequest, RememberRequest, RememberResponse, RenameDocumentRequest,
+    RenameDocumentResponse, RequestId, ResolveLinkRequest, ResolveSessionProjectRequest,
+    ResolvedLink, RestoreDocumentSnapshotRequest, RestoreDocumentSnapshotResponse,
+    RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest,
+    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse,
+    SessionProjectContext, SetMemoryProtectedRequest, SnapshotId, SourceId, SourceRevision,
+    SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest, SyncTriggerReport,
+    SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse, UpdateMemoryRequest,
+    UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
+    VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -145,6 +149,9 @@ pub enum ServiceRequest {
         #[serde(default)]
         limit: usize,
     },
+    ListVaultDirectories {
+        vault_id: VaultId,
+    },
     OpenDocument {
         vault_id: VaultId,
         relative_path: String,
@@ -152,7 +159,19 @@ pub enum ServiceRequest {
     CreateDocument(CreateDocumentRequest),
     SaveDocument(SaveDocumentRequest),
     RenameDocument(RenameDocumentRequest),
+    MoveDocument(MoveDocumentRequest),
+    MergeDocuments(MergeDocumentsRequest),
     DeleteDocument(DeleteDocumentRequest),
+    ListDocumentHistory {
+        vault_id: VaultId,
+        relative_path: String,
+    },
+    ReadDocumentSnapshot {
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    },
+    CreateDocumentSnapshot(CreateDocumentSnapshotRequest),
+    RestoreDocumentSnapshot(RestoreDocumentSnapshotRequest),
     SaveRecoveryDraft(RecoveryDraftRequest),
     CheckDocumentState {
         vault_id: VaultId,
@@ -314,16 +333,24 @@ impl ServiceRequest {
             Self::Health => CAPABILITY_HEALTH,
             Self::GetStatus => CAPABILITY_STATUS,
             Self::GetDiagnostics => CAPABILITY_DIAGNOSTICS,
-            Self::OpenVault { .. } | Self::ListVaults | Self::ListDirectory { .. } => {
-                CAPABILITY_VAULT
-            }
+            Self::OpenVault { .. }
+            | Self::ListVaults
+            | Self::ListDirectory { .. }
+            | Self::ListVaultDirectories { .. } => CAPABILITY_VAULT,
             Self::CreateVault(_) | Self::RemoveVault { .. } => CAPABILITY_VAULT_MANAGE,
             Self::OpenDocument { .. }
             | Self::CreateDocument(_)
             | Self::SaveDocument(_)
             | Self::CheckDocumentState { .. }
             | Self::ReadLocalImage { .. } => CAPABILITY_DOCUMENTS,
-            Self::RenameDocument(_) | Self::DeleteDocument(_) => CAPABILITY_DOCUMENT_MANAGE,
+            Self::RenameDocument(_)
+            | Self::MoveDocument(_)
+            | Self::MergeDocuments(_)
+            | Self::DeleteDocument(_)
+            | Self::ListDocumentHistory { .. }
+            | Self::ReadDocumentSnapshot { .. }
+            | Self::CreateDocumentSnapshot(_)
+            | Self::RestoreDocumentSnapshot(_) => CAPABILITY_DOCUMENT_MANAGE,
             Self::SaveRecoveryDraft(_)
             | Self::ListRecoveries { .. }
             | Self::ResolveRecoveries { .. }
@@ -393,11 +420,18 @@ pub enum ServiceResponse {
     VaultRemoved { vault_id: VaultId },
     VaultsListed(Vec<VaultSummary>),
     DirectoryListed(DirectoryListing),
+    VaultDirectoriesListed(Vec<String>),
     DocumentOpened(Box<OpenedDocument>),
     DocumentCreated(Box<OpenedDocument>),
     DocumentSaved(SaveDocumentOutcome),
     DocumentRenamed(Box<RenameDocumentResponse>),
+    DocumentMoved(Box<MoveDocumentResponse>),
+    DocumentsMerged(Box<MergeDocumentsResponse>),
     DocumentDeleted(DeleteDocumentResponse),
+    DocumentHistoryListed(Box<DocumentHistoryResponse>),
+    DocumentSnapshotLoaded(Box<DocumentSnapshotDetail>),
+    DocumentSnapshotCreated(DocumentSnapshotSummary),
+    DocumentSnapshotRestored(Box<RestoreDocumentSnapshotResponse>),
     RecoveryDraftSaved(RecoveryDraftSummary),
     DocumentStateChecked(DocumentExternalState),
     RecoveriesListed(Vec<RecoveryDraftSummary>),

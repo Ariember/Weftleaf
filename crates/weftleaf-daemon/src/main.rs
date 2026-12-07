@@ -1423,6 +1423,10 @@ fn dispatch_storage_request(
             let listing = storage.list_directory(vault_id, &relative_dir, offset, limit)?;
             Ok(ServiceResponse::DirectoryListed(listing))
         }
+        ServiceRequest::ListVaultDirectories { vault_id } => {
+            let dirs = storage.list_vault_directories(vault_id)?;
+            Ok(ServiceResponse::VaultDirectoriesListed(dirs))
+        }
         ServiceRequest::OpenDocument {
             vault_id,
             relative_path,
@@ -1500,6 +1504,63 @@ fn dispatch_storage_request(
             state.sync.notify_local_change(vault_id);
             Ok(ServiceResponse::DocumentRenamed(Box::new(res)))
         }
+        ServiceRequest::MoveDocument(move_req) => {
+            let vault_id = move_req.vault_id;
+            let res = storage.move_document(move_req)?;
+            if let Some(coord) = &state.indexer {
+                if !res
+                    .old_relative_path
+                    .eq_ignore_ascii_case(&res.new_relative_path)
+                {
+                    coord.enqueue_high_priority_path(vault_id, res.old_relative_path.clone());
+                }
+                coord.enqueue_high_priority_path(vault_id, res.new_relative_path.clone());
+            }
+            state.sync.notify_local_change(vault_id);
+            Ok(ServiceResponse::DocumentMoved(Box::new(res)))
+        }
+        ServiceRequest::MergeDocuments(mut merge_req) => {
+            let vault_id = merge_req.vault_id;
+            let want_delete_source = merge_req.delete_source;
+            let memory_source_id = if want_delete_source {
+                memory
+                    .list_memory_entries(&weftleaf_core::ListMemoryEntriesRequest {
+                        vault_id: Some(vault_id),
+                        ..Default::default()
+                    })
+                    .ok()
+                    .and_then(|entries| {
+                        entries
+                            .into_iter()
+                            .find(|e| {
+                                e.relative_path == merge_req.source_relative_path
+                                    || e.relative_path
+                                        .eq_ignore_ascii_case(&merge_req.source_relative_path)
+                            })
+                            .map(|e| e.memory_id)
+                    })
+            } else {
+                None
+            };
+            if memory_source_id.is_some() {
+                merge_req.delete_source = false;
+            }
+            let mut res = storage.merge_documents(merge_req)?;
+            if let Some(mem_id) = memory_source_id
+                && memory.trash_memory(mem_id).is_ok()
+            {
+                res.source_deleted = true;
+                res.source_moved_to_trash = true;
+            }
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(vault_id, res.target_relative_path.clone());
+                if res.source_deleted {
+                    coord.enqueue_high_priority_path(vault_id, res.source_relative_path.clone());
+                }
+            }
+            state.sync.notify_local_change(vault_id);
+            Ok(ServiceResponse::DocumentsMerged(Box::new(res)))
+        }
         ServiceRequest::DeleteDocument(delete_req) => {
             let vault_id = delete_req.vault_id;
             // For tracked Memory vault entries, route deletion through the Memory Trash so
@@ -1539,6 +1600,33 @@ fn dispatch_storage_request(
             }
             state.sync.notify_local_change(vault_id);
             Ok(ServiceResponse::DocumentDeleted(res))
+        }
+        ServiceRequest::ListDocumentHistory {
+            vault_id,
+            relative_path,
+        } => {
+            let res = storage.list_document_history(vault_id, &relative_path)?;
+            Ok(ServiceResponse::DocumentHistoryListed(Box::new(res)))
+        }
+        ServiceRequest::ReadDocumentSnapshot {
+            vault_id,
+            snapshot_id,
+        } => {
+            let res = storage.read_document_snapshot(vault_id, snapshot_id)?;
+            Ok(ServiceResponse::DocumentSnapshotLoaded(Box::new(res)))
+        }
+        ServiceRequest::CreateDocumentSnapshot(snap_req) => {
+            let res = storage.create_document_snapshot(snap_req)?;
+            Ok(ServiceResponse::DocumentSnapshotCreated(res))
+        }
+        ServiceRequest::RestoreDocumentSnapshot(restore_req) => {
+            let vault_id = restore_req.vault_id;
+            let res = storage.restore_document_snapshot(restore_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(vault_id, res.relative_path.clone());
+            }
+            state.sync.notify_local_change(vault_id);
+            Ok(ServiceResponse::DocumentSnapshotRestored(Box::new(res)))
         }
         ServiceRequest::SaveRecoveryDraft(draft_req) => {
             let summary = storage.save_recovery_draft(draft_req)?;

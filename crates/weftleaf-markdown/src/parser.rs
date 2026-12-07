@@ -324,10 +324,14 @@ impl MarkdownDocument {
         opts.insert(Options::ENABLE_SUPERSCRIPT);
         opts.insert(Options::ENABLE_SUBSCRIPT);
 
+        let prepared = crate::cjk_emphasis::CjkEmphasisPrepared::prepare(body);
         let mut builder = DocBuilder::new(input, bom_len, &line_index);
-        for (event, rel_range) in Parser::new_ext(body, opts).into_offset_iter() {
-            let abs_start = body_start + rel_range.start;
-            let abs_end = body_start + rel_range.end;
+        for (event, rel_range) in Parser::new_ext(prepared.as_str(), opts).into_offset_iter() {
+            let Some(event) = prepared.strip_event(event) else {
+                continue;
+            };
+            let abs_start = body_start + prepared.map_offset(rel_range.start);
+            let abs_end = body_start + prepared.map_offset(rel_range.end);
             builder.handle_event(event, abs_start, abs_end);
         }
 
@@ -2293,5 +2297,276 @@ $$
         // Verify the LaTeX AST keeps the formula as one horizontal Row (never splits vertically).
         let ast = crate::latex::parse_latex(formula);
         assert!(matches!(ast, crate::latex::MathNode::Row(ref items) if items.len() > 10));
+    }
+
+    #[test]
+    fn parses_cjk_strong_and_emphasis_across_punctuation_boundaries() {
+        // Exact user-reported case: fullwidth closing parenthesis before `**` followed by CJK.
+        let md = "用**预畸变双线性变换（Tustin 梯形离散）**构";
+        let doc = MarkdownDocument::parse(md);
+        assert_eq!(doc.blocks.len(), 1);
+        match &doc.blocks[0] {
+            Block::Paragraph { inlines, span, .. } => {
+                assert_eq!(
+                    inlines,
+                    &vec![
+                        Inline::Text("用".into()),
+                        Inline::Strong(vec![Inline::Text(
+                            "预畸变双线性变换（Tustin 梯形离散）".into()
+                        )]),
+                        Inline::Text("构".into()),
+                    ]
+                );
+                assert_eq!(span.slice(md), Some(md));
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+
+        // Opening punctuation, quotes, ASCII punctuation, and CJK punctuation adjacent to Latin.
+        let cases: &[(&str, Vec<Inline>)] = &[
+            (
+                "用**（Tustin）预畸变**构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Text("（Tustin）预畸变".into())]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+            (
+                "用**“重点”内容**构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Text("“重点”内容".into())]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+            (
+                "用**预畸变 (Tustin)**构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Text("预畸变 (Tustin)".into())]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+            (
+                "用**C++**构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Text("C++".into())]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+            (
+                "a**（中文）**b",
+                vec![
+                    Inline::Text("a".into()),
+                    Inline::Strong(vec![Inline::Text("（中文）".into())]),
+                    Inline::Text("b".into()),
+                ],
+            ),
+            (
+                "用**A（B）**构，再**C**看",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Text("A（B）".into())]),
+                    Inline::Text("构，再".into()),
+                    Inline::Strong(vec![Inline::Text("C".into())]),
+                    Inline::Text("看".into()),
+                ],
+            ),
+            (
+                "先**前面用**（说明）**后面构**完",
+                vec![
+                    Inline::Text("先".into()),
+                    Inline::Strong(vec![Inline::Text("前面用".into())]),
+                    Inline::Text("（说明）".into()),
+                    Inline::Strong(vec![Inline::Text("后面构".into())]),
+                    Inline::Text("完".into()),
+                ],
+            ),
+            (
+                "用*斜体（测试）*构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Emphasis(vec![Inline::Text("斜体（测试）".into())]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+            (
+                "用***粗斜体（测试）***构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Emphasis(vec![Inline::Strong(vec![Inline::Text(
+                        "粗斜体（测试）".into(),
+                    )])]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+            (
+                "用~~删除线（测试）~~构",
+                vec![
+                    Inline::Text("用".into()),
+                    Inline::Strikethrough(vec![Inline::Text("删除线（测试）".into())]),
+                    Inline::Text("构".into()),
+                ],
+            ),
+        ];
+
+        for (src, expected) in cases {
+            let parsed = MarkdownDocument::parse(src);
+            match &parsed.blocks[0] {
+                Block::Paragraph { inlines, span, .. } => {
+                    assert_eq!(inlines, expected, "mismatch for input: {src}");
+                    assert_eq!(span.slice(src), Some(*src), "bad span for input: {src}");
+                }
+                other => panic!("expected Paragraph for `{src}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_cjk_strong_wrapping_code_math_links_highlights_and_html() {
+        let code_doc = MarkdownDocument::parse("用**`code`**构");
+        assert!(matches!(
+            &code_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::InlineCode("code".into())]),
+                    Inline::Text("构".into()),
+                ]
+        ));
+
+        let math_doc = MarkdownDocument::parse("用**$H(s)$**构");
+        assert!(matches!(
+            &math_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Math("H(s)".into())]),
+                    Inline::Text("构".into()),
+                ]
+        ));
+
+        let hl_doc = MarkdownDocument::parse("用**==高亮==**构");
+        assert!(matches!(
+            &hl_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Highlight(vec![Inline::Text("高亮".into())])]),
+                    Inline::Text("构".into()),
+                ]
+        ));
+
+        let kbd_doc = MarkdownDocument::parse("用**<kbd>Ctrl</kbd>**构");
+        assert!(matches!(
+            &kbd_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::InlineCode("Ctrl".into())]),
+                    Inline::Text("构".into()),
+                ]
+        ));
+
+        let mark_doc = MarkdownDocument::parse("用**<mark>重点</mark>**构");
+        assert!(matches!(
+            &mark_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[
+                    Inline::Text("用".into()),
+                    Inline::Strong(vec![Inline::Highlight(vec![Inline::Text("重点".into())])]),
+                    Inline::Text("构".into()),
+                ]
+        ));
+
+        let link_doc = MarkdownDocument::parse("用**[链接](https://example.com/a)**构");
+        assert!(matches!(
+            &link_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if matches!(
+                    inlines.as_slice(),
+                    [
+                        Inline::Text(a),
+                        Inline::Strong(children),
+                        Inline::Text(b)
+                    ] if a == "用"
+                        && b == "构"
+                        && matches!(
+                            children.as_slice(),
+                            [Inline::Link { url, .. }] if url == "https://example.com/a"
+                        )
+                )
+        ));
+    }
+
+    #[test]
+    fn cjk_emphasis_preserves_escapes_code_math_ascii_and_exact_spans() {
+        // Escaped asterisks remain literal.
+        let esc = MarkdownDocument::parse(r"用\*\*预畸变（Tustin）\*\*构");
+        assert!(matches!(
+            &esc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[Inline::Text("用**预畸变（Tustin）**构".into())]
+        ));
+
+        // Inline code and fenced code blocks stay completely literal without leaked sentinels.
+        let code_md =
+            "行内 `用**预畸变（Tustin）**构`。\n\n```text\n用**预畸变（Tustin）**构\n```\n";
+        let code_doc = MarkdownDocument::parse(code_md);
+        assert!(matches!(
+            &code_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines.contains(&Inline::InlineCode("用**预畸变（Tustin）**构".into()))
+        ));
+        assert!(matches!(
+            &code_doc.blocks[1],
+            Block::CodeBlock { code, .. } if code == "用**预畸变（Tustin）**构\n"
+        ));
+
+        // Pure ASCII punctuation next to Latin preserves standard CommonMark behavior.
+        let ascii_doc = MarkdownDocument::parse("a*(b+c)*d");
+        assert!(matches!(
+            &ascii_doc.blocks[0],
+            Block::Paragraph { inlines, .. }
+                if inlines == &[Inline::Text("a*(b+c)*d".into())]
+        ));
+
+        // Existing Unicode noncharacter `\u{FDD0}` in user text is preserved verbatim.
+        let nonchar_md = "前缀\u{FDD0}用**预畸变（Tustin）**构";
+        let nonchar_doc = MarkdownDocument::parse(nonchar_md);
+        assert!(matches!(
+            &nonchar_doc.blocks[0],
+            Block::Paragraph { inlines, span, .. }
+                if inlines == &[
+                    Inline::Text("前缀\u{FDD0}用".into()),
+                    Inline::Strong(vec![Inline::Text("预畸变（Tustin）".into())]),
+                    Inline::Text("构".into()),
+                ] && span.slice(nonchar_md) == Some(nonchar_md)
+        ));
+
+        // Exact spans across BOM + CRLF + table cells containing CJK strong spans.
+        let table_md = "\u{feff}| 说明 |\r\n| --- |\r\n| 用**预畸变（Tustin）**构 |\r\n";
+        let table_doc = MarkdownDocument::parse(table_md);
+        match &table_doc.blocks[0] {
+            Block::Table {
+                rows, row_spans, ..
+            } => {
+                assert_eq!(
+                    row_spans[0][0].slice(table_md),
+                    Some("用**预畸变（Tustin）**构")
+                );
+                assert_eq!(
+                    rows[0][0],
+                    vec![
+                        Inline::Text("用".into()),
+                        Inline::Strong(vec![Inline::Text("预畸变（Tustin）".into())]),
+                        Inline::Text("构".into()),
+                    ]
+                );
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
     }
 }

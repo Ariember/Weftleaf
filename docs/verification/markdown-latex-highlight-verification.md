@@ -83,3 +83,29 @@
 | 验证项 | 状态 | 说明 |
 | --- | --- | --- |
 | Windows 真机 GPU 渲染视觉、超长公式 / 宽 Mermaid / 宽表格横向滚动条拖动与 `Shift+滚轮` / 触控板横滑手感、拖动滚动条不误触行内编辑、中文 IME 与 100%–200% 多档 DPI | **未验证** | 本轮未启动真实桌面窗口交互验证，需在 Windows 真机窗口中实测确认 |
+
+## CJK 友好强调解析修复验证（2026-12-06）
+
+### 根因与改动摘要
+
+- **根因**：`pulldown-cmark 0.13.6` 严格遵循 CommonMark 0.31.2 定界符左右贴靠规则，当 `**`/`*`/`***`/`~~` 内侧紧邻 Unicode 标点（如全角括号 `）`、`（`、引号、半角括号、`$`、`` ` `` 等）且外侧紧邻中文等非空白非标点字符时（例如 `用**预畸变双线性变换（Tustin 梯形离散）**构`），闭合或开启定界符判定为无效，导致原文 `**` 直接裸露且可能连带破坏同段后续加粗配对。
+- **修复实现**：
+  - 在 `crates/weftleaf-markdown/src/cjk_emphasis.rs` 与 `crates/weftleaf-core/src/cjk_emphasis.rs` 实现语法感知预处理 `CjkEmphasisPrepared`（无新增依赖，纯 ASCII 或不含 `*`/`~` 文档零分配快路径）：跳过围栏代码块、块级/行内数学公式、行内代码、HTML 注释/标签、链接目标与反斜杠转义，仅在符合 CJK 友好强调条件的定界符标点侧临时插入文档未使用的 Unicode 非字符哨兵（`U+FDD0..=U+FDEF`），在事件消费前剥离哨兵并丢弃纯哨兵空文本事件，同时通过有序偏移表将 `pulldown-cmark` 全部事件字节区间精确映射回原始 UTF-8 字节偏移。
+  - 同步接入 `weftleaf-markdown::MarkdownDocument::parse`（预览与就地编辑 `SourceSpan`）及 `weftleaf-core::markdown::{parse_markdown_with_base, extract_primary_heading}`（索引、标题提取、链接字节范围与预览模型）。
+
+### 实际执行的命令及结果
+
+| 命令 | 结果 | 摘要 |
+| --- | --- | --- |
+| `rustfmt --edition 2024 --check <6 个新增/改动 Rust 文件>` | 通过 | 格式零差异 |
+| `cargo test --locked -p weftleaf-markdown` | 通过 | **41/41 通过**（1 项 doc-test ignored；含新增 3 组 CJK 粗体/斜体/粗斜体/删除线、内联代码/公式/高亮/HTML/链接、转义/代码块/纯 ASCII 非回归/哨兵冲突与 BOM+CRLF 表格 `SourceSpan` 单测） |
+| `cargo test --locked -p weftleaf-core --features markdown-parser` | 通过 | **51/51 通过**（含新增 CJK 标题提取、段落加粗与 `[[双链]]` 精确原始字节范围单测） |
+| `cargo check --locked -p weftleaf-core` | 通过 | 未启用 `markdown-parser` 特性时零告警通过 |
+| `cargo clippy --locked -p weftleaf-markdown --all-targets -- -D warnings` | 通过 | 零 warning / 零 error |
+| `cargo clippy --locked -p weftleaf-core --all-features --all-targets -- -D warnings` | 通过 | 零 warning / 零 error |
+
+### 真机与交互验证状态
+
+| 验证项 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 真机预览渲染视觉（含 `用**预畸变双线性变换（Tustin 梯形离散）**构` 粗体字重显示）、点击就地编辑与 100%–200% 多档 DPI | **未验证** | 本轮通过单元测试验证 AST 与 `SourceSpan` 精确性，未启动真实桌面窗口截屏复核 |

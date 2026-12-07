@@ -24,6 +24,7 @@
 //!     .document_title("示例笔记")
 //! ```
 
+mod cjk_emphasis;
 pub mod code_block;
 pub mod hscroll;
 mod html;

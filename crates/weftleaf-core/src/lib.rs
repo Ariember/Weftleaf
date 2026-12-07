@@ -1,4 +1,6 @@
 pub mod canvas;
+#[cfg(feature = "markdown-parser")]
+mod cjk_emphasis;
 pub mod config;
 pub mod document;
 pub mod error;

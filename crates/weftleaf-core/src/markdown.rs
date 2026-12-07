@@ -249,10 +249,14 @@ pub fn parse_markdown_with_base(text: &str, byte_base: usize) -> ParsedMarkdown 
         &mut chunks,
     );
 
-    let parser = Parser::new_ext(body, opts).into_offset_iter();
+    let prepared = crate::cjk_emphasis::CjkEmphasisPrepared::prepare(body);
+    let parser = Parser::new_ext(prepared.as_str(), opts).into_offset_iter();
     for (event, rel_range) in parser {
-        let abs_start = body_start_byte + rel_range.start;
-        let abs_end = body_start_byte + rel_range.end;
+        let Some(event) = prepared.strip_event(event) else {
+            continue;
+        };
+        let abs_start = body_start_byte + prepared.map_offset(rel_range.start);
+        let abs_end = body_start_byte + prepared.map_offset(rel_range.end);
         builder.handle_event(event, abs_start, abs_end);
     }
 
@@ -297,9 +301,13 @@ pub fn extract_primary_heading(markdown: &str) -> Option<String> {
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_TASKLISTS);
 
+    let prepared = crate::cjk_emphasis::CjkEmphasisPrepared::prepare(body);
     let mut in_h1 = false;
     let mut text = String::new();
-    for event in Parser::new_ext(body, opts) {
+    for event in Parser::new_ext(prepared.as_str(), opts) {
+        let Some(event) = prepared.strip_event(event) else {
+            continue;
+        };
         match event {
             Event::Start(Tag::Heading {
                 level: HeadingLevel::H1,
@@ -1935,5 +1943,35 @@ mod tests {
         );
         // Blank title returns None.
         assert_eq!(replace_primary_heading("# 旧标题\n", "   "), None);
+    }
+
+    #[test]
+    fn parses_cjk_strong_emphasis_and_preserves_exact_link_byte_ranges() {
+        let doc = "# 用**预畸变（Tustin）**构\n\n用**预畸变双线性变换（Tustin 梯形离散）**构，参见**（核心）[[目标笔记]]**说明。\n";
+        let parsed = parse_markdown(doc);
+
+        assert_eq!(parsed.headings.len(), 1);
+        assert_eq!(parsed.headings[0].text, "用预畸变（Tustin）构");
+        assert_eq!(
+            extract_primary_heading(doc).as_deref(),
+            Some("用预畸变（Tustin）构")
+        );
+
+        match &parsed.preview.blocks[1] {
+            PreviewBlock::Paragraph { inlines, .. } => {
+                assert!(inlines.iter().any(|inline| matches!(
+                    inline,
+                    PreviewInline::Strong(children)
+                        if children == &[PreviewInline::Text(
+                            "预畸变双线性变换（Tustin 梯形离散）".into()
+                        )]
+                )));
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+
+        assert_eq!(parsed.links.len(), 1);
+        let range = parsed.links[0].link.range;
+        assert_eq!(&doc[range.start_byte..range.end_byte], "[[目标笔记]]");
     }
 }

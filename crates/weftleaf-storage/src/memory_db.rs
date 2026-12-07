@@ -517,6 +517,26 @@ impl StateDb {
         })
     }
 
+    pub fn get_memory_entry_by_path(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<Option<MemoryEntrySummary>, CoreError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                &format!(
+                    "{MEMORY_ENTRY_SELECT}
+                     WHERE m.vault_id = ?1 AND m.relative_path = ?2 AND m.status = 'active'
+                     LIMIT 1"
+                ),
+                params![vault_id.to_string(), relative_path],
+                parse_memory_entry_row,
+            )
+            .optional()
+            .map_err(map_sql_err)
+        })
+    }
+
     pub fn count_active_memory_entries(&self, vault_id: VaultId) -> Result<usize, CoreError> {
         self.with_conn(|conn| {
             let count: i64 = conn
@@ -624,6 +644,58 @@ impl StateDb {
                 ],
             )
             .map_err(map_sql_err)?;
+            Ok(())
+        })?;
+        self.get_memory_entry_by_id(memory_id)?
+            .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "memory entry not found"))
+    }
+
+    pub fn rename_memory_entry(
+        &self,
+        memory_id: MemoryId,
+        new_relative_path: &str,
+        new_title: &str,
+        new_description: Option<&str>,
+        current_revision: &SourceRevision,
+    ) -> Result<MemoryEntrySummary, CoreError> {
+        let now = now_unix_ms();
+        self.with_conn(|conn| {
+            if let Some(desc) = new_description {
+                conn.execute(
+                    "UPDATE memory_entries
+                     SET relative_path = ?1, title = ?2, description = ?3,
+                         author_kind = ?4, source_client_id = NULL,
+                         current_revision = ?5, updated_at_ms = ?6
+                     WHERE memory_id = ?7",
+                    params![
+                        new_relative_path,
+                        new_title,
+                        desc,
+                        MemoryAuthorKind::Human.as_str(),
+                        current_revision.as_str(),
+                        now,
+                        memory_id.to_string()
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            } else {
+                conn.execute(
+                    "UPDATE memory_entries
+                     SET relative_path = ?1, title = ?2,
+                         author_kind = ?3, source_client_id = NULL,
+                         current_revision = ?4, updated_at_ms = ?5
+                     WHERE memory_id = ?6",
+                    params![
+                        new_relative_path,
+                        new_title,
+                        MemoryAuthorKind::Human.as_str(),
+                        current_revision.as_str(),
+                        now,
+                        memory_id.to_string()
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
             Ok(())
         })?;
         self.get_memory_entry_by_id(memory_id)?

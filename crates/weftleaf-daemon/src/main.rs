@@ -1324,6 +1324,34 @@ fn dispatch_storage_request(
         }
         ServiceRequest::DeleteDocument(delete_req) => {
             let vault_id = delete_req.vault_id;
+            // For tracked Memory vault entries, route deletion through the Memory Trash so
+            // `memory_entries`, activity history, and the in-app Memory Recycle Bin stay in sync.
+            if let Ok(entries) = memory.list_memory_entries(&weftleaf_core::ListMemoryEntriesRequest {
+                vault_id: Some(vault_id),
+                ..Default::default()
+            }) {
+                let matched = entries
+                    .iter()
+                    .find(|e| e.relative_path == delete_req.relative_path)
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|e| e.relative_path.eq_ignore_ascii_case(&delete_req.relative_path))
+                    });
+                if let Some(entry) = matched {
+                    let trashed = memory.trash_memory(entry.memory_id)?;
+                    if let Some(coord) = &state.indexer {
+                        coord.enqueue_high_priority_path(vault_id, trashed.relative_path.clone());
+                    }
+                    return Ok(ServiceResponse::DocumentDeleted(
+                        weftleaf_core::DeleteDocumentResponse {
+                            source_id: Some(trashed.source_id),
+                            relative_path: trashed.relative_path,
+                            moved_to_trash: true,
+                        },
+                    ));
+                }
+            }
             let res = storage.delete_document(delete_req)?;
             if let Some(coord) = &state.indexer {
                 coord.enqueue_high_priority_path(vault_id, res.relative_path.clone());

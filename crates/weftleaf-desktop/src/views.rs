@@ -8,16 +8,16 @@ use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Selectable as _, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
-    ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, PinchEvent,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowControlArea,
-    canvas, div, img, px, relative, rgb,
+    Anchor, AnyElement, AppContext as _, Context, Div, DragMoveEvent, Entity, ExternalPaths,
+    FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, WindowControlArea, div, img, px, relative, rgb,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
@@ -36,23 +36,23 @@ use crate::ai_bindings_ui::AiBindingsState;
 use crate::canvas_state::CanvasSession;
 use crate::canvas_view::CanvasUiState;
 use crate::commands::{
-    CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseTab, CloseTabsToRight,
-    CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme, DecreaseFontSize,
-    DuplicateActiveNote, DuplicateTab, ExportPdf, FocusSidebarFilter, GlobalSearch,
+    CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseSplitPane, CloseTab,
+    CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme, DecreaseFontSize,
+    DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane, FocusSidebarFilter, GlobalSearch,
     IncreaseFontSize, InsertBlockquote, InsertBold, InsertBulletList, InsertCodeBlock,
     InsertHeading1, InsertHeading2, InsertHeading3, InsertHorizontalRule, InsertInlineCode,
     InsertItalic, InsertLink, InsertOrderedList, InsertStrikethrough, InsertTaskItem,
     InsertWikilink, InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline,
     InspectorTabProperties, InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview,
     ModeSource, ModeSplit, NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab,
-    OpenAiMemoryBindings, OpenSettings, OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem,
-    PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab,
-    ResetFontSize, RevealInExplorer, RevealInSidebar, SaveDocument, SidebarTabFavorites,
-    SidebarTabFiles, SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab,
-    ThemeDark, ThemeLight, ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers,
-    ToggleMermaidMode, ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar,
-    ToggleSoftWrap, ToggleVaultSwitcher, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi,
-    apply_keybindings, effective_shortcut_label_display,
+    OpenAiMemoryBindings, OpenInNewWindow, OpenSettings, OpenShortcutsSettings, OpenVaultDialog,
+    OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree,
+    ReloadActiveTab, ResetFontSize, RevealInExplorer, RevealInSidebar, SaveDocument,
+    SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight, SwitchDomainMemory,
+    SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight, ThemeSystem,
+    ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode, ToggleOutlineSearch,
+    TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap, ToggleVaultSwitcher,
+    TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi, apply_keybindings,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -61,7 +61,6 @@ use crate::icons::{
     WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, ribbon_icon_button,
     sized_icon, status_bar_icon_button, toolbar_icon_button,
 };
-use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::{InlineBlockEdit, InlineTitleEdit, InlineTitleSurface, note_file_stem};
 use crate::memory_ui::{MemoryGovernanceState, MemorySidebarView, WorkspaceDomain};
 use crate::outline::{
@@ -74,6 +73,8 @@ use crate::remote_image::RemoteImageFetcher;
 use crate::service_client::{DaemonSnapshot, ServiceClientHandle, missing_desktop_capabilities};
 use crate::settings_panel::SettingsViewState;
 use crate::sidebar_import::SidebarDropHover;
+use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitId, SplitLayout, WindowRegistry};
+use crate::split_panes_ui::TOP_TAB_BAR_HEIGHT;
 use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::tabs_ui::{build_note_copy_path, build_wikilink_text};
 use crate::theme::{
@@ -109,6 +110,10 @@ pub struct StartupOptions {
     pub mermaid_mode: Option<MermaidDisplayMode>,
     pub open_settings: bool,
     pub no_tray: bool,
+    /// When `true`, opens as a clean standalone popout window without sidebars/ribbon/status bar.
+    pub is_popout: bool,
+    /// When `true`, opens an explicit empty tab instead of auto-opening the first vault note.
+    pub open_empty_tab: bool,
 }
 
 pub struct WeftleafApp {
@@ -122,6 +127,9 @@ pub struct WeftleafApp {
     startup_mode_override: bool,
     startup_inspector_override: bool,
     no_tray: bool,
+    pub(crate) is_popout: bool,
+    open_empty_tab_on_start: bool,
+    pub(crate) external_sync_requested: bool,
     pub(crate) palette: WeftleafPalette,
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_tab: SidebarTab,
@@ -140,7 +148,11 @@ pub struct WeftleafApp {
     pub(crate) outline_search_open: bool,
     pub(crate) outline_filter_input: Entity<InputState>,
 
-    // Multi-tab workspace state
+    // Multi-tab & split-pane workspace state
+    pub(crate) split_layout: SplitLayout,
+    pub(crate) inactive_panes: HashMap<PaneId, PaneState>,
+    pub(crate) split_resizable_states: HashMap<SplitId, Entity<ResizableState>>,
+    pub(crate) active_source_mirror_scroll: ScrollHandle,
     pub(crate) tabs: TabManager,
     pub(crate) tab_bar_scroll: ScrollHandle,
 
@@ -532,6 +544,9 @@ impl WeftleafApp {
         });
 
         let bounds_sub = cx.observe_window_bounds(window, |view, window, cx| {
+            if view.is_popout {
+                return;
+            }
             let bounds = window.bounds();
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
@@ -565,7 +580,10 @@ impl WeftleafApp {
         let mut initial_tabs = TabManager::new();
         if startup.open_graph {
             initial_tabs.open_new_tab(TabTarget::Graph, initial_view_mode, initial_mermaid, true);
+        } else if startup.open_empty_tab {
+            initial_tabs.open_new_tab(TabTarget::Empty, initial_view_mode, initial_mermaid, true);
         }
+        let is_popout = startup.is_popout;
         let mut app = Self {
             focus_handle,
             service_client,
@@ -575,15 +593,18 @@ impl WeftleafApp {
             theme_preset,
             theme_override: startup.theme_override,
             startup_mode_override: startup.mode.is_some() || startup.open_graph,
-            startup_inspector_override: startup.inspector_open,
-            no_tray: startup.no_tray,
+            startup_inspector_override: startup.inspector_open || is_popout,
+            no_tray: startup.no_tray || is_popout,
+            is_popout,
+            open_empty_tab_on_start: startup.open_empty_tab,
+            external_sync_requested: false,
             palette,
-            sidebar_open: true,
+            sidebar_open: !is_popout,
             sidebar_tab: SidebarTab::Files,
             view_mode: initial_view_mode,
             graph_open: startup.open_graph,
             graph,
-            inspector_open: startup.inspector_open,
+            inspector_open: !is_popout && startup.inspector_open,
             inspector_tab: InspectorTab::Outline,
             inspector_scroll: ScrollHandle::new(),
             inspector_search_open: false,
@@ -594,6 +615,10 @@ impl WeftleafApp {
             outline_collapsed: HashSet::new(),
             outline_search_open: false,
             outline_filter_input,
+            split_layout: SplitLayout::new(),
+            inactive_panes: HashMap::new(),
+            split_resizable_states: HashMap::new(),
+            active_source_mirror_scroll: ScrollHandle::new(),
             tabs: initial_tabs,
             tab_bar_scroll: ScrollHandle::new(),
             vault: None,
@@ -730,6 +755,7 @@ impl WeftleafApp {
             ],
         };
 
+        WindowRegistry::register(cx.entity().downgrade(), cx);
         app.refresh_daemon_status(cx);
         app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
@@ -770,7 +796,9 @@ impl WeftleafApp {
                             window,
                             cx,
                         );
-                        view.sidebar_open = loaded.config.sidebar_open;
+                        if !view.is_popout {
+                            view.sidebar_open = loaded.config.sidebar_open;
+                        }
                         if !view.startup_mode_override {
                             view.view_mode =
                                 ViewMode::from_config_str(&loaded.config.default_view_mode);
@@ -804,12 +832,16 @@ impl WeftleafApp {
                     }
                 }
 
-                view.sync_daemon_tray_mode(cx);
+                if !view.is_popout {
+                    view.sync_daemon_tray_mode(cx);
+                }
                 if let Some(path) = vault_to_open {
                     view.open_vault_path(path, window, cx);
                 }
                 view.refresh_known_vaults(window, cx);
-                view.start_update_scheduler(window, cx);
+                if !view.is_popout {
+                    view.start_update_scheduler(window, cx);
+                }
                 cx.notify();
             });
         });
@@ -898,6 +930,7 @@ impl WeftleafApp {
                 view.service_client.shutdown();
                 let _ = view.maybe_launch_exit_update_installer(cx);
                 window.remove_window();
+                cx.quit();
             });
         });
         self._full_quit_task = Some(task);
@@ -1499,6 +1532,7 @@ impl WeftleafApp {
         });
         self.dismiss_inline_block_edit();
         self.reset_outline_for_document_switch(window, cx);
+        self.reset_split_panes();
         self.tabs.clear();
         self.graph_open = false;
         self.session = None;
@@ -1539,8 +1573,10 @@ impl WeftleafApp {
                             VaultKind::Memory => WorkspaceDomain::Memory,
                         };
                         view.memory_gov.clear();
-                        view.user_config.last_vault_path = Some(vault.root_path.clone());
-                        view.persist_user_config(cx);
+                        if !view.is_popout {
+                            view.user_config.last_vault_path = Some(vault.root_path.clone());
+                            view.persist_user_config(cx);
+                        }
                         view.vault = Some(vault);
                         view.current_dir.clear();
                         view.file_tree.reset();
@@ -1554,10 +1590,18 @@ impl WeftleafApp {
                         view.canvas_session = None;
                         view.canvas_ui.dismiss_all();
                         view.reset_outline_for_document_switch(window, cx);
+                        view.reset_split_panes();
                         view.tabs.clear();
                         if view.graph_open {
                             view.tabs.open_new_tab(
                                 TabTarget::Graph,
+                                view.view_mode,
+                                view.mermaid_preview_mode,
+                                true,
+                            );
+                        } else if view.open_empty_tab_on_start {
+                            view.tabs.open_new_tab(
+                                TabTarget::Empty,
                                 view.view_mode,
                                 view.mermaid_preview_mode,
                                 true,
@@ -1654,7 +1698,7 @@ impl WeftleafApp {
                             let explicit = std::mem::take(&mut view.pending_startup_files);
                             if !explicit.is_empty() {
                                 explicit
-                            } else if view.graph_open {
+                            } else if view.graph_open || view.open_empty_tab_on_start {
                                 Vec::new()
                             } else {
                                 listing
@@ -1856,7 +1900,7 @@ impl WeftleafApp {
 
     /// Renders the Obsidian-style large filename title at the top of the Source editor pane,
     /// matching Preview mode's big bold heading typography and supporting single-click inline rename.
-    fn render_source_document_title(
+    pub(crate) fn render_source_document_title(
         &self,
         session: &EditorSession,
         p: &WeftleafPalette,
@@ -3158,6 +3202,14 @@ impl WeftleafApp {
             self.flush_or_confirm_navigation(PendingNavigation::CloseWindow, window, cx);
             return false;
         }
+        if let Some(dirty_pane) = self.find_dirty_inactive_pane() {
+            self.activate_pane(dirty_pane, window, cx);
+            self.flush_or_confirm_navigation(PendingNavigation::CloseWindow, window, cx);
+            return false;
+        }
+        if self.is_popout {
+            return true;
+        }
         self.prepare_exit_update(&PendingNavigation::CloseWindow, window, cx)
             && self.maybe_launch_exit_update_installer(cx)
     }
@@ -3200,6 +3252,7 @@ impl WeftleafApp {
                 session.save_state = SaveState::Unsaved;
             }
         }
+        self.propagate_editor_dirty_to_other_panes(source_id, new_rev);
 
         if !is_composing {
             if self.user_config.recovery_drafts_enabled
@@ -3471,15 +3524,16 @@ impl WeftleafApp {
 
                         view.editor
                             .update_cached_revision(target_source, new_revision.clone());
-                        view.tabs.sync_saved_source(
+                        view.sync_saved_source_all_panes(
                             target_source,
                             &new_revision,
                             renamed_paths.as_ref().map(|(_, n)| n.as_str()),
+                            cx,
                         );
                         if let Some((old_rel, new_rel)) = renamed_paths {
                             view.current_dir = parent_dir(&new_rel).to_string();
                             view.history.rename_note(&old_rel, &new_rel);
-                            view.tabs.rename_note(&old_rel, &new_rel);
+                            view.propagate_rename_all_panes(&old_rel, &new_rel, cx);
                             view.rename_favorite_note(&old_rel, &new_rel, cx);
                             view.reveal_in_tree(&new_rel, true, window, cx);
                         }
@@ -3740,7 +3794,7 @@ impl WeftleafApp {
                                         view.dismiss_inline_block_edit();
                                         let reloaded_session = EditorSession::from_opened(reloaded);
                                         view.sync_active_tab_document(&reloaded_session);
-                                        view.tabs.sync_saved_source(source_id, &new_rev, None);
+                                        view.sync_saved_source_all_panes(source_id, &new_rev, None, cx);
                                         view.session = Some(reloaded_session);
                                         view.editor.reload_preserving_cursor(
                                             source_id, new_rev, &text, window, cx,
@@ -3832,7 +3886,29 @@ impl WeftleafApp {
                 self.close_tabs_to_right_now(anchor_id, window, cx)
             }
             PendingNavigation::CloseAllTabs => self.close_all_tabs_now(window, cx),
+            PendingNavigation::CloseSplitPane(pane_id) => {
+                self.close_pane_now(pane_id, window, cx);
+            }
+            PendingNavigation::OpenInNewWindow {
+                target,
+                view_mode,
+                mermaid_mode,
+                close_source,
+            } => {
+                self.open_target_in_new_window_now(
+                    target,
+                    view_mode,
+                    mermaid_mode,
+                    close_source,
+                    window,
+                    cx,
+                );
+            }
             PendingNavigation::CloseWindow | PendingNavigation::RestartAndInstall => {
+                if self.is_popout {
+                    window.remove_window();
+                    return;
+                }
                 self.pending_update_relaunch = matches!(nav, PendingNavigation::RestartAndInstall);
                 if self.maybe_launch_exit_update_installer(cx) {
                     window.remove_window();
@@ -3878,6 +3954,9 @@ impl WeftleafApp {
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.is_popout {
+            return;
+        }
         self.sidebar_open = !self.sidebar_open;
         self.user_config.sidebar_open = self.sidebar_open;
         self.persist_user_config(cx);
@@ -3885,10 +3964,16 @@ impl WeftleafApp {
     }
 
     pub(crate) fn is_inspector_visible(&self) -> bool {
-        !self.graph_open && self.inspector_open && (self.session.is_some() || self.vault.is_some())
+        !self.is_popout
+            && !self.graph_open
+            && self.inspector_open
+            && (self.session.is_some() || self.vault.is_some())
     }
 
     pub(crate) fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.is_popout {
+            return;
+        }
         self.inspector_open = !self.inspector_open;
         if self.inspector_open {
             // Always open on Outline by default, matching user expectation.
@@ -3957,11 +4042,9 @@ impl WeftleafApp {
         cx.notify();
     }
 
-    fn render_top_bar(
+    fn render_sidebar_header(
         &self,
         left_sidebar_progress: f32,
-        right_sidebar_progress: f32,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
@@ -3974,17 +4057,16 @@ impl WeftleafApp {
             format!("收藏（{fav_count}）")
         };
 
-        // ── Header segment above the ribbon + sidebar: toggle and sidebar tabs ──
         let left_sidebar_width = SIDEBAR_WIDTH * left_sidebar_progress;
         let left_sidebar_visible = left_sidebar_width >= 0.5;
         let header_width = RIBBON_WIDTH + left_sidebar_width;
         let header_tabs_opacity = ((left_sidebar_progress - 0.25) / 0.75).clamp(0.0, 1.0);
-        let sidebar_header = div()
+        div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
-            .h_full()
+            .h(px(TOP_TAB_BAR_HEIGHT))
             .w(px(header_width))
             .overflow_hidden()
             .bg(p.sidebar_bg)
@@ -4079,123 +4161,114 @@ impl WeftleafApp {
                                 .window_control_area(WindowControlArea::Drag),
                         ),
                 )
-            });
+            })
+    }
 
-        let controls_width = Self::window_controls_width(window);
-        let right_sidebar_width = RIGHT_SIDEBAR_WIDTH * right_sidebar_progress;
+    fn render_inspector_header(
+        &self,
+        right_sidebar_width: f32,
+        controls_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
         let inspector_header_full_width = (RIGHT_SIDEBAR_WIDTH - controls_width).max(0.0);
         let inspector_header_width = (right_sidebar_width - controls_width).max(0.0);
-        let inspector_header_visible = inspector_header_width >= 0.5;
         let inspector_tabs_opacity = if inspector_header_full_width > 0.0 {
             ((inspector_header_width / inspector_header_full_width - 0.15) / 0.85).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let inspector_header = inspector_header_visible.then(|| {
-            let mut tab_strip = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .pl(px(8.0))
-                .opacity(inspector_tabs_opacity);
 
-            for &tab in InspectorTab::ALL {
-                let is_active = self.inspector_tab == tab;
-                let tooltip = match tab {
-                    InspectorTab::Backlinks => {
-                        let count = self.note_metadata.as_ref().map_or(0, |m| m.backlinks.len());
-                        if count > 0 {
-                            format!("{}（{}）", tab.label(), count)
-                        } else {
-                            tab.label().to_string()
-                        }
-                    }
-                    InspectorTab::OutgoingLinks => {
-                        let count = self
-                            .note_metadata
-                            .as_ref()
-                            .map_or(0, |m| m.outgoing_links.len());
-                        if count > 0 {
-                            format!("{}（{}）", tab.label(), count)
-                        } else {
-                            tab.label().to_string()
-                        }
-                    }
-                    InspectorTab::Tags => {
-                        if self.vault_tags.is_empty() {
-                            tab.label().to_string()
-                        } else {
-                            format!("{}（{}）", tab.label(), self.vault_tags.len())
-                        }
-                    }
-                    InspectorTab::Properties | InspectorTab::Outline => tab.label().to_string(),
-                };
+        let mut tab_strip = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .pl(px(8.0))
+            .opacity(inspector_tabs_opacity);
 
-                tab_strip = tab_strip.child(
-                    compact_icon_button(tab.id(), tab.icon(), tooltip)
-                        .selected(is_active)
-                        .when(is_active, |b| b.text_color(p.icon_active))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.set_inspector_tab(tab, window, cx);
-                        })),
-                );
-            }
+        for &tab in InspectorTab::ALL {
+            let is_active = self.inspector_tab == tab;
+            let tooltip = match tab {
+                InspectorTab::Backlinks => {
+                    let count = self.note_metadata.as_ref().map_or(0, |m| m.backlinks.len());
+                    if count > 0 {
+                        format!("{}（{}）", tab.label(), count)
+                    } else {
+                        tab.label().to_string()
+                    }
+                }
+                InspectorTab::OutgoingLinks => {
+                    let count = self
+                        .note_metadata
+                        .as_ref()
+                        .map_or(0, |m| m.outgoing_links.len());
+                    if count > 0 {
+                        format!("{}（{}）", tab.label(), count)
+                    } else {
+                        tab.label().to_string()
+                    }
+                }
+                InspectorTab::Tags => {
+                    if self.vault_tags.is_empty() {
+                        tab.label().to_string()
+                    } else {
+                        format!("{}（{}）", tab.label(), self.vault_tags.len())
+                    }
+                }
+                InspectorTab::Properties | InspectorTab::Outline => tab.label().to_string(),
+            };
 
-            div()
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .h_full()
-                .w(px(inspector_header_width))
-                .overflow_hidden()
-                .bg(p.sidebar_bg)
-                .border_l_1()
-                .border_b_1()
-                .border_color(p.border)
-                .child(
+            tab_strip = tab_strip.child(
+                compact_icon_button(tab.id(), tab.icon(), tooltip)
+                    .selected(is_active)
+                    .when(is_active, |b| b.text_color(p.icon_active))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.set_inspector_tab(tab, window, cx);
+                    })),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .h(px(TOP_TAB_BAR_HEIGHT))
+            .w(px(right_sidebar_width))
+            .overflow_hidden()
+            .bg(p.sidebar_bg)
+            .border_l_1()
+            .border_b_1()
+            .border_color(p.border)
+            .when(inspector_header_width >= 0.5, |el| {
+                el.child(
                     div()
                         .flex()
                         .flex_row()
                         .flex_none()
                         .items_center()
                         .h_full()
-                        .w(px(inspector_header_full_width))
-                        .child(tab_strip)
+                        .w(px(inspector_header_width))
+                        .overflow_hidden()
                         .child(
                             div()
-                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
                                 .h_full()
-                                .window_control_area(WindowControlArea::Drag),
+                                .w(px(inspector_header_full_width))
+                                .child(tab_strip)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .window_control_area(WindowControlArea::Drag),
+                                ),
                         ),
                 )
-        });
-
-        let controls_bg = mix(p.tab_bar_bg(), p.sidebar_bg, right_sidebar_progress);
-        let window_controls_slot = (controls_width > 0.0).then(|| {
-            div()
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .h_full()
-                .bg(controls_bg)
-                .border_b_1()
-                .border_color(p.border)
-                .child(self.render_window_controls(window))
-        });
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(42.0))
-            .bg(p.tab_bar_bg())
-            .child(sidebar_header)
-            .child(self.render_workspace_tab_bar(window, cx))
-            .when_some(inspector_header, |el, header| el.child(header))
-            .when_some(window_controls_slot, |el, controls| el.child(controls))
+            })
     }
 
     /// Leftmost vertical icon column (ribbon) with global actions.
@@ -5139,7 +5212,7 @@ impl WeftleafApp {
         missing_desktop_capabilities(&self.daemon_capabilities)
     }
 
-    fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let mut stack = div().flex().flex_col().w_full().min_w_0().gap(px(6.0));
 
@@ -5303,6 +5376,10 @@ impl WeftleafApp {
                 PendingNavigation::CloseOtherTabs(_) => "关闭其他标签页".to_string(),
                 PendingNavigation::CloseTabsToRight(_) => "关闭右侧标签页".to_string(),
                 PendingNavigation::CloseAllTabs => "关闭全部标签页".to_string(),
+                PendingNavigation::CloseSplitPane(_) => "关闭当前分屏窗格".to_string(),
+                PendingNavigation::OpenInNewWindow { target, .. } => {
+                    format!("在新窗口中打开「{}」", target.display_title())
+                }
                 PendingNavigation::CloseWindow => "关闭窗口".to_string(),
                 PendingNavigation::FullQuit => "完全退出笺织".to_string(),
                 PendingNavigation::OpenGraph => "打开关系图谱".to_string(),
@@ -6001,7 +6078,7 @@ pub(crate) fn kbd_hint(keys: impl Into<SharedString>, p: WeftleafPalette) -> imp
         .child(keys.into())
 }
 
-fn shortcut_hint(
+pub(crate) fn shortcut_hint(
     keys: impl Into<SharedString>,
     label: &'static str,
     p: WeftleafPalette,
@@ -6076,12 +6153,6 @@ fn tree_hint(text: &'static str, p: WeftleafPalette) -> Div {
         .child(text)
 }
 
-impl Drop for WeftleafApp {
-    fn drop(&mut self) {
-        self.service_client.shutdown();
-    }
-}
-
 /// Width of the leftmost icon ribbon.
 pub(crate) const RIBBON_WIDTH: f32 = 48.0;
 /// Width of the file/tag sidebar panel.
@@ -6090,76 +6161,39 @@ pub(crate) const SIDEBAR_WIDTH: f32 = 256.0;
 impl Render for WeftleafApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
-        let show_preview = !self.graph_open
-            && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Split | ViewMode::Preview);
-        let show_editor = !self.graph_open
-            && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
-        let show_inspector = self.is_inspector_visible();
-        let left_sidebar_progress = transition(
-            "left-sidebar-open",
-            if self.sidebar_open { 1.0_f32 } else { 0.0_f32 },
-            motion::panel(),
-            window,
-            cx,
-        );
-        let right_sidebar_progress = transition(
-            "right-sidebar-open",
-            if show_inspector { 1.0_f32 } else { 0.0_f32 },
-            motion::panel(),
-            window,
-            cx,
-        );
+        let show_inspector = !self.is_popout && self.is_inspector_visible();
+        let left_sidebar_progress = if self.is_popout {
+            0.0_f32
+        } else {
+            transition(
+                "left-sidebar-open",
+                if self.sidebar_open { 1.0_f32 } else { 0.0_f32 },
+                motion::panel(),
+                window,
+                cx,
+            )
+        };
+        let right_sidebar_progress = if self.is_popout {
+            0.0_f32
+        } else {
+            transition(
+                "right-sidebar-open",
+                if show_inspector { 1.0_f32 } else { 0.0_f32 },
+                motion::panel(),
+                window,
+                cx,
+            )
+        };
         let left_sidebar_width = SIDEBAR_WIDTH * left_sidebar_progress;
         let left_sidebar_visible = left_sidebar_width >= 0.5;
         let right_sidebar_width = RIGHT_SIDEBAR_WIDTH * right_sidebar_progress;
         let right_sidebar_visible = right_sidebar_width >= 0.5;
 
-        let graph_pane = if self.graph_open {
-            Some(self.render_graph_workspace(window, cx))
-        } else {
-            None
-        };
-        let doc_has_mermaid = show_preview && self.active_doc_has_mermaid(cx);
-        let mermaid_mode = self.mermaid_preview_mode;
-        let preview_pane = if show_preview {
-            Some(self.render_preview_pane(window, cx))
-        } else {
-            None
-        };
-        let inspector_pane = if right_sidebar_visible {
-            Some(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .justify_start()
-                    .w(px(right_sidebar_width))
-                    .h_full()
-                    .overflow_hidden()
-                    .child(self.render_right_sidebar(cx)),
-            )
-        } else {
-            None
-        };
-        let canvas_open =
-            !self.graph_open && self.session.is_none() && self.canvas_session.is_some();
-        let canvas_pane = if canvas_open {
-            Some(self.render_canvas_workspace(window, cx))
-        } else {
-            None
-        };
-        let file_preview_pane = if !self.graph_open
-            && self.session.is_none()
-            && self.canvas_session.is_none()
-            && self.file_preview.is_some()
-        {
-            Some(self.render_file_preview_panel(cx))
-        } else {
-            None
-        };
+        let controls_width = Self::window_controls_width(window);
+        let reserved_top_right_controls_w = (controls_width - right_sidebar_width).max(0.0);
+        let controls_bg = mix(p.tab_bar_bg(), p.sidebar_bg, right_sidebar_progress);
+        let workspace_tree =
+            self.render_workspace_split_tree(reserved_top_right_controls_w, window, cx);
         let vault_switcher = self.render_vault_switcher_popover(cx);
         let overlay = self.render_active_overlay(window, cx);
 
@@ -6313,6 +6347,21 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &ModePreview, window, cx| {
                 view.set_view_mode(ViewMode::Preview, window, cx);
             }))
+            .on_action(cx.listener(|view, _: &SplitRight, window, cx| {
+                view.split_active_pane(SplitAxis::Horizontal, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SplitDown, window, cx| {
+                view.split_active_pane(SplitAxis::Vertical, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenInNewWindow, window, cx| {
+                view.open_active_tab_in_new_window(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &FocusNextPane, window, cx| {
+                view.cycle_split_pane(1, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CloseSplitPane, window, cx| {
+                view.request_close_active_split_pane(window, cx);
+            }))
             .on_action(cx.listener(|view, _: &ToggleMermaidMode, _, cx| {
                 view.set_mermaid_preview_mode(view.mermaid_preview_mode.toggle(), cx);
             }))
@@ -6337,9 +6386,11 @@ impl Render for WeftleafApp {
             .on_action(cx.listener(|view, _: &InspectorTabBacklinks, window, cx| {
                 view.open_inspector_tab(InspectorTab::Backlinks, window, cx);
             }))
-            .on_action(cx.listener(|view, _: &InspectorTabOutgoingLinks, window, cx| {
-                view.open_inspector_tab(InspectorTab::OutgoingLinks, window, cx);
-            }))
+            .on_action(
+                cx.listener(|view, _: &InspectorTabOutgoingLinks, window, cx| {
+                    view.open_inspector_tab(InspectorTab::OutgoingLinks, window, cx);
+                }),
+            )
             .on_action(cx.listener(|view, _: &InspectorTabTags, window, cx| {
                 view.open_inspector_tab(InspectorTab::Tags, window, cx);
             }))
@@ -6562,31 +6613,45 @@ impl Render for WeftleafApp {
                     view.toggle_outline_search(window, cx);
                 }
             }))
-            .child(self.render_top_bar(
-                left_sidebar_progress,
-                right_sidebar_progress,
-                window,
-                cx,
-            ))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.render_ribbon(window, cx))
-                    .when(left_sidebar_visible, |el| {
+                    .when(!self.is_popout, |el| {
                         el.child(
                             div()
                                 .flex()
-                                .flex_row()
+                                .flex_col()
                                 .flex_none()
-                                .justify_end()
-                                .w(px(left_sidebar_width))
+                                .w(px(RIBBON_WIDTH + left_sidebar_width))
                                 .h_full()
-                                .overflow_hidden()
-                                .child(self.render_sidebar(cx)),
+                                .child(self.render_sidebar_header(left_sidebar_progress, cx))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(self.render_ribbon(window, cx))
+                                        .when(left_sidebar_visible, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_none()
+                                                    .justify_end()
+                                                    .w(px(left_sidebar_width))
+                                                    .h_full()
+                                                    .overflow_hidden()
+                                                    .child(self.render_sidebar(cx)),
+                                            )
+                                        }),
+                                ),
                         )
                     })
                     .child(
@@ -6595,436 +6660,53 @@ impl Render for WeftleafApp {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
                             .h_full()
-                            .bg(p.panel_bg)
-                            .when(!self.graph_open && !canvas_open, |el| {
-                                el.px(px(18.0)).py(px(12.0)).gap(px(10.0))
-                            })
-                            .child(self.render_banners(cx))
-                            .when_some(graph_pane, |el, graph| el.child(graph))
-                            .when_some(canvas_pane, |el, canvas_el| el.child(canvas_el))
-                            .when(!self.graph_open && !canvas_open, |el| {
-                                el.when_some(self.session.as_ref(), |el, session| {
-                                    el.child(self.render_note_tab_header(
-                                        session,
-                                        doc_has_mermaid,
-                                        mermaid_mode,
-                                        cx,
-                                    ))
-                                    .when_some(
-                                        self.render_memory_governance_bar(session, cx),
-                                        |el, bar| el.child(bar),
-                                    )
-                                    .child({
-                                        let quick_font_enabled =
-                                            self.user_config.quick_font_size_adjustment
-                                                && self.active_overlay.is_none()
-                                                && !self.vault_switcher_open;
-                                        let editor_font_family =
-                                            resolve_text_font(&self.user_config, cx);
-                                        let editor_font_size = self.user_config.editor_font_size
-                                            * self.user_config.ui_zoom;
-                                        let weak_for_wheel = cx.entity().downgrade();
-                                        div()
-                                            .relative()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .w_full()
-                                            .gap(px(12.0))
-                                            .when(quick_font_enabled, |row| {
-                                                row.capture_pinch(cx.listener(
-                                                    |view, event: &PinchEvent, window, cx| {
-                                                        if view
-                                                            .user_config
-                                                            .quick_font_size_adjustment
-                                                            && view.active_overlay.is_none()
-                                                            && !view.vault_switcher_open
-                                                            && event.delta.abs() >= 0.04
-                                                        {
-                                                            let step = if event.delta > 0.0 {
-                                                                1.0
-                                                            } else {
-                                                                -1.0
-                                                            };
-                                                            view.adjust_note_font_size(
-                                                                step, window, cx,
-                                                            );
-                                                            cx.stop_propagation();
-                                                        }
-                                                    },
-                                                ))
-                                            })
-                                            .when(show_editor, |row| {
-                                                let weak_for_paste = cx.entity().downgrade();
-                                                let compact_title =
-                                                    self.view_mode == ViewMode::Split;
-                                                row.child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .min_h_0()
-                                                        .h_full()
-                                                        .child(self.render_source_document_title(
-                                                            session,
-                                                            &p,
-                                                            compact_title,
-                                                            cx,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .min_h_0()
-                                                                .w_full()
-                                                                .child(
-                                                                    self.editor
-                                                                        .render_editor(
-                                                                            &p,
-                                                                            readonly,
-                                                                            editor_font_family,
-                                                                            editor_font_size,
-                                                                            self.user_config
-                                                                                .editor_line_height,
-                                                                        )
-                                                                        .on_paste(
-                                                                            move |clipboard,
-                                                                                  window,
-                                                                                  cx| {
-                                                                                weak_for_paste
-                                                                                    .update(
-                                                                                        cx,
-                                                                                        |view, cx| {
-                                                                                            view.handle_editor_paste(
-                                                                                                clipboard,
-                                                                                                PasteInsertTarget::MainEditor,
-                                                                                                window,
-                                                                                                cx,
-                                                                                            )
-                                                                                        },
-                                                                                    )
-                                                                                    .unwrap_or(false)
-                                                                            },
-                                                                        ),
-                                                                ),
-                                                        ),
-                                                )
-                                            })
-                                            .when_some(preview_pane, |row, prev| {
-                                                row.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .min_h_0()
-                                                        .h_full()
-                                                        .when(show_editor, |d| {
-                                                            d.border_l_1().border_color(p.border)
-                                                        })
-                                                        .child(prev),
-                                                )
-                                            })
-                                            .when(quick_font_enabled, |row| {
-                                                row.child(
-                                                    canvas(
-                                                        |bounds, _, _| bounds,
-                                                        move |bounds, _, window, _cx| {
-                                                            let weak = weak_for_wheel.clone();
-                                                            window.on_mouse_event(
-                                                                move |event: &ScrollEvent,
-                                                                      phase,
-                                                                      window,
-                                                                      cx| {
-                                                                    if phase
-                                                                        == DispatchPhase::Capture
-                                                                        && event.modifiers.control
-                                                                        && bounds
-                                                                            .contains(&event.position)
-                                                                    {
-                                                                        let y_dir = match event.delta
-                                                                        {
-                                                                            ScrollDelta::Lines(
-                                                                                pt,
-                                                                            ) => pt.y,
-                                                                            ScrollDelta::Pixels(
-                                                                                pt,
-                                                                            ) => f32::from(pt.y),
-                                                                        };
-                                                                        if y_dir.abs()
-                                                                            > f32::EPSILON
-                                                                        {
-                                                                            let step =
-                                                                                if y_dir > 0.0 {
-                                                                                    1.0
-                                                                                } else {
-                                                                                    -1.0
-                                                                                };
-                                                                            let _ = weak.update(
-                                                                                cx,
-                                                                                |view, cx| {
-                                                                                    if view
-                                                                                        .user_config
-                                                                                        .quick_font_size_adjustment
-                                                                                        && view
-                                                                                            .active_overlay
-                                                                                            .is_none()
-                                                                                        && !view
-                                                                                            .vault_switcher_open
-                                                                                        && !view
-                                                                                            .graph_open
-                                                                                    {
-                                                                                        view.adjust_note_font_size(
-                                                                                            step,
-                                                                                            window,
-                                                                                            cx,
-                                                                                        );
-                                                                                    }
-                                                                                },
-                                                                            );
-                                                                            cx.stop_propagation();
-                                                                        }
-                                                                    }
-                                                                },
-                                                            );
-                                                        },
-                                                    )
-                                                    .absolute()
-                                                    .inset_0(),
-                                                )
-                                            })
-                                    })
-                                })
-                                .when_some(file_preview_pane, |el, fp_view| el.child(fp_view))
-                                .when(
-                                    self.session.is_none()
-                                        && self.file_preview.is_none()
-                                        && self.preview_loading,
-                                    |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .flex_1()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(ui_rem(13.0))
-                                                .text_color(p.text_secondary)
-                                                .child("正在加载文件预览…"),
-                                        )
-                                    },
-                                )
-                                .when(
-                                    self.session.is_none()
-                                        && self.file_preview.is_none()
-                                        && !self.preview_loading,
-                                    |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(14.0))
-                                                .child(app_logo(72.0))
-                                                .child(
-                                                    div()
-                                                        .mt(px(4.0))
-                                                        .text_size(ui_rem(20.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(p.text_primary)
-                                                        .child(if self.tabs.active().is_some_and(|t| t.target.is_empty()) {
-                                                            "新标签页"
-                                                        } else {
-                                                            "笺织 Weftleaf"
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(ui_rem(13.0))
-                                                        .text_color(p.text_secondary)
-                                                        .child(if self.vault.is_some() {
-                                                            "从左侧单击笔记在此标签页打开，或右键笔记在新标签页打开"
-                                                        } else {
-                                                            "本地 Markdown 笔记，安静、可靠、属于你"
-                                                        }),
-                                                )
-                                                .when(self.vault.is_some(), |el| {
-                                                    el.child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(8.0))
-                                                            .mt(px(6.0))
-                                                            .child(
-                                                                labeled_icon_button(
-                                                                    "empty-new-note",
-                                                                    WeftleafIcon::FilePlus,
-                                                                    "新建笔记",
-                                                                    icon_size::BUTTON_LABEL,
-                                                                    false,
-                                                                )
-                                                                .primary()
-                                                                .on_click(cx.listener(
-                                                                    |view, _, window, cx| {
-                                                                        view.create_untitled_note(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            )
-                                                            .child(
-                                                                labeled_icon_button(
-                                                                    "empty-quick-open",
-                                                                    WeftleafIcon::FileSearch,
-                                                                    "快速打开",
-                                                                    icon_size::BUTTON_LABEL,
-                                                                    false,
-                                                                )
-                                                                .outline()
-                                                                .on_click(cx.listener(
-                                                                    |view, _, window, cx| {
-                                                                        view.open_quick_open(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            )
-                                                            .child(
-                                                                labeled_icon_button(
-                                                                    "empty-new-canvas",
-                                                                    WeftleafIcon::LayoutDashboard,
-                                                                    "新建白板",
-                                                                    icon_size::BUTTON_LABEL,
-                                                                    false,
-                                                                )
-                                                                .outline()
-                                                                .on_click(cx.listener(
-                                                                    |view, _, window, cx| {
-                                                                        view.create_untitled_canvas(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            )
-                                                            .child(
-                                                                labeled_icon_button(
-                                                                    "empty-open-graph",
-                                                                    WeftleafIcon::GitFork,
-                                                                    "关系图谱",
-                                                                    icon_size::BUTTON_LABEL,
-                                                                    false,
-                                                                )
-                                                                .outline()
-                                                                .on_click(cx.listener(
-                                                                    |view, _, window, cx| {
-                                                                        view.open_graph_view(
-                                                                            true, window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            ),
-                                                    )
-                                                })
-                                                .when(self.vault.is_none(), |el| {
-                                                    el.child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(10.0))
-                                                            .mt(px(6.0))
-                                                            .child(
-                                                                labeled_icon_button(
-                                                                    "empty-manage-vaults",
-                                                                    WeftleafIcon::Vault,
-                                                                    "管理 / 新建仓库",
-                                                                    icon_size::BUTTON_HERO,
-                                                                    false,
-                                                                )
-                                                                .primary()
-                                                                .h(px(34.0))
-                                                                .on_click(cx.listener(
-                                                                    |view, _, window, cx| {
-                                                                        view.open_vault_manager(
-                                                                            VaultManagerPage::Home,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            )
-                                                            .child(
-                                                                labeled_icon_button(
-                                                                    "empty-open-vault",
-                                                                    WeftleafIcon::FolderOpen,
-                                                                    "打开本地文件夹",
-                                                                    icon_size::BUTTON_HERO,
-                                                                    false,
-                                                                )
-                                                                .outline()
-                                                                .h(px(34.0))
-                                                                .on_click(cx.listener(
-                                                                    |view, _, window, cx| {
-                                                                        view.prompt_open_vault(
-                                                                            window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            ),
-                                                    )
-                                                })
-                                                .when(self.user_config.shortcuts.enabled, |el| {
-                                                    let hints = [
-                                                        ("quick_open", "快速打开"),
-                                                        ("toggle_graph", "关系图谱"),
-                                                        ("global_search", "全库搜索"),
-                                                        ("new_document", "新建笔记"),
-                                                        ("command_palette", "命令面板"),
-                                                    ];
-                                                    let active_hints: Vec<(String, &'static str)> = hints
-                                                        .into_iter()
-                                                        .filter_map(|(id, label)| {
-                                                            effective_shortcut_label_display(
-                                                                &self.user_config.shortcuts,
-                                                                id,
-                                                            )
-                                                            .map(|keys| (keys, label))
-                                                        })
-                                                        .collect();
-                                                    el.when(!active_hints.is_empty(), |row_el| {
-                                                        row_el.child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_row()
-                                                                .flex_wrap()
-                                                                .justify_center()
-                                                                .gap(px(18.0))
-                                                                .mt(px(10.0))
-                                                                .text_size(ui_rem(12.0))
-                                                                .text_color(p.text_secondary)
-                                                                .children(
-                                                                    active_hints.into_iter().map(
-                                                                        |(keys, label)| {
-                                                                            shortcut_hint(
-                                                                                keys, label, p,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                ),
-                                                        )
-                                                    })
-                                                }),
-                                        )
-                                    },
-                                )
-                            }),
+                            .child(workspace_tree),
                     )
-                    .when_some(inspector_pane, |el, insp| el.child(insp)),
+                    .when(!self.is_popout && right_sidebar_visible, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w(px(right_sidebar_width))
+                                .h_full()
+                                .child(self.render_inspector_header(
+                                    right_sidebar_width,
+                                    controls_width,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .child(self.render_right_sidebar(cx)),
+                                ),
+                        )
+                    })
+                    .when(controls_width > 0.0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .h(px(TOP_TAB_BAR_HEIGHT))
+                                .bg(controls_bg)
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(self.render_window_controls(window)),
+                        )
+                    }),
             )
-            .child(self.render_status_bar(cx))
+            .when(!self.is_popout, |el| el.child(self.render_status_bar(cx)))
             .when_some(vault_switcher, |el, popover| el.child(popover))
             .when_some(overlay, |el, modal| el.child(modal))
     }

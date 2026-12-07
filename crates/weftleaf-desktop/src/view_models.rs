@@ -11,7 +11,9 @@ use weftleaf_core::{
 };
 
 use crate::icons::WeftleafIcon;
-use crate::tabs::TabId;
+use crate::split_panes::PaneId;
+use crate::tabs::{TabId, TabTarget};
+use weftleaf_markdown::MermaidDisplayMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveState {
@@ -216,6 +218,13 @@ pub enum PendingNavigation {
     CloseOtherTabs(TabId),
     CloseTabsToRight(TabId),
     CloseAllTabs,
+    CloseSplitPane(PaneId),
+    OpenInNewWindow {
+        target: TabTarget,
+        view_mode: ViewMode,
+        mermaid_mode: MermaidDisplayMode,
+        close_source: Option<(PaneId, TabId)>,
+    },
     CloseWindow,
     FullQuit,
     RestartAndInstall,

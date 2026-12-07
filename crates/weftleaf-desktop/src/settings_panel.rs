@@ -802,6 +802,7 @@ impl WeftleafApp {
                 SettingsSection::Interface => self.render_settings_interface(p, cx),
                 SettingsSection::Editor => self.render_settings_editor(p, cx),
                 SettingsSection::FilesAndLinks => self.render_settings_files_and_links(p, cx),
+                SettingsSection::CloudSync => self.render_settings_cloud_sync(p, cx),
                 SettingsSection::AiAndMemory => self.render_settings_ai_and_memory(p, cx),
                 SettingsSection::Shortcuts => self.render_settings_shortcuts(p, cx),
             };
@@ -1143,6 +1144,9 @@ impl WeftleafApp {
                                 view.refresh_daemon_status(cx);
                             }
                         }
+                        SettingsSection::CloudSync => {
+                            view.refresh_cloud_sync_panel(cx);
+                        }
                         SettingsSection::AiAndMemory => {
                             view.refresh_known_vaults(window, cx);
                             view.refresh_ai_bindings_data(cx);
@@ -1168,6 +1172,26 @@ impl WeftleafApp {
                 .when(
                     sec == SettingsSection::About && self.update_state.has_actionable_update(),
                     |el| el.child(div().flex_none().size(px(7.0)).rounded_full().bg(p.accent)),
+                )
+                .when(
+                    sec == SettingsSection::CloudSync
+                        && (self.unresolved_recoveries > 0
+                            || self.sync_ui.status.as_ref().is_some_and(|st| {
+                                matches!(
+                                    st.state,
+                                    weftleaf_core::SyncStateKind::Error
+                                        | weftleaf_core::SyncStateKind::AuthRequired
+                                )
+                            })),
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(p.status_warn),
+                        )
+                    },
                 );
 
             let hover = if selected { clear } else { p.hover_bg };
@@ -4298,6 +4322,7 @@ fn section_icon(sec: SettingsSection) -> WeftleafIcon {
         SettingsSection::Interface => WeftleafIcon::Monitor,
         SettingsSection::Editor => WeftleafIcon::PenLine,
         SettingsSection::FilesAndLinks => WeftleafIcon::FolderCog,
+        SettingsSection::CloudSync => WeftleafIcon::Network,
         SettingsSection::AiAndMemory => WeftleafIcon::SquareTerminal,
         SettingsSection::Shortcuts => WeftleafIcon::Command,
     }
@@ -4738,7 +4763,7 @@ mod tests {
             }
             prev_offset = Some(offset);
         }
-        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert_eq!(SettingsSection::ALL.len(), 8);
         assert_eq!(SettingsSection::default(), SettingsSection::Appearance);
     }
 

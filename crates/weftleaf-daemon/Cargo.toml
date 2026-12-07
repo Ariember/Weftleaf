@@ -10,17 +10,21 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 weftleaf-core.workspace = true
 weftleaf-protocol.workspace = true
 weftleaf-storage.workspace = true
+weftleaf-sync = { workspace = true, features = ["client", "local-storage"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process"] }
 serde_json.workspace = true
 tempfile.workspace = true
+weftleaf-server = { path = "../weftleaf-server" }

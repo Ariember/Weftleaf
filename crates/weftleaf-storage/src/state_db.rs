@@ -13,7 +13,7 @@ use weftleaf_core::{
 
 use crate::path_security::{canonicalize_vault_root, path_is_within_root};
 
-pub const STATE_SCHEMA_VERSION: u32 = 5;
+pub const STATE_SCHEMA_VERSION: u32 = 6;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -1649,6 +1649,94 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         tx.commit().map_err(map_sql_err)?;
     }
 
+    if current < 6 {
+        // Stage 1 migration: add persistent sync tables (CLOUD_SYNC_SPEC.md §5.1).
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE sync_bindings (
+                vault_id TEXT PRIMARY KEY REFERENCES vaults(vault_id),
+                server_url TEXT NOT NULL,
+                server_id TEXT NOT NULL,
+                remote_vault_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                vault_epoch TEXT,
+                enc_mode TEXT NOT NULL DEFAULT 'plain_v1',
+                applied_cursor INTEGER NOT NULL DEFAULT 0,
+                bootstrap_watermark INTEGER,
+                bootstrap_page_token TEXT,
+                sync_enabled INTEGER NOT NULL DEFAULT 1,
+                last_synced_at_ms INTEGER,
+                last_error TEXT
+            );
+
+            CREATE TABLE sync_objects (
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                source_id TEXT NOT NULL,
+                base_head_version INTEGER NOT NULL DEFAULT 0,
+                base_path TEXT,
+                base_path_fold_key TEXT,
+                base_blob_id TEXT,
+                base_byte_length INTEGER,
+                base_deleted INTEGER NOT NULL DEFAULT 0,
+                ancestor_blob_id TEXT,
+                materialized_state TEXT NOT NULL DEFAULT 'materialized',
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (vault_id, source_id)
+            );
+
+            CREATE TABLE sync_outbox (
+                op_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                source_id TEXT NOT NULL,
+                expected_head_version INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                target_path TEXT,
+                target_path_fold_key TEXT,
+                blob_id TEXT,
+                byte_length INTEGER,
+                staged_blob_path TEXT,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at_ms INTEGER,
+                last_error_code TEXT,
+                last_error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE sync_transfers (
+                transfer_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                direction TEXT NOT NULL,
+                op_id TEXT,
+                blob_id TEXT NOT NULL,
+                upload_id TEXT,
+                total_bytes INTEGER NOT NULL,
+                completed_bytes INTEGER NOT NULL DEFAULT 0,
+                part_size INTEGER,
+                completed_parts_json TEXT,
+                temp_file_path TEXT NOT NULL,
+                os_task_id TEXT,
+                status TEXT NOT NULL,
+                expires_at_ms INTEGER,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX idx_sync_outbox_vault_status
+                ON sync_outbox(vault_id, status, next_attempt_at_ms);
+            CREATE INDEX idx_sync_objects_vault_fold
+                ON sync_objects(vault_id, base_path_fold_key);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (6, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
     Ok(())
 }
 
@@ -2168,7 +2256,7 @@ mod tests {
         }
 
         let db = StateDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version(), 5);
+        assert_eq!(db.schema_version(), STATE_SCHEMA_VERSION);
 
         // Existing active row has backfilled `path_fold_key` matching NFD/case-folded lookup.
         let fold_matches = db
@@ -2191,5 +2279,99 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(old_status, "deleted");
+    }
+
+    #[test]
+    fn schema_v6_sync_tables_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join("state.sqlite")).unwrap();
+        assert_eq!(db.schema_version(), 6);
+
+        let vault_root = dir.path().join("vault");
+        std::fs::create_dir_all(&vault_root).unwrap();
+        let vault = db.upsert_vault(&vault_root).unwrap();
+        let sid = SourceId::new();
+        let op_id = OperationId::new();
+
+        let binding = crate::sync_db::SyncBindingRecord {
+            vault_id: vault.vault_id,
+            server_url: "https://sync.example.com".to_string(),
+            server_id: "srv_1".to_string(),
+            remote_vault_id: VaultId::new().to_string(),
+            device_id: "dev_1".to_string(),
+            vault_epoch: Some("ep_1".to_string()),
+            enc_mode: "plain_v1".to_string(),
+            applied_cursor: 42,
+            bootstrap_watermark: None,
+            bootstrap_page_token: None,
+            sync_enabled: true,
+            last_synced_at_ms: Some(1_700_000_000_000),
+            last_error: None,
+        };
+        db.upsert_sync_binding(&binding).unwrap();
+        assert_eq!(db.get_sync_binding(vault.vault_id).unwrap(), Some(binding));
+
+        let obj = crate::sync_db::SyncObjectRecord {
+            vault_id: vault.vault_id,
+            source_id: sid,
+            base_head_version: 3,
+            base_path: Some("notes/a.md".to_string()),
+            base_path_fold_key: Some(compute_path_fold_key("notes/a.md")),
+            base_blob_id: Some(SourceRevision::from_bytes(b"hello").as_str().to_string()),
+            base_byte_length: Some(5),
+            base_deleted: false,
+            ancestor_blob_id: None,
+            materialized_state: "materialized".to_string(),
+            updated_at_ms: 100,
+        };
+        db.upsert_sync_object(&obj).unwrap();
+        assert_eq!(db.get_sync_object(vault.vault_id, sid).unwrap(), Some(obj));
+
+        let outbox = crate::sync_db::SyncOutboxRecord {
+            op_id,
+            vault_id: vault.vault_id,
+            source_id: sid,
+            expected_head_version: 3,
+            kind: "put".to_string(),
+            target_path: Some("notes/a.md".to_string()),
+            target_path_fold_key: Some(compute_path_fold_key("notes/a.md")),
+            blob_id: Some(SourceRevision::from_bytes(b"world").as_str().to_string()),
+            byte_length: Some(5),
+            staged_blob_path: Some("/tmp/op.bin".to_string()),
+            status: "pending".to_string(),
+            attempt_count: 0,
+            next_attempt_at_ms: None,
+            last_error_code: None,
+            last_error: None,
+            created_at_ms: 101,
+            updated_at_ms: 101,
+        };
+        db.upsert_sync_outbox(&outbox).unwrap();
+        assert_eq!(db.list_sync_outbox(vault.vault_id).unwrap(), vec![outbox]);
+
+        let transfer = crate::sync_db::SyncTransferRecord {
+            transfer_id: "tr-1".to_string(),
+            vault_id: vault.vault_id,
+            direction: "upload".to_string(),
+            op_id: Some(op_id),
+            blob_id: SourceRevision::from_bytes(b"world").as_str().to_string(),
+            upload_id: Some("up_1".to_string()),
+            total_bytes: 100,
+            completed_bytes: 50,
+            part_size: Some(50),
+            completed_parts_json: Some("[1]".to_string()),
+            temp_file_path: "/tmp/part".to_string(),
+            os_task_id: None,
+            status: "running".to_string(),
+            expires_at_ms: Some(200),
+            updated_at_ms: 102,
+        };
+        db.upsert_sync_transfer(&transfer).unwrap();
+        assert_eq!(db.get_sync_transfer("tr-1").unwrap(), Some(transfer));
+
+        db.delete_sync_binding(vault.vault_id).unwrap();
+        assert!(db.get_sync_binding(vault.vault_id).unwrap().is_none());
+        assert!(db.list_sync_outbox(vault.vault_id).unwrap().is_empty());
+        assert!(db.list_sync_objects(vault.vault_id).unwrap().is_empty());
     }
 }

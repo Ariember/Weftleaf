@@ -102,6 +102,8 @@ actions!(
         SwitchDomainNotes,
         SwitchDomainMemory,
         OpenAiMemoryBindings,
+        OpenCloudSyncSettings,
+        TriggerCloudSync,
         OpenShortcutsSettings,
         TriggerIndexScan,
         RebuildIndex,
@@ -851,6 +853,22 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         "ai mcp memory binding codex 记忆 绑定 客户端",
         &[],
         OpenAiMemoryBindings
+    ),
+    shortcut_cmd!(
+        "open_cloud_sync_settings",
+        VaultAndSystem,
+        "打开云同步与冲突恢复中心",
+        "cloud sync pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
+        &[],
+        OpenCloudSyncSettings
+    ),
+    shortcut_cmd!(
+        "trigger_cloud_sync",
+        VaultAndSystem,
+        "立即同步当前笔记库",
+        "cloud sync now push pull 立即 同步 云同步",
+        &[],
+        TriggerCloudSync
     ),
     shortcut_cmd!(
         "open_shortcuts_settings",

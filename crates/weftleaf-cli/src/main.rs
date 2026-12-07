@@ -1,5 +1,6 @@
 mod mcp_bridge;
 mod memory_cmd;
+mod sync_cmd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +16,7 @@ use weftleaf_protocol::{
 
 use crate::mcp_bridge::McpCommands;
 use crate::memory_cmd::{AgentCommands, ClientCommands, MemoryCommands, VaultCommands};
+use crate::sync_cmd::SyncCommands;
 
 #[derive(Debug, Parser)]
 #[command(name = "weftleaf-cli", version, about = "Weftleaf command-line client")]
@@ -115,6 +117,11 @@ enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
+    /// Manage cloud sync pairing, manual sync, pause/resume, and attachment cache via weftleafd.
+    Sync {
+        #[command(subcommand)]
+        action: SyncCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -207,6 +214,7 @@ fn main() -> ExitCode {
                     .await
             }
             Commands::Mcp { action } => mcp_bridge::run_mcp_cmd(&profile, action).await,
+            Commands::Sync { action } => sync_cmd::run_sync_cmd(&profile, action).await,
         }
     })
 }
@@ -228,7 +236,10 @@ pub(crate) async fn connect_cli(profile: &ProfilePaths) -> Result<IpcClient, Exi
     }
 }
 
-async fn resolve_vault_arg(client: &mut IpcClient, raw: &str) -> Result<VaultId, ExitCode> {
+pub(crate) async fn resolve_vault_arg(
+    client: &mut IpcClient,
+    raw: &str,
+) -> Result<VaultId, ExitCode> {
     if let Ok(id) = VaultId::from_str(raw.trim()) {
         return Ok(id);
     }

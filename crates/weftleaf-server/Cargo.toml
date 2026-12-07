@@ -1,0 +1,30 @@
+[package]
+name = "weftleaf-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+qrcode.workspace = true
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+weftleaf-core.workspace = true
+weftleaf-sync = { workspace = true, default-features = false }
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+weftleaf-storage = { workspace = true, default-features = false }
+weftleaf-sync = { workspace = true, features = ["local-storage"] }

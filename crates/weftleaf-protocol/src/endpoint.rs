@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use directories::{ProjectDirs, UserDirs};
-use weftleaf_core::{CoreError, ErrorCode, normalize_client_slug};
+use weftleaf_core::{CoreError, ErrorCode, VaultId, normalize_client_slug};
 
 /// Resolved local application profile paths and deterministic OS IPC identifiers.
 #[derive(Debug, Clone)]
@@ -152,6 +152,78 @@ impl ProfilePaths {
             let path = self.clients_dir.join(format!("{slug}.token"));
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Directory holding per-vault cloud sync device bearer tokens (kept outside `state.sqlite` and Vault folders).
+    pub fn sync_tokens_dir(&self) -> PathBuf {
+        self.profile_dir.join("sync").join("tokens")
+    }
+
+    /// Directory holding text ancestor snapshots required for 3-way Markdown merges.
+    pub fn sync_bases_dir(&self) -> PathBuf {
+        self.profile_dir.join("sync-bases")
+    }
+
+    /// Directory holding immutable staged outbox upload snapshots.
+    pub fn sync_staging_dir(&self) -> PathBuf {
+        self.profile_dir.join("sync-staging")
+    }
+
+    /// Directory holding evictable local sync blob caches and resumable download temp files.
+    pub fn sync_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("sync-blobs")
+    }
+
+    /// Saves a cloud sync device bearer token under `<profile_dir>/sync/tokens/<vault_id>.token`.
+    pub fn save_sync_token(&self, vault_id: VaultId, token: &str) -> Result<PathBuf, CoreError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPath,
+                "sync device token must not be empty",
+            ));
+        }
+        let dir = self.sync_tokens_dir();
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed to create sync token directory: {err}"),
+            )
+        })?;
+        let path = dir.join(format!("{vault_id}.token"));
+        std::fs::write(&path, format!("{trimmed}\n")).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed to write sync token file: {err}"),
+            )
+        })?;
+        Ok(path)
+    }
+
+    /// Loads a stored cloud sync device bearer token for `vault_id`, if present.
+    pub fn load_sync_token(&self, vault_id: VaultId) -> Result<Option<String>, CoreError> {
+        let path = self.sync_tokens_dir().join(format!("{vault_id}.token"));
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("unable to read sync token for vault {vault_id}: {err}"),
+            )),
+        }
+    }
+
+    /// Removes the locally persisted sync device token for `vault_id` (best-effort).
+    pub fn remove_sync_token(&self, vault_id: VaultId) {
+        let path = self.sync_tokens_dir().join(format!("{vault_id}.token"));
+        let _ = std::fs::remove_file(path);
     }
 }
 

@@ -1,0 +1,29 @@
+services:
+  weftleaf-server:
+    container_name: weftleaf-server
+    image: ${WEFTLEAF_SERVER_IMAGE:-weftleaf-server:0.2.0}
+    build:
+      context: ../..
+      dockerfile: packaging/server/Dockerfile
+    restart: unless-stopped
+    # Bind loopback by default. Put Caddy, Nginx, or Tailscale Serve in front for HTTPS.
+    ports:
+      - "${WEFTLEAF_BIND_HOST:-127.0.0.1}:${WEFTLEAF_BIND_PORT:-8787}:8787"
+    environment:
+      WEFTLEAF_DATA_DIR: /data
+      WEFTLEAF_LISTEN: 0.0.0.0:8787
+      WEFTLEAF_PUBLIC_URL: ${WEFTLEAF_PUBLIC_URL:-https://sync.example.com}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true

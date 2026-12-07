@@ -877,6 +877,7 @@ pub enum SettingsSection {
     Interface,
     Editor,
     FilesAndLinks,
+    CloudSync,
     AiAndMemory,
     Shortcuts,
 }
@@ -888,6 +889,7 @@ impl SettingsSection {
         Self::Interface,
         Self::Editor,
         Self::FilesAndLinks,
+        Self::CloudSync,
         Self::AiAndMemory,
         Self::Shortcuts,
     ];
@@ -899,8 +901,9 @@ impl SettingsSection {
             Self::Interface => 2,
             Self::Editor => 3,
             Self::FilesAndLinks => 4,
-            Self::AiAndMemory => 5,
-            Self::Shortcuts => 6,
+            Self::CloudSync => 5,
+            Self::AiAndMemory => 6,
+            Self::Shortcuts => 7,
         }
     }
 
@@ -911,6 +914,7 @@ impl SettingsSection {
             Self::Interface => "界面",
             Self::Editor => "编辑器",
             Self::FilesAndLinks => "文件与链接",
+            Self::CloudSync => "云同步",
             Self::AiAndMemory => "AI 与记忆",
             Self::Shortcuts => "快捷键",
         }
@@ -923,6 +927,7 @@ impl SettingsSection {
             Self::Interface => "工作区默认视图、侧栏布局与整体缩放比例",
             Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",
             Self::FilesAndLinks => "笔记库目录、实时自动保存、恢复草稿与派生索引",
+            Self::CloudSync => "自托管云同步配对、冲突恢复中心与附件空间治理",
             Self::AiAndMemory => "外部 AI 总开关、一次接入客户端与允许自动识别的开发目录",
             Self::Shortcuts => "全局快捷键开关、自定义组合键绑定、冲突检测与按条件筛选",
         }

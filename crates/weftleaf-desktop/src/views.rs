@@ -45,14 +45,15 @@ use crate::commands::{
     InsertWikilink, InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline,
     InspectorTabProperties, InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview,
     ModeSource, ModeSplit, NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab,
-    OpenAiMemoryBindings, OpenInNewWindow, OpenSettings, OpenShortcutsSettings, OpenVaultDialog,
-    OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon, RefreshFileTree,
-    ReloadActiveTab, ResetFontSize, RevealInExplorer, RevealInSidebar, SaveDocument,
-    SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight, SwitchDomainMemory,
-    SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight, ThemeSystem,
-    ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode, ToggleOutlineSearch,
-    TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap, ToggleVaultSwitcher,
-    TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi, apply_keybindings,
+    OpenAiMemoryBindings, OpenCloudSyncSettings, OpenInNewWindow, OpenSettings,
+    OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll,
+    RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer,
+    RevealInSidebar, SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight,
+    SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight,
+    ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode,
+    ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap,
+    ToggleVaultSwitcher, TriggerCloudSync, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi,
+    apply_keybindings,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -75,6 +76,7 @@ use crate::settings_panel::SettingsViewState;
 use crate::sidebar_import::SidebarDropHover;
 use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitId, SplitLayout, WindowRegistry};
 use crate::split_panes_ui::TOP_TAB_BAR_HEIGHT;
+use crate::sync_ui::CloudSyncUiState;
 use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::tabs_ui::{build_note_copy_path, build_wikilink_text};
 use crate::theme::{
@@ -160,6 +162,7 @@ pub struct WeftleafApp {
     pub(crate) workspace_domain: WorkspaceDomain,
     pub(crate) memory_gov: MemoryGovernanceState,
     pub(crate) ai_bindings: AiBindingsState,
+    pub(crate) sync_ui: CloudSyncUiState,
     pub(crate) vault: Option<VaultSummary>,
     pub(crate) known_vaults: Vec<VaultSummary>,
     pub(crate) known_vaults_loading: bool,
@@ -259,6 +262,7 @@ pub struct WeftleafApp {
     latest_metadata_seq: u64,
     pub(crate) latest_memory_seq: u64,
     pub(crate) latest_ai_bindings_seq: u64,
+    pub(crate) latest_sync_seq: u64,
 
     // Owned async task handles (auto-cancelled on replacement/drop)
     pub(crate) _graph_task: Option<Task<()>>,
@@ -288,6 +292,8 @@ pub struct WeftleafApp {
     _metadata_task: Option<Task<()>>,
     pub(crate) _memory_task: Option<Task<()>>,
     pub(crate) _ai_bindings_task: Option<Task<()>>,
+    pub(crate) _sync_task: Option<Task<()>>,
+    pub(crate) _sync_status_task: Option<Task<()>>,
     _index_task: Option<Task<()>>,
     _link_task: Option<Task<()>>,
     _locate_task: Option<Task<()>>,
@@ -530,6 +536,7 @@ impl WeftleafApp {
                 view.check_active_document_external_state(window, cx);
                 view.check_active_canvas_external_state(window, cx);
                 view.refresh_index_status(window, cx);
+                view.refresh_sync_status_lightweight(cx);
             } else {
                 view.flush_active_document_if_dirty(window, cx);
                 view.flush_active_canvas_if_dirty(window, cx);
@@ -574,6 +581,7 @@ impl WeftleafApp {
         let vault_manager = VaultManagerState::new(window, cx);
         let memory_gov = MemoryGovernanceState::new(window, cx);
         let ai_bindings = AiBindingsState::new(window, cx);
+        let sync_ui = CloudSyncUiState::new(window, cx);
         let open_settings_on_start = startup.open_settings;
         let initial_view_mode = startup.mode.unwrap_or(ViewMode::Source);
         let initial_mermaid = startup.mermaid_mode.unwrap_or(MermaidDisplayMode::Diagram);
@@ -625,6 +633,7 @@ impl WeftleafApp {
             workspace_domain: WorkspaceDomain::Notes,
             memory_gov,
             ai_bindings,
+            sync_ui,
             known_vaults: Vec::new(),
             known_vaults_loading: false,
             vault_switcher_open: false,
@@ -709,6 +718,7 @@ impl WeftleafApp {
             latest_metadata_seq: 0,
             latest_memory_seq: 0,
             latest_ai_bindings_seq: 0,
+            latest_sync_seq: 0,
             _graph_task: None,
             _status_task: None,
             _startup_task: None,
@@ -734,6 +744,8 @@ impl WeftleafApp {
             _metadata_task: None,
             _memory_task: None,
             _ai_bindings_task: None,
+            _sync_task: None,
+            _sync_status_task: None,
             _index_task: None,
             _link_task: None,
             _locate_task: None,
@@ -871,6 +883,11 @@ impl WeftleafApp {
                             });
                             if view.vault.is_some() && needs_index_poll {
                                 view.refresh_index_status(window, cx);
+                            }
+                            if view.vault.is_some()
+                                && view.sync_ui.status.as_ref().is_some_and(|st| st.bound)
+                            {
+                                view.refresh_sync_status_lightweight(cx);
                             }
                         }
                     })
@@ -1573,11 +1590,13 @@ impl WeftleafApp {
                             VaultKind::Memory => WorkspaceDomain::Memory,
                         };
                         view.memory_gov.clear();
+                        view.sync_ui.clear_for_vault_switch();
                         if !view.is_popout {
                             view.user_config.last_vault_path = Some(vault.root_path.clone());
                             view.persist_user_config(cx);
                         }
                         view.vault = Some(vault);
+                        view.refresh_sync_status_lightweight(cx);
                         view.current_dir.clear();
                         view.file_tree.reset();
                         view._tree_tasks.clear();
@@ -5955,6 +5974,56 @@ impl WeftleafApp {
                                 })),
                         )
                     })
+                    .when_some(
+                        self.status_bar_sync_badge(),
+                        |el, (label, sync_state, tip)| {
+                            let (pill_bg, pill_fg, dot_fg) = if self.unresolved_recoveries > 0 {
+                                (p.status_warn.opacity(0.16), p.status_warn, p.status_warn)
+                            } else {
+                                match sync_state {
+                                    weftleaf_core::SyncStateKind::Idle => {
+                                        (p.selected_bg, p.text_secondary, p.status_ok)
+                                    }
+                                    weftleaf_core::SyncStateKind::Syncing => {
+                                        (p.accent_soft, p.accent, p.accent)
+                                    }
+                                    weftleaf_core::SyncStateKind::Paused
+                                    | weftleaf_core::SyncStateKind::Unbound => {
+                                        (p.selected_bg, p.text_secondary, p.text_secondary)
+                                    }
+                                    weftleaf_core::SyncStateKind::AuthRequired
+                                    | weftleaf_core::SyncStateKind::Error => {
+                                        (p.status_err.opacity(0.16), p.status_err, p.status_err)
+                                    }
+                                }
+                            };
+                            let tip_shared: SharedString = tip.into();
+                            el.child(
+                                div()
+                                    .id("status-sync-pill")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(pill_bg)
+                                    .text_size(ui_rem(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_fg)
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip_shared.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_settings_cloud_sync(window, cx);
+                                    }))
+                                    .child(div().size(px(5.0)).rounded_full().bg(dot_fg))
+                                    .child(label),
+                            )
+                        },
+                    )
                     .when_some(self.status_bar_update_badge_label(), |el, label| {
                         el.child(
                             div()
@@ -6495,6 +6564,12 @@ impl Render for WeftleafApp {
             }))
             .on_action(cx.listener(|view, _: &OpenAiMemoryBindings, window, cx| {
                 view.open_settings_ai_bindings(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenCloudSyncSettings, window, cx| {
+                view.open_settings_cloud_sync(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &TriggerCloudSync, window, cx| {
+                view.trigger_cloud_sync_now(window, cx);
             }))
             .on_action(cx.listener(|view, _: &OpenShortcutsSettings, window, cx| {
                 view.open_settings_shortcuts(window, cx);

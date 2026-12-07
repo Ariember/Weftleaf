@@ -14,6 +14,7 @@ pub mod path_fold;
 pub mod ports;
 pub mod shortcuts;
 pub mod status;
+pub mod sync;
 pub mod text;
 pub mod tokenizer;
 pub mod update;
@@ -105,6 +106,11 @@ pub use shortcuts::{
     is_function_key_name, is_safe_assignable_keystroke, parse_keystroke,
 };
 pub use status::{DaemonStatus, DiagnosticsReport, HealthInfo};
+pub use sync::{
+    AttachmentGovernanceEntry, AttachmentGovernanceReport, ClearSyncCacheResponse,
+    MAX_ATTACHMENT_GOVERNANCE_ENTRIES, SyncBindingStatus, SyncPairingRequest,
+    SyncSetEnabledRequest, SyncStateKind, SyncTriggerReport, SyncUnbindRequest,
+};
 pub use text::{
     DecodedText, FULL_INTERACTIVE_MAX_BYTES, FULL_INTERACTIVE_MAX_LINE_CHARS,
     READ_ONLY_HARD_MAX_BYTES, decode_utf8_document, encode_utf8_document,

@@ -1,24 +1,25 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
-    ActivityId, AiClientSummary, BacklinkEntry, ClientId, ConfigLoadOutcome,
-    ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest, CreateDocumentRequest,
-    CreateVaultRequest, CreatedAiClient, DaemonInstanceId, DaemonStatus, DeleteDocumentRequest,
-    DeleteDocumentResponse, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    EnsureMemoryPartitionRequest, ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo,
-    ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoriesRequest,
-    ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
-    MemoryScope, MemoryStorageStatus, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
-    ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest, RecoveryDraftSummary,
-    RelocateProjectRequest, RememberRequest, RememberResponse, RenameDocumentRequest,
-    RenameDocumentResponse, RequestId, ResolveLinkRequest, ResolveSessionProjectRequest,
-    ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest, SourceId,
-    SourceRevision, TagSummary, UndoMemoryActivityResponse, UpdateMemoryRequest,
-    UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    ActivityId, AiClientSummary, AttachmentGovernanceReport, BacklinkEntry, ClearSyncCacheResponse,
+    ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
+    CreateDocumentRequest, CreateVaultRequest, CreatedAiClient, DaemonInstanceId, DaemonStatus,
+    DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport, DirectoryListing,
+    DocumentExternalState, EnsureMemoryPartitionRequest, ForgetMemoryRequest, ForgetMemoryResponse,
+    HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus,
+    ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset,
+    LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail,
+    MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus, MoveMemoryRequest,
+    MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectSummary,
+    QuickOpenItem, QuickOpenRequest, ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest,
+    RecoveryDraftSummary, RelocateProjectRequest, RememberRequest, RememberResponse,
+    RenameDocumentRequest, RenameDocumentResponse, RequestId, ResolveLinkRequest,
+    ResolveSessionProjectRequest, ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest,
+    SourceId, SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
+    SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse,
+    UpdateMemoryRequest, UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId,
+    VaultKind, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -44,6 +45,7 @@ pub const CAPABILITY_MEMORY: &str = "memory";
 pub const CAPABILITY_MEMORY_V2: &str = "memory_v2";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
+pub const CAPABILITY_SYNC: &str = "sync";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -68,6 +70,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY_V2,
     CAPABILITY_CONNECTION_AUTH,
     CAPABILITY_TRAY_LIFECYCLE,
+    CAPABILITY_SYNC,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +161,10 @@ pub enum ServiceRequest {
     ResolveRecoveries {
         vault_id: VaultId,
         recovery_id: Option<String>,
+    },
+    OpenRecoveryPreview {
+        vault_id: VaultId,
+        recovery_id: String,
     },
     LoadUserConfig,
     SaveUserConfig(Box<UserConfig>),
@@ -252,6 +259,23 @@ pub enum ServiceRequest {
         enabled: bool,
     },
     ShutdownDaemon,
+    // Stage 2: Cloud Sync & Attachment Space Governance (DesktopAdmin only)
+    GetSyncStatus {
+        vault_id: VaultId,
+    },
+    ListSyncStatuses,
+    PairSyncVault(SyncPairingRequest),
+    TriggerSyncNow {
+        vault_id: VaultId,
+    },
+    SetSyncEnabled(SyncSetEnabledRequest),
+    UnbindSyncVault(SyncUnbindRequest),
+    InspectAttachmentGovernance {
+        vault_id: VaultId,
+    },
+    ClearSyncCache {
+        vault_id: VaultId,
+    },
 }
 
 impl ServiceRequest {
@@ -288,7 +312,8 @@ impl ServiceRequest {
             Self::RenameDocument(_) | Self::DeleteDocument(_) => CAPABILITY_DOCUMENT_MANAGE,
             Self::SaveRecoveryDraft(_)
             | Self::ListRecoveries { .. }
-            | Self::ResolveRecoveries { .. } => CAPABILITY_RECOVERY,
+            | Self::ResolveRecoveries { .. }
+            | Self::OpenRecoveryPreview { .. } => CAPABILITY_RECOVERY,
             Self::LoadUserConfig | Self::SaveUserConfig(_) => CAPABILITY_CONFIG,
             Self::GetIndexStatus { .. }
             | Self::TriggerIndexScan { .. }
@@ -328,6 +353,14 @@ impl ServiceRequest {
             | Self::ListMemoryActivities { .. }
             | Self::UndoMemoryActivity { .. } => CAPABILITY_MEMORY_V2,
             Self::SetTrayMode { .. } | Self::ShutdownDaemon => CAPABILITY_TRAY_LIFECYCLE,
+            Self::GetSyncStatus { .. }
+            | Self::ListSyncStatuses
+            | Self::PairSyncVault(_)
+            | Self::TriggerSyncNow { .. }
+            | Self::SetSyncEnabled(_)
+            | Self::UnbindSyncVault(_)
+            | Self::InspectAttachmentGovernance { .. }
+            | Self::ClearSyncCache { .. } => CAPABILITY_SYNC,
         }
     }
 }
@@ -395,6 +428,14 @@ pub enum ServiceResponse {
     MemoryActivityUndone(UndoMemoryActivityResponse),
     TrayModeUpdated { tray_active: bool },
     ShutdownScheduled,
+    // Stage 2: Cloud Sync & Attachment Space Governance responses
+    SyncStatusLoaded(Box<SyncBindingStatus>),
+    SyncStatusesListed(Vec<SyncBindingStatus>),
+    SyncVaultPaired(Box<SyncBindingStatus>),
+    SyncTriggered(Box<SyncTriggerReport>),
+    SyncVaultUnbound { vault_id: VaultId },
+    AttachmentGovernanceLoaded(Box<AttachmentGovernanceReport>),
+    SyncCacheCleared(ClearSyncCacheResponse),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -502,6 +543,19 @@ mod tests {
             },
             ServiceRequest::SetTrayMode { enabled: true },
             ServiceRequest::ShutdownDaemon,
+            ServiceRequest::ListSyncStatuses,
+            ServiceRequest::GetSyncStatus {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::TriggerSyncNow {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::InspectAttachmentGovernance {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::ClearSyncCache {
+                vault_id: VaultId::new(),
+            },
         ];
         for req in &denied {
             assert!(!req.is_allowed_for_ai_client());

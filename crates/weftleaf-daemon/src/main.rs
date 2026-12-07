@@ -1,4 +1,5 @@
 mod indexer_worker;
+mod sync_worker;
 mod tray;
 
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use weftleaf_protocol::{
 use weftleaf_storage::{LocalMemoryService, LocalVaultIndex, LocalVaultStorage};
 
 use crate::indexer_worker::IndexerCoordinator;
+use crate::sync_worker::SyncCoordinator;
 use crate::tray::{TrayAction, TrayStatusSnapshot};
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -58,9 +60,11 @@ struct DaemonState {
     instance_id: DaemonInstanceId,
     started_at: Instant,
     profile: ProfilePaths,
+    local_storage: Arc<LocalVaultStorage>,
     storage: Arc<dyn VaultStoragePort>,
     memory: Arc<dyn VaultMemoryPort>,
     indexer: Option<Arc<IndexerCoordinator>>,
+    sync: Arc<SyncCoordinator>,
     index_init_error: Option<String>,
     idle_timeout_secs: AtomicU64,
     idle_timeout_override: bool,
@@ -76,30 +80,35 @@ struct DaemonState {
     tray_handle: std::sync::Mutex<Option<tray::TrayHandle>>,
     tray_action_tx: mpsc::UnboundedSender<TrayAction>,
     shutdown_tx: watch::Sender<bool>,
-    activity_notify: Notify,
+    activity_notify: Arc<Notify>,
 }
 
 impl DaemonState {
     #[allow(clippy::too_many_arguments)]
     fn new(
         profile: ProfilePaths,
+        local_storage: Arc<LocalVaultStorage>,
         storage: Arc<dyn VaultStoragePort>,
         memory: Arc<dyn VaultMemoryPort>,
         indexer: Option<Arc<IndexerCoordinator>>,
+        sync: Arc<SyncCoordinator>,
         index_init_error: Option<String>,
         idle_timeout_secs: u64,
         idle_timeout_override: bool,
         tray_disabled_by_cli: bool,
         tray_action_tx: mpsc::UnboundedSender<TrayAction>,
         shutdown_tx: watch::Sender<bool>,
+        activity_notify: Arc<Notify>,
     ) -> Self {
         Self {
             instance_id: DaemonInstanceId::new(),
             started_at: Instant::now(),
             profile,
+            local_storage,
             storage,
             memory,
             indexer,
+            sync,
             index_init_error,
             idle_timeout_secs: AtomicU64::new(idle_timeout_secs),
             idle_timeout_override,
@@ -115,7 +124,7 @@ impl DaemonState {
             tray_handle: std::sync::Mutex::new(None),
             tray_action_tx,
             shutdown_tx,
-            activity_notify: Notify::new(),
+            activity_notify,
         }
     }
 
@@ -138,6 +147,7 @@ impl DaemonState {
         loop {
             if self.active_desktop_pids().is_empty()
                 && self.pending_operations.load(Ordering::SeqCst) == 0
+                && self.sync.active_passes() == 0
             {
                 let _ = self.shutdown_tx.send(true);
                 return;
@@ -505,7 +515,7 @@ fn main() -> std::process::ExitCode {
             Arc::clone(&local_storage),
             local_index.clone(),
         ));
-        let storage: Arc<dyn VaultStoragePort> = local_storage;
+        let storage: Arc<dyn VaultStoragePort> = local_storage.clone();
 
         let _ = std::fs::write(&profile.pid_file_path, format!("{}\n", std::process::id()));
 
@@ -539,19 +549,37 @@ fn main() -> std::process::ExitCode {
         let exit_result = runtime.block_on(async move {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (tray_action_tx, tray_action_rx) = mpsc::unbounded_channel();
-            let indexer =
-                local_index.map(|idx| IndexerCoordinator::start(idx, shutdown_rx.clone()));
+            let activity_notify = Arc::new(Notify::new());
+            let (watch_tx, watch_rx) = mpsc::channel(256);
+            let indexer = local_index.map(|idx| {
+                IndexerCoordinator::start_with_watch_forwarder(
+                    idx,
+                    shutdown_rx.clone(),
+                    Some(watch_tx),
+                )
+            });
+            let sync = SyncCoordinator::start(
+                Arc::clone(&local_storage),
+                profile_for_server.clone(),
+                indexer.clone(),
+                Some(watch_rx),
+                shutdown_rx.clone(),
+                Arc::clone(&activity_notify),
+            );
             let state = Arc::new(DaemonState::new(
                 profile_for_server,
+                local_storage,
                 storage,
                 memory_service,
                 indexer,
+                sync,
                 index_init_error,
                 initial_idle_timeout,
                 idle_timeout_override,
                 tray_disabled_by_cli,
                 tray_action_tx,
                 shutdown_tx.clone(),
+                activity_notify,
             ));
             if start_with_tray {
                 let state_for_tray = Arc::clone(&state);
@@ -562,6 +590,7 @@ fn main() -> std::process::ExitCode {
                 run_windows_server(Arc::clone(&state), shutdown_tx, shutdown_rx, tray_action_rx)
                     .await;
             state.stop_tray();
+            state.sync.cancel_all();
             if let Some(coord) = &state.indexer {
                 coord.cancel_all();
             }
@@ -640,6 +669,7 @@ async fn run_windows_server(
                 }
                 if idle_state.active_clients.load(Ordering::SeqCst) == 0
                     && idle_state.pending_operations.load(Ordering::SeqCst) == 0
+                    && idle_state.sync.active_passes() == 0
                 {
                     let idle_dur = Duration::from_secs(timeout_secs);
                     let notified = idle_state.activity_notify.notified();
@@ -652,6 +682,7 @@ async fn run_windows_server(
                                 && !idle_state.is_tray_active()
                                 && idle_state.active_clients.load(Ordering::SeqCst) == 0
                                 && idle_state.pending_operations.load(Ordering::SeqCst) == 0
+                                && idle_state.sync.active_passes() == 0
                             {
                                 info!(
                                     idle_secs = latest_timeout,
@@ -1157,6 +1188,59 @@ async fn handle_envelope(
                 None,
             );
         }
+        ServiceRequest::PairSyncVault(pair_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.sync.pair_vault(pair_req).await;
+            return (
+                match res {
+                    Ok(status) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::SyncVaultPaired(Box::new(
+                            status,
+                        ))),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::TriggerSyncNow { vault_id } => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.sync.trigger_sync_now(vault_id).await;
+            return (
+                match res {
+                    Ok(report) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::SyncTriggered(Box::new(report))),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::UnbindSyncVault(unbind_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.sync.unbind_vault(unbind_req).await;
+            return (
+                match res {
+                    Ok(vault_id) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::SyncVaultUnbound { vault_id }),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
         _ => {}
     }
 
@@ -1230,6 +1314,8 @@ fn dispatch_storage_request(
             Ok(ServiceResponse::VaultCreated(summary))
         }
         ServiceRequest::RemoveVault { vault_id } => {
+            state.sync.stop_vault(vault_id);
+            state.profile.remove_sync_token(vault_id);
             if let Some(coord) = &state.indexer {
                 coord.unwatch_and_clear_vault(vault_id);
             }
@@ -1261,6 +1347,7 @@ fn dispatch_storage_request(
             if let Some(coord) = &state.indexer {
                 coord.enqueue_high_priority_path(doc.vault_id, doc.relative_path.clone());
             }
+            state.sync.notify_local_change(doc.vault_id);
             Ok(ServiceResponse::DocumentCreated(Box::new(doc)))
         }
         ServiceRequest::SaveDocument(save_req) => {
@@ -1279,6 +1366,7 @@ fn dispatch_storage_request(
                     } else {
                         IndexState::Unavailable
                     };
+                    state.sync.notify_local_change(vault_id);
                     SaveDocumentOutcome::Saved {
                         source_id: saved_sid,
                         new_revision,
@@ -1297,6 +1385,7 @@ fn dispatch_storage_request(
                     } else {
                         IndexState::Unavailable
                     };
+                    state.sync.notify_local_change(vault_id);
                     SaveDocumentOutcome::CommittedWithConflict {
                         source_id: saved_sid,
                         new_revision,
@@ -1320,6 +1409,7 @@ fn dispatch_storage_request(
                 }
                 coord.enqueue_high_priority_path(vault_id, res.new_relative_path.clone());
             }
+            state.sync.notify_local_change(vault_id);
             Ok(ServiceResponse::DocumentRenamed(Box::new(res)))
         }
         ServiceRequest::DeleteDocument(delete_req) => {
@@ -1359,6 +1449,7 @@ fn dispatch_storage_request(
             if let Some(coord) = &state.indexer {
                 coord.enqueue_high_priority_path(vault_id, res.relative_path.clone());
             }
+            state.sync.notify_local_change(vault_id);
             Ok(ServiceResponse::DocumentDeleted(res))
         }
         ServiceRequest::SaveRecoveryDraft(draft_req) => {
@@ -1383,6 +1474,15 @@ fn dispatch_storage_request(
         } => {
             let resolved_count = storage.resolve_recoveries(vault_id, recovery_id.as_deref())?;
             Ok(ServiceResponse::RecoveriesResolved { resolved_count })
+        }
+        ServiceRequest::OpenRecoveryPreview {
+            vault_id,
+            recovery_id,
+        } => {
+            let preview = state
+                .local_storage
+                .open_recovery_preview(vault_id, &recovery_id)?;
+            Ok(ServiceResponse::FilePreviewOpened(Box::new(preview)))
         }
         ServiceRequest::LoadUserConfig => {
             let loaded = storage.load_user_config()?;
@@ -1453,7 +1553,9 @@ fn dispatch_storage_request(
             Ok(ServiceResponse::LocalImageLoaded(asset))
         }
         ServiceRequest::SaveLocalImage(image_req) => {
+            let vault_id = image_req.vault_id;
             let saved = storage.save_local_image(image_req)?;
+            state.sync.notify_local_change(vault_id);
             Ok(ServiceResponse::LocalImageSaved(saved))
         }
         ServiceRequest::ImportFiles(import_req) => {
@@ -1475,6 +1577,9 @@ fn dispatch_storage_request(
                         coord.enqueue_high_priority_path(vault_id, path.to_string());
                     }
                 }
+            }
+            if !outcome.imported.is_empty() {
+                state.sync.notify_local_change(vault_id);
             }
             Ok(ServiceResponse::FilesImported(outcome))
         }
@@ -1635,12 +1740,41 @@ fn dispatch_storage_request(
             let resp = memory.undo_memory_activity(activity_id)?;
             Ok(ServiceResponse::MemoryActivityUndone(resp))
         }
+        ServiceRequest::GetSyncStatus { vault_id } => {
+            let status = state.sync.get_sync_status(vault_id)?;
+            Ok(ServiceResponse::SyncStatusLoaded(Box::new(status)))
+        }
+        ServiceRequest::ListSyncStatuses => {
+            let list = state.sync.list_sync_statuses()?;
+            Ok(ServiceResponse::SyncStatusesListed(list))
+        }
+        ServiceRequest::SetSyncEnabled(toggle_req) => {
+            let status = state.sync.set_sync_enabled(toggle_req)?;
+            Ok(ServiceResponse::SyncStatusLoaded(Box::new(status)))
+        }
+        ServiceRequest::InspectAttachmentGovernance { vault_id } => {
+            let cache_dirs = vec![state.profile.sync_cache_dir().join(vault_id.to_string())];
+            let report = state
+                .local_storage
+                .inspect_attachment_governance(vault_id, &cache_dirs)?;
+            Ok(ServiceResponse::AttachmentGovernanceLoaded(Box::new(
+                report,
+            )))
+        }
+        ServiceRequest::ClearSyncCache { vault_id } => {
+            let cache_dirs = vec![state.profile.sync_cache_dir().join(vault_id.to_string())];
+            let resp = LocalVaultStorage::clear_evictable_cache_dirs(vault_id, &cache_dirs)?;
+            Ok(ServiceResponse::SyncCacheCleared(resp))
+        }
         ServiceRequest::Health
         | ServiceRequest::GetStatus
         | ServiceRequest::RebuildIndex { .. }
         | ServiceRequest::TriggerIndexScan { .. }
         | ServiceRequest::SetTrayMode { .. }
-        | ServiceRequest::ShutdownDaemon => {
+        | ServiceRequest::ShutdownDaemon
+        | ServiceRequest::PairSyncVault(_)
+        | ServiceRequest::TriggerSyncNow { .. }
+        | ServiceRequest::UnbindSyncVault(_) => {
             unreachable!("handled directly before blocking dispatch")
         }
     }

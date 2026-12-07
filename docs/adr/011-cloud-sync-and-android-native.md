@@ -1,0 +1,21 @@
+# ADR-011：Local-First 云同步协议、Rust 单容器服务端与 Android 首发原生架构
+
+- **状态**：已采纳（2026-12-07，S6 云同步与移动端开发基准；尚未进入代码实现）
+- **问题**：Weftleaf 需要在不破坏「本地 Markdown 原文为编辑事实」「零 WebView」「双库隔离」和「外部编辑器/Git 可自由读写 Vault」等既有架构不变量的前提下，提供接近商业云笔记（如印象笔记）的无感多端云同步能力，支持服务端一键部署，并为即将启动的移动端建立可持续演进的跨端内核边界。
+- **决策**：
+  - **协议先行（Sync Protocol v1）**：定义 Vault 级单调变更游标 `(vault_epoch, cursor)`、对象级单调版本 `head_version`、幂等提交 `(vault_id, vault_epoch, op_id)` 与原始字节内容寻址（CAS Blob）的最小 10 端点同步协议；采用乐观并发与客户端基于真实祖本的三方合并，无法无损合并的冲突（或 Canvas/附件双改）保留双方原始字节至 `.weftleaf/recovery/`，暂缓全文档 CRDT。
+  - **附件生命周期与空间治理**：附件视为带路径与身份的一级文件，零反链绝不作为自动删除依据；移动端默认按需下载原件并对已上传远端可恢复缓存执行 LRU 淘汰；大附件走分片断点续传与 Range 下载；服务端采用基于可达根的两阶段宽限期 GC。
+  - **服务端首发 Rust 单容器，协议原生兼容未来 Serverless 扩展**：首发 `crates/weftleaf-server`（Rust / Axum + SQLite WAL + 本地文件 CAS，抽象 `BlobStore` 预留 S3），交付 `amd64/arm64` 单镜像、单 `/data` 持久化卷、`docker-compose.yml` 一键部署、一次性配对码/二维码及在线一致备份恢复；协议从第一天起使用兼容 SQLite 事务与 Cloudflare D1 `batch()` 的条件提交与“清单 + 补拉”bootstrap 语义，并通过统一黑盒 Conformance Test Suite 验证，未来按需增补薄 Cloudflare Workers 适配器时客户端零改造。
+  - **共享 Rust 同步内核 + 移动端双端原生（Android 首发）**：新增 `crates/weftleaf-sync`（纯协议、Outbox、三方合并、CAS 传输）供桌面端 `weftleafd` 与移动端共用；新增 `crates/weftleaf-mobile-core` 经 UniFFI 封装 `weftleaf-storage`（含 FTS5 无词典 CJK 检索）与 `weftleaf-sync`。移动端采用双端原生 UI 路线，因当前开发环境无 macOS/Xcode，首版仅实现并发布 Android 原生端（独立仓库 `WeftLeaf_android`，Kotlin + Jetpack Compose + WorkManager + Android Keystore + 应用沙盒真实 `.md` 目录），待具备构建条件后再复用同一 UniFFI 内核补齐 iOS SwiftUI 壳。
+  - **隐私、E2EE 与双域边界**：一期同步 `VaultKind::Notes`，采用用户显式开启的可信自托管模式（TLS、可撤销设备凭据、Vault 级 ACL 防跨库探测），协议层预留 `enc_mode` 与不透明 `blob_id`/元数据信封以支持二期按 Vault 开启 E2EE；`VaultKind::Memory` 二期复用同一传输通道但采用独立领域契约，本机路径与本地 AI 客户端绑定默认不漫游。
+- **替代方案**：
+  - 照搬 Cloud-First / DB-Authoritative 架构（以云端 JSON 为权威并反向生成本地 `.md`）：违背 Weftleaf 原文保真与外部编辑器/Git 兼容的根基。
+  - 基于 WebDAV / iCloud / Git 做端到端同步：移动端受限于逐文件遍历、后台挂起与冲突失控，无法做到低延迟与大附件懒加载。
+  - 首发同时维护 Rust Docker 与 Cloudflare TS 两套服务端：初期双倍承担迁移、恢复与并发测试负担，拖慢首轮闭环。
+  - 移动端采用 Flutter / React Native：虽然一套 UI 覆盖双端，但在当前仅发 Android 的前提下反而引入长文中文 IME 适配与额外桥接风险；原生 Kotlin 可直接获得最优中文输入法与 WorkManager 后台调度控制力。
+- **影响**：
+  - 接云端前必须先完成 Stage 0 的 4 处本地存储前置改造（`source_identity` 活跃/墓碑与同名重建语义、改名清理 SQL 限定、同步扫描覆盖 Canvas 与附件、下行落盘跳过按标题自动改名以及非 Windows 同目录安全原子替换）。
+  - 桌面端与移动端共享同一套 Rust 状态机和黑盒验收基线，所有写入权威严格收口于本地单写者（桌面为 `weftleafd`，Android 为进程内 `weftleaf-mobile-core`）。
+- **回退/重评条件**：
+  - 若后续出现“无 VPS/NAS 的普通用户一键零成本开通”成为最高优先级增长诉求，则基于同一 Sync Protocol v1 与黑盒一致性测试集补充薄 Cloudflare Workers (D1 + R2) 服务端实现。
+  - 若未来出现明确的实时协同编辑（多光标、字符级同屏协作）需求，再独立评估文档级 CRDT 扩展。

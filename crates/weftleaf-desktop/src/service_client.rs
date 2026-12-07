@@ -4,26 +4,28 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
-    ActivityId, AiClientSummary, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest,
-    CoreError, CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
-    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DirectoryListing,
-    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest,
-    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry,
-    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
-    MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
-    ProjectSummary, QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    ActivityId, AiClientSummary, AttachmentGovernanceReport, ClearSyncCacheResponse, ClientId,
+    ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
+    CreateDocumentRequest, CreateVaultRequest, CreatedAiClient, DaemonStatus,
+    DeleteDocumentRequest, DeleteDocumentResponse, DirectoryListing, DocumentExternalState,
+    EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest, ImportFilesResponse,
+    IndexRebuildReport, IndexStatus, ListMemoryEntriesRequest, LocalImageAsset,
+    LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail,
+    MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus, MoveMemoryRequest,
+    MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectSummary,
+    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
     RelocateProjectRequest, RenameDocumentRequest, RenameDocumentResponse, ResolveLinkRequest,
     ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome,
     SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SetMemoryProtectedRequest, SourceId, SourceRevision, TagSummary,
+    SearchNotesResponse, SetMemoryProtectedRequest, SourceId, SourceRevision, SyncBindingStatus,
+    SyncPairingRequest, SyncSetEnabledRequest, SyncTriggerReport, SyncUnbindRequest, TagSummary,
     UndoMemoryActivityResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
     VaultSummary,
 };
 use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
     CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INDEX,
-    CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_VAULT,
+    CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_SYNC, CAPABILITY_VAULT,
     CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse, ProfilePaths,
     ServiceRequest, ServiceResponse, ensure_daemon,
 };
@@ -42,6 +44,7 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_IMPORT,
     CAPABILITY_GRAPH,
     CAPABILITY_MEMORY_V2,
+    CAPABILITY_SYNC,
 ];
 
 /// Returns which desktop-required capabilities are absent from the daemon's handshake list.
@@ -821,6 +824,102 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn open_recovery_preview(
+        &self,
+        vault_id: VaultId,
+        recovery_id: String,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        match self
+            .await_call(ServiceRequest::OpenRecoveryPreview {
+                vault_id,
+                recovery_id,
+            })
+            .await?
+        {
+            ServiceResponse::FilePreviewOpened(preview) => Ok(*preview),
+            other => Err(protocol_mismatch("FilePreviewOpened", other)),
+        }
+    }
+
+    pub async fn get_sync_status(&self, vault_id: VaultId) -> Result<SyncBindingStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetSyncStatus { vault_id })
+            .await?
+        {
+            ServiceResponse::SyncStatusLoaded(status) => Ok(*status),
+            other => Err(protocol_mismatch("SyncStatusLoaded", other)),
+        }
+    }
+
+    pub async fn pair_sync_vault(
+        &self,
+        req: SyncPairingRequest,
+    ) -> Result<SyncBindingStatus, CoreError> {
+        match self.await_call(ServiceRequest::PairSyncVault(req)).await? {
+            ServiceResponse::SyncVaultPaired(status) => Ok(*status),
+            other => Err(protocol_mismatch("SyncVaultPaired", other)),
+        }
+    }
+
+    pub async fn trigger_sync_now(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<SyncTriggerReport, CoreError> {
+        match self
+            .await_call(ServiceRequest::TriggerSyncNow { vault_id })
+            .await?
+        {
+            ServiceResponse::SyncTriggered(report) => Ok(*report),
+            other => Err(protocol_mismatch("SyncTriggered", other)),
+        }
+    }
+
+    pub async fn set_sync_enabled(
+        &self,
+        req: SyncSetEnabledRequest,
+    ) -> Result<SyncBindingStatus, CoreError> {
+        match self.await_call(ServiceRequest::SetSyncEnabled(req)).await? {
+            ServiceResponse::SyncStatusLoaded(status) => Ok(*status),
+            other => Err(protocol_mismatch("SyncStatusLoaded", other)),
+        }
+    }
+
+    pub async fn unbind_sync_vault(&self, req: SyncUnbindRequest) -> Result<VaultId, CoreError> {
+        match self
+            .await_call(ServiceRequest::UnbindSyncVault(req))
+            .await?
+        {
+            ServiceResponse::SyncVaultUnbound { vault_id } => Ok(vault_id),
+            other => Err(protocol_mismatch("SyncVaultUnbound", other)),
+        }
+    }
+
+    pub async fn inspect_attachment_governance(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<AttachmentGovernanceReport, CoreError> {
+        match self
+            .await_call(ServiceRequest::InspectAttachmentGovernance { vault_id })
+            .await?
+        {
+            ServiceResponse::AttachmentGovernanceLoaded(report) => Ok(*report),
+            other => Err(protocol_mismatch("AttachmentGovernanceLoaded", other)),
+        }
+    }
+
+    pub async fn clear_sync_cache(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<ClearSyncCacheResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::ClearSyncCache { vault_id })
+            .await?
+        {
+            ServiceResponse::SyncCacheCleared(resp) => Ok(resp),
+            other => Err(protocol_mismatch("SyncCacheCleared", other)),
+        }
+    }
+
     async fn await_call(&self, req: ServiceRequest) -> Result<ServiceResponse, CoreError> {
         let read_only = request_is_read_only(&req);
         match self.send_call(req).await {
@@ -918,7 +1017,13 @@ async fn send_request_with_reconnect(
 ) -> Result<ServiceResponse, CoreError> {
     let req_timeout = match &request {
         ServiceRequest::RebuildIndex { .. } => Duration::from_secs(300),
-        ServiceRequest::ImportFiles(_) => Duration::from_secs(60),
+        ServiceRequest::TriggerSyncNow { .. } => Duration::from_secs(120),
+        ServiceRequest::ImportFiles(_) | ServiceRequest::PairSyncVault(_) => {
+            Duration::from_secs(60)
+        }
+        ServiceRequest::InspectAttachmentGovernance { .. } | ServiceRequest::UnbindSyncVault(_) => {
+            Duration::from_secs(30)
+        }
         _ => Duration::from_secs(10),
     };
     let required_cap = request.required_capability();
@@ -996,6 +1101,10 @@ fn request_is_read_only(request: &ServiceRequest) -> bool {
             | ServiceRequest::GetMemoryEntryById { .. }
             | ServiceRequest::ListMemoryEntries(_)
             | ServiceRequest::ListMemoryActivities { .. }
+            | ServiceRequest::OpenRecoveryPreview { .. }
+            | ServiceRequest::GetSyncStatus { .. }
+            | ServiceRequest::ListSyncStatuses
+            | ServiceRequest::InspectAttachmentGovernance { .. }
     )
 }
 
@@ -1060,7 +1169,8 @@ mod tests {
                 CAPABILITY_ATTACHMENTS,
                 CAPABILITY_IMPORT,
                 CAPABILITY_GRAPH,
-                CAPABILITY_MEMORY_V2
+                CAPABILITY_MEMORY_V2,
+                CAPABILITY_SYNC,
             ]
         );
 

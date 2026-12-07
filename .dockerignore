@@ -1,0 +1,11 @@
+# Keep Docker build contexts small and clean for packaging/server/Dockerfile
+target/
+.git/
+docs/
+fixtures/
+scripts/
+packaging/windows/
+packaging/server/data/
+*.exe
+*.pdb
+*.log

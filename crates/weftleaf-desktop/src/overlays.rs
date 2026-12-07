@@ -63,6 +63,8 @@ pub enum PaletteCommandId {
     OpenSettings,
     OpenShortcutsSettings,
     OpenAiMemoryBindings,
+    OpenCloudSyncSettings,
+    TriggerCloudSync,
     CheckForUpdates,
     TriggerIndexScan,
     RebuildIndex,
@@ -259,6 +261,18 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "ai mcp codex binding project agents memory 记忆 绑定 客户端 配置 复制",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::OpenCloudSyncSettings,
+        shortcut_id: "open_cloud_sync_settings",
+        label: "打开云同步、冲突恢复中心与附件治理",
+        keywords: "cloud sync pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::TriggerCloudSync,
+        shortcut_id: "trigger_cloud_sync",
+        label: "立即云同步当前笔记库",
+        keywords: "cloud sync now push pull 立即 同步 云同步",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::CheckForUpdates,
         shortcut_id: "check_for_updates",
         label: "检查软件更新",
@@ -370,6 +384,8 @@ impl WeftleafApp {
             PaletteCommandId::OpenSettings => self.open_settings_panel(window, cx),
             PaletteCommandId::OpenShortcutsSettings => self.open_settings_shortcuts(window, cx),
             PaletteCommandId::OpenAiMemoryBindings => self.open_settings_ai_bindings(window, cx),
+            PaletteCommandId::OpenCloudSyncSettings => self.open_settings_cloud_sync(window, cx),
+            PaletteCommandId::TriggerCloudSync => self.trigger_cloud_sync_now(window, cx),
             PaletteCommandId::CheckForUpdates => {
                 self.open_settings_about_updates(window, cx);
                 self.check_for_updates(true, window, cx);

@@ -4,25 +4,26 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 use weftleaf_core::{
-    ActivityId, AiClientSummary, BacklinkEntry, ClientId, ConfigLoadOutcome,
-    ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest, CreateDocumentRequest,
-    CreateVaultRequest, CreatedAiClient, DaemonStatus, DeleteDocumentRequest,
-    DeleteDocumentResponse, DiagnosticsReport, DirectoryListing, DocumentExternalState,
-    EnsureMemoryPartitionRequest, ErrorCode, ForgetMemoryRequest, ForgetMemoryResponse, HealthInfo,
-    ImportFilesRequest, ImportFilesResponse, IndexRebuildReport, IndexStatus, ListMemoriesRequest,
-    ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
-    MemoryScope, MemoryStorageStatus, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
-    ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest, RecoveryDraftSummary,
-    RelocateProjectRequest, RememberRequest, RememberResponse, RenameDocumentRequest,
-    RenameDocumentResponse, RequestId, ResolveLinkRequest, ResolveSessionProjectRequest,
-    ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome,
-    SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest,
-    SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest, SourceId,
-    SourceRevision, TagSummary, UndoMemoryActivityResponse, UpdateMemoryRequest,
-    UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    ActivityId, AiClientSummary, AttachmentGovernanceReport, BacklinkEntry, ClearSyncCacheResponse,
+    ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
+    CreateDocumentRequest, CreateVaultRequest, CreatedAiClient, DaemonStatus,
+    DeleteDocumentRequest, DeleteDocumentResponse, DiagnosticsReport, DirectoryListing,
+    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ForgetMemoryRequest,
+    ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
+    IndexStatus, ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
+    MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
+    ProjectSummary, QuickOpenItem, QuickOpenRequest, ReadMemoryRequest, ReadMemoryResponse,
+    RecoveryDraftRequest, RecoveryDraftSummary, RelocateProjectRequest, RememberRequest,
+    RememberResponse, RenameDocumentRequest, RenameDocumentResponse, RequestId, ResolveLinkRequest,
+    ResolveSessionProjectRequest, ResolvedLink, RollbackMemoryRequest, RollbackMemoryResponse,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SessionProjectContext, SetMemoryProtectedRequest,
+    SourceId, SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
+    SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse,
+    UpdateMemoryRequest, UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId,
+    VaultKind, VaultSummary,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -1100,6 +1101,157 @@ impl IpcClient {
             other => Err(CoreError::new(
                 ErrorCode::ProtocolMismatch,
                 format!("expected ShutdownScheduled response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn open_recovery_preview(
+        &mut self,
+        vault_id: VaultId,
+        recovery_id: String,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        match self
+            .send_request(ServiceRequest::OpenRecoveryPreview {
+                vault_id,
+                recovery_id,
+            })
+            .await?
+        {
+            ServiceResponse::FilePreviewOpened(preview) => Ok(*preview),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected FilePreviewOpened response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn get_sync_status(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<SyncBindingStatus, CoreError> {
+        match self
+            .send_request(ServiceRequest::GetSyncStatus { vault_id })
+            .await?
+        {
+            ServiceResponse::SyncStatusLoaded(status) => Ok(*status),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncStatusLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn list_sync_statuses(&mut self) -> Result<Vec<SyncBindingStatus>, CoreError> {
+        match self.send_request(ServiceRequest::ListSyncStatuses).await? {
+            ServiceResponse::SyncStatusesListed(list) => Ok(list),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncStatusesListed response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn pair_sync_vault(
+        &mut self,
+        req: SyncPairingRequest,
+    ) -> Result<SyncBindingStatus, CoreError> {
+        match self
+            .send_request_with_timeout(ServiceRequest::PairSyncVault(req), Duration::from_secs(60))
+            .await?
+        {
+            ServiceResponse::SyncVaultPaired(status) => Ok(*status),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncVaultPaired response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn trigger_sync_now(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<SyncTriggerReport, CoreError> {
+        match self
+            .send_request_with_timeout(
+                ServiceRequest::TriggerSyncNow { vault_id },
+                Duration::from_secs(120),
+            )
+            .await?
+        {
+            ServiceResponse::SyncTriggered(report) => Ok(*report),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncTriggered response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn set_sync_enabled(
+        &mut self,
+        req: SyncSetEnabledRequest,
+    ) -> Result<SyncBindingStatus, CoreError> {
+        match self
+            .send_request(ServiceRequest::SetSyncEnabled(req))
+            .await?
+        {
+            ServiceResponse::SyncStatusLoaded(status) => Ok(*status),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncStatusLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn unbind_sync_vault(
+        &mut self,
+        req: SyncUnbindRequest,
+    ) -> Result<VaultId, CoreError> {
+        match self
+            .send_request_with_timeout(
+                ServiceRequest::UnbindSyncVault(req),
+                Duration::from_secs(20),
+            )
+            .await?
+        {
+            ServiceResponse::SyncVaultUnbound { vault_id } => Ok(vault_id),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncVaultUnbound response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn inspect_attachment_governance(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<AttachmentGovernanceReport, CoreError> {
+        match self
+            .send_request_with_timeout(
+                ServiceRequest::InspectAttachmentGovernance { vault_id },
+                Duration::from_secs(30),
+            )
+            .await?
+        {
+            ServiceResponse::AttachmentGovernanceLoaded(report) => Ok(*report),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected AttachmentGovernanceLoaded response, got {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn clear_sync_cache(
+        &mut self,
+        vault_id: VaultId,
+    ) -> Result<ClearSyncCacheResponse, CoreError> {
+        match self
+            .send_request(ServiceRequest::ClearSyncCache { vault_id })
+            .await?
+        {
+            ServiceResponse::SyncCacheCleared(resp) => Ok(resp),
+            other => Err(CoreError::new(
+                ErrorCode::ProtocolMismatch,
+                format!("expected SyncCacheCleared response, got {other:?}"),
             )),
         }
     }

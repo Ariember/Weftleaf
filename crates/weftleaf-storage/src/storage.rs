@@ -407,7 +407,7 @@ impl LocalVaultStorage {
         Ok(())
     }
 
-    pub(crate) fn write_recovery_file(
+    pub fn write_recovery_file(
         vault_root: &Path,
         filename: &str,
         bytes: &[u8],
@@ -1292,7 +1292,7 @@ impl LocalVaultStorage {
 
 /// Preserves the original safe file extension for recovery copies (never forcing `.md` onto
 /// `.canvas` or binary attachments).
-fn recovery_extension_for_path(relative_path: &str) -> String {
+pub fn recovery_extension_for_path(relative_path: &str) -> String {
     let (_, _, ext) = split_relative_dir_stem_ext(relative_path);
     if !ext.is_empty()
         && ext.len() <= 16
@@ -3272,8 +3272,297 @@ impl VaultStoragePort for LocalVaultStorage {
         let vault = self.state_db.get_vault(vault_id)?;
         let normalized = validate_relative_path(relative_path, false)?;
         let abs_path = resolve_within_vault(&vault.root_path, &normalized, true)?;
+        Self::preview_abs_file(vault_id, normalized, &abs_path, true)
+    }
 
-        let meta = std::fs::metadata(&abs_path).map_err(|err| {
+    fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError> {
+        config_store::load_config(&self.config_path)
+    }
+
+    fn save_user_config(&self, config: &UserConfig) -> Result<(), CoreError> {
+        config_store::save_config(&self.config_path, config)
+    }
+}
+
+impl LocalVaultStorage {
+    /// Safely opens a read-only preview for a conflict copy or recovery draft stored under
+    /// `<vault>/.weftleaf/recovery/`, validating both `recovery_id` membership and path containment.
+    pub fn open_recovery_preview(
+        &self,
+        vault_id: VaultId,
+        recovery_id: &str,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        let vault = self.state_db.get_vault(vault_id)?;
+        let recoveries = self.state_db.list_unresolved_recoveries(vault_id)?;
+        let rec = recoveries
+            .into_iter()
+            .find(|r| r.recovery_id == recovery_id)
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::NotFound,
+                    format!("recovery record `{recovery_id}` not found"),
+                )
+            })?;
+
+        let recovery_root = vault.root_path.join(VAULT_MARKER_DIR).join("recovery");
+        let canonical_root = std::fs::canonicalize(&recovery_root).map_err(|err| {
+            CoreError::new(
+                ErrorCode::NotFound,
+                format!("recovery directory unavailable: {err}"),
+            )
+        })?;
+        let candidate = PathBuf::from(&rec.recovery_path);
+        let canonical_file = std::fs::canonicalize(&candidate).map_err(|err| {
+            CoreError::new(
+                ErrorCode::NotFound,
+                format!("recovery file unavailable: {err}"),
+            )
+        })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                "recovery file path escapes vault recovery directory",
+            ));
+        }
+        let file_name = canonical_file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{recovery_id}.md"));
+        let display_rel = format!(".weftleaf/recovery/{file_name}");
+        Self::preview_abs_file(vault_id, display_rel, &canonical_file, false)
+    }
+
+    /// Inspects evictable local sync cache size versus first-class Vault attachment originals,
+    /// identifying duplicate content groups and Markdown-unreferenced attachments without ever
+    /// modifying or auto-deleting user files.
+    pub fn inspect_attachment_governance(
+        &self,
+        vault_id: VaultId,
+        evictable_cache_dirs: &[PathBuf],
+    ) -> Result<weftleaf_core::AttachmentGovernanceReport, CoreError> {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::AtomicBool;
+        use weftleaf_core::{
+            AttachmentGovernanceEntry, AttachmentGovernanceReport,
+            MAX_ATTACHMENT_GOVERNANCE_ENTRIES,
+        };
+
+        let vault = self.state_db.get_vault(vault_id)?;
+        let cancel = AtomicBool::new(false);
+        let scan = crate::vault_scanner::scan_vault_files(
+            &vault.root_path,
+            Some(vault_id),
+            crate::vault_scanner::VaultScanScope::AllSyncable,
+            &cancel,
+        )?;
+
+        let mut evictable_cache_bytes = 0u64;
+        let mut evictable_cache_files = 0usize;
+        for dir in evictable_cache_dirs {
+            let (bytes, files) = measure_dir_files(dir);
+            evictable_cache_bytes = evictable_cache_bytes.saturating_add(bytes);
+            evictable_cache_files = evictable_cache_files.saturating_add(files);
+        }
+
+        // Collect normalized target paths and basenames referenced by all Markdown notes in vault.
+        let mut exact_ref_counts: HashMap<String, usize> = HashMap::new();
+        let mut basename_ref_counts: HashMap<String, usize> = HashMap::new();
+        for entry in &scan.files {
+            if entry.kind != crate::vault_scanner::VaultFileKind::Markdown {
+                continue;
+            }
+            let Ok(abs) = resolve_within_vault(&vault.root_path, &entry.relative_path, true) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&abs) else {
+                continue;
+            };
+            let note_dir = entry
+                .relative_path
+                .rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("");
+            let mut note_exact: HashSet<String> = HashSet::new();
+            let mut note_base: HashSet<String> = HashSet::new();
+            for raw_target in extract_attachment_reference_targets(&text) {
+                let decoded = decode_percent_basic(raw_target.trim());
+                let trimmed = decoded
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .replace('\\', "/");
+                if trimmed.is_empty()
+                    || trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                    || trimmed.starts_with("data:")
+                    || trimmed.starts_with("mailto:")
+                {
+                    continue;
+                }
+                let resolved = resolve_markdown_relative_ref(note_dir, &trimmed);
+                if !resolved.is_empty() {
+                    note_exact.insert(resolved.to_ascii_lowercase());
+                }
+                if let Some(base) = trimmed.rsplit('/').next()
+                    && !base.is_empty()
+                {
+                    note_base.insert(base.to_ascii_lowercase());
+                }
+            }
+            for exact in note_exact {
+                *exact_ref_counts.entry(exact).or_insert(0) += 1;
+            }
+            for base in note_base {
+                *basename_ref_counts.entry(base).or_insert(0) += 1;
+            }
+        }
+
+        struct RawAtt {
+            relative_path: String,
+            size_bytes: u64,
+            blake3_hash: String,
+            modified_unix_ms: Option<i64>,
+            referenced_by_count: usize,
+        }
+
+        let mut attachments = Vec::new();
+        let mut hash_groups: HashMap<String, (usize, u64)> = HashMap::new();
+        let mut vault_attachment_bytes = 0u64;
+
+        for entry in &scan.files {
+            if entry.kind != crate::vault_scanner::VaultFileKind::Attachment {
+                continue;
+            }
+            let Ok(abs) = resolve_within_vault(&vault.root_path, &entry.relative_path, true) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size_bytes = meta.len();
+            let modified_unix_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64);
+            let Ok(hash) = stream_blake3_file(&abs) else {
+                continue;
+            };
+            let lower_rel = entry.relative_path.to_ascii_lowercase();
+            let lower_base = entry
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&entry.relative_path)
+                .to_ascii_lowercase();
+            let exact_refs = exact_ref_counts.get(&lower_rel).copied().unwrap_or(0);
+            let base_refs = basename_ref_counts.get(&lower_base).copied().unwrap_or(0);
+            let referenced_by_count = exact_refs.max(base_refs);
+
+            vault_attachment_bytes = vault_attachment_bytes.saturating_add(size_bytes);
+            let group = hash_groups.entry(hash.clone()).or_insert((0, size_bytes));
+            group.0 += 1;
+            attachments.push(RawAtt {
+                relative_path: entry.relative_path.clone(),
+                size_bytes,
+                blake3_hash: hash,
+                modified_unix_ms,
+                referenced_by_count,
+            });
+        }
+
+        let mut duplicate_reclaimable_bytes = 0u64;
+        let mut duplicate_attachment_count = 0usize;
+        for (count, size) in hash_groups.values() {
+            if *count > 1 {
+                duplicate_attachment_count += *count;
+                duplicate_reclaimable_bytes = duplicate_reclaimable_bytes
+                    .saturating_add((*count as u64 - 1).saturating_mul(*size));
+            }
+        }
+
+        let mut unreferenced_attachment_count = 0usize;
+        let mut unreferenced_attachment_bytes = 0u64;
+        let mut entries: Vec<AttachmentGovernanceEntry> = attachments
+            .into_iter()
+            .map(|a| {
+                if a.referenced_by_count == 0 {
+                    unreferenced_attachment_count += 1;
+                    unreferenced_attachment_bytes =
+                        unreferenced_attachment_bytes.saturating_add(a.size_bytes);
+                }
+                let group_size = hash_groups.get(&a.blake3_hash).map_or(1, |(c, _)| *c);
+                AttachmentGovernanceEntry {
+                    relative_path: a.relative_path,
+                    size_bytes: a.size_bytes,
+                    blake3_hash: a.blake3_hash,
+                    modified_unix_ms: a.modified_unix_ms,
+                    referenced_by_count: a.referenced_by_count,
+                    duplicate_group_size: group_size,
+                }
+            })
+            .collect();
+
+        entries.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.relative_path.cmp(&b.relative_path))
+        });
+        let vault_attachment_count = entries.len();
+        let truncated = entries.len() > MAX_ATTACHMENT_GOVERNANCE_ENTRIES;
+        if truncated {
+            entries.truncate(MAX_ATTACHMENT_GOVERNANCE_ENTRIES);
+        }
+
+        Ok(AttachmentGovernanceReport {
+            vault_id,
+            evictable_cache_bytes,
+            evictable_cache_files,
+            vault_attachment_bytes,
+            vault_attachment_count,
+            duplicate_reclaimable_bytes,
+            duplicate_attachment_count,
+            unreferenced_attachment_count,
+            unreferenced_attachment_bytes,
+            entries,
+            truncated,
+        })
+    }
+
+    /// Removes only evictable local sync cache files under the supplied profile cache directories.
+    /// NEVER touches Vault originals, `sync-bases`, or active outbox staging snapshots.
+    pub fn clear_evictable_cache_dirs(
+        vault_id: VaultId,
+        evictable_cache_dirs: &[PathBuf],
+    ) -> Result<weftleaf_core::ClearSyncCacheResponse, CoreError> {
+        let mut freed_bytes = 0u64;
+        let mut removed_files = 0usize;
+        for dir in evictable_cache_dirs {
+            let (bytes, files) = clear_dir_files_only(dir);
+            freed_bytes = freed_bytes.saturating_add(bytes);
+            removed_files = removed_files.saturating_add(files);
+        }
+        Ok(weftleaf_core::ClearSyncCacheResponse {
+            vault_id,
+            freed_bytes,
+            removed_files,
+        })
+    }
+
+    fn preview_abs_file(
+        vault_id: VaultId,
+        normalized: String,
+        abs_path: &Path,
+        allow_editor_open: bool,
+    ) -> Result<OpenedFilePreview, CoreError> {
+        let meta = std::fs::metadata(abs_path).map_err(|err| {
             CoreError::new(
                 ErrorCode::SourceUnreadable,
                 format!("failed to read file metadata: {err}"),
@@ -3297,7 +3586,7 @@ impl VaultStoragePort for LocalVaultStorage {
         let mut category = FilePreviewCategory::from_path(&normalized);
         let mut mime_hint = mime_hint_for_path(&normalized);
 
-        let header = read_file_prefix(&abs_path, 64 * 1024)?;
+        let header = read_file_prefix(abs_path, 64 * 1024)?;
         let sniffed_image = detect_image_format_from_bytes_and_path(&header, &normalized);
 
         // 1. Images (including SVG and magic-byte detected raster images)
@@ -3317,7 +3606,7 @@ impl VaultStoragePort for LocalVaultStorage {
 
             if size_bytes > MAX_PREVIEW_IMAGE_BYTES {
                 let dims = inspect_image_dimensions(img_fmt, &header);
-                let revision = compute_optional_revision(&abs_path, size_bytes)?;
+                let revision = compute_optional_revision(abs_path, size_bytes)?;
                 return Ok(OpenedFilePreview {
                     vault_id,
                     relative_path: normalized,
@@ -3341,7 +3630,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 });
             }
 
-            let bytes = std::fs::read(&abs_path).map_err(|err| {
+            let bytes = std::fs::read(abs_path).map_err(|err| {
                 CoreError::new(
                     ErrorCode::SourceUnreadable,
                     format!("failed to read image bytes: {err}"),
@@ -3410,8 +3699,8 @@ impl VaultStoragePort for LocalVaultStorage {
         if category == FilePreviewCategory::Archive
             && extension_lower(&normalized).as_deref() == Some("zip")
         {
-            let revision = compute_optional_revision(&abs_path, size_bytes)?;
-            let content = match read_zip_preview_content(&abs_path, size_bytes) {
+            let revision = compute_optional_revision(abs_path, size_bytes)?;
+            let content = match read_zip_preview_content(abs_path, size_bytes) {
                 Ok(Some(archive)) => archive,
                 Ok(None) | Err(_) => FilePreviewContent::Unsupported {
                     format_label: "ZIP 压缩归档".to_string(),
@@ -3446,7 +3735,7 @@ impl VaultStoragePort for LocalVaultStorage {
                 | FilePreviewCategory::Database
                 | FilePreviewCategory::Executable
         ) {
-            let revision = compute_optional_revision(&abs_path, size_bytes)?;
+            let revision = compute_optional_revision(abs_path, size_bytes)?;
             let (format_label, reason, detail) = match category {
                 FilePreviewCategory::Pdf => (
                     "PDF 文档".to_string(),
@@ -3515,9 +3804,9 @@ impl VaultStoragePort for LocalVaultStorage {
         // 4. Text / CSV / JSON / TOML / YAML / Markup / Code / unknown-extension text sniffing
         let truncated_by_size = size_bytes > MAX_PREVIEW_TEXT_BYTES;
         let bytes = if truncated_by_size {
-            read_file_prefix(&abs_path, MAX_PREVIEW_TEXT_SLICE_BYTES)?
+            read_file_prefix(abs_path, MAX_PREVIEW_TEXT_SLICE_BYTES)?
         } else {
-            std::fs::read(&abs_path).map_err(|err| {
+            std::fs::read(abs_path).map_err(|err| {
                 CoreError::new(
                     ErrorCode::SourceUnreadable,
                     format!("failed to read preview file bytes: {err}"),
@@ -3525,7 +3814,7 @@ impl VaultStoragePort for LocalVaultStorage {
             })?
         };
         let revision = if truncated_by_size {
-            compute_optional_revision(&abs_path, size_bytes)?
+            compute_optional_revision(abs_path, size_bytes)?
         } else {
             Some(SourceRevision::from_bytes(&bytes))
         };
@@ -3593,8 +3882,10 @@ impl VaultStoragePort for LocalVaultStorage {
             let (shown_text, line_count, total_lines, lines_truncated) =
                 truncate_preview_text(&full_text, MAX_PREVIEW_TEXT_LINES);
             let truncated = truncated_by_size || lines_truncated;
-            let can_open_in_editor =
-                is_utf8 && !truncated_by_size && size_bytes <= FULL_INTERACTIVE_MAX_BYTES;
+            let can_open_in_editor = allow_editor_open
+                && is_utf8
+                && !truncated_by_size
+                && size_bytes <= FULL_INTERACTIVE_MAX_BYTES;
 
             return Ok(OpenedFilePreview {
                 vault_id,
@@ -3646,14 +3937,175 @@ impl VaultStoragePort for LocalVaultStorage {
             },
         })
     }
+}
 
-    fn load_user_config(&self) -> Result<ConfigLoadOutcome, CoreError> {
-        config_store::load_config(&self.config_path)
+fn stream_blake3_file(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
     }
+    Ok(format!("b3:{}", hasher.finalize().to_hex()))
+}
 
-    fn save_user_config(&self, config: &UserConfig) -> Result<(), CoreError> {
-        config_store::save_config(&self.config_path, config)
+fn measure_dir_files(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            let (b, f) = measure_dir_files(&p);
+            bytes = bytes.saturating_add(b);
+            files = files.saturating_add(f);
+        } else if ft.is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            bytes = bytes.saturating_add(meta.len());
+            files += 1;
+        }
     }
+    (bytes, files)
+}
+
+fn clear_dir_files_only(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            let (b, f) = clear_dir_files_only(&p);
+            bytes = bytes.saturating_add(b);
+            files = files.saturating_add(f);
+            let _ = std::fs::remove_dir(&p);
+        } else if ft.is_file() {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&p).is_ok() {
+                bytes = bytes.saturating_add(len);
+                files += 1;
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn extract_attachment_reference_targets(markdown: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = markdown.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Wikilinks & embeds: [[target]] or [[target|alias]]
+        if i + 1 < bytes.len()
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(end_rel) = markdown[i + 2..].find("]]")
+        {
+            let inner = &markdown[i + 2..i + 2 + end_rel];
+            let target = inner.split('|').next().unwrap_or("").trim();
+            if !target.is_empty() {
+                targets.push(target.to_string());
+            }
+            i += 4 + end_rel;
+            continue;
+        }
+        // Markdown links/images: ](target) or ](<target>)
+        if i + 1 < bytes.len() && bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let rest = &markdown[i + 2..];
+            if let Some(stripped) = rest.strip_prefix('<')
+                && let Some(end_angle) = stripped.find('>')
+            {
+                let target = stripped[..end_angle].trim();
+                if !target.is_empty() {
+                    targets.push(target.to_string());
+                }
+                i += 3 + end_angle;
+                continue;
+            }
+            if let Some(end_paren) = rest.find(')') {
+                let raw = rest[..end_paren].trim();
+                let target = raw
+                    .split_once(char::is_whitespace)
+                    .map(|(t, _)| t)
+                    .unwrap_or(raw);
+                if !target.is_empty() {
+                    targets.push(target.to_string());
+                }
+                i += 3 + end_paren;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn decode_percent_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_markdown_relative_ref(note_dir: &str, raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    if !raw.starts_with('/') && !note_dir.is_empty() {
+        for seg in note_dir.split('/').filter(|s| !s.is_empty()) {
+            stack.push(seg);
+        }
+    }
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
 }
 
 pub(crate) fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {

@@ -7,6 +7,7 @@ pub mod path_security;
 pub mod safe_replace;
 pub mod state_db;
 pub mod storage;
+pub mod sync_db;
 pub mod vault_scanner;
 #[cfg(feature = "watcher")]
 pub mod watcher;
@@ -16,6 +17,7 @@ pub use indexer::LocalVaultIndex;
 pub use memory_store::LocalMemoryService;
 pub use state_db::STATE_SCHEMA_VERSION;
 pub use storage::{LocalVaultStorage, RemoteEchoSuppressor};
+pub use sync_db::{SyncBindingRecord, SyncObjectRecord, SyncOutboxRecord, SyncTransferRecord};
 pub use vault_scanner::{
     ScannedVaultFile, VaultFileKind, VaultScanReport, VaultScanScope, classify_vault_file_kind,
     scan_vault_files, verify_vault_mount_marker,

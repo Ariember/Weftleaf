@@ -22,6 +22,7 @@ mod settings_panel;
 mod sidebar_import;
 mod split_panes;
 mod split_panes_ui;
+mod sync_ui;
 mod tabs;
 mod tabs_ui;
 mod theme;

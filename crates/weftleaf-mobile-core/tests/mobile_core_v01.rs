@@ -73,7 +73,10 @@ fn sandbox_enforces_strict_zone_separation_and_shutdown_guard() {
 
     let engine = sb.open_engine();
     let info = engine.engine_info().expect("engine info");
-    assert_eq!(info.state_db_schema_version, 5);
+    assert_eq!(
+        info.state_db_schema_version,
+        weftleaf_storage::STATE_SCHEMA_VERSION
+    );
     assert!(info.index_db_schema_version >= 1);
     assert!(!info.sync_available);
     assert!(Path::new(&info.state_db_path).exists());

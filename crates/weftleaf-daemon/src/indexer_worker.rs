@@ -42,7 +42,16 @@ pub struct IndexerCoordinator {
 }
 
 impl IndexerCoordinator {
+    #[allow(dead_code)]
     pub fn start(index: Arc<LocalVaultIndex>, shutdown_rx: watch::Receiver<bool>) -> Arc<Self> {
+        Self::start_with_watch_forwarder(index, shutdown_rx, None)
+    }
+
+    pub fn start_with_watch_forwarder(
+        index: Arc<LocalVaultIndex>,
+        shutdown_rx: watch::Receiver<bool>,
+        watch_forwarder: Option<mpsc::Sender<VaultWatchHint>>,
+    ) -> Arc<Self> {
         let (hi_tx, hi_rx) = mpsc::channel::<(VaultId, String)>(256);
         let hi_pending = Arc::new(Mutex::new(HashSet::new()));
         let (ev_tx, ev_rx) = mpsc::channel::<IndexEvent>(512);
@@ -54,6 +63,9 @@ impl IndexerCoordinator {
         let watch_tx = ev_tx.clone();
         let watch_overflow = Arc::clone(&overflow_reconcile);
         let watcher = match VaultWatcherManager::new(move |hint| {
+            if let Some(forwarder) = &watch_forwarder {
+                let _ = forwarder.try_send(hint.clone());
+            }
             if watch_tx.try_send(IndexEvent::WatchHint(hint)).is_err() {
                 watch_overflow.store(true, Ordering::SeqCst);
             }
@@ -516,19 +528,32 @@ mod tests {
             Arc::clone(&storage),
             Some(Arc::clone(&coordinator.index)),
         ));
-        let (shutdown_tx, _) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (tray_tx, _) = mpsc::unbounded_channel();
+        let activity_notify = Arc::new(tokio::sync::Notify::new());
+        let sync = crate::sync_worker::SyncCoordinator::start(
+            Arc::clone(&storage),
+            profile.clone(),
+            Some(Arc::clone(&coordinator)),
+            None,
+            shutdown_rx,
+            Arc::clone(&activity_notify),
+        );
+        let storage_port: Arc<dyn weftleaf_core::VaultStoragePort> = storage.clone();
         let state = Arc::new(DaemonState::new(
             profile,
             storage,
+            storage_port,
             memory,
             Some(coordinator),
+            sync,
             None,
             0,
             false,
             true,
             tray_tx,
             shutdown_tx,
+            activity_notify,
         ));
         let vault_id = VaultId::new();
         for expected in [
@@ -704,19 +729,33 @@ mod tests {
             Arc::clone(&storage),
             Some(Arc::clone(&coordinator.index)),
         ));
+        let profile = ProfilePaths::resolve(Some(tmp.path())).unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (tray_tx, _) = mpsc::unbounded_channel();
+        let activity_notify = Arc::new(tokio::sync::Notify::new());
+        let sync = crate::sync_worker::SyncCoordinator::start(
+            Arc::clone(&storage),
+            profile.clone(),
+            Some(Arc::clone(&coordinator)),
+            None,
+            shutdown_rx.clone(),
+            Arc::clone(&activity_notify),
+        );
+        let storage_port: Arc<dyn weftleaf_core::VaultStoragePort> = storage.clone();
         let state = Arc::new(DaemonState::new(
-            ProfilePaths::resolve(Some(tmp.path())).unwrap(),
+            profile,
             storage,
+            storage_port,
             memory,
             Some(coordinator),
+            sync,
             None,
             0,
             false,
             true,
             tray_tx,
             shutdown_tx,
+            activity_notify,
         ));
         for (open_window, pending_operations) in [(true, 0), (false, 1), (true, 1)] {
             state.desktop_clients.lock().unwrap().clear();

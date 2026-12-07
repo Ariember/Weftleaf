@@ -56,7 +56,7 @@ pub fn tokenize_for_index(input: &str) -> String {
         if buf.is_empty() {
             return;
         }
-        let lower = buf.to_lowercase();
+        let lower = normalize_word_for_fts(buf);
         let trimmed = lower.trim_matches('_');
         if !trimmed.is_empty() {
             push_sep(out);
@@ -371,7 +371,7 @@ fn tokenize_internal(input: &str, query_mode: bool, out: &mut Vec<String>) {
         if buf.is_empty() {
             return;
         }
-        let lower = buf.to_lowercase();
+        let lower = normalize_word_for_fts(buf);
         let trimmed = lower.trim_matches('_');
         if !trimmed.is_empty() {
             out.push(trimmed.to_string());
@@ -408,6 +408,57 @@ fn tokenize_internal(input: &str, query_mode: bool, out: &mut Vec<String>) {
 
     flush_cjk(&mut cjk_run, out);
     flush_word(&mut word_buf, out);
+}
+
+/// Lowercases a word token and folds common Latin diacritics so SQLite FTS5 `ascii` tokenizer
+/// preserves diacritic-insensitive matching (`café` <-> `cafe`) without paying per-character
+/// Unicode table lookups over millions of CJK tokens.
+fn normalize_word_for_fts(word: &str) -> String {
+    if word.is_ascii() {
+        return word.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(word.len());
+    for ch in word.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else if is_cjk_ideograph(ch) {
+            out.push(ch);
+        } else {
+            for lc in ch.to_lowercase() {
+                if let Some(folded) = fold_latin_diacritic(lc) {
+                    out.push(folded);
+                } else {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fold_latin_diacritic(ch: char) -> Option<char> {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => Some('a'),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => Some('c'),
+        'ď' | 'đ' => Some('d'),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => Some('e'),
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => Some('g'),
+        'ĥ' | 'ħ' => Some('h'),
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => Some('i'),
+        'ĵ' => Some('j'),
+        'ķ' => Some('k'),
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => Some('l'),
+        'ñ' | 'ń' | 'ņ' | 'ň' => Some('n'),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => Some('o'),
+        'ŕ' | 'ŗ' | 'ř' => Some('r'),
+        'ś' | 'ŝ' | 'ş' | 'š' => Some('s'),
+        'ţ' | 'ť' | 'ŧ' => Some('t'),
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => Some('u'),
+        'ŵ' => Some('w'),
+        'ý' | 'ÿ' | 'ŷ' => Some('y'),
+        'ź' | 'ż' | 'ž' => Some('z'),
+        _ => None,
+    }
 }
 
 /// Splits `snake_case`, `camelCase`, `PascalCase`, and acronym boundaries (`HTTPServer` -> `http`, `server`).
@@ -625,5 +676,16 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         assert_eq!(&snippet[ranges[0].0..ranges[0].1], "笺织");
         assert_eq!(&snippet[ranges[1].0..ranges[1].1], "SourceRevision");
+    }
+
+    #[test]
+    fn diacritics_folded_consistently_between_index_and_query() {
+        let indexed = tokenize_for_index("Café Naïve Résumé");
+        assert!(indexed.contains("cafe"));
+        assert!(indexed.contains("naive"));
+        assert!(indexed.contains("resume"));
+
+        let q = normalize_query("café");
+        assert_eq!(q.fts_match.as_deref(), Some("\"cafe\""));
     }
 }

@@ -20,8 +20,8 @@
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
 | 三进程架构与 IPC 能力协商 | 已验证 | `weftleaf` / `weftleafd` / `weftleaf-cli` 边界隔离，`weftleaf-cli` 零 GPUI/SQLite/`pulldown-cmark`/`notify`/`weftleaf-pdf` 依赖；握手能力协商、安全重命名/删除（`RenameDocument`/`DeleteDocument`）与旧后台兼容保护 |
-| 持久状态与派生索引隔离 | 已验证 | `state.sqlite`（`WAL` + `synchronous = FULL`，schema v4）与 `index.sqlite`（FTS5 1 写 2 读）物理隔离，删除重建索引不丢失配置、记忆治理与恢复记录 |
-| 全文检索与性能基线 | 已验证 | V1（2,000 篇）/ V2（10,000 篇）固定 seed Release 基准达标（详见 [s2-verification.md](verification/s2-verification.md) 与 [s2-benchmark.json](verification/s2-benchmark.json)） |
+| 持久状态与派生索引隔离 | 已验证 | `state.sqlite`（`WAL` + `synchronous = FULL`，schema v4）与 `index.sqlite`（FTS5 `ascii` 分词器 + Rust 拉丁变音符折叠，schema v3，1 写 2 读）物理隔离，删除重建索引不丢失配置、记忆治理与恢复记录 |
+| 全文检索与性能基线 | 已验证 | 经有界并行前处理流水线与重建期缓存/合并调优后，V1（2,000 篇）冷建索引降至 **`3.41 s`**、V2（10,000 篇）降至 **`20.32 s`**，V2 热检索 P50/P95 **`22.87 / 47.05 ms`**，全维度反超本机 Obsidian `1.15.1`（详见 [obsidian-comparison.md](verification/obsidian-comparison.md) 与 [s2-benchmark.json](verification/s2-benchmark.json)） |
 | 双域记忆库 v2 与 MCP 桥 | 已验证 | 项目/全局分区隔离（每层 300 条 / 单条 8 KiB）、读写双侧高置信凭据拦截、实体回收站与一键撤销、桌面端记忆条目重命名/删入记忆回收站与审计同步、`rmcp` SDK 跨进程集成与真实 Codex 跨会话闭环通过（详见 [s4-phase2-verification.md](verification/s4-phase2-verification.md)） |
 | 纯 Rust PDF 1.7 导出引擎 | 已验证 | 独立 crate `weftleaf-pdf`（零 WebView、零新增外部 crate），支持 HarfRust/Skrifa/fontdb 多字体整形回退、TrueType/TTC/CFF/CFF2/可变字重子集嵌入、`/ToUnicode` 与 `ActualText` 复制保真、矢量图标直绘、书签与链接注释 |
 | Windows CI 与 Inno Setup 安装包发布 | 已实现待验证 | GitHub Actions 自动执行格式/Clippy/测试与 `ISCC.exe` 校验，标签推送发布 `Weftleaf-windows-x64-setup.exe`；管理员提权安装与端到端实机升级待复核 |

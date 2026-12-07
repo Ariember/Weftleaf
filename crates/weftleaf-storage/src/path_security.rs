@@ -198,7 +198,6 @@ pub fn resolve_within_vault(
     relative_path: &str,
     must_exist: bool,
 ) -> Result<PathBuf, CoreError> {
-    let normalized = validate_relative_path(relative_path, must_exist && relative_path.is_empty())?;
     let vault_root_canon =
         strip_verbatim_prefix(std::fs::canonicalize(canonical_vault_root).map_err(|err| {
             CoreError::new(
@@ -206,12 +205,24 @@ pub fn resolve_within_vault(
                 format!("vault root is no longer accessible: {err}"),
             )
         })?);
+    resolve_within_canonical_vault(&vault_root_canon, relative_path, must_exist)
+}
+
+/// Resolves a validated relative path inside an already-canonicalized `vault_root_canon`,
+/// preserving full component-level symlink/junction and boundary checks while avoiding redundant
+/// per-file `canonicalize(vault_root)` syscalls during bulk scans.
+pub fn resolve_within_canonical_vault(
+    vault_root_canon: &Path,
+    relative_path: &str,
+    must_exist: bool,
+) -> Result<PathBuf, CoreError> {
+    let normalized = validate_relative_path(relative_path, must_exist && relative_path.is_empty())?;
 
     if normalized.is_empty() {
-        return Ok(vault_root_canon);
+        return Ok(vault_root_canon.to_path_buf());
     }
 
-    let mut current = vault_root_canon.clone();
+    let mut current = vault_root_canon.to_path_buf();
     let components: Vec<&str> = normalized.split('/').collect();
 
     for (idx, seg) in components.iter().enumerate() {
@@ -228,7 +239,7 @@ pub fn resolve_within_vault(
                         )
                     })?;
                     let stripped = strip_verbatim_prefix(resolved);
-                    if !path_is_within_root(&stripped, &vault_root_canon) {
+                    if !path_is_within_root(&stripped, vault_root_canon) {
                         return Err(CoreError::new(
                             ErrorCode::PermissionDenied,
                             "refusing to follow symlink or junction outside vault root",
@@ -254,7 +265,7 @@ pub fn resolve_within_vault(
                                 format!("failed to verify parent directory: {e}"),
                             )
                         })?);
-                    if !path_is_within_root(&parent_canon, &vault_root_canon) {
+                    if !path_is_within_root(&parent_canon, vault_root_canon) {
                         return Err(CoreError::new(
                             ErrorCode::PermissionDenied,
                             "target parent escapes vault boundary",
@@ -283,7 +294,7 @@ pub fn resolve_within_vault(
                     format!("failed to verify resolved target path: {err}"),
                 )
             })?);
-        if !path_is_within_root(&final_canon, &vault_root_canon) {
+        if !path_is_within_root(&final_canon, vault_root_canon) {
             return Err(CoreError::new(
                 ErrorCode::PermissionDenied,
                 "resolved target escapes vault root",

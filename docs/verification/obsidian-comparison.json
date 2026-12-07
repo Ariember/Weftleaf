@@ -1,0 +1,1063 @@
+{
+  "script_version": "compare-obsidian-v1",
+  "measured_at_utc": "2026-12-07T02:43:02.9670362Z",
+  "git_commit": "08971b3",
+  "environment": {
+    "os": "Microsoft Windows 11 专业版 10.0.26200 Build 26200",
+    "cpu": "Intel(R) Core(TM) i9-14900HX (24C/32T)",
+    "ram_gib": 31.62,
+    "gpus": [
+      {
+        "Name": "GameViewer Virtual Display Adapter",
+        "DriverVersion": "15.6.5.199"
+      },
+      {
+        "Name": "MuMu Virtual Display Adapter",
+        "DriverVersion": "20.36.41.498"
+      },
+      {
+        "Name": "NVIDIA GeForce RTX 4080 Laptop GPU",
+        "DriverVersion": "32.0.16.2140"
+      }
+    ],
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "isolation_check": {
+    "user_obsidian_pids_before": [
+      4040,
+      5428,
+      7316,
+      7532
+    ],
+    "user_obsidian_pids_after": [
+      4040,
+      5428,
+      7316,
+      7532
+    ],
+    "user_obsidian_untouched": true
+  },
+  "static_footprint": {
+    "weftleaf": {
+      "weftleaf_exe_mib": 44.56,
+      "weftleafd_exe_mib": 10.98,
+      "weftleaf_cli_exe_mib": 9.02,
+      "total_binaries_mib": 64.56
+    },
+    "obsidian": {
+      "installer_version": "1.13.7.0",
+      "app_asar_name": "obsidian-1.15.1.asar",
+      "app_asar_mib": 23.57,
+      "obsidian_exe_mib": 215.03,
+      "install_dir_total_mib": 372.92,
+      "total_with_user_asar_mib": 396.49
+    }
+  },
+  "datasets": {
+    "V0": {
+      "md_file_count": 7,
+      "all_file_count": 8,
+      "md_total_bytes": 5264,
+      "md_total_mib": 0.01,
+      "all_total_mib": 0.07,
+      "max_md_bytes": 1663,
+      "manifest_sha256": "f485ec0c84ac91236547ade459b9823a6806ceb9ab78e15a1fdd57d9fe5f7cd8"
+    },
+    "V1": {
+      "md_file_count": 2000,
+      "all_file_count": 2000,
+      "md_total_bytes": 16511892,
+      "md_total_mib": 15.75,
+      "all_total_mib": 15.75,
+      "max_md_bytes": 65173,
+      "manifest_sha256": "739e02252a76f7b643c7d2486e8d253271d6f0b6d3aab04fa246b4e0f7b7f083"
+    },
+    "V2": {
+      "md_file_count": 10000,
+      "all_file_count": 10000,
+      "md_total_bytes": 82513984,
+      "md_total_mib": 78.69,
+      "all_total_mib": 78.69,
+      "max_md_bytes": 8659,
+      "manifest_sha256": "8aea660a9cab1347265ffe2917ea54cc143344f60dac8edaeac33646c6591574"
+    }
+  },
+  "results": {
+    "V0": {
+      "weftleaf": {
+        "index": {
+          "vault_id": "75bef566-6631-4c53-a873-bf09fb93e4ff",
+          "rebuild_elapsed_ms": 79,
+          "indexed_files": 7,
+          "total_chunks": 46,
+          "total_links": 10,
+          "total_tags": 12,
+          "disk_footprint": {
+            "index_sqlite_mib": 0.31,
+            "state_sqlite_mib": 0.34,
+            "profile_total_mib": 0.65
+          },
+          "daemon_post_index_private_mib": 3.27,
+          "daemon_post_index_ws_mib": 14.7,
+          "search": null
+        },
+        "runtime": {
+          "view_mode": "source",
+          "active_file": "欢迎使用笺织.md",
+          "cold_first_visible_window_ms": 2806,
+          "warm_first_visible_window_runs_ms": [
+            466.0,
+            454.0,
+            452.0
+          ],
+          "warm_first_visible_window_median_ms": 454.0,
+          "steady_state": {
+            "process_count": 2,
+            "combined_private_bytes_mib": 100.39,
+            "combined_working_set_mib": 105.54,
+            "total_threads": 57,
+            "total_handles": 1025,
+            "processes": [
+              {
+                "pid": 32084,
+                "role": "desktop",
+                "private_bytes_mib": 97.56,
+                "working_set_mib": 91.73,
+                "threads": 48,
+                "handles": 850
+              },
+              {
+                "pid": 7540,
+                "role": "daemon",
+                "private_bytes_mib": 2.84,
+                "working_set_mib": 13.8,
+                "threads": 9,
+                "handles": 175
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 50.2,
+              "total_shared_mib": 3.31,
+              "per_process": [
+                {
+                  "pid": 32084,
+                  "role": "desktop",
+                  "dedicated_mib": 50.2,
+                  "shared_mib": 3.31
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 15.6,
+            "combined_idle_cpu_pct_1core": 0.16,
+            "idle_cpu_per_process": [
+              {
+                "pid": 32084,
+                "role": "desktop",
+                "idle_cpu_ms": 15.6
+              },
+              {
+                "pid": 7540,
+                "role": "daemon",
+                "idle_cpu_ms": 0.0
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "daemon_only_after_gui_close": {
+            "pid": 7540,
+            "private_bytes_mib": 2.84,
+            "working_set_mib": 13.8
+          }
+        }
+      },
+      "obsidian": {
+        "cold_meta": {
+          "wall_launch_to_metadata_ready_ms": 1222,
+          "renderer_layout_ready_ms": 959,
+          "renderer_metadata_ready_ms": 1010,
+          "indexed_md_files": 7,
+          "resolved_links_files": 7,
+          "window_title": "欢迎使用笺织 - v0-obs-vault - Obsidian 1.15.1",
+          "search": null
+        },
+        "runtime": {
+          "active_file": "欢迎使用笺织.md",
+          "window_title_sample": "obsidian",
+          "cold_first_visible_window_ms": 451,
+          "warm_first_visible_window_runs_ms": [
+            162.0,
+            159.0,
+            168.0
+          ],
+          "warm_first_visible_window_median_ms": 162.0,
+          "steady_state": {
+            "process_count": 4,
+            "combined_private_bytes_mib": 342.69,
+            "combined_working_set_mib": 576.45,
+            "total_threads": 184,
+            "total_handles": 2620,
+            "processes": [
+              {
+                "pid": 2908,
+                "role": "browser/main",
+                "private_bytes_mib": 78.99,
+                "working_set_mib": 150.32,
+                "threads": 72,
+                "handles": 1126
+              },
+              {
+                "pid": 27120,
+                "role": "gpu-process",
+                "private_bytes_mib": 104.7,
+                "working_set_mib": 145.32,
+                "threads": 45,
+                "handles": 668
+              },
+              {
+                "pid": 18088,
+                "role": "utility:NetworkService",
+                "private_bytes_mib": 8.82,
+                "working_set_mib": 89.1,
+                "threads": 23,
+                "handles": 360
+              },
+              {
+                "pid": 3400,
+                "role": "renderer",
+                "private_bytes_mib": 150.18,
+                "working_set_mib": 191.7,
+                "threads": 44,
+                "handles": 466
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 40.03,
+              "total_shared_mib": 2.98,
+              "per_process": [
+                {
+                  "pid": 27120,
+                  "role": "gpu-process",
+                  "dedicated_mib": 40.03,
+                  "shared_mib": 2.98
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 31.2,
+            "combined_idle_cpu_pct_1core": 0.31,
+            "idle_cpu_per_process": [
+              {
+                "pid": 2908,
+                "role": "browser/main",
+                "idle_cpu_ms": 0.0
+              },
+              {
+                "pid": 27120,
+                "role": "gpu-process",
+                "idle_cpu_ms": 15.6
+              },
+              {
+                "pid": 18088,
+                "role": "utility:NetworkService",
+                "idle_cpu_ms": 0.0
+              },
+              {
+                "pid": 3400,
+                "role": "renderer",
+                "idle_cpu_ms": 15.6
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "disk_footprint": {
+            "userdata_cache_excl_asar_mib": 12.21,
+            "indexeddb_mib": 0.03,
+            "dot_obsidian_mib": 0.01,
+            "total_derived_mib": 12.22
+          }
+        }
+      }
+    },
+    "V1": {
+      "weftleaf": {
+        "index": {
+          "vault_id": "83c834f7-2cb3-454f-96ea-8306b7bb6e6f",
+          "rebuild_elapsed_ms": 30954,
+          "indexed_files": 2000,
+          "total_chunks": 26056,
+          "total_links": 4000,
+          "total_tags": 10,
+          "disk_footprint": {
+            "index_sqlite_mib": 67.49,
+            "state_sqlite_mib": 4.94,
+            "profile_total_mib": 72.43
+          },
+          "daemon_post_index_private_mib": 18.37,
+          "daemon_post_index_ws_mib": 28.81,
+          "search": {
+            "iterations_per_query": 20,
+            "total_samples": 160,
+            "overall_p50_ms": 13.28,
+            "overall_p95_ms": 17.94,
+            "overall_max_ms": 20.55,
+            "per_query": {
+              "cjk_1char": {
+                "query": "笺",
+                "tag_filter": null,
+                "total_hits": 45,
+                "cold_ms": 20.56,
+                "p50_ms": 15.85,
+                "p95_ms": 17.41,
+                "max_ms": 18.76
+              },
+              "cjk_2char": {
+                "query": "索引",
+                "tag_filter": null,
+                "total_hits": 21,
+                "cold_ms": 17.28,
+                "p50_ms": 13.58,
+                "p95_ms": 16.25,
+                "max_ms": 18.83
+              },
+              "cjk_phrase": {
+                "query": "本地笔记架构",
+                "tag_filter": null,
+                "total_hits": 10,
+                "cold_ms": 13.58,
+                "p50_ms": 12.54,
+                "p95_ms": 15.33,
+                "max_ms": 15.85
+              },
+              "english": {
+                "query": "Weftleaf",
+                "tag_filter": null,
+                "total_hits": 45,
+                "cold_ms": 18.39,
+                "p50_ms": 15.97,
+                "p95_ms": 20.34,
+                "max_ms": 20.55
+              },
+              "snake_case": {
+                "query": "get_project_context",
+                "tag_filter": null,
+                "total_hits": 60,
+                "cold_ms": 3.81,
+                "p50_ms": 2.54,
+                "p95_ms": 3.99,
+                "max_ms": 5.97
+              },
+              "pascal_case": {
+                "query": "SourceRevision",
+                "tag_filter": null,
+                "total_hits": 41,
+                "cold_ms": 2.59,
+                "p50_ms": 2.2,
+                "p95_ms": 5.85,
+                "max_ms": 6.26
+              },
+              "symbol_cpp": {
+                "query": "C++",
+                "tag_filter": null,
+                "total_hits": 45,
+                "cold_ms": 3.2,
+                "p50_ms": 2.11,
+                "p95_ms": 2.92,
+                "max_ms": 3.71
+              },
+              "tag_filtered": {
+                "query": "反链",
+                "tag_filter": "架构",
+                "total_hits": 45,
+                "cold_ms": 17.19,
+                "p50_ms": 15.48,
+                "p95_ms": 18.4,
+                "max_ms": 19.53
+              }
+            }
+          }
+        },
+        "runtime_source": {
+          "view_mode": "source",
+          "active_file": "active-64k.md",
+          "cold_first_visible_window_ms": 463,
+          "warm_first_visible_window_runs_ms": [
+            460.0,
+            466.0,
+            419.0
+          ],
+          "warm_first_visible_window_median_ms": 460.0,
+          "steady_state": {
+            "process_count": 2,
+            "combined_private_bytes_mib": 104.04,
+            "combined_working_set_mib": 112.17,
+            "total_threads": 65,
+            "total_handles": 1049,
+            "processes": [
+              {
+                "pid": 3644,
+                "role": "desktop",
+                "private_bytes_mib": 93.22,
+                "working_set_mib": 90.46,
+                "threads": 56,
+                "handles": 874
+              },
+              {
+                "pid": 6004,
+                "role": "daemon",
+                "private_bytes_mib": 10.82,
+                "working_set_mib": 21.71,
+                "threads": 9,
+                "handles": 175
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 42.71,
+              "total_shared_mib": 2.79,
+              "per_process": [
+                {
+                  "pid": 3644,
+                  "role": "desktop",
+                  "dedicated_mib": 42.71,
+                  "shared_mib": 2.79
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 140.6,
+            "combined_idle_cpu_pct_1core": 1.41,
+            "idle_cpu_per_process": [
+              {
+                "pid": 3644,
+                "role": "desktop",
+                "idle_cpu_ms": 140.6
+              },
+              {
+                "pid": 6004,
+                "role": "daemon",
+                "idle_cpu_ms": 0.0
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "daemon_only_after_gui_close": {
+            "pid": 6004,
+            "private_bytes_mib": 10.82,
+            "working_set_mib": 21.71
+          }
+        },
+        "runtime_split": {
+          "view_mode": "split",
+          "active_file": "active-64k.md",
+          "cold_first_visible_window_ms": null,
+          "warm_first_visible_window_runs_ms": [
+            448.0,
+            465.0
+          ],
+          "warm_first_visible_window_median_ms": 456.5,
+          "steady_state": {
+            "process_count": 2,
+            "combined_private_bytes_mib": 122.32,
+            "combined_working_set_mib": 134.77,
+            "total_threads": 58,
+            "total_handles": 1032,
+            "processes": [
+              {
+                "pid": 28444,
+                "role": "desktop",
+                "private_bytes_mib": 110.51,
+                "working_set_mib": 112.62,
+                "threads": 49,
+                "handles": 857
+              },
+              {
+                "pid": 13400,
+                "role": "daemon",
+                "private_bytes_mib": 11.81,
+                "working_set_mib": 22.14,
+                "threads": 9,
+                "handles": 175
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 42.77,
+              "total_shared_mib": 3.66,
+              "per_process": [
+                {
+                  "pid": 28444,
+                  "role": "desktop",
+                  "dedicated_mib": 42.77,
+                  "shared_mib": 3.66
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 125.0,
+            "combined_idle_cpu_pct_1core": 1.25,
+            "idle_cpu_per_process": [
+              {
+                "pid": 28444,
+                "role": "desktop",
+                "idle_cpu_ms": 125.0
+              },
+              {
+                "pid": 13400,
+                "role": "daemon",
+                "idle_cpu_ms": 0.0
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "daemon_only_after_gui_close": {
+            "pid": 13400,
+            "private_bytes_mib": 11.84,
+            "working_set_mib": 22.14
+          }
+        }
+      },
+      "obsidian": {
+        "index_and_search": {
+          "wall_launch_to_metadata_ready_ms": 4225,
+          "renderer_layout_ready_ms": 1072,
+          "renderer_metadata_ready_ms": 4071,
+          "indexed_md_files": 2000,
+          "resolved_links_files": 2000,
+          "window_title": "active-64k - v1-obs-vault - Obsidian 1.15.1",
+          "search": {
+            "iterations_per_query": 10,
+            "total_samples": 80,
+            "overall_p50_ms": 52.3,
+            "overall_p95_ms": 201.7,
+            "overall_max_ms": 272.0,
+            "per_query": {
+              "cjk_1char": {
+                "query": "笺",
+                "matched_files": 500,
+                "matched_occurrences": 6000,
+                "cold_ms": 130.2,
+                "p50_ms": 115.8,
+                "p95_ms": 135.7,
+                "max_ms": 135.7
+              },
+              "cjk_2char": {
+                "query": "索引",
+                "matched_files": 1631,
+                "matched_occurrences": 17016,
+                "cold_ms": 359.4,
+                "p50_ms": 187.8,
+                "p95_ms": 272.0,
+                "max_ms": 272.0
+              },
+              "cjk_phrase": {
+                "query": "本地笔记架构",
+                "matched_files": 195,
+                "matched_occurrences": 1421,
+                "cold_ms": 42.4,
+                "p50_ms": 47.4,
+                "p95_ms": 52.3,
+                "max_ms": 52.3
+              },
+              "english": {
+                "query": "Weftleaf",
+                "matched_files": 500,
+                "matched_occurrences": 3000,
+                "cold_ms": 143.5,
+                "p50_ms": 128.6,
+                "p95_ms": 231.3,
+                "max_ms": 231.3
+              },
+              "snake_case": {
+                "query": "get_project_context",
+                "matched_files": 60,
+                "matched_occurrences": 64,
+                "cold_ms": 51.3,
+                "p50_ms": 43.2,
+                "p95_ms": 47.1,
+                "max_ms": 47.1
+              },
+              "pascal_case": {
+                "query": "SourceRevision",
+                "matched_files": 41,
+                "matched_occurrences": 44,
+                "cold_ms": 69.0,
+                "p50_ms": 63.6,
+                "p95_ms": 67.7,
+                "max_ms": 67.7
+              },
+              "symbol_cpp": {
+                "query": "C++",
+                "matched_files": 45,
+                "matched_occurrences": 46,
+                "cold_ms": 49.3,
+                "p50_ms": 41.5,
+                "p95_ms": 49.5,
+                "max_ms": 49.5
+              },
+              "tag_filtered": {
+                "query": "反链 tag:#架构",
+                "matched_files": 99,
+                "matched_occurrences": 754,
+                "cold_ms": 48.1,
+                "p50_ms": 44.6,
+                "p95_ms": 53.7,
+                "max_ms": 53.7
+              }
+            }
+          }
+        },
+        "runtime": {
+          "active_file": "active-64k.md",
+          "window_title_sample": "obsidian",
+          "cold_first_visible_window_ms": 507,
+          "warm_first_visible_window_runs_ms": [
+            160.0,
+            163.0,
+            162.0
+          ],
+          "warm_first_visible_window_median_ms": 162.0,
+          "steady_state": {
+            "process_count": 4,
+            "combined_private_bytes_mib": 411.91,
+            "combined_working_set_mib": 638.02,
+            "total_threads": 179,
+            "total_handles": 2604,
+            "processes": [
+              {
+                "pid": 17224,
+                "role": "browser/main",
+                "private_bytes_mib": 88.01,
+                "working_set_mib": 158.49,
+                "threads": 73,
+                "handles": 1129
+              },
+              {
+                "pid": 5488,
+                "role": "gpu-process",
+                "private_bytes_mib": 113.42,
+                "working_set_mib": 145.15,
+                "threads": 42,
+                "handles": 659
+              },
+              {
+                "pid": 15288,
+                "role": "utility:NetworkService",
+                "private_bytes_mib": 8.93,
+                "working_set_mib": 89.2,
+                "threads": 24,
+                "handles": 362
+              },
+              {
+                "pid": 21100,
+                "role": "renderer",
+                "private_bytes_mib": 201.55,
+                "working_set_mib": 245.18,
+                "threads": 40,
+                "handles": 454
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 36.14,
+              "total_shared_mib": 3.19,
+              "per_process": [
+                {
+                  "pid": 5488,
+                  "role": "gpu-process",
+                  "dedicated_mib": 36.14,
+                  "shared_mib": 3.19
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 125.0,
+            "combined_idle_cpu_pct_1core": 1.25,
+            "idle_cpu_per_process": [
+              {
+                "pid": 17224,
+                "role": "browser/main",
+                "idle_cpu_ms": 0.0
+              },
+              {
+                "pid": 5488,
+                "role": "gpu-process",
+                "idle_cpu_ms": 46.9
+              },
+              {
+                "pid": 15288,
+                "role": "utility:NetworkService",
+                "idle_cpu_ms": 0.0
+              },
+              {
+                "pid": 21100,
+                "role": "renderer",
+                "idle_cpu_ms": 78.1
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "disk_footprint": {
+            "userdata_cache_excl_asar_mib": 16.33,
+            "indexeddb_mib": 4.14,
+            "dot_obsidian_mib": 0.01,
+            "total_derived_mib": 16.33
+          }
+        }
+      }
+    },
+    "V2": {
+      "weftleaf": {
+        "index": {
+          "vault_id": "658b898c-1e55-4fa1-9818-c47b2e726194",
+          "rebuild_elapsed_ms": 147780,
+          "indexed_files": 10000,
+          "total_chunks": 130000,
+          "total_links": 20000,
+          "total_tags": 10,
+          "disk_footprint": {
+            "index_sqlite_mib": 325.26,
+            "state_sqlite_mib": 8.0,
+            "profile_total_mib": 333.25
+          },
+          "daemon_post_index_private_mib": 25.57,
+          "daemon_post_index_ws_mib": 35.68,
+          "search": {
+            "iterations_per_query": 20,
+            "total_samples": 160,
+            "overall_p50_ms": 24.22,
+            "overall_p95_ms": 52.88,
+            "overall_max_ms": 55.01,
+            "per_query": {
+              "cjk_1char": {
+                "query": "笺",
+                "tag_filter": null,
+                "total_hits": 45,
+                "cold_ms": 30.1,
+                "p50_ms": 28.62,
+                "p95_ms": 31.08,
+                "max_ms": 32.74
+              },
+              "cjk_2char": {
+                "query": "索引",
+                "tag_filter": null,
+                "total_hits": 27,
+                "cold_ms": 56.34,
+                "p50_ms": 52.84,
+                "p95_ms": 54.91,
+                "max_ms": 55.01
+              },
+              "cjk_phrase": {
+                "query": "本地笔记架构",
+                "tag_filter": null,
+                "total_hits": 14,
+                "cold_ms": 39.47,
+                "p50_ms": 38.48,
+                "p95_ms": 42.76,
+                "max_ms": 43.2
+              },
+              "english": {
+                "query": "Weftleaf",
+                "tag_filter": null,
+                "total_hits": 45,
+                "cold_ms": 26.07,
+                "p50_ms": 25.91,
+                "p95_ms": 29.51,
+                "max_ms": 30.22
+              },
+              "snake_case": {
+                "query": "get_project_context",
+                "tag_filter": null,
+                "total_hits": 180,
+                "cold_ms": 9.71,
+                "p50_ms": 10.2,
+                "p95_ms": 13.79,
+                "max_ms": 16.8
+              },
+              "pascal_case": {
+                "query": "SourceRevision",
+                "tag_filter": null,
+                "total_hits": 180,
+                "cold_ms": 9.25,
+                "p50_ms": 9.96,
+                "p95_ms": 11.27,
+                "max_ms": 16.96
+              },
+              "symbol_cpp": {
+                "query": "C++",
+                "tag_filter": null,
+                "total_hits": 180,
+                "cold_ms": 8.09,
+                "p50_ms": 8.58,
+                "p95_ms": 12.0,
+                "max_ms": 13.28
+              },
+              "tag_filtered": {
+                "query": "反链",
+                "tag_filter": "架构",
+                "total_hits": 45,
+                "cold_ms": 23.58,
+                "p50_ms": 22.26,
+                "p95_ms": 23.99,
+                "max_ms": 24.35
+              }
+            }
+          }
+        },
+        "runtime": {
+          "view_mode": "source",
+          "active_file": "notes/note_00001.md",
+          "cold_first_visible_window_ms": null,
+          "warm_first_visible_window_runs_ms": [
+            470.0,
+            453.0,
+            432.0
+          ],
+          "warm_first_visible_window_median_ms": 453.0,
+          "steady_state": {
+            "process_count": 2,
+            "combined_private_bytes_mib": 118.71,
+            "combined_working_set_mib": 126.66,
+            "total_threads": 56,
+            "total_handles": 1027,
+            "processes": [
+              {
+                "pid": 29524,
+                "role": "desktop",
+                "private_bytes_mib": 99.66,
+                "working_set_mib": 97.27,
+                "threads": 47,
+                "handles": 852
+              },
+              {
+                "pid": 4048,
+                "role": "daemon",
+                "private_bytes_mib": 19.06,
+                "working_set_mib": 29.39,
+                "threads": 9,
+                "handles": 175
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 42.75,
+              "total_shared_mib": 2.91,
+              "per_process": [
+                {
+                  "pid": 29524,
+                  "role": "desktop",
+                  "dedicated_mib": 42.75,
+                  "shared_mib": 2.91
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 109.4,
+            "combined_idle_cpu_pct_1core": 1.09,
+            "idle_cpu_per_process": [
+              {
+                "pid": 29524,
+                "role": "desktop",
+                "idle_cpu_ms": 93.8
+              },
+              {
+                "pid": 4048,
+                "role": "daemon",
+                "idle_cpu_ms": 15.6
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "daemon_only_after_gui_close": {
+            "pid": 4048,
+            "private_bytes_mib": 19.06,
+            "working_set_mib": 29.39
+          }
+        }
+      },
+      "obsidian": {
+        "index_and_search": {
+          "wall_launch_to_metadata_ready_ms": 33021,
+          "renderer_layout_ready_ms": 1633,
+          "renderer_metadata_ready_ms": 32867,
+          "indexed_md_files": 10000,
+          "resolved_links_files": 8923,
+          "window_title": "note_00001 - v2-obs-vault - Obsidian 1.15.1",
+          "search": {
+            "iterations_per_query": 5,
+            "total_samples": 40,
+            "overall_p50_ms": 351.4,
+            "overall_p95_ms": 1079.4,
+            "overall_max_ms": 1158.0,
+            "per_query": {
+              "cjk_1char": {
+                "query": "笺",
+                "matched_files": 2500,
+                "matched_occurrences": 30000,
+                "cold_ms": 7580.4,
+                "p50_ms": 402.3,
+                "p95_ms": 532.4,
+                "max_ms": 532.4
+              },
+              "cjk_2char": {
+                "query": "索引",
+                "matched_files": 8141,
+                "matched_occurrences": 85316,
+                "cold_ms": 1227.7,
+                "p50_ms": 1079.4,
+                "p95_ms": 1158.0,
+                "max_ms": 1158.0
+              },
+              "cjk_phrase": {
+                "query": "本地笔记架构",
+                "matched_files": 975,
+                "matched_occurrences": 6942,
+                "cold_ms": 334.0,
+                "p50_ms": 315.2,
+                "p95_ms": 343.7,
+                "max_ms": 343.7
+              },
+              "english": {
+                "query": "Weftleaf",
+                "matched_files": 2500,
+                "matched_occurrences": 15000,
+                "cold_ms": 665.3,
+                "p50_ms": 493.7,
+                "p95_ms": 503.2,
+                "max_ms": 503.2
+              },
+              "snake_case": {
+                "query": "get_project_context",
+                "matched_files": 260,
+                "matched_occurrences": 272,
+                "cold_ms": 280.4,
+                "p50_ms": 262.6,
+                "p95_ms": 417.8,
+                "max_ms": 417.8
+              },
+              "pascal_case": {
+                "query": "SourceRevision",
+                "matched_files": 224,
+                "matched_occurrences": 237,
+                "cold_ms": 414.3,
+                "p50_ms": 351.8,
+                "p95_ms": 385.5,
+                "max_ms": 385.5
+              },
+              "symbol_cpp": {
+                "query": "C++",
+                "matched_files": 240,
+                "matched_occurrences": 249,
+                "cold_ms": 254.6,
+                "p50_ms": 252.3,
+                "p95_ms": 394.0,
+                "max_ms": 394.0
+              },
+              "tag_filtered": {
+                "query": "反链 tag:#架构",
+                "matched_files": 444,
+                "matched_occurrences": 3347,
+                "cold_ms": 343.1,
+                "p50_ms": 288.1,
+                "p95_ms": 297.5,
+                "max_ms": 297.5
+              }
+            }
+          }
+        },
+        "runtime": {
+          "active_file": "notes/note_00001.md",
+          "window_title_sample": "obsidian",
+          "cold_first_visible_window_ms": 520,
+          "warm_first_visible_window_runs_ms": [
+            174.0,
+            165.0,
+            149.0
+          ],
+          "warm_first_visible_window_median_ms": 165.0,
+          "steady_state": {
+            "process_count": 4,
+            "combined_private_bytes_mib": 492.31,
+            "combined_working_set_mib": 731.84,
+            "total_threads": 194,
+            "total_handles": 2651,
+            "processes": [
+              {
+                "pid": 11588,
+                "role": "browser/main",
+                "private_bytes_mib": 92.06,
+                "working_set_mib": 162.76,
+                "threads": 74,
+                "handles": 1138
+              },
+              {
+                "pid": 27472,
+                "role": "gpu-process",
+                "private_bytes_mib": 101.0,
+                "working_set_mib": 146.39,
+                "threads": 43,
+                "handles": 665
+              },
+              {
+                "pid": 11372,
+                "role": "utility:NetworkService",
+                "private_bytes_mib": 8.94,
+                "working_set_mib": 89.2,
+                "threads": 24,
+                "handles": 360
+              },
+              {
+                "pid": 19736,
+                "role": "renderer",
+                "private_bytes_mib": 290.32,
+                "working_set_mib": 333.49,
+                "threads": 53,
+                "handles": 488
+              }
+            ],
+            "gpu_memory": {
+              "total_dedicated_mib": 34.31,
+              "total_shared_mib": 3.43,
+              "per_process": [
+                {
+                  "pid": 27472,
+                  "role": "gpu-process",
+                  "dedicated_mib": 34.31,
+                  "shared_mib": 3.43
+                }
+              ]
+            },
+            "idle_window_seconds": 10,
+            "combined_idle_cpu_ms": 12718.8,
+            "combined_idle_cpu_pct_1core": 127.19,
+            "idle_cpu_per_process": [
+              {
+                "pid": 11588,
+                "role": "browser/main",
+                "idle_cpu_ms": 5234.4
+              },
+              {
+                "pid": 27472,
+                "role": "gpu-process",
+                "idle_cpu_ms": 2000.0
+              },
+              {
+                "pid": 11372,
+                "role": "utility:NetworkService",
+                "idle_cpu_ms": 0.0
+              },
+              {
+                "pid": 19736,
+                "role": "renderer",
+                "idle_cpu_ms": 5484.4
+              }
+            ]
+          },
+          "gui_clean_exit": true,
+          "disk_footprint": {
+            "userdata_cache_excl_asar_mib": 18.59,
+            "indexeddb_mib": 6.43,
+            "dot_obsidian_mib": 0.01,
+            "total_derived_mib": 18.6
+          }
+        }
+      }
+    }
+  }
+}

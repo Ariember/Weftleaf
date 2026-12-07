@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -17,13 +17,21 @@ use weftleaf_core::{
     VaultId, VaultIndexPort,
 };
 
-use crate::index_db::{IndexDb, PreparedSourceIndex, prepare_source_index};
-use crate::path_security::{resolve_within_vault, validate_relative_path};
+use crate::index_db::{
+    IndexDb, PreparedSourceIndex, PreparedSourcePayload, prepare_source_payload,
+};
+use crate::path_security::{
+    resolve_within_canonical_vault, resolve_within_vault, strip_verbatim_prefix,
+    validate_relative_path,
+};
 use crate::state_db::{StateDb, now_unix_ms};
 pub(crate) use crate::vault_scanner::is_markdown_path;
-use crate::vault_scanner::{VaultScanScope, meta_modified_ms, scan_vault_files};
+use crate::vault_scanner::{ScannedVaultFile, VaultScanScope, meta_modified_ms, scan_vault_files};
 
-const INDEX_BATCH_SIZE: usize = 64;
+const INDEX_BATCH_SIZE: usize = 256;
+const INDEX_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PARALLEL_SCAN_MIN_FILES: usize = 32;
+const WORKER_SLICE_SIZE: usize = 16;
 
 #[derive(Debug, Clone)]
 struct VaultRuntimeState {
@@ -202,6 +210,26 @@ impl LocalVaultIndex {
         Ok(generation)
     }
 
+    fn claim_path_generations_batch(
+        &self,
+        vault_id: VaultId,
+        files: &[ScannedVaultFile],
+    ) -> Result<Vec<u64>, CoreError> {
+        let mut map = self.path_latest_gen.lock().map_err(|_| {
+            CoreError::new(ErrorCode::Internal, "index path generation lock poisoned")
+        })?;
+        let mut gens = Vec::with_capacity(files.len());
+        let base = self
+            .path_gen_seq
+            .fetch_add(files.len() as u64, Ordering::SeqCst);
+        for (offset, file) in files.iter().enumerate() {
+            let generation = base + offset as u64;
+            map.insert((vault_id, file.relative_path.to_lowercase()), generation);
+            gens.push(generation);
+        }
+        Ok(gens)
+    }
+
     fn is_path_generation_current(
         generations: &HashMap<(VaultId, String), u64>,
         vault_id: VaultId,
@@ -238,6 +266,13 @@ impl LocalVaultIndex {
                 VaultScanScope::MarkdownOnly,
                 cancel,
             )?;
+            let vault_root_canon =
+                strip_verbatim_prefix(std::fs::canonicalize(&vault.root_path).map_err(|err| {
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        format!("cannot access vault root for scan: {err}"),
+                    )
+                })?);
             #[cfg(test)]
             tests::after_scan_discovery();
             if scan.cancelled || cancel.load(Ordering::Relaxed) {
@@ -247,67 +282,220 @@ impl LocalVaultIndex {
                 ));
             }
 
-            if force_rebuild && scan.allows_missing_inference() {
+            let clean_vault_rebuild = force_rebuild && scan.allows_missing_inference();
+            if clean_vault_rebuild {
                 self.index_db.clear_vault(vault_id)?;
             }
 
-            let existing = if force_rebuild && scan.allows_missing_inference() {
+            let mut bulk_guard = if clean_vault_rebuild {
+                self.index_db.begin_bulk_rebuild()?;
+                Some(BulkRebuildGuard::new(&self.index_db))
+            } else {
+                None
+            };
+
+            let existing = if clean_vault_rebuild {
                 HashMap::new()
             } else {
                 self.index_db.list_fingerprints(vault_id)?
             };
 
-            let mut live_paths: HashSet<String> = HashSet::with_capacity(scan.files.len());
-            let mut raw_batch: Vec<ParsedPendingFile> = Vec::with_capacity(INDEX_BATCH_SIZE);
+            let discovered = &scan.files;
+            let live_paths: HashSet<String> =
+                discovered.iter().map(|f| f.relative_path.clone()).collect();
+            let task_gens = self.claim_path_generations_batch(vault_id, discovered)?;
+
+            let mut ready_batch: Vec<PreparedPendingFile> = Vec::with_capacity(INDEX_BATCH_SIZE);
+            let mut batch_bytes = 0usize;
             let mut indexed_files = 0u64;
             let mut skipped_files = 0u64;
             let mut failed_files = 0u64;
 
-            for file in &scan.files {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(CoreError::new(
-                        ErrorCode::Cancelled,
-                        "indexing scan cancelled",
-                    ));
-                }
-
-                live_paths.insert(file.relative_path.clone());
-
-                let task_gen = self.claim_path_generation(vault_id, &file.relative_path)?;
-                match read_and_parse_file(
-                    &vault.root_path,
-                    &file.relative_path,
-                    file.file_size,
-                    file.modified_at_ms,
-                    existing.get(&file.relative_path).map(|fp| &fp.revision),
-                ) {
-                    Ok(Some(parsed_file)) => {
-                        raw_batch.push(ParsedPendingFile {
-                            task_gen,
-                            file: parsed_file,
-                        });
-                        if raw_batch.len() >= INDEX_BATCH_SIZE {
-                            let flushed =
-                                self.resolve_and_commit_batch(vault_id, &mut raw_batch)?;
-                            indexed_files += flushed;
-                            std::thread::yield_now();
+            if discovered.len() < PARALLEL_SCAN_MIN_FILES {
+                for (file, task_gen) in discovered.iter().zip(task_gens.iter().copied()) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CoreError::new(
+                            ErrorCode::Cancelled,
+                            "indexing scan cancelled",
+                        ));
+                    }
+                    match read_and_prepare_file(
+                        vault_id,
+                        &vault_root_canon,
+                        &file.relative_path,
+                        file.file_size,
+                        file.modified_at_ms,
+                        existing.get(&file.relative_path).map(|fp| &fp.revision),
+                    ) {
+                        Ok(Some(payload)) => {
+                            batch_bytes = batch_bytes.saturating_add(payload.file_size as usize);
+                            ready_batch.push(PreparedPendingFile { task_gen, payload });
+                            if ready_batch.len() >= INDEX_BATCH_SIZE
+                                || batch_bytes >= INDEX_BATCH_MAX_BYTES
+                            {
+                                verify_vault_root_unchanged(&vault.root_path, &vault_root_canon)?;
+                                indexed_files += self.resolve_and_commit_batch(
+                                    vault_id,
+                                    &mut ready_batch,
+                                    clean_vault_rebuild,
+                                )?;
+                                batch_bytes = 0;
+                                std::thread::yield_now();
+                            }
+                        }
+                        Ok(None) => skipped_files += 1,
+                        Err(err) => {
+                            warn!(
+                                vault_id = %vault_id,
+                                path = %file.relative_path,
+                                error = %err,
+                                "skipping unreadable or invalid UTF-8 file during indexing"
+                            );
+                            failed_files += 1;
                         }
                     }
-                    Ok(None) => skipped_files += 1,
-                    Err(err) => {
-                        warn!(
-                            vault_id = %vault_id,
-                            path = %file.relative_path,
-                            error = %err,
-                            "skipping unreadable or invalid UTF-8 file during indexing"
-                        );
-                        failed_files += 1;
-                    }
                 }
+            } else {
+                // Bounded producer pool overlaps file I/O, parsing, and tokenization behind
+                // the single SQLite writer without holding `path_latest_gen` or starving UI threads.
+                let worker_count = std::thread::available_parallelism()
+                    .map(|n| n.get() / 2)
+                    .unwrap_or(2)
+                    .clamp(2, 6);
+                let next_idx = AtomicUsize::new(0);
+                let local_abort = AtomicBool::new(false);
+                let discovered_ref = &discovered;
+                let task_gens_ref = &task_gens;
+                let existing_ref = &existing;
+                let vault_root_canon_ref = &vault_root_canon;
+
+                let pipeline_res: Result<(), CoreError> = std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerChunkOutcome>(4);
+
+                    for _ in 0..worker_count {
+                        let tx_w = tx.clone();
+                        let next_ref = &next_idx;
+                        let abort_ref = &local_abort;
+                        scope.spawn(move || {
+                            loop {
+                                if cancel.load(Ordering::Relaxed)
+                                    || abort_ref.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                let start = next_ref.fetch_add(WORKER_SLICE_SIZE, Ordering::Relaxed);
+                                if start >= discovered_ref.len() {
+                                    break;
+                                }
+                                let end = (start + WORKER_SLICE_SIZE).min(discovered_ref.len());
+                                let mut prepared_items = Vec::with_capacity(end - start);
+                                let mut local_skipped = 0u64;
+                                let mut local_failed = 0u64;
+
+                                for i in start..end {
+                                    if cancel.load(Ordering::Relaxed)
+                                        || abort_ref.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
+                                    let file = &discovered_ref[i];
+                                    let task_gen = task_gens_ref[i];
+                                    match read_and_prepare_file(
+                                        vault_id,
+                                        vault_root_canon_ref,
+                                        &file.relative_path,
+                                        file.file_size,
+                                        file.modified_at_ms,
+                                        existing_ref.get(&file.relative_path).map(|fp| &fp.revision),
+                                    ) {
+                                        Ok(Some(payload)) => {
+                                            prepared_items.push(PreparedPendingFile {
+                                                task_gen,
+                                                payload,
+                                            });
+                                        }
+                                        Ok(None) => local_skipped += 1,
+                                        Err(err) => {
+                                            warn!(
+                                                vault_id = %vault_id,
+                                                path = %file.relative_path,
+                                                error = %err,
+                                                "skipping unreadable or invalid UTF-8 file during indexing"
+                                            );
+                                            local_failed += 1;
+                                        }
+                                    }
+                                }
+
+                                if tx_w
+                                    .send(WorkerChunkOutcome {
+                                        items: prepared_items,
+                                        skipped: local_skipped,
+                                        failed: local_failed,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(tx);
+
+                    let consumer_res = (|| -> Result<(), CoreError> {
+                        for chunk in &rx {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(CoreError::new(
+                                    ErrorCode::Cancelled,
+                                    "indexing scan cancelled",
+                                ));
+                            }
+                            skipped_files += chunk.skipped;
+                            failed_files += chunk.failed;
+                            for item in chunk.items {
+                                batch_bytes =
+                                    batch_bytes.saturating_add(item.payload.file_size as usize);
+                                ready_batch.push(item);
+                                if ready_batch.len() >= INDEX_BATCH_SIZE
+                                    || batch_bytes >= INDEX_BATCH_MAX_BYTES
+                                {
+                                    verify_vault_root_unchanged(
+                                        &vault.root_path,
+                                        &vault_root_canon,
+                                    )?;
+                                    indexed_files += self.resolve_and_commit_batch(
+                                        vault_id,
+                                        &mut ready_batch,
+                                        clean_vault_rebuild,
+                                    )?;
+                                    batch_bytes = 0;
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(CoreError::new(
+                                ErrorCode::Cancelled,
+                                "indexing scan cancelled",
+                            ));
+                        }
+                        Ok(())
+                    })();
+
+                    // Always drop receiver before scope joins workers so no producer can block on send.
+                    drop(rx);
+                    if consumer_res.is_err() {
+                        local_abort.store(true, Ordering::Relaxed);
+                    }
+                    consumer_res
+                });
+                pipeline_res?;
             }
 
-            if !raw_batch.is_empty() {
-                let flushed = self.resolve_and_commit_batch(vault_id, &mut raw_batch)?;
+            if !ready_batch.is_empty() {
+                verify_vault_root_unchanged(&vault.root_path, &vault_root_canon)?;
+                let flushed =
+                    self.resolve_and_commit_batch(vault_id, &mut ready_batch, clean_vault_rebuild)?;
                 indexed_files += flushed;
             }
 
@@ -325,7 +513,9 @@ impl LocalVaultIndex {
             for rel in &removed {
                 let _ = self.state_db.mark_source_deleted_by_path(vault_id, rel);
             }
-            if force_rebuild {
+            if let Some(guard) = bulk_guard.take() {
+                let _ = guard.finish(true);
+            } else if force_rebuild {
                 let _ = self.index_db.optimize_fts();
             }
 
@@ -394,20 +584,21 @@ impl LocalVaultIndex {
     fn resolve_and_commit_batch(
         &self,
         vault_id: VaultId,
-        raw_batch: &mut Vec<ParsedPendingFile>,
+        ready_batch: &mut Vec<PreparedPendingFile>,
+        assume_clean_vault: bool,
     ) -> Result<u64, CoreError> {
-        // Keep validation and commit atomic with respect to newer single-path generations.
+        // Keep generation verification and state/index commits atomic while tokenization already ran lock-free.
         let generations = self.path_latest_gen.lock().map_err(|_| {
             CoreError::new(ErrorCode::Internal, "index path generation lock poisoned")
         })?;
-        let drained = std::mem::take(raw_batch);
-        let current_items: Vec<ParsedPendingFile> = drained
+        let drained = std::mem::take(ready_batch);
+        let current_items: Vec<PreparedPendingFile> = drained
             .into_iter()
             .filter(|p| {
                 Self::is_path_generation_current(
                     &generations,
                     vault_id,
-                    &p.file.relative_path,
+                    &p.payload.relative_path,
                     p.task_gen,
                 )
             })
@@ -418,7 +609,7 @@ impl LocalVaultIndex {
 
         let id_reqs: Vec<(String, SourceRevision)> = current_items
             .iter()
-            .map(|p| (p.file.relative_path.clone(), p.file.revision.clone()))
+            .map(|p| (p.payload.relative_path.clone(), p.payload.revision.clone()))
             .collect();
         let source_ids = self
             .state_db
@@ -427,20 +618,11 @@ impl LocalVaultIndex {
         let prepared: Vec<PreparedSourceIndex> = current_items
             .into_iter()
             .zip(source_ids)
-            .map(|(p, source_id)| {
-                prepare_source_index(
-                    vault_id,
-                    source_id,
-                    p.file.relative_path,
-                    p.file.revision,
-                    p.file.file_size,
-                    p.file.modified_at_ms,
-                    p.file.parsed,
-                )
-            })
+            .map(|(p, source_id)| p.payload.attach_source_id(source_id))
             .collect();
         let count = prepared.len() as u64;
-        self.index_db.upsert_source_batch(&prepared)?;
+        self.index_db
+            .upsert_source_batch_with_mode(&prepared, assume_clean_vault)?;
         Ok(count)
     }
 }
@@ -496,7 +678,8 @@ impl VaultIndexPort for LocalVaultIndex {
             )
         })?;
         let modified_at_ms = meta_modified_ms(&meta);
-        if let Some(parsed) = read_and_parse_file(
+        if let Some(payload) = read_and_prepare_file_from_root(
+            vault_id,
             &vault.root_path,
             &clean_rel,
             meta.len(),
@@ -512,17 +695,9 @@ impl VaultIndexPort for LocalVaultIndex {
             let identity = self.state_db.get_or_create_source_identity(
                 vault_id,
                 &clean_rel,
-                Some(&parsed.revision),
+                Some(&payload.revision),
             )?;
-            let prepared = prepare_source_index(
-                vault_id,
-                identity.source_id,
-                parsed.relative_path,
-                parsed.revision,
-                parsed.file_size,
-                parsed.modified_at_ms,
-                parsed.parsed,
-            );
+            let prepared = payload.attach_source_id(identity.source_id);
             self.index_db.upsert_source_batch(&[prepared])?;
             drop(generations);
             if let Ok(mut guard) = self.runtime.write() {
@@ -686,26 +861,106 @@ impl VaultIndexPort for LocalVaultIndex {
     }
 }
 
-struct ParsedFileData {
-    relative_path: String,
-    revision: SourceRevision,
-    file_size: u64,
-    modified_at_ms: Option<i64>,
-    parsed: weftleaf_core::markdown::ParsedMarkdown,
+struct BulkRebuildGuard<'a> {
+    index_db: &'a IndexDb,
+    finished: bool,
 }
 
-struct ParsedPendingFile {
+impl<'a> BulkRebuildGuard<'a> {
+    fn new(index_db: &'a IndexDb) -> Self {
+        Self {
+            index_db,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, optimize: bool) -> Result<(), CoreError> {
+        self.finished = true;
+        self.index_db.end_bulk_rebuild(optimize)
+    }
+}
+
+impl Drop for BulkRebuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.index_db.end_bulk_rebuild(false);
+        }
+    }
+}
+
+struct PreparedPendingFile {
     task_gen: u64,
-    file: ParsedFileData,
+    payload: PreparedSourcePayload,
 }
 
-fn read_and_parse_file(
+struct WorkerChunkOutcome {
+    items: Vec<PreparedPendingFile>,
+    skipped: u64,
+    failed: u64,
+}
+
+fn verify_vault_root_unchanged(vault_root: &Path, expected_canon: &Path) -> Result<(), CoreError> {
+    let current = strip_verbatim_prefix(std::fs::canonicalize(vault_root).map_err(|err| {
+        CoreError::new(
+            ErrorCode::PermissionDenied,
+            format!("vault root is no longer accessible during scan: {err}"),
+        )
+    })?);
+    if current != expected_canon {
+        return Err(CoreError::new(
+            ErrorCode::PermissionDenied,
+            "vault root changed during indexing scan",
+        ));
+    }
+    Ok(())
+}
+
+fn read_and_prepare_file_from_root(
+    vault_id: VaultId,
     vault_root: &Path,
     relative_path: &str,
     file_size: u64,
     modified_at_ms: Option<i64>,
     indexed_revision: Option<&SourceRevision>,
-) -> Result<Option<ParsedFileData>, CoreError> {
+) -> Result<Option<PreparedSourcePayload>, CoreError> {
+    let abs = resolve_within_vault(vault_root, relative_path, true)?;
+    read_and_prepare_abs_file(
+        vault_id,
+        &abs,
+        relative_path,
+        file_size,
+        modified_at_ms,
+        indexed_revision,
+    )
+}
+
+fn read_and_prepare_file(
+    vault_id: VaultId,
+    vault_root_canon: &Path,
+    relative_path: &str,
+    file_size: u64,
+    modified_at_ms: Option<i64>,
+    indexed_revision: Option<&SourceRevision>,
+) -> Result<Option<PreparedSourcePayload>, CoreError> {
+    let abs = resolve_within_canonical_vault(vault_root_canon, relative_path, true)?;
+    read_and_prepare_abs_file(
+        vault_id,
+        &abs,
+        relative_path,
+        file_size,
+        modified_at_ms,
+        indexed_revision,
+    )
+}
+
+fn read_and_prepare_abs_file(
+    vault_id: VaultId,
+    abs: &Path,
+    relative_path: &str,
+    file_size: u64,
+    modified_at_ms: Option<i64>,
+    indexed_revision: Option<&SourceRevision>,
+) -> Result<Option<PreparedSourcePayload>, CoreError> {
     if file_size > READ_ONLY_HARD_MAX_BYTES {
         return Err(CoreError::new(
             ErrorCode::TooLarge,
@@ -713,13 +968,18 @@ fn read_and_parse_file(
         ));
     }
 
-    let abs = resolve_within_vault(vault_root, relative_path, true)?;
-    let bytes = std::fs::read(&abs).map_err(|err| {
+    let bytes = std::fs::read(abs).map_err(|err| {
         CoreError::new(
             ErrorCode::SourceUnreadable,
             format!("failed to read `{relative_path}`: {err}"),
         )
     })?;
+    if bytes.len() as u64 > READ_ONLY_HARD_MAX_BYTES {
+        return Err(CoreError::new(
+            ErrorCode::TooLarge,
+            format!("file `{relative_path}` exceeds {READ_ONLY_HARD_MAX_BYTES} byte index cap"),
+        ));
+    }
     let revision = SourceRevision::from_bytes(&bytes);
     if indexed_revision == Some(&revision) {
         return Ok(None);
@@ -734,13 +994,14 @@ fn read_and_parse_file(
         )
     })?;
 
-    Ok(Some(ParsedFileData {
-        relative_path: relative_path.to_string(),
+    Ok(Some(prepare_source_payload(
+        vault_id,
+        relative_path.to_string(),
         revision,
-        file_size: bytes.len() as u64,
+        bytes.len() as u64,
         modified_at_ms,
         parsed,
-    }))
+    )))
 }
 
 fn extract_verified_excerpt(bytes: &[u8], start_byte: usize, end_byte: usize) -> String {
@@ -932,15 +1193,16 @@ mod tests {
         std::fs::write(vault_dir.join("note.md"), "old").unwrap();
         let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
         let task_gen = index.claim_path_generation(vault_id, "note.md").unwrap();
-        let file = read_and_parse_file(&vault_dir, "note.md", 3, None, None)
-            .unwrap()
-            .unwrap();
-        let mut stale_batch = vec![ParsedPendingFile { task_gen, file }];
+        let payload =
+            read_and_prepare_file_from_root(vault_id, &vault_dir, "note.md", 3, None, None)
+                .unwrap()
+                .unwrap();
+        let mut stale_batch = vec![PreparedPendingFile { task_gen, payload }];
         std::fs::write(vault_dir.join("note.md"), "new").unwrap();
         index.index_single_path(vault_id, "note.md").unwrap();
         assert_eq!(
             index
-                .resolve_and_commit_batch(vault_id, &mut stale_batch)
+                .resolve_and_commit_batch(vault_id, &mut stale_batch, false)
                 .unwrap(),
             0
         );
@@ -1681,5 +1943,68 @@ mod tests {
         assert!(truncated.truncated);
         assert_eq!(truncated.nodes.len(), 2);
         assert_eq!(truncated.total_notes, 5);
+    }
+
+    #[test]
+    fn parallel_rebuild_indexes_cjk_symbols_diacritics_and_handles_cancel() {
+        let (_tmp, storage, index, vault_dir, _) = setup_storage_and_index();
+        for i in 0..96 {
+            let content = if i == 42 {
+                "---\ntags: [架构, café]\n---\n# Café Naïve 笔记\n\n包含单字「笺」、短语「本地笔记架构」、符号 `SourceRevision` 与 `C++`。\n"
+                    .to_string()
+            } else {
+                format!(
+                    "# 并行测试笔记 {i}\n\n正文段落 {i}，关联 [[note_0042]] 与标识 `worker_item_{i}`。\n"
+                )
+            };
+            std::fs::write(vault_dir.join(format!("note_{i:04}.md")), content).unwrap();
+        }
+
+        let vault_id = storage.open_vault(&vault_dir).unwrap().vault_id;
+        let cancel = AtomicBool::new(false);
+        let report = index.rebuild_vault_index(vault_id, &cancel).unwrap();
+        assert_eq!(report.indexed_files, 96);
+        assert_eq!(report.failed_files, 0);
+
+        // Verify CJK, code symbols, and Latin diacritic folding across ascii FTS5 tokenizer.
+        for q in [
+            "笺",
+            "本地笔记架构",
+            "SourceRevision",
+            "C++",
+            "cafe",
+            "café",
+            "naive",
+        ] {
+            let res = index
+                .search_notes(&SearchNotesRequest {
+                    vault_id,
+                    query: q.into(),
+                    tag_filter: None,
+                    limit: Some(10),
+                    cursor: None,
+                })
+                .unwrap();
+            assert!(
+                res.hits.iter().any(|h| h.relative_path == "note_0042.md"),
+                "expected note_0042.md for query `{q}`, got {:?}",
+                res.hits
+                    .iter()
+                    .map(|h| &h.relative_path)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Incremental scan skips all 96 unchanged notes cleanly.
+        let inc = index.scan_vault_incremental(vault_id, &cancel).unwrap();
+        assert_eq!(inc.indexed_files, 0);
+        assert_eq!(inc.skipped_files, 96);
+
+        // Pre-cancelled parallel rebuild terminates cleanly without deadlock.
+        let cancelled = AtomicBool::new(true);
+        let err = index
+            .rebuild_vault_index(vault_id, &cancelled)
+            .expect_err("cancelled rebuild should return Cancelled");
+        assert_eq!(err.code, ErrorCode::Cancelled);
     }
 }

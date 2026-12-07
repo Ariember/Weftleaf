@@ -182,6 +182,10 @@ impl TabManager {
         &self.tabs
     }
 
+    pub fn tabs_mut(&mut self) -> &mut [WorkspaceTab] {
+        &mut self.tabs
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.tabs.len()

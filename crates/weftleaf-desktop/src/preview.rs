@@ -30,6 +30,7 @@ use weftleaf_markdown::{
 use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
 use crate::inline_edit::{InlineTitleSurface, note_file_stem};
 use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
+use crate::split_panes::PaneId;
 use crate::theme::{radius, resolve_mono_font, resolve_text_font};
 use crate::view_models::{ImageLightboxState, ViewMode};
 use crate::views::WeftleafApp;
@@ -467,15 +468,16 @@ impl WeftleafApp {
         self.apply_runtime_preferences(window, cx);
     }
 
-    pub(crate) fn render_preview_pane(
+    pub(crate) fn render_preview_pane_for(
         &mut self,
-        _window: &mut Window,
+        pane_id: PaneId,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
         let Some(parsed) = self.current_parsed_markdown(cx) else {
             return div()
-                .id("preview-empty")
+                .id(("preview-empty", pane_id.0))
                 .flex_1()
                 .p(px(24.0))
                 .text_size(px(13.5))
@@ -484,15 +486,48 @@ impl WeftleafApp {
                 .into_any_element();
         };
 
-        let Some(session) = self.session.as_ref() else {
-            return div().id("preview-none").into_any_element();
+        let Some(session) = self.session.clone() else {
+            return div().id(("preview-none", pane_id.0)).into_any_element();
         };
+        let view_mode = self.view_mode;
+        let mermaid_mode = self.mermaid_preview_mode;
+        let mermaid_gen = self.mermaid_mode_generation;
+        let scroll = self.preview_scroll.clone();
+        self.render_markdown_preview_with(
+            pane_id,
+            true,
+            &session,
+            parsed,
+            view_mode,
+            mermaid_mode,
+            mermaid_gen,
+            scroll,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_markdown_preview_with(
+        &mut self,
+        pane_id: PaneId,
+        is_active_pane: bool,
+        session: &crate::view_models::EditorSession,
+        parsed: Arc<MarkdownDocument>,
+        view_mode: ViewMode,
+        mermaid_mode: weftleaf_markdown::MermaidDisplayMode,
+        mermaid_mode_generation: u64,
+        preview_scroll: weftleaf_markdown::MarkdownScrollController,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette;
         let source_id = session.source_id;
         let readonly = session.is_readonly();
         let vault_id = session.vault_id;
         let from_rel = session.relative_path.clone();
         let (scope_hi, scope_lo) = session.source_id.as_uuid().as_u64_pair();
-        let mermaid_scope = scope_hi ^ scope_lo;
+        let mermaid_scope = (scope_hi ^ scope_lo) ^ pane_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
         // Local attachments: bounded lazy IPC loads via the daemon.
         let local_targets = parsed.collect_local_image_targets();
@@ -555,7 +590,7 @@ impl WeftleafApp {
         md_theme.wikilink_hover_bg = p.accent_soft;
         md_theme.blockquote_bar = p.accent.opacity(0.65);
         let note_title = compute_display_title(&from_rel, &parsed);
-        let compact = self.view_mode == ViewMode::Split;
+        let compact = view_mode == ViewMode::Split;
 
         let weak_link = cx.entity().downgrade();
         let weak_wiki = cx.entity().downgrade();
@@ -578,66 +613,82 @@ impl WeftleafApp {
             app: cx.entity().downgrade(),
         };
 
-        let active_inline_editor =
-            self.render_inline_block_editor(source_id, &md_theme, readonly, cx);
+        let active_inline_editor = if is_active_pane {
+            self.render_inline_block_editor(source_id, &md_theme, readonly, cx)
+        } else {
+            None
+        };
         let title_scale = if compact { 1.56 } else { 1.72 };
-        let active_title_editor = self.render_inline_title_editor(
-            source_id,
-            InlineTitleSurface::Preview,
-            md_theme.body_font_family.clone(),
-            md_theme.base_font_size * title_scale,
-            md_theme.text_heading,
-            10.0,
-        );
+        let active_title_editor = if is_active_pane {
+            self.render_inline_title_editor(
+                source_id,
+                InlineTitleSurface::Preview,
+                md_theme.body_font_family.clone(),
+                md_theme.base_font_size * title_scale,
+                md_theme.text_heading,
+                10.0,
+            )
+        } else {
+            None
+        };
 
-        let mut view = MarkdownView::new("weftleaf-preview-scroll", &parsed, &md_theme)
-            .compact_padding(compact)
-            .scroll_controller(self.preview_scroll.clone())
-            .mermaid_scope(mermaid_scope)
-            .mermaid_default_mode(self.mermaid_preview_mode)
-            .mermaid_mode_generation(self.mermaid_mode_generation)
-            .on_link(move |url, is_external, window, cx| {
-                if is_external {
-                    cx.open_url(&url);
-                } else {
-                    let _ = weak_link.update(cx, |this, cx| {
-                        this.activate_link(LinkKind::MarkdownLink, url.clone(), window, cx);
+        let mut view =
+            MarkdownView::new(("weftleaf-preview-scroll", pane_id.0), &parsed, &md_theme)
+                .compact_padding(compact)
+                .scroll_controller(preview_scroll)
+                .mermaid_scope(mermaid_scope)
+                .mermaid_default_mode(mermaid_mode)
+                .mermaid_mode_generation(mermaid_mode_generation)
+                .on_link(move |url, is_external, window, cx| {
+                    if is_external {
+                        cx.open_url(&url);
+                    } else {
+                        let _ = weak_link.update(cx, |this, cx| {
+                            this.activate_pane(pane_id, window, cx);
+                            this.activate_link(LinkKind::MarkdownLink, url.clone(), window, cx);
+                        });
+                    }
+                })
+                .on_wikilink(move |target, window, cx| {
+                    let _ = weak_wiki.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        this.activate_link(LinkKind::WikiLink, target.clone(), window, cx);
                     });
-                }
-            })
-            .on_wikilink(move |target, window, cx| {
-                let _ = weak_wiki.update(cx, |this, cx| {
-                    this.activate_link(LinkKind::WikiLink, target.clone(), window, cx);
+                })
+                .on_tag(move |tag, window, cx| {
+                    let _ = weak_tag.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        this.open_search_with_tag(tag.clone(), window, cx);
+                    });
+                })
+                .on_task_toggle(move |marker_span, next_checked, window, cx| {
+                    let _ = weak_task.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        this.toggle_task_checkbox(marker_span, next_checked, window, cx);
+                    });
+                })
+                .on_block_activate(move |activation, window, cx| {
+                    let _ = weak_block.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        this.activate_inline_block_edit(activation, window, cx);
+                    });
+                })
+                .on_background_mouse_down(move |window, cx| {
+                    let _ = weak_bg.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        this.close_inline_block_edit(window, cx);
+                        this.commit_inline_title_edit(false, window, cx);
+                    });
+                })
+                .on_copy_code(move |_code, _window, cx| {
+                    let _ = weak_copy.update(cx, |this, cx| {
+                        this.info_notice = Some("已复制代码块内容到剪贴板".to_string());
+                        cx.notify();
+                    });
+                })
+                .image_renderer(move |req, theme| {
+                    render_desktop_attachment(req, &attachments, theme)
                 });
-            })
-            .on_tag(move |tag, window, cx| {
-                let _ = weak_tag.update(cx, |this, cx| {
-                    this.open_search_with_tag(tag.clone(), window, cx);
-                });
-            })
-            .on_task_toggle(move |marker_span, next_checked, window, cx| {
-                let _ = weak_task.update(cx, |this, cx| {
-                    this.toggle_task_checkbox(marker_span, next_checked, window, cx);
-                });
-            })
-            .on_block_activate(move |activation, window, cx| {
-                let _ = weak_block.update(cx, |this, cx| {
-                    this.activate_inline_block_edit(activation, window, cx);
-                });
-            })
-            .on_background_mouse_down(move |window, cx| {
-                let _ = weak_bg.update(cx, |this, cx| {
-                    this.close_inline_block_edit(window, cx);
-                    this.commit_inline_title_edit(false, window, cx);
-                });
-            })
-            .on_copy_code(move |_code, _window, cx| {
-                let _ = weak_copy.update(cx, |this, cx| {
-                    this.info_notice = Some("已复制代码块内容到剪贴板".to_string());
-                    cx.notify();
-                });
-            })
-            .image_renderer(move |req, theme| render_desktop_attachment(req, &attachments, theme));
 
         if let Some((span, is_table_cell, editor_el)) = active_inline_editor {
             view = if is_table_cell {
@@ -654,6 +705,7 @@ impl WeftleafApp {
             if !is_memory_vault {
                 view = view.on_title_activate(move |window, cx| {
                     let _ = weak_title.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
                         this.activate_inline_title_edit(InlineTitleSurface::Preview, window, cx);
                     });
                 });

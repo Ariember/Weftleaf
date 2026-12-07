@@ -53,6 +53,11 @@ pub enum PaletteCommandId {
     ModeSource,
     ModeSplit,
     ModePreview,
+    SplitRight,
+    SplitDown,
+    OpenInNewWindow,
+    FocusNextPane,
+    CloseSplitPane,
     ToggleMermaidMode,
     CycleTheme,
     OpenSettings,
@@ -194,6 +199,36 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "preview readonly markdown 预览 只读",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::SplitRight,
+        shortcut_id: "split_right",
+        label: "左右分屏",
+        keywords: "split right horizontal pane 左右 分屏 窗格",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::SplitDown,
+        shortcut_id: "split_down",
+        label: "上下分屏",
+        keywords: "split down vertical pane 上下 分屏 窗格",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::OpenInNewWindow,
+        shortcut_id: "open_in_new_window",
+        label: "在新窗口中打开",
+        keywords: "open new window popout 新窗口 独立 窗口",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::FocusNextPane,
+        shortcut_id: "focus_next_pane",
+        label: "切换到下一个分屏窗格",
+        keywords: "focus next pane split 切换 分屏 窗格",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CloseSplitPane,
+        shortcut_id: "close_split_pane",
+        label: "关闭当前分屏窗格",
+        keywords: "close split pane 关闭 分屏 窗格",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::ToggleMermaidMode,
         shortcut_id: "toggle_mermaid_mode",
         label: "切换 Mermaid 图表 / 源码显示",
@@ -319,6 +354,15 @@ impl WeftleafApp {
             PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, window, cx),
             PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, window, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
+            PaletteCommandId::SplitRight => {
+                self.split_active_pane(crate::split_panes::SplitAxis::Horizontal, window, cx)
+            }
+            PaletteCommandId::SplitDown => {
+                self.split_active_pane(crate::split_panes::SplitAxis::Vertical, window, cx)
+            }
+            PaletteCommandId::OpenInNewWindow => self.open_active_tab_in_new_window(window, cx),
+            PaletteCommandId::FocusNextPane => self.cycle_split_pane(1, window, cx),
+            PaletteCommandId::CloseSplitPane => self.request_close_active_split_pane(window, cx),
             PaletteCommandId::ToggleMermaidMode => {
                 self.set_mermaid_preview_mode(self.mermaid_preview_mode.toggle(), cx);
             }

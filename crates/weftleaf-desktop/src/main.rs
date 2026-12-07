@@ -20,6 +20,8 @@ mod remote_image;
 mod service_client;
 mod settings_panel;
 mod sidebar_import;
+mod split_panes;
+mod split_panes_ui;
 mod tabs;
 mod tabs_ui;
 mod theme;
@@ -185,6 +187,8 @@ fn main() {
         mermaid_mode: args.mermaid_mode.map(Into::into),
         open_settings: args.settings,
         no_tray: args.no_tray,
+        is_popout: false,
+        open_empty_tab: false,
     };
 
     gpui_kit::application()
@@ -193,8 +197,10 @@ fn main() {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale("zh-CN");
             commands::init_keybindings(cx);
-            cx.on_window_closed(|cx, _window_id| {
+            let client_for_close = service_client.clone();
+            cx.on_window_closed(move |cx, _window_id| {
                 if cx.windows().is_empty() {
+                    client_for_close.shutdown();
                     cx.quit();
                 }
             })

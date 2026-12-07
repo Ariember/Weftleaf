@@ -4,27 +4,24 @@
 use std::path::{Component, Path, PathBuf};
 
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
-    Window, WindowControlArea, div, hsla, px, transparent_black,
+    Window, WindowControlArea, div, hsla, px,
 };
 use weftleaf_core::{
     CreateDocumentRequest, DeleteDocumentRequest, FilePreviewCategory, OperationId,
-    RenameDocumentRequest, SaveDocumentOutcome, VaultKind, is_markdown_path, strip_canvas_ext,
+    RenameDocumentRequest, SaveDocumentOutcome, VaultKind, is_markdown_path,
     validate_user_file_stem,
 };
 use weftleaf_markdown::MermaidDisplayMode;
 
 use crate::canvas_state::CanvasSession;
-use crate::file_preview_view::category_icon;
 use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, sized_icon};
+use crate::split_panes::{PaneId, SplitAxis};
 use crate::tabs::{TabId, TabTarget};
-use crate::theme::radius;
 use crate::ui::Segmented;
 use crate::view_models::{
     ActiveOverlay, EditorSession, InspectorTab, NavigationHistory, PendingNavigation, SaveState,
@@ -212,10 +209,7 @@ impl WeftleafApp {
         if let Some(tab) = self.tabs.active_mut() {
             tab.session = None;
         }
-        let shared = self.tabs.tabs().iter().any(|t| {
-            Some(t.id) != self.tabs.active_id()
-                && t.session.as_ref().is_some_and(|s| s.source_id == source_id)
-        });
+        let shared = self.is_source_referenced_elsewhere(source_id, self.tabs.active_id());
         if !shared {
             self.editor.evict_document(source_id);
         }
@@ -462,7 +456,7 @@ impl WeftleafApp {
         self.stash_active_tab();
         let target = TabTarget::from_relative_path(relative_path.clone());
         let cached = if is_markdown_path(&relative_path) {
-            self.tabs.cached_session_for_path(&relative_path).cloned()
+            self.cached_session_for_path_any_pane(&relative_path)
         } else {
             None
         };
@@ -552,6 +546,10 @@ impl WeftleafApp {
             self.dismiss_inline_block_edit();
         }
         if !self.tabs.close_tab(tab_id) {
+            return;
+        }
+        let active_pane = self.split_layout.active_pane();
+        if self.tabs.is_empty() && self.close_pane_if_empty(active_pane, window, cx) {
             return;
         }
         if was_active {
@@ -667,6 +665,10 @@ impl WeftleafApp {
             self.stash_active_tab();
         }
         if self.tabs.close_all_unpinned() == 0 {
+            return;
+        }
+        let active_pane = self.split_layout.active_pane();
+        if self.tabs.is_empty() && self.close_pane_if_empty(active_pane, window, cx) {
             return;
         }
         if active_removed {
@@ -1216,9 +1218,9 @@ impl WeftleafApp {
                         if let Some(sid) = res.source_id
                             && let Some(ref rev) = res.new_revision
                         {
-                            view.tabs.sync_saved_source(sid, rev, Some(&new_rel));
+                            view.sync_saved_source_all_panes(sid, rev, Some(&new_rel), cx);
                         }
-                        view.tabs.rename_note(&old_rel, &new_rel);
+                        view.propagate_rename_all_panes(&old_rel, &new_rel, cx);
                         view.history.rename_note(&old_rel, &new_rel);
                         view.rename_favorite_note(&old_rel, &new_rel, cx);
                         view.current_dir = parent_dir(&new_rel).to_string();
@@ -1317,10 +1319,14 @@ impl WeftleafApp {
                             });
 
                         let active_tab_closed = view.tabs.close_tabs_for_path(&rel);
-                        if active_tab_closed || active_matches_deleted {
+                        let active_pane = view.split_layout.active_pane();
+                        let collapsed_active = view.tabs.is_empty()
+                            && view.close_pane_if_empty(active_pane, window, cx);
+                        if !collapsed_active && (active_tab_closed || active_matches_deleted) {
                             view.dismiss_inline_block_edit();
                             view.load_active_tab_into_workspace(window, cx);
                         }
+                        view.propagate_delete_inactive_panes(&rel, window, cx);
 
                         view.refresh_browsed_directory(vault_id, parent_dir(&rel), window, cx);
                         if !view.sidebar_filter_input.read(cx).value().trim().is_empty() {
@@ -1415,17 +1421,39 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup
-            .item(
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
                 PopupMenuItem::new("在新标签组中打开")
                     .icon(sized_icon(WeftleafIcon::SplitView, 14.0))
-                    .disabled(true),
-            )
-            .item(
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.current_dir = parent_dir(&rel).to_string();
+                            view.open_path_in_new_split_group(
+                                rel.clone(),
+                                SplitAxis::Horizontal,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            let rel = relative_path.clone();
+            popup = popup.item(
                 PopupMenuItem::new("在新窗口中打开")
                     .icon(sized_icon(WeftleafIcon::AppWindow, 14.0))
-                    .disabled(true),
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.current_dir = parent_dir(&rel).to_string();
+                            view.open_path_in_new_window(rel.clone(), window, cx);
+                        });
+                    }),
             );
+        }
 
         // ── Group 2: Duplicate, move, favorite & merge ──
         popup = popup.separator();
@@ -1644,9 +1672,10 @@ impl WeftleafApp {
         popup
     }
 
-    /// Right-click context menu for a workspace tab in the top TabBar.
-    pub(crate) fn build_tab_context_menu(
+    /// Right-click context menu for a workspace tab in a specific split pane's TabBar.
+    pub(crate) fn build_pane_tab_context_menu(
         app: WeakEntity<Self>,
+        pane_id: PaneId,
         tab_index: usize,
         mut popup: PopupMenu,
         window: &mut Window,
@@ -1657,19 +1686,25 @@ impl WeftleafApp {
         };
         let (tab_id, state) = {
             let view = entity.read(cx);
-            let Some(tab) = view.tabs.get_by_index(tab_index) else {
+            let is_active_pane = view.split_layout.active_pane() == pane_id;
+            let (tabs_ref, live_view_mode, live_session) = if is_active_pane {
+                (&view.tabs, view.view_mode, view.session.as_ref())
+            } else if let Some(pane) = view.inactive_panes.get(&pane_id) {
+                (&pane.tabs, pane.view_mode, pane.session.as_ref())
+            } else {
                 return popup;
             };
-            let is_active = view.tabs.active_id() == Some(tab.id);
+            let Some(tab) = tabs_ref.get_by_index(tab_index) else {
+                return popup;
+            };
+            let is_active = tabs_ref.active_id() == Some(tab.id);
             let view_mode = if is_active {
-                view.view_mode
+                live_view_mode
             } else {
                 tab.view_mode
             };
             let is_readonly = if is_active {
-                view.session
-                    .as_ref()
-                    .is_some_and(EditorSession::is_readonly)
+                live_session.is_some_and(EditorSession::is_readonly)
             } else {
                 tab.session.as_ref().is_some_and(EditorSession::is_readonly)
             };
@@ -1684,8 +1719,9 @@ impl WeftleafApp {
                     is_note: tab.target.is_note(),
                     is_readonly,
                     view_mode,
-                    has_other_closable: view.tabs.has_closable_other_tabs(tab.id),
-                    has_any_closable: view.tabs.has_any_closable_tabs(),
+                    has_other_closable: tabs_ref.has_closable_other_tabs(tab.id),
+                    has_any_closable: tabs_ref.has_any_closable_tabs(),
+                    can_split: view.split_layout.can_split(),
                     relative_path,
                     vault_root: view.vault.as_ref().map(|v| v.root_path.clone()),
                     allow_system_open,
@@ -1714,6 +1750,7 @@ impl WeftleafApp {
                     .disabled(!state.can_close())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.request_close_tab(tab_id, window, cx);
                         });
                     }),
@@ -1727,6 +1764,7 @@ impl WeftleafApp {
                     .disabled(!state.has_other_closable)
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.request_close_other_tabs(tab_id, window, cx);
                         });
                     }),
@@ -1740,6 +1778,7 @@ impl WeftleafApp {
                     .disabled(!state.has_any_closable)
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.request_close_all_tabs(window, cx);
                         });
                     }),
@@ -1764,8 +1803,9 @@ impl WeftleafApp {
                     },
                     14.0,
                 ))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = app.update(cx, |view, cx| {
+                        view.activate_pane(pane_id, window, cx);
                         view.toggle_pin_tab(tab_id, cx);
                     });
                 }),
@@ -1790,6 +1830,7 @@ impl WeftleafApp {
                     .disabled(!state.is_note)
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.set_tab_view_mode(tab_id, ViewMode::Preview, window, cx);
                         });
                     }),
@@ -1804,34 +1845,78 @@ impl WeftleafApp {
                     .disabled(!state.is_note)
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.set_tab_view_mode(tab_id, ViewMode::Source, window, cx);
                         });
                     }),
             );
         }
 
-        // ── Section 3: Window & Split Panes (unimplemented, disabled) ──
+        // ── Section 3: Window & Split Panes ──
         popup = popup.separator();
-        popup = popup.item(
-            PopupMenuItem::new("移动至新窗口")
-                .icon(sized_icon(WeftleafIcon::MoveToWindow, 14.0))
-                .disabled(true),
-        );
-        popup = popup.item(
-            PopupMenuItem::new("左右分屏")
-                .icon(sized_icon(WeftleafIcon::SplitHorizontal, 14.0))
-                .disabled(true),
-        );
-        popup = popup.item(
-            PopupMenuItem::new("上下分屏")
-                .icon(sized_icon(WeftleafIcon::SplitVertical, 14.0))
-                .disabled(true),
-        );
-        popup = popup.item(
-            PopupMenuItem::new("在新窗口中打开")
-                .icon(sized_icon(WeftleafIcon::OpenInNewWindow, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("移动至新窗口")
+                    .icon(sized_icon(WeftleafIcon::MoveToWindow, 14.0))
+                    .disabled(!state.can_move_to_new_window())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_pane_tab_in_new_window(pane_id, tab_id, true, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("左右分屏")
+                    .icon(sized_icon(WeftleafIcon::SplitHorizontal, 14.0))
+                    .disabled(!state.can_split)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.split_pane_with_tab(
+                                pane_id,
+                                Some(tab_id),
+                                SplitAxis::Horizontal,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("上下分屏")
+                    .icon(sized_icon(WeftleafIcon::SplitVertical, 14.0))
+                    .disabled(!state.can_split)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.split_pane_with_tab(
+                                pane_id,
+                                Some(tab_id),
+                                SplitAxis::Vertical,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("在新窗口中打开")
+                    .icon(sized_icon(WeftleafIcon::OpenInNewWindow, 14.0))
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.open_pane_tab_in_new_window(pane_id, tab_id, false, window, cx);
+                        });
+                    }),
+            );
+        }
 
         // ── Section 4: Note Operations ──
         popup = popup.separator();
@@ -2018,6 +2103,21 @@ impl WeftleafApp {
     /// Dropdown menu for the "More options" (`⋮`) button beside the note view-mode switcher.
     pub(crate) fn build_note_more_menu(
         app: WeakEntity<Self>,
+        popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let Some(entity) = app.upgrade() else {
+            return popup;
+        };
+        let pane_id = entity.read(cx).split_layout.active_pane();
+        Self::build_pane_note_more_menu(app, pane_id, popup, window, cx)
+    }
+
+    /// Dropdown menu for the "More options" (`⋮`) button on a specific split pane's note header.
+    pub(crate) fn build_pane_note_more_menu(
+        app: WeakEntity<Self>,
+        pane_id: PaneId,
         mut popup: PopupMenu,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
@@ -2027,7 +2127,14 @@ impl WeftleafApp {
         };
         let state = {
             let view = entity.read(cx);
-            let Some(session) = view.session.as_ref() else {
+            let session = if view.split_layout.active_pane() == pane_id {
+                view.session.as_ref()
+            } else {
+                view.inactive_panes
+                    .get(&pane_id)
+                    .and_then(|p| p.session.as_ref())
+            };
+            let Some(session) = session else {
                 return popup;
             };
             let relative_path = session.relative_path.clone();
@@ -2037,6 +2144,7 @@ impl WeftleafApp {
             NoteMoreMenuState {
                 is_readonly: session.is_readonly(),
                 is_favorited,
+                can_split: view.split_layout.can_split(),
                 relative_path,
                 vault_root: view.vault.as_ref().map(|v| v.root_path.clone()),
                 allow_system_open,
@@ -2054,23 +2162,58 @@ impl WeftleafApp {
             popup = popup.scrollable(true).max_h(available_h.max(px(240.0)));
         }
 
-        // ── Section 1: Split Panes & Window (unimplemented, disabled) ──
-        popup = popup
-            .item(
+        // ── Section 1: Split Panes & Window ──
+        {
+            let app = app.clone();
+            popup = popup.item(
                 PopupMenuItem::new("左右分屏")
                     .icon(sized_icon(WeftleafIcon::SplitHorizontal, 14.0))
-                    .disabled(true),
-            )
-            .item(
+                    .disabled(!state.can_split)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.split_pane_with_tab(
+                                pane_id,
+                                None,
+                                SplitAxis::Horizontal,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
                 PopupMenuItem::new("上下分屏")
                     .icon(sized_icon(WeftleafIcon::SplitVertical, 14.0))
-                    .disabled(true),
-            )
-            .item(
+                    .disabled(!state.can_split)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.split_pane_with_tab(
+                                pane_id,
+                                None,
+                                SplitAxis::Vertical,
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
                 PopupMenuItem::new("在新窗口中打开")
                     .icon(sized_icon(WeftleafIcon::OpenInNewWindow, 14.0))
-                    .disabled(true),
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
+                            view.open_active_tab_in_new_window(window, cx);
+                        });
+                    }),
             );
+        }
 
         // ── Section 2: Note Operations ──
         popup = popup.separator();
@@ -2126,6 +2269,7 @@ impl WeftleafApp {
                     .disabled(!state.can_export_pdf())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.open_export_pdf_for_active_note(window, cx);
                         });
                     }),
@@ -2142,6 +2286,7 @@ impl WeftleafApp {
                     .disabled(!state.can_find())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.open_active_note_search(false, window, cx);
                         });
                     }),
@@ -2155,6 +2300,7 @@ impl WeftleafApp {
                     .disabled(!state.can_replace())
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
                             view.open_active_note_search(true, window, cx);
                         });
                     }),
@@ -2414,301 +2560,6 @@ impl WeftleafApp {
             .into_any_element()
     }
 
-    /// Renders the right segment of the top bar: Obsidian/Chrome-style folder tab strip,
-    /// `+` new-tab button, draggable empty strip, all-tabs dropdown menu, right inspector
-    /// toggle, and integrated window controls (`—`, `❐`/`□`, `✕`).
-    pub(crate) fn render_workspace_tab_bar(
-        &self,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = self.palette;
-        let tab_bar_bg = p.tab_bar_bg();
-        let active_id = self.tabs.active_id();
-        let active_index = self.tabs.active_index();
-        let app_weak = cx.entity().downgrade();
-
-        let new_tab_and_drag = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .items_center()
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h_full()
-                    .pb(px(4.0))
-                    .pl(px(4.0))
-                    .child(
-                        compact_icon_button(
-                            "tab-bar-new-tab",
-                            WeftleafIcon::Plus,
-                            "新建标签页 (Ctrl+T)",
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.request_new_empty_tab(window, cx);
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(28.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            );
-
-        let inspector_visible = self.is_inspector_visible();
-        let inspector_enabled =
-            !self.graph_open && (self.session.is_some() || self.vault.is_some());
-        let right_controls = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .h_full()
-            .pl(px(2.0))
-            .child(
-                compact_icon_button(
-                    "toggle-inspector-btn",
-                    if inspector_visible {
-                        WeftleafIcon::PanelRightClose
-                    } else {
-                        WeftleafIcon::PanelRightOpen
-                    },
-                    "切换右侧栏 (Ctrl+Shift+O)",
-                )
-                .disabled(!inspector_enabled)
-                .selected(inspector_visible)
-                .when(inspector_visible, |b| b.text_color(p.icon_active))
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.toggle_inspector(cx);
-                })),
-            )
-            .child(
-                div()
-                    .w(px(6.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            );
-
-        if self.tabs.is_empty() {
-            return div()
-                .relative()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .bg(tab_bar_bg)
-                .border_b_1()
-                .border_color(p.border)
-                .pl(px(6.0))
-                .child(
-                    compact_icon_button(
-                        "tab-bar-new-tab-empty",
-                        WeftleafIcon::Plus,
-                        "新建标签页 (Ctrl+T)",
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.request_new_empty_tab(window, cx);
-                    })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                )
-                .child(right_controls)
-                .into_any_element();
-        }
-
-        let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|t| t.id).collect();
-        let tab_elements: Vec<Tab> = self
-            .tabs
-            .tabs()
-            .iter()
-            .map(|tab| {
-                let tab_id = tab.id;
-                let is_active = active_id == Some(tab_id);
-                let is_dirty = if is_active {
-                    self.session.as_ref().is_some_and(|s| s.dirty)
-                        || self.canvas_session.as_ref().is_some_and(|c| c.dirty)
-                } else {
-                    tab.is_dirty()
-                };
-                let title = if is_active {
-                    if self.graph_open {
-                        "关系图谱".to_string()
-                    } else if let Some(s) = &self.session {
-                        let name = s
-                            .relative_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&s.relative_path);
-                        display_note_name(name).to_string()
-                    } else if let Some(c) = &self.canvas_session {
-                        let name = c
-                            .relative_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&c.relative_path);
-                        strip_canvas_ext(name).to_string()
-                    } else if let Some(fp) = &self.file_preview {
-                        fp.preview
-                            .relative_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(&fp.preview.relative_path)
-                            .to_string()
-                    } else {
-                        tab.title()
-                    }
-                } else {
-                    tab.title()
-                };
-
-                let (lead_icon, lead_color) = match &tab.target {
-                    TabTarget::Empty => (WeftleafIcon::File, p.icon),
-                    TabTarget::Graph => (
-                        WeftleafIcon::GitFork,
-                        if is_active { p.accent } else { p.icon },
-                    ),
-                    TabTarget::Note { .. } => (
-                        WeftleafIcon::FileText,
-                        if is_active { p.icon_hover } else { p.icon },
-                    ),
-                    TabTarget::Canvas { .. } => (
-                        WeftleafIcon::LayoutDashboard,
-                        if is_active { p.accent } else { p.icon },
-                    ),
-                    TabTarget::FilePreview { relative_path } => {
-                        let (icon, color) =
-                            category_icon(FilePreviewCategory::from_path(relative_path), p);
-                        (icon, if is_active { color } else { p.icon })
-                    }
-                };
-
-                let suffix_el = if tab.pinned {
-                    div()
-                        .id(("tab-unpin", tab_id.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(18.0))
-                        .rounded(radius::XS)
-                        .cursor_pointer()
-                        .text_color(p.accent)
-                        .hover(|s| s.bg(p.hover_bg))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("已锁定标签页（点击取消锁定）").build(window, cx)
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.toggle_pin_tab(tab_id, cx);
-                        }))
-                        .child(sized_icon(WeftleafIcon::Pin, 12.0))
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .when(is_dirty, |el| {
-                            el.child(div().size(px(6.0)).rounded_full().bg(p.status_warn))
-                        })
-                        .child(
-                            div()
-                                .id(("tab-close", tab_id.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.0))
-                                .rounded(radius::XS)
-                                .cursor_pointer()
-                                .text_color(p.icon)
-                                .hover(|s| s.bg(p.hover_bg).text_color(p.text_primary))
-                                .tooltip(|window, cx| Tooltip::new("关闭标签页").build(window, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.request_close_tab(tab_id, window, cx);
-                                }))
-                                .child(sized_icon(WeftleafIcon::Close, 12.0)),
-                        )
-                        .into_any_element()
-                };
-
-                Tab::new()
-                    .label(title)
-                    .prefix(sized_icon(lead_icon, 13.5).text_color(lead_color))
-                    .suffix(suffix_el)
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.request_close_tab(tab_id, window, cx);
-                        }),
-                    )
-            })
-            .collect();
-
-        let mut bar = TabBar::new("workspace-tabs")
-            .folder()
-            .bg(transparent_black())
-            .flex_1()
-            .min_w_0()
-            .max_width(px(210.0))
-            .track_scroll(&self.tab_bar_scroll)
-            .menu(true)
-            .last_empty_space(new_tab_and_drag)
-            .children(tab_elements)
-            .on_click(cx.listener(move |view, ix: &usize, window, cx| {
-                if let Some(&tab_id) = tab_ids.get(*ix) {
-                    view.request_switch_tab(tab_id, window, cx);
-                }
-            }))
-            .context_menu(move |ix, popup, window, cx| {
-                Self::build_tab_context_menu(app_weak.clone(), ix, popup, window, cx)
-            });
-
-        if let Some(ix) = active_index {
-            bar = bar.selected_index(ix);
-        }
-
-        // Outer bar owns the recessed background and the 1px bottom hairline; the active
-        // folder tab paints its opaque `panel_bg` shape over the hairline to merge cleanly
-        // with the content surface directly below.
-        div()
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_end()
-            .bg(tab_bar_bg)
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(1.0))
-                    .bg(p.border),
-            )
-            .child(bar)
-            .child(right_controls)
-            .into_any_element()
-    }
-
     /// Compact back/forward buttons placed at the start of per-tab content headers.
     pub(crate) fn render_history_nav_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -2951,6 +2802,7 @@ pub(crate) struct TabContextMenuState {
     pub view_mode: ViewMode,
     pub has_other_closable: bool,
     pub has_any_closable: bool,
+    pub can_split: bool,
     pub relative_path: Option<String>,
     pub vault_root: Option<String>,
     pub allow_system_open: bool,
@@ -2959,6 +2811,10 @@ pub(crate) struct TabContextMenuState {
 
 impl TabContextMenuState {
     pub(crate) fn can_close(&self) -> bool {
+        !self.pinned
+    }
+
+    pub(crate) fn can_move_to_new_window(&self) -> bool {
         !self.pinned
     }
 
@@ -3023,6 +2879,7 @@ pub(crate) fn editable_file_stem(relative_path: &str) -> String {
 pub(crate) struct NoteMoreMenuState {
     pub is_readonly: bool,
     pub is_favorited: bool,
+    pub can_split: bool,
     pub relative_path: String,
     pub vault_root: Option<String>,
     pub allow_system_open: bool,
@@ -3260,12 +3117,15 @@ mod tests {
             view_mode: ViewMode::Source,
             has_other_closable: true,
             has_any_closable: true,
+            can_split: true,
             relative_path: Some("docs/guide.md".to_string()),
             vault_root: Some(r"C:\Vault".to_string()),
             allow_system_open: true,
             is_memory_vault: false,
         };
         assert!(note_state.can_close());
+        assert!(note_state.can_move_to_new_window());
+        assert!(note_state.can_split);
         assert!(note_state.can_find());
         assert!(note_state.can_replace());
         assert!(note_state.can_open_note_views());
@@ -3290,6 +3150,7 @@ mod tests {
             ..note_state.clone()
         };
         assert!(!readonly_pinned_note.can_close());
+        assert!(!readonly_pinned_note.can_move_to_new_window());
         assert!(readonly_pinned_note.can_find());
         assert!(!readonly_pinned_note.can_replace());
 
@@ -3300,6 +3161,7 @@ mod tests {
             view_mode: ViewMode::Source,
             has_other_closable: false,
             has_any_closable: true,
+            can_split: true,
             relative_path: None,
             vault_root: Some(r"C:\Vault".to_string()),
             allow_system_open: false,
@@ -3331,6 +3193,7 @@ mod tests {
         let note = NoteMoreMenuState {
             is_readonly: false,
             is_favorited: false,
+            can_split: true,
             relative_path: "信息论与编码/二元对称信道.md".to_string(),
             vault_root: Some(r"C:\Vault".to_string()),
             allow_system_open: true,

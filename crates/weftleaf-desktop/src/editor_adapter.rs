@@ -354,6 +354,10 @@ impl<V: 'static> EditorAdapter<V> {
             .map(|entry| entry.state.read(cx).value().to_string())
     }
 
+    pub fn buffer_revision_for_source(&self, source_id: SourceId) -> Option<BufferRevision> {
+        self.docs.get(&source_id).map(|entry| entry.buffer_revision)
+    }
+
     /// Surgically replaces a UTF-8 byte range in the active document while preserving its native
     /// undo/redo history and without stealing focus from an inline preview editor.
     ///

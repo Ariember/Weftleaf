@@ -663,10 +663,11 @@ impl WeftleafApp {
                         }
                         let still_dirty = canvas.dirty;
                         let synced = canvas.clone();
-                        view.tabs.sync_saved_source(
+                        view.sync_saved_source_all_panes(
                             target_source,
                             &new_revision,
                             new_relative_path.as_deref(),
+                            cx,
                         );
                         view.sync_active_tab_canvas(&synced);
 
@@ -691,8 +692,7 @@ impl WeftleafApp {
                             conflicting_backup_ref,
                         };
                         let synced = canvas.clone();
-                        view.tabs
-                            .sync_saved_source(target_source, &new_revision, None);
+                        view.sync_saved_source_all_panes(target_source, &new_revision, None, cx);
                         view.sync_active_tab_canvas(&synced);
                         view.info_notice = Some("白板已保存，但存在并发冲突备份副本".to_string());
                     }

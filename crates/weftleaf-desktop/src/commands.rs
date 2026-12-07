@@ -51,6 +51,11 @@ actions!(
         ModeSource,
         ModeSplit,
         ModePreview,
+        SplitRight,
+        SplitDown,
+        OpenInNewWindow,
+        FocusNextPane,
+        CloseSplitPane,
         ToggleMermaidMode,
         ToggleOutlineSearch,
         LocateActiveHeading,
@@ -483,6 +488,46 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         "preview view mode read 预览 视图 阅读",
         &[],
         ModePreview
+    ),
+    shortcut_cmd!(
+        "split_right",
+        ViewAndLayout,
+        "左右分屏",
+        "split right horizontal pane 左右 分屏 窗格",
+        &[],
+        SplitRight
+    ),
+    shortcut_cmd!(
+        "split_down",
+        ViewAndLayout,
+        "上下分屏",
+        "split down vertical pane 上下 分屏 窗格",
+        &[],
+        SplitDown
+    ),
+    shortcut_cmd!(
+        "open_in_new_window",
+        ViewAndLayout,
+        "在新窗口中打开",
+        "open new window popout 新窗口 独立 窗口",
+        &[],
+        OpenInNewWindow
+    ),
+    shortcut_cmd!(
+        "focus_next_pane",
+        ViewAndLayout,
+        "切换到下一个分屏窗格",
+        "focus next pane split 切换 分屏 窗格",
+        &[],
+        FocusNextPane
+    ),
+    shortcut_cmd!(
+        "close_split_pane",
+        ViewAndLayout,
+        "关闭当前分屏窗格",
+        "close split pane 关闭 分屏 窗格",
+        &[],
+        CloseSplitPane
     ),
     shortcut_cmd!(
         "toggle_mermaid_mode",

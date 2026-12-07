@@ -1723,7 +1723,12 @@ impl VaultStoragePort for LocalVaultStorage {
         if vault.kind == VaultKind::Memory && is_markdown_path(&new_rel) {
             let mem_entry = existing_identity
                 .as_ref()
-                .and_then(|id| self.state_db.get_memory_entry_by_source(id.source_id).ok().flatten())
+                .and_then(|id| {
+                    self.state_db
+                        .get_memory_entry_by_source(id.source_id)
+                        .ok()
+                        .flatten()
+                })
                 .or_else(|| {
                     self.state_db
                         .get_memory_entry_by_path(req.vault_id, &old_rel)
@@ -1734,7 +1739,10 @@ impl VaultStoragePort for LocalVaultStorage {
                 let (new_title, new_desc) = if let Some(ref text) = updated_content {
                     let header = extract_memory_header(text);
                     (
-                        header.h1_title.clone().unwrap_or_else(|| clean_stem.clone()),
+                        header
+                            .h1_title
+                            .clone()
+                            .unwrap_or_else(|| clean_stem.clone()),
                         Some(effective_description(&header)),
                     )
                 } else {
@@ -1762,30 +1770,30 @@ impl VaultStoragePort for LocalVaultStorage {
                     "你在 {scope_label} 重命名了〈{}〉→〈{new_title}〉",
                     mem.title
                 );
-                let _ = self
-                    .state_db
-                    .insert_memory_activity(crate::memory_db::InsertActivityParams {
-                        memory_id: mem.memory_id,
-                        short_id: &mem.short_id,
-                        title: &new_title,
-                        action: MemoryActivityAction::HumanEdit,
-                        actor_kind: MemoryAuthorKind::Human,
-                        client_id: None,
-                        client_name: None,
-                        from_vault_id: Some(req.vault_id),
-                        to_vault_id: Some(req.vault_id),
-                        from_scope: Some(scope),
-                        to_scope: Some(scope),
-                        from_project_name: (scope == MemoryScope::Project)
-                            .then_some(scope_label.as_str()),
-                        to_project_name: (scope == MemoryScope::Project)
-                            .then_some(scope_label.as_str()),
-                        from_relative_path: Some(&old_rel),
-                        to_relative_path: Some(&new_rel),
-                        before_snapshot_path: None,
-                        after_revision: Some(&rev_for_db),
-                        summary_zh: &summary_zh,
-                    });
+                let _ =
+                    self.state_db
+                        .insert_memory_activity(crate::memory_db::InsertActivityParams {
+                            memory_id: mem.memory_id,
+                            short_id: &mem.short_id,
+                            title: &new_title,
+                            action: MemoryActivityAction::HumanEdit,
+                            actor_kind: MemoryAuthorKind::Human,
+                            client_id: None,
+                            client_name: None,
+                            from_vault_id: Some(req.vault_id),
+                            to_vault_id: Some(req.vault_id),
+                            from_scope: Some(scope),
+                            to_scope: Some(scope),
+                            from_project_name: (scope == MemoryScope::Project)
+                                .then_some(scope_label.as_str()),
+                            to_project_name: (scope == MemoryScope::Project)
+                                .then_some(scope_label.as_str()),
+                            from_relative_path: Some(&old_rel),
+                            to_relative_path: Some(&new_rel),
+                            before_snapshot_path: None,
+                            after_revision: Some(&rev_for_db),
+                            summary_zh: &summary_zh,
+                        });
             }
         }
 

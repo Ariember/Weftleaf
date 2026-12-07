@@ -367,14 +367,7 @@ impl WeftleafApp {
                         p,
                     )
                 } else {
-                    render_image_viewer_body(
-                        fp,
-                        *format,
-                        *dimensions,
-                        filename_for_lightbox,
-                        p,
-                        cx,
-                    )
+                    render_image_viewer_body(fp, *format, *dimensions, filename_for_lightbox, p, cx)
                 }
             }
             FilePreviewContent::Text {

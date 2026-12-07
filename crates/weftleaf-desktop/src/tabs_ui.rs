@@ -1290,72 +1290,71 @@ impl WeftleafApp {
                 })
                 .await;
 
-            let _ = this.update_in(cx, |view, window, cx| {
-                match res {
-                    Ok(deleted) => {
-                        let rel = deleted.relative_path.clone();
-                        if let Some(sid) = deleted.source_id {
-                            view.editor.evict_document(sid);
-                        }
-                        view.remove_favorite_note(&rel, cx);
-                        view.history.remove_note(&rel);
-
-                        let active_matches_deleted = view
-                            .session
-                            .as_ref()
-                            .is_some_and(|s| s.relative_path.eq_ignore_ascii_case(&rel))
-                            || view
-                                .canvas_session
-                                .as_ref()
-                                .is_some_and(|c| c.relative_path.eq_ignore_ascii_case(&rel))
-                            || view.file_preview.as_ref().is_some_and(|f| {
-                                f.preview.relative_path.eq_ignore_ascii_case(&rel)
-                            });
-
-                        let active_tab_closed = view.tabs.close_tabs_for_path(&rel);
-                        let active_pane = view.split_layout.active_pane();
-                        let collapsed_active = view.tabs.is_empty()
-                            && view.close_pane_if_empty(active_pane, window, cx);
-                        if !collapsed_active && (active_tab_closed || active_matches_deleted) {
-                            view.dismiss_inline_block_edit();
-                            view.load_active_tab_into_workspace(window, cx);
-                        }
-                        view.propagate_delete_inactive_panes(&rel, window, cx);
-
-                        view.refresh_browsed_directory(vault_id, parent_dir(&rel), window, cx);
-                        if !view.sidebar_filter_input.read(cx).value().trim().is_empty() {
-                            view.run_sidebar_filter(window, cx);
-                        }
-                        view.schedule_post_save_index_refresh(vault_id, window, cx);
-
-                        let is_memory_vault = view
-                            .vault
-                            .as_ref()
-                            .is_some_and(|v| v.vault_id == vault_id && v.kind == VaultKind::Memory);
-                        if is_memory_vault {
-                            if view.memory_gov.active_detail.as_ref().is_some_and(|d| {
-                                d.entry.relative_path.eq_ignore_ascii_case(&rel)
-                            }) {
-                                view.memory_gov.clear();
+            let _ =
+                this.update_in(cx, |view, window, cx| {
+                    match res {
+                        Ok(deleted) => {
+                            let rel = deleted.relative_path.clone();
+                            if let Some(sid) = deleted.source_id {
+                                view.editor.evict_document(sid);
                             }
-                            view.refresh_memory_workspace_lists(cx);
-                        }
+                            view.remove_favorite_note(&rel, cx);
+                            view.history.remove_note(&rel);
 
-                        let display = display_note_name(rel.rsplit('/').next().unwrap_or(&rel));
-                        view.info_notice = Some(if is_memory_vault && deleted.moved_to_trash {
-                            format!("已移入记忆回收站：{display}，可在侧栏「回收站」恢复")
-                        } else if deleted.moved_to_trash {
-                            format!("已移至回收站：{display}")
-                        } else {
-                            format!("已删除：{display}")
-                        });
+                            let active_matches_deleted =
+                                view.session
+                                    .as_ref()
+                                    .is_some_and(|s| s.relative_path.eq_ignore_ascii_case(&rel))
+                                    || view.canvas_session.as_ref().is_some_and(|c| {
+                                        c.relative_path.eq_ignore_ascii_case(&rel)
+                                    })
+                                    || view.file_preview.as_ref().is_some_and(|f| {
+                                        f.preview.relative_path.eq_ignore_ascii_case(&rel)
+                                    });
+
+                            let active_tab_closed = view.tabs.close_tabs_for_path(&rel);
+                            let active_pane = view.split_layout.active_pane();
+                            let collapsed_active = view.tabs.is_empty()
+                                && view.close_pane_if_empty(active_pane, window, cx);
+                            if !collapsed_active && (active_tab_closed || active_matches_deleted) {
+                                view.dismiss_inline_block_edit();
+                                view.load_active_tab_into_workspace(window, cx);
+                            }
+                            view.propagate_delete_inactive_panes(&rel, window, cx);
+
+                            view.refresh_browsed_directory(vault_id, parent_dir(&rel), window, cx);
+                            if !view.sidebar_filter_input.read(cx).value().trim().is_empty() {
+                                view.run_sidebar_filter(window, cx);
+                            }
+                            view.schedule_post_save_index_refresh(vault_id, window, cx);
+
+                            let is_memory_vault = view.vault.as_ref().is_some_and(|v| {
+                                v.vault_id == vault_id && v.kind == VaultKind::Memory
+                            });
+                            if is_memory_vault {
+                                if view.memory_gov.active_detail.as_ref().is_some_and(|d| {
+                                    d.entry.relative_path.eq_ignore_ascii_case(&rel)
+                                }) {
+                                    view.memory_gov.clear();
+                                }
+                                view.refresh_memory_workspace_lists(cx);
+                            }
+
+                            let display = display_note_name(rel.rsplit('/').next().unwrap_or(&rel));
+                            view.info_notice = Some(if is_memory_vault && deleted.moved_to_trash {
+                                format!("已移入记忆回收站：{display}，可在侧栏「回收站」恢复")
+                            } else if deleted.moved_to_trash {
+                                format!("已移至回收站：{display}")
+                            } else {
+                                format!("已删除：{display}")
+                            });
+                        }
+                        Err(err) => {
+                            view.banner_error = Some(err);
+                        }
                     }
-                    Err(err) => {
-                        view.banner_error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
         });
         self._file_op_task = Some(task);
     }

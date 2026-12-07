@@ -1326,17 +1326,20 @@ fn dispatch_storage_request(
             let vault_id = delete_req.vault_id;
             // For tracked Memory vault entries, route deletion through the Memory Trash so
             // `memory_entries`, activity history, and the in-app Memory Recycle Bin stay in sync.
-            if let Ok(entries) = memory.list_memory_entries(&weftleaf_core::ListMemoryEntriesRequest {
-                vault_id: Some(vault_id),
-                ..Default::default()
-            }) {
+            if let Ok(entries) =
+                memory.list_memory_entries(&weftleaf_core::ListMemoryEntriesRequest {
+                    vault_id: Some(vault_id),
+                    ..Default::default()
+                })
+            {
                 let matched = entries
                     .iter()
                     .find(|e| e.relative_path == delete_req.relative_path)
                     .or_else(|| {
-                        entries
-                            .iter()
-                            .find(|e| e.relative_path.eq_ignore_ascii_case(&delete_req.relative_path))
+                        entries.iter().find(|e| {
+                            e.relative_path
+                                .eq_ignore_ascii_case(&delete_req.relative_path)
+                        })
                     });
                 if let Some(entry) = matched {
                     let trashed = memory.trash_memory(entry.memory_id)?;

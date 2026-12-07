@@ -547,7 +547,8 @@ async fn memory_entry_rename_and_delete_via_document_api() {
         .create_document(CreateDocumentRequest {
             vault_id: global_vault.vault_id,
             relative_path: "新记忆条目.md".to_string(),
-            content: "---\ndescription: 一句话说明\n---\n\n# 新记忆条目\n\n正文内容。\n".to_string(),
+            content: "---\ndescription: 一句话说明\n---\n\n# 新记忆条目\n\n正文内容。\n"
+                .to_string(),
             operation_id: OperationId::new(),
             auto_rename_on_conflict: true,
         })

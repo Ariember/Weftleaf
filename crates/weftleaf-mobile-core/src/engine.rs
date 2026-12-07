@@ -22,14 +22,21 @@ use weftleaf_storage::{LocalVaultIndex, LocalVaultStorage};
 use crate::error::MobileError;
 use crate::layout::SandboxLayout;
 use crate::quick_note::execute_capture_quick_note;
+use crate::sync::MobileSyncCoordinator;
+use crate::sync_types::{
+    AttachmentMetaDto, BindVaultSyncInput, DownloadAttachmentInput, DownloadAttachmentResultDto,
+    ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput, PairDeviceOutcome, PairingQrInfo,
+    RecoveryPreviewDto, ResolveConflictInput, ResolveConflictOutcome, RunSyncPassInput,
+    SyncOutboxEntryDto, SyncPassSummaryDto, UnbindVaultSyncInput, VaultSyncStatusDto,
+};
 use crate::types::{
     CreateDocumentInput, DeleteDocumentInput, DeleteDocumentResult, DocumentView, EntryKindDto,
-    EntryPage, EntrySortOrder, ExternalStateResult, IndexRebuildReportDto, IndexStatusDto,
-    ListEntriesRequest, LocateOutcome, LocateSourceInput, MobileEngineConfig, MobileEngineInfo,
-    MobileVaultSummary, NoteMetadataDto, QuickNoteInput, QuickNoteResult, QuickOpenInput,
-    QuickOpenItemDto, RecoveryDraftInput, RecoveryItem, RenameDocumentInput, RenameDocumentResult,
-    SaveDocumentInput, SaveDocumentResult, SearchPage, SearchVaultRequest, StorageBreakdownDto,
-    TagSummaryDto, VaultEntryItem,
+    EntryPage, EntrySortOrder, ExternalStateResult, ImportedAttachmentDto, IndexRebuildReportDto,
+    IndexStatusDto, ListEntriesRequest, LocateOutcome, LocateSourceInput, MobileEngineConfig,
+    MobileEngineInfo, MobileVaultSummary, NoteMetadataDto, QuickNoteInput, QuickNoteResult,
+    QuickOpenInput, QuickOpenItemDto, RecoveryDraftInput, RecoveryItem, RenameDocumentInput,
+    RenameDocumentResult, SaveDocumentInput, SaveDocumentResult, SearchPage, SearchVaultRequest,
+    StorageBreakdownDto, SyncBadgeDto, TagSummaryDto, VaultEntryItem,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -67,43 +74,54 @@ impl MobileCancelToken {
     }
 }
 
-/// Process-level mobile core engine backed by `weftleaf-storage` (`state.sqlite` + FTS5 `index.sqlite`).
+/// Process-level mobile core engine backed by `weftleaf-storage` (`state.sqlite` + FTS5 `index.sqlite`)
+/// and `weftleaf-sync` (Sync Protocol v1).
 #[derive(uniffi::Object)]
 pub struct MobileEngine {
     layout: SandboxLayout,
-    storage: LocalVaultStorage,
+    storage: Arc<LocalVaultStorage>,
     index: LocalVaultIndex,
+    sync: MobileSyncCoordinator,
     shutdown: AtomicBool,
-    _tokio_worker_threads: u32,
-    _tokio_max_blocking_threads: u32,
     _event_throttle_ms: u64,
 }
 
 #[uniffi::export]
 impl MobileEngine {
     /// Initializes the dual-zone sandbox layout, opens `profile/state.sqlite` in `filesDir`,
-    /// and opens the rebuildable FTS5 `index/index.sqlite` in `cacheDir`.
+    /// opens the rebuildable FTS5 `index/index.sqlite` in `cacheDir`, and starts the bounded
+    /// mobile sync runtime.
     #[uniffi::constructor]
     pub fn open(config: MobileEngineConfig) -> Result<Arc<Self>, MobileError> {
         let layout =
             SandboxLayout::initialize(&config.persistent_files_dir, &config.evictable_cache_dir)?;
-        let storage = LocalVaultStorage::open(&layout.state_db_path, layout.config_path.clone())?;
+        let storage = Arc::new(LocalVaultStorage::open(
+            &layout.state_db_path,
+            layout.config_path.clone(),
+        )?);
         let index = LocalVaultIndex::open(storage.state_db(), &layout.index_db_path)?;
+        let sync = MobileSyncCoordinator::new(
+            Arc::clone(&storage),
+            layout.clone(),
+            config.tokio_worker_threads,
+            config.tokio_max_blocking_threads,
+        )?;
 
         Ok(Arc::new(Self {
             layout,
             storage,
             index,
+            sync,
             shutdown: AtomicBool::new(false),
-            _tokio_worker_threads: config.tokio_worker_threads.clamp(1, 8),
-            _tokio_max_blocking_threads: config.tokio_max_blocking_threads.clamp(1, 16),
             _event_throttle_ms: config.event_throttle_ms.clamp(50, 5_000),
         }))
     }
 
-    /// Marks the engine closed so subsequent FFI operations fail cleanly with `MobileError::Busy`.
+    /// Marks the engine closed and cancels active sync passes so subsequent FFI operations fail
+    /// cleanly with `MobileError::Busy`.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.sync.shutdown_all();
     }
 
     /// Returns schema versions, paths, startup warnings, and honest capability flags.
@@ -120,7 +138,7 @@ impl MobileEngine {
             state_db_path: self.layout.state_db_path.to_string_lossy().into_owned(),
             index_db_path: self.layout.index_db_path.to_string_lossy().into_owned(),
             startup_warnings: warnings,
-            sync_available: false,
+            sync_available: true,
         })
     }
 
@@ -159,6 +177,7 @@ impl MobileEngine {
     pub fn remove_vault(&self, vault_id: String) -> Result<(), MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&vault_id)?;
+        self.sync.clear_vault_auth(vid);
         let _ = self.index.clear_vault_index(vid);
         self.storage.remove_vault(vid)?;
         Ok(())
@@ -262,7 +281,7 @@ impl MobileEngine {
         self.ensure_open()?;
         let vid = parse_vault_id(&vault_id)?;
         let opened = self.storage.open_document(vid, &relative_path)?;
-        Ok(DocumentView::from(opened))
+        Ok(self.enrich_document_view(vid, opened))
     }
 
     /// Opens a Markdown document by its stable `source_id` (ANDROID_SPEC §03.2).
@@ -276,10 +295,11 @@ impl MobileEngine {
         let sid = parse_source_id(&source_id)?;
         let identity = self.storage.state_db().get_source_identity(vid, sid)?;
         let opened = self.storage.open_document(vid, &identity.relative_path)?;
-        Ok(DocumentView::from(opened))
+        Ok(self.enrich_document_view(vid, opened))
     }
 
-    /// Creates a new Markdown note safely (never overwriting existing files) and indexes it in FTS5.
+    /// Creates a new Markdown note safely (never overwriting existing files), indexes it in FTS5,
+    /// and stages it to `sync_outbox` immediately when the vault is bound for cloud sync.
     pub fn create_document(&self, req: CreateDocumentInput) -> Result<DocumentView, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
@@ -293,11 +313,17 @@ impl MobileEngine {
             auto_rename_on_conflict: req.auto_rename_on_conflict,
         })?;
         self.refresh_single_path_best_effort(vid, &opened.relative_path);
-        Ok(DocumentView::from(opened))
+        self.sync.enqueue_local_put_if_bound(
+            vid,
+            opened.source_id,
+            &opened.relative_path,
+            Some(op_id),
+        );
+        Ok(self.enrich_document_view(vid, opened))
     }
 
     /// Saves a document using optimistic concurrency (`expected_revision`), crash-safe replacement,
-    /// idempotent `operation_id`, and immediate FTS5 index refresh.
+    /// idempotent `operation_id`, immediate FTS5 index refresh, and immediate offline `sync_outbox` staging.
     pub fn save_document(&self, req: SaveDocumentInput) -> Result<SaveDocumentResult, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
@@ -325,11 +351,24 @@ impl MobileEngine {
             },
         })?;
 
-        let index_state = match &outcome {
+        let (index_state, sync_badge) = match &outcome {
             SaveDocumentOutcome::Saved {
-                new_relative_path, ..
+                new_revision,
+                new_relative_path,
+                ..
             } => {
-                if let Some(new_path) = new_relative_path {
+                let effective_path = new_relative_path
+                    .as_deref()
+                    .or(old_relative_path.as_deref())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        self.storage
+                            .state_db()
+                            .get_source_identity(vid, sid)
+                            .ok()
+                            .map(|id| id.relative_path)
+                    });
+                let idx = if let Some(new_path) = new_relative_path {
                     if let Some(ref old_path) = old_relative_path
                         && old_path != new_path
                     {
@@ -338,19 +377,44 @@ impl MobileEngine {
                     self.refresh_single_path_best_effort(vid, new_path)
                 } else {
                     self.refresh_source_id_best_effort(vid, sid)
-                }
+                };
+                let badge = if let Some(ref rel) = effective_path {
+                    self.sync
+                        .enqueue_local_put_if_bound(vid, sid, rel, Some(op_id));
+                    self.sync.compute_document_sync_badge(
+                        vid,
+                        sid,
+                        rel,
+                        new_revision.as_str(),
+                        false,
+                    )
+                } else {
+                    SyncBadgeDto::SavedLocal
+                };
+                (idx, badge)
             }
             SaveDocumentOutcome::CommittedWithConflict { .. } => {
-                self.refresh_source_id_best_effort(vid, sid)
+                if let Ok(id) = self.storage.state_db().get_source_identity(vid, sid) {
+                    self.sync
+                        .enqueue_local_put_if_bound(vid, sid, &id.relative_path, Some(op_id));
+                }
+                (
+                    self.refresh_source_id_best_effort(vid, sid),
+                    SyncBadgeDto::Conflict,
+                )
             }
-            SaveDocumentOutcome::Conflict { .. } => IndexState::Ready,
+            SaveDocumentOutcome::Conflict { .. } => (IndexState::Ready, SyncBadgeDto::Conflict),
         };
 
-        Ok(SaveDocumentResult::from_core(outcome, index_state))
+        Ok(SaveDocumentResult::from_core(
+            outcome,
+            index_state,
+            sync_badge,
+        ))
     }
 
-    /// Renames a file inside the vault (optionally synchronizing the primary H1 heading) and
-    /// updates the derived FTS5 index for both old and new paths.
+    /// Renames a file inside the vault (optionally synchronizing the primary H1 heading),
+    /// updates the derived FTS5 index, and stages the rename into `sync_outbox` when bound.
     pub fn rename_document(
         &self,
         req: RenameDocumentInput,
@@ -374,10 +438,15 @@ impl MobileEngine {
 
         self.refresh_single_path_best_effort(vid, &resp.old_relative_path);
         self.refresh_single_path_best_effort(vid, &resp.new_relative_path);
+        if let Some(sid) = resp.source_id {
+            self.sync
+                .enqueue_local_put_if_bound(vid, sid, &resp.new_relative_path, Some(op_id));
+        }
         Ok(RenameDocumentResult::from(resp))
     }
 
-    /// Deletes a file inside the vault and purges its derived FTS5 index entries immediately.
+    /// Deletes a file inside the vault, purges its derived FTS5 index entries immediately,
+    /// and stages a tombstone into `sync_outbox` when bound.
     pub fn delete_document(
         &self,
         req: DeleteDocumentInput,
@@ -394,6 +463,10 @@ impl MobileEngine {
         })?;
 
         self.refresh_single_path_best_effort(vid, &resp.relative_path);
+        if let Some(sid) = resp.source_id {
+            self.sync
+                .enqueue_local_delete_if_bound(vid, sid, Some(op_id));
+        }
         Ok(DeleteDocumentResult {
             source_id: resp.source_id.map(|id| id.to_string()),
             relative_path: resp.relative_path,
@@ -579,13 +652,206 @@ impl MobileEngine {
     // ── Offline Quick-Note Capture (离线闪念) ─────────────────────────────────
 
     /// Captures an offline quick note (text, optional URL, tags, and staged local attachment paths)
-    /// into `<inbox_folder>` atomically, indexes it immediately in FTS5, and supports `operation_id`
-    /// idempotent retry across process kills.
+    /// into `<inbox_folder>` atomically, indexes it immediately in FTS5, stages it to `sync_outbox`
+    /// when bound, and supports `operation_id` idempotent retry across process kills.
     pub fn capture_quick_note(&self, req: QuickNoteInput) -> Result<QuickNoteResult, MobileError> {
         self.ensure_open()?;
         let vid = parse_vault_id(&req.vault_id)?;
         let op_id = parse_optional_operation_id(req.operation_id.as_deref())?;
-        execute_capture_quick_note(&self.storage, &self.index, vid, op_id, &req)
+        let mut result = execute_capture_quick_note(&self.storage, &self.index, vid, op_id, &req)?;
+
+        if let Ok(doc_sid) = SourceId::from_str(&result.document.source_id) {
+            self.sync.enqueue_local_put_if_bound(
+                vid,
+                doc_sid,
+                &result.document.relative_path,
+                Some(op_id),
+            );
+            for att in &result.imported_attachments {
+                if let Some(ref sid_str) = att.source_id
+                    && let Ok(att_sid) = SourceId::from_str(sid_str)
+                {
+                    self.sync.enqueue_local_put_if_bound(
+                        vid,
+                        att_sid,
+                        &att.vault_relative_path,
+                        None,
+                    );
+                }
+            }
+            let badge = self.sync.compute_document_sync_badge(
+                vid,
+                doc_sid,
+                &result.document.relative_path,
+                &result.document.revision,
+                result.document.has_conflict,
+            );
+            result.document.sync_badge = badge;
+            result.sync_badge = badge;
+        }
+        Ok(result)
+    }
+
+    // ── Cloud Sync, Pairing, Conflict Center & Lazy Attachments (Stage 3) ────
+
+    /// Parses and validates a `weftleaf-server pair --qr` JSON payload.
+    pub fn parse_pairing_qr(&self, payload: String) -> Result<PairingQrInfo, MobileError> {
+        self.ensure_open()?;
+        MobileSyncCoordinator::parse_pairing_qr(&payload)
+    }
+
+    /// Exchanges a one-time pairing code for a revocable device token without persisting the token
+    /// inside `state.sqlite` (Kotlin must store `device_token` in Android Keystore).
+    pub fn pair_device(&self, req: PairDeviceInput) -> Result<PairDeviceOutcome, MobileError> {
+        self.ensure_open()?;
+        self.sync.pair_device(req)
+    }
+
+    /// Binds a local `Notes` vault to a remote vault and loads the Keystore token into memory.
+    pub fn bind_vault_sync(
+        &self,
+        req: BindVaultSyncInput,
+    ) -> Result<VaultSyncStatusDto, MobileError> {
+        self.ensure_open()?;
+        self.sync.bind_vault(req)
+    }
+
+    /// Injects a Keystore-managed `device_token` into memory after process startup / WorkManager wake.
+    pub fn configure_vault_auth(
+        &self,
+        vault_id: String,
+        device_token: String,
+    ) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.configure_vault_auth(vid, device_token)
+    }
+
+    /// Evicts the in-memory `device_token` for `vault_id`.
+    pub fn clear_vault_auth(&self, vault_id: String) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.clear_vault_auth(vid);
+        Ok(())
+    }
+
+    /// Pauses or resumes cloud sync without discarding the binding or local outbox.
+    pub fn set_vault_sync_enabled(
+        &self,
+        vault_id: String,
+        enabled: bool,
+    ) -> Result<VaultSyncStatusDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.set_sync_enabled(vid, enabled)
+    }
+
+    /// Unbinds a vault from cloud sync (optionally revoking the remote device credential).
+    /// Never deletes local notes, attachments, or recovery copies.
+    pub fn unbind_vault_sync(&self, req: UnbindVaultSyncInput) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        self.sync.unbind_vault(req)
+    }
+
+    /// Returns the live cloud sync status for a vault.
+    pub fn get_sync_status(&self, vault_id: String) -> Result<VaultSyncStatusDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.get_sync_status(vid)
+    }
+
+    /// Lists persisted `sync_outbox` entries for diagnostics and UI status badges.
+    pub fn list_sync_outbox(
+        &self,
+        vault_id: String,
+    ) -> Result<Vec<SyncOutboxEntryDto>, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.list_outbox(vid)
+    }
+
+    /// Performs an offline local scan to stage any unqueued changes into `sync_outbox`.
+    pub fn scan_sync_outbox(&self, vault_id: String) -> Result<OutboxScanSummaryDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.scan_outbox(vid)
+    }
+
+    /// Executes a serialized, cancellable, deadline-bounded bidirectional sync pass.
+    /// Shared by foreground sync triggers and Android `WorkManager` workers.
+    pub fn run_sync_pass(
+        &self,
+        req: RunSyncPassInput,
+        cancel: Option<Arc<MobileCancelToken>>,
+    ) -> Result<SyncPassSummaryDto, MobileError> {
+        self.ensure_open()?;
+        let flag = cancel.as_deref().map(MobileCancelToken::as_atomic);
+        self.sync
+            .run_sync_pass(req, &self.index, flag, &self.shutdown)
+    }
+
+    /// Reads safe preview metadata (and bounded UTF-8 text preview when applicable) for a recovery copy.
+    pub fn read_recovery_preview(
+        &self,
+        vault_id: String,
+        recovery_id: String,
+        max_bytes: Option<u64>,
+    ) -> Result<RecoveryPreviewDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync
+            .read_recovery_preview(vid, &recovery_id, max_bytes)
+    }
+
+    /// Resolves a conflict recovery record by keeping current, restoring the recovery copy, or saving as a new copy.
+    pub fn resolve_conflict(
+        &self,
+        req: ResolveConflictInput,
+    ) -> Result<ResolveConflictOutcome, MobileError> {
+        self.ensure_open()?;
+        self.sync.resolve_conflict(req, &self.index)
+    }
+
+    /// Inspects a single attachment's materialization state (`RemoteOnly`/`Cached`/`Pinned`/`LocalPending`).
+    pub fn inspect_attachment(
+        &self,
+        vault_id: String,
+        source_id: String,
+    ) -> Result<AttachmentMetaDto, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        let sid = parse_source_id(&source_id)?;
+        self.sync.inspect_attachment(vid, sid)
+    }
+
+    /// Lists all vault attachments (including `RemoteOnly` lazy metadata) without downloading any bytes.
+    pub fn list_vault_attachments(
+        &self,
+        vault_id: String,
+    ) -> Result<Vec<AttachmentMetaDto>, MobileError> {
+        self.ensure_open()?;
+        let vid = parse_vault_id(&vault_id)?;
+        self.sync.list_attachments(vid)
+    }
+
+    /// Downloads (or resumes downloading via HTTP Range) a remote attachment, verifying full BLAKE3 before publishing.
+    pub fn download_attachment(
+        &self,
+        req: DownloadAttachmentInput,
+        cancel: Option<Arc<MobileCancelToken>>,
+    ) -> Result<DownloadAttachmentResultDto, MobileError> {
+        self.ensure_open()?;
+        let flag = cancel.as_deref().map(MobileCancelToken::as_atomic);
+        self.sync.download_attachment(req, flag, &self.shutdown)
+    }
+
+    /// Streams a local file by temp path handle into the vault without passing large byte arrays over FFI.
+    pub fn import_local_file(
+        &self,
+        req: ImportLocalFileInput,
+    ) -> Result<ImportedAttachmentDto, MobileError> {
+        self.ensure_open()?;
+        self.sync.import_local_file(req)
     }
 
     // ── Dual-Zone Sandbox Storage Governance ──────────────────────────────────
@@ -625,6 +891,24 @@ impl MobileEngine {
 }
 
 impl MobileEngine {
+    fn enrich_document_view(
+        &self,
+        vault_id: VaultId,
+        opened: weftleaf_core::OpenedDocument,
+    ) -> DocumentView {
+        let mut view = DocumentView::from(opened);
+        if let Ok(sid) = SourceId::from_str(&view.source_id) {
+            view.sync_badge = self.sync.compute_document_sync_badge(
+                vault_id,
+                sid,
+                &view.relative_path,
+                &view.revision,
+                view.has_conflict,
+            );
+        }
+        view
+    }
+
     fn ensure_open(&self) -> Result<(), MobileError> {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err(MobileError::busy("MobileEngine has been shut down"));

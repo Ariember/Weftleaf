@@ -78,7 +78,7 @@ fn sandbox_enforces_strict_zone_separation_and_shutdown_guard() {
         weftleaf_storage::STATE_SCHEMA_VERSION
     );
     assert!(info.index_db_schema_version >= 1);
-    assert!(!info.sync_available);
+    assert!(info.sync_available);
     assert!(Path::new(&info.state_db_path).exists());
     assert!(Path::new(&info.index_db_path).exists());
 

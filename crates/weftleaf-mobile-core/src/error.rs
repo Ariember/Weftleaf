@@ -1,5 +1,6 @@
 use thiserror::Error;
 use weftleaf_core::{CoreError, ErrorCode};
+use weftleaf_sync::SyncError;
 
 /// Stable FFI error surfaced to Kotlin/Swift callers via UniFFI.
 ///
@@ -11,6 +12,8 @@ pub enum MobileError {
     NotFound { detail: String },
     #[error("permission denied: {detail}")]
     PermissionDenied { detail: String },
+    #[error("unauthorized: {detail}")]
+    Unauthorized { detail: String },
     #[error("invalid path or input: {detail}")]
     InvalidPath { detail: String },
     #[error("unsupported encoding: {detail}")]
@@ -29,6 +32,10 @@ pub enum MobileError {
     SourceUnreadable { detail: String },
     #[error("index unavailable: {detail}")]
     IndexUnavailable { detail: String },
+    #[error("network error: {detail}")]
+    Network { detail: String },
+    #[error("rate limited: {detail}")]
+    RateLimited { detail: String },
     #[error("unsupported operation: {detail}")]
     UnsupportedOperation { detail: String },
     #[error("internal error: {detail}")]
@@ -48,8 +55,32 @@ impl MobileError {
         }
     }
 
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        Self::Unauthorized {
+            detail: detail.into(),
+        }
+    }
+
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::NotFound {
+            detail: detail.into(),
+        }
+    }
+
     pub fn busy(detail: impl Into<String>) -> Self {
         Self::Busy {
+            detail: detail.into(),
+        }
+    }
+
+    pub fn cancelled(detail: impl Into<String>) -> Self {
+        Self::Cancelled {
+            detail: detail.into(),
+        }
+    }
+
+    pub fn network(detail: impl Into<String>) -> Self {
+        Self::Network {
             detail: detail.into(),
         }
     }
@@ -81,6 +112,37 @@ impl From<CoreError> for MobileError {
             | ErrorCode::TransportDisconnected
             | ErrorCode::UnsupportedPlatform => Self::UnsupportedOperation { detail },
             ErrorCode::Internal => Self::Internal { detail },
+        }
+    }
+}
+
+impl From<SyncError> for MobileError {
+    fn from(err: SyncError) -> Self {
+        match err {
+            SyncError::Unauthorized(detail) => Self::Unauthorized { detail },
+            SyncError::Forbidden(detail) => Self::PermissionDenied { detail },
+            SyncError::NotFound(detail) => Self::NotFound { detail },
+            SyncError::BadRequest(detail) => Self::InvalidPath { detail },
+            SyncError::RateLimited(detail) => Self::RateLimited { detail },
+            SyncError::Transport(detail) => Self::Network { detail },
+            SyncError::Cancelled => Self::Cancelled {
+                detail: "sync operation cancelled".to_string(),
+            },
+            SyncError::Conflict(_, detail) | SyncError::OpIdConflict(detail) => {
+                Self::RevisionConflict { detail }
+            }
+            SyncError::EpochChanged { vault_epoch } => Self::StaleRevision {
+                detail: format!("vault epoch changed on server: {vault_epoch:?}"),
+            },
+            SyncError::ResyncRequired(detail) => Self::StaleRevision { detail },
+            SyncError::IntegrityMismatch(detail) => Self::SourceUnreadable { detail },
+            SyncError::Storage(core_err) => Self::from(core_err),
+            SyncError::Io(io_err) => Self::Internal {
+                detail: io_err.to_string(),
+            },
+            SyncError::FaultInjected(detail) | SyncError::Internal(detail) => {
+                Self::Internal { detail }
+            }
         }
     }
 }

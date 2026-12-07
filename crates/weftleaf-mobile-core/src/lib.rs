@@ -1,8 +1,9 @@
-//! `weftleaf-mobile-core` v0.1 — UniFFI mobile core facade for Android (and future iOS).
+//! `weftleaf-mobile-core` — UniFFI mobile core facade for Android (and future iOS).
 //!
 //! Shares 100% of Weftleaf's source-first storage, crash-safe file replacement, persistent
-//! `state.sqlite`, and dictionary-free CJK FTS5 `index.sqlite` engine while keeping desktop-only
-//! crates (`gpui-kit`, `weftleaf-pdf`, `notify`, `windows-sys`) completely out of mobile builds.
+//! `state.sqlite`, dictionary-free CJK FTS5 `index.sqlite`, and Sync Protocol v1 (`weftleaf-sync`)
+//! engine while keeping desktop-only crates (`gpui-kit`, `weftleaf-pdf`, `notify`, `windows-sys`)
+//! completely out of mobile builds.
 
 uniffi::setup_scaffolding!();
 
@@ -10,10 +11,20 @@ pub mod engine;
 pub mod error;
 pub mod layout;
 mod quick_note;
+mod sync;
+pub mod sync_types;
 pub mod types;
 
 pub use engine::{MobileCancelToken, MobileEngine};
 pub use error::MobileError;
+pub use sync_types::{
+    AttachmentMetaDto, AttachmentStateDto, AttachmentSyncPolicyDto, BindVaultSyncInput,
+    ConflictResolutionDto, DownloadAttachmentInput, DownloadAttachmentResultDto,
+    ImportLocalFileInput, OutboxScanSummaryDto, PairDeviceInput, PairDeviceOutcome, PairingQrInfo,
+    RecoveryPreviewDto, RemoteVaultInfo, ResolveConflictInput, ResolveConflictOutcome,
+    RunSyncPassInput, SyncOutboxEntryDto, SyncPassSummaryDto, SyncStateDto, SyncTriggerDto,
+    UnbindVaultSyncInput, VaultSyncStatusDto,
+};
 pub use types::{
     BacklinkEntryDto, ByteSpanDto, CreateDocumentInput, DeleteDocumentInput, DeleteDocumentResult,
     DocumentReadModeDto, DocumentView, EntryKindDto, EntryPage, EntrySortOrder,

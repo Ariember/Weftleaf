@@ -8432,16 +8432,20 @@ dependencies = [
 name = "weftleaf-mobile-core"
 version = "0.2.0"
 dependencies = [
+ "axum",
  "blake3",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "uniffi",
  "uuid",
  "weftleaf-core",
+ "weftleaf-server",
  "weftleaf-storage",
+ "weftleaf-sync",
 ]
 
 [[package]]

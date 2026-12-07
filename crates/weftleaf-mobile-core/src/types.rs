@@ -389,7 +389,11 @@ pub enum SaveDocumentResult {
 }
 
 impl SaveDocumentResult {
-    pub fn from_core(outcome: SaveDocumentOutcome, index_state_override: IndexState) -> Self {
+    pub fn from_core(
+        outcome: SaveDocumentOutcome,
+        index_state_override: IndexState,
+        sync_badge_override: SyncBadgeDto,
+    ) -> Self {
         match outcome {
             SaveDocumentOutcome::Saved {
                 source_id,
@@ -401,7 +405,7 @@ impl SaveDocumentResult {
                 new_revision: new_revision.to_string(),
                 index_state: index_state_override.into(),
                 new_relative_path,
-                sync_badge: SyncBadgeDto::SavedLocal,
+                sync_badge: sync_badge_override,
             },
             SaveDocumentOutcome::Conflict {
                 source_id,

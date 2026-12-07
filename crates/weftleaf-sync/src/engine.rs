@@ -445,11 +445,13 @@ impl<S: SyncStore> SyncEngine<S> {
             &temp_path,
             pin_offline,
         )?;
-        obj.materialized_state = if pin_offline {
-            MaterializedState::Pinned
-        } else {
-            MaterializedState::Materialized
-        };
+        if pin_offline {
+            obj.materialized_state = MaterializedState::Pinned;
+        } else if obj.materialized_state != MaterializedState::Pinned {
+            // Cached-only downloads live in evictable `cacheDir/blobs`, not inside `vault_root`.
+            // Keep `MetadataOnly` so subsequent vault scans and cache eviction never infer a delete.
+            obj.materialized_state = MaterializedState::MetadataOnly;
+        }
         obj.updated_at_ms = now_unix_ms();
         self.store.upsert_object(&obj)?;
         let _ = self.store.delete_transfer(&transfer_id);

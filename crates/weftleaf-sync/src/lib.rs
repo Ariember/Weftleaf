@@ -28,6 +28,7 @@ pub use protocol::{
 pub use store::{
     AttachmentSyncPolicy, ConflictCopyInput, LocalScanResult, LocalVaultFile, MaterializedState,
     OutboxStatus, SyncBinding, SyncObject, SyncOutboxItem, SyncStore, SyncTransfer, TransferStatus,
+    is_eager_mobile_path, is_text_sync_path,
 };
 
 #[cfg(feature = "client")]

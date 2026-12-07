@@ -1216,7 +1216,7 @@ async fn offline_pin_from_cache_and_safe_unpin_never_deletes_remote_or_unsynced(
     let sb_b = MobileSandbox::new();
     let engine_b = sb_b.open_engine();
     let vault_b = engine_b.create_local_vault("设备B".to_string()).unwrap();
-    let token_b =
+    let (_device_b, token_b) =
         pair_and_bind(&engine_b, &vault_b.vault_id, &server.base_url, &server_id, &code_b, "B");
 
     engine_b

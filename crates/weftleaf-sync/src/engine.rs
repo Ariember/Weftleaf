@@ -401,7 +401,28 @@ impl<S: SyncStore> SyncEngine<S> {
                     .allocate_download_temp_path(vault_id, &transfer_id)
             });
 
-        let (completed_bytes, is_complete) = client
+        // Persist Running transfer BEFORE hitting network so even a mid-chunk crash/SIGKILL or
+        // network drop leaves a tracked `.part` file for Range resumption.
+        let pre_existing_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+        self.store.upsert_transfer(&SyncTransfer {
+            transfer_id: transfer_id.clone(),
+            vault_id,
+            direction: "download".to_string(),
+            op_id: None,
+            blob_id: blob_id.clone(),
+            upload_id: None,
+            total_bytes,
+            completed_bytes: pre_existing_len,
+            part_size: None,
+            completed_parts: Vec::new(),
+            temp_file_path: temp_path.to_string_lossy().into_owned(),
+            os_task_id: None,
+            status: TransferStatus::Running,
+            expires_at_ms: None,
+            updated_at_ms: now_unix_ms(),
+        })?;
+
+        let download_res = client
             .download_blob_resumable_to_file(
                 binding.remote_vault_id,
                 &blob_id,
@@ -409,7 +430,32 @@ impl<S: SyncStore> SyncEngine<S> {
                 Some(total_bytes),
                 max_bytes_this_call,
             )
-            .await?;
+            .await;
+
+        let (completed_bytes, is_complete) = match download_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let partial_len = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
+                let _ = self.store.upsert_transfer(&SyncTransfer {
+                    transfer_id: transfer_id.clone(),
+                    vault_id,
+                    direction: "download".to_string(),
+                    op_id: None,
+                    blob_id: blob_id.clone(),
+                    upload_id: None,
+                    total_bytes,
+                    completed_bytes: partial_len,
+                    part_size: None,
+                    completed_parts: Vec::new(),
+                    temp_file_path: temp_path.to_string_lossy().into_owned(),
+                    os_task_id: None,
+                    status: TransferStatus::Paused,
+                    expires_at_ms: None,
+                    updated_at_ms: now_unix_ms(),
+                });
+                return Err(err);
+            }
+        };
 
         self.store.upsert_transfer(&SyncTransfer {
             transfer_id: transfer_id.clone(),

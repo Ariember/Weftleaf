@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["watcher"]
+watcher = ["dep:notify"]
+
 [dependencies]
 blake3.workspace = true
-notify.workspace = true
+notify = { workspace = true, optional = true }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

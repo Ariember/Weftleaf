@@ -9,6 +9,7 @@ members = [
     "crates/weftleaf-markdown",
     "crates/weftleaf-pdf",
     "crates/weftleaf-desktop",
+    "crates/weftleaf-mobile-core",
 ]
 
 [workspace.package]
@@ -45,6 +46,7 @@ ttf-parser = "=0.25.1"
 unicode-bidi = "=0.3.18"
 unicode-normalization = "=0.1.26"
 unicode-segmentation = "=1.13.3"
+uniffi = "0.33.0"
 uuid = { version = "1.29", features = ["serde", "v4"] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",

@@ -1,0 +1,3 @@
+[bindings.kotlin]
+package_name = "dev.weftleaf.android.core.generated"
+cdylib_name = "weftleaf_mobile_core"

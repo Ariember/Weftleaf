@@ -8,6 +8,7 @@ pub mod safe_replace;
 pub mod state_db;
 pub mod storage;
 pub mod vault_scanner;
+#[cfg(feature = "watcher")]
 pub mod watcher;
 
 pub use index_db::{INDEX_PARSER_VERSION, INDEX_SCHEMA_VERSION, IndexDb};
@@ -19,4 +20,5 @@ pub use vault_scanner::{
     ScannedVaultFile, VaultFileKind, VaultScanReport, VaultScanScope, classify_vault_file_kind,
     scan_vault_files, verify_vault_mount_marker,
 };
+#[cfg(feature = "watcher")]
 pub use watcher::{VaultWatchHint, VaultWatcherManager};

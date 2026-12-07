@@ -37,7 +37,8 @@ fn export_and_import_zip_preserves_bom_crlf_cjk_attachments_and_fts5() {
         .create_document(CreateDocumentInput {
             vault_id: src_vault.vault_id.clone(),
             target_path: "中文目录/笺织归档测试.md".to_string(),
-            initial_text: "# 笺织归档测试\n\n原始正文包含无词典中文检索词：沙盒导出验证。\n".to_string(),
+            initial_text: "# 笺织归档测试\n\n原始正文包含无词典中文检索词：沙盒导出验证。\n"
+                .to_string(),
             operation_id: None,
             auto_rename_on_conflict: false,
         })
@@ -47,7 +48,8 @@ fn export_and_import_zip_preserves_bom_crlf_cjk_attachments_and_fts5() {
             vault_id: src_vault.vault_id.clone(),
             source_id: created.source_id.clone(),
             expected_revision: created.revision.clone(),
-            new_text: "# 笺织归档测试\n\n原始正文包含无词典中文检索词：沙盒导出验证。\n".to_string(),
+            new_text: "# 笺织归档测试\n\n原始正文包含无词典中文检索词：沙盒导出验证。\n"
+                .to_string(),
             encoding: TextEncodingDto {
                 has_utf8_bom: true,
                 line_ending: LineEndingDto::Crlf,
@@ -61,7 +63,9 @@ fn export_and_import_zip_preserves_bom_crlf_cjk_attachments_and_fts5() {
 
     // 2. Import a binary PNG attachment.
     let src_png = tmp.path().join("sample.png");
-    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6];
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6,
+    ];
     fs::write(&src_png, &png_bytes).expect("write png");
     engine
         .import_local_file(ImportLocalFileInput {
@@ -128,12 +132,21 @@ fn export_and_import_zip_preserves_bom_crlf_cjk_attachments_and_fts5() {
         .iter()
         .find(|v| v.vault_id == imported.vault_id)
         .expect("imported vault present");
-    let raw_src = fs::read(Path::new(&src_vault.root_path).join("中文目录/笺织归档测试.md")).unwrap();
-    let raw_dst = fs::read(Path::new(&imported_vault.root_path).join("中文目录/笺织归档测试.md")).unwrap();
-    assert_eq!(raw_src, raw_dst, "imported Markdown bytes must match byte-for-byte");
+    let raw_src =
+        fs::read(Path::new(&src_vault.root_path).join("中文目录/笺织归档测试.md")).unwrap();
+    let raw_dst =
+        fs::read(Path::new(&imported_vault.root_path).join("中文目录/笺织归档测试.md")).unwrap();
+    assert_eq!(
+        raw_src, raw_dst,
+        "imported Markdown bytes must match byte-for-byte"
+    );
 
-    let imported_png = fs::read(Path::new(&imported_vault.root_path).join("assets/封面图.png")).unwrap();
-    assert_eq!(imported_png, png_bytes, "imported binary attachment must match byte-for-byte");
+    let imported_png =
+        fs::read(Path::new(&imported_vault.root_path).join("assets/封面图.png")).unwrap();
+    assert_eq!(
+        imported_png, png_bytes,
+        "imported binary attachment must match byte-for-byte"
+    );
 
     // Verify immediate FTS5 Chinese search hits.
     let hits = engine
@@ -203,7 +216,10 @@ fn import_zip_rejects_zip_slip_paths() {
             None,
         )
         .expect_err("must reject zip slip");
-    assert!(matches!(err, MobileError::InvalidPath { .. }), "got {err:?}");
+    assert!(
+        matches!(err, MobileError::InvalidPath { .. }),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -252,7 +268,10 @@ fn memory_vault_readonly_cards_and_write_guard() {
     assert_eq!(page.memory_scope, Some(MemoryScopeDto::Global));
     assert_eq!(page.total_count, 1);
     assert_eq!(page.cards[0].title, "中文 IME 组合态红线");
-    assert_eq!(page.cards[0].description, "组合态期间禁止改写 TextFieldValue");
+    assert_eq!(
+        page.cards[0].description,
+        "组合态期间禁止改写 TextFieldValue"
+    );
     assert!(page.cards[0].is_protected);
 
     // Read single card detail.
@@ -260,7 +279,11 @@ fn memory_vault_readonly_cards_and_write_guard() {
         .read_memory_card(imported.vault_id.clone(), "android-ime-rule.md".to_string())
         .expect("read memory card");
     assert!(detail.read_only);
-    assert!(detail.body_markdown.contains("拼音组词期间禁止触发全文回写"));
+    assert!(
+        detail
+            .body_markdown
+            .contains("拼音组词期间禁止触发全文回写")
+    );
 
     // Verify mobile write operations are strictly rejected on VaultKind::Memory.
     let write_err = engine

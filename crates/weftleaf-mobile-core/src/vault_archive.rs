@@ -152,9 +152,8 @@ pub(crate) fn execute_export_vault_to_zip(
     let output_parent = output_path
         .parent()
         .ok_or_else(|| MobileError::invalid_input("导出 ZIP 路径缺少父目录"))?;
-    fs::create_dir_all(output_parent).map_err(|err| {
-        MobileError::permission_denied(format!("无法创建导出目标目录: {err}"))
-    })?;
+    fs::create_dir_all(output_parent)
+        .map_err(|err| MobileError::permission_denied(format!("无法创建导出目标目录: {err}")))?;
 
     let vault = storage.state_db().get_vault(vault_id)?;
     let vault_root = PathBuf::from(&vault.root_path);
@@ -228,10 +227,7 @@ pub(crate) fn execute_export_vault_to_zip(
                     && let Some(ref blob_id) = obj.base_blob_id
                 {
                     let safe_name = blob_id.replace(':', "_");
-                    let cache_path = layout
-                        .blobs_dir
-                        .join(vault_id.to_string())
-                        .join(safe_name);
+                    let cache_path = layout.blobs_dir.join(vault_id.to_string()).join(safe_name);
                     if cache_path.is_file() {
                         let written = writer.write_file_entry(
                             rel_path,
@@ -321,9 +317,10 @@ pub(crate) fn execute_import_vault_from_zip(
         return Err(MobileError::invalid_input("待导入 ZIP 路径不能为空"));
     }
     let src_path = PathBuf::from(src_raw);
-    let src_meta = fs::symlink_metadata(&src_path).map_err(|err| MobileError::SourceUnreadable {
-        detail: format!("无法访问待导入 ZIP 文件 `{src_raw}`: {err}"),
-    })?;
+    let src_meta =
+        fs::symlink_metadata(&src_path).map_err(|err| MobileError::SourceUnreadable {
+            detail: format!("无法访问待导入 ZIP 文件 `{src_raw}`: {err}"),
+        })?;
     if src_meta.file_type().is_symlink() || !src_meta.is_file() {
         return Err(MobileError::invalid_input(
             "待导入源必须是普通本地 ZIP 文件，不支持符号链接或目录",
@@ -425,7 +422,9 @@ pub(crate) fn execute_import_vault_from_zip(
         req.target_vault_id.as_deref(),
         req.new_vault_name.as_deref(),
         src_path.file_stem().and_then(|s| s.to_str()),
-        req.import_as_memory_scope.map(Into::into).or(detected_memory_scope),
+        req.import_as_memory_scope
+            .map(Into::into)
+            .or(detected_memory_scope),
     )?;
     let vault_id = target_vault.vault_id;
     let vault_root = target_vault.root_path.clone();
@@ -514,7 +513,13 @@ pub(crate) fn execute_import_vault_from_directory(
 
     let mut discovered: Vec<(String, PathBuf)> = Vec::new();
     let mut skipped_system_count = 0u64;
-    collect_directory_files(&src_dir, &src_dir, &mut discovered, &mut skipped_system_count, cancel)?;
+    collect_directory_files(
+        &src_dir,
+        &src_dir,
+        &mut discovered,
+        &mut skipped_system_count,
+        cancel,
+    )?;
     if discovered.is_empty() {
         return Err(MobileError::invalid_input("目录中未发现可导入的用户文件"));
     }
@@ -527,22 +532,21 @@ pub(crate) fn execute_import_vault_from_directory(
         });
     }
 
-    let detected_memory_scope = if req.target_vault_id.is_none()
-        && req.import_as_memory_scope.is_none()
-    {
-        let manifest_path = src_dir.join(VAULT_MARKER_DIR).join(VAULT_MANIFEST_FILE);
-        fs::read(&manifest_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<VaultManifest>(&bytes).ok())
-            .filter(|m| m.kind == VaultKind::Memory)
-            .and_then(|m| {
-                validate_vault_kind_and_scope(m.kind, m.memory_scope)
-                    .ok()
-                    .and(m.memory_scope)
-            })
-    } else {
-        None
-    };
+    let detected_memory_scope =
+        if req.target_vault_id.is_none() && req.import_as_memory_scope.is_none() {
+            let manifest_path = src_dir.join(VAULT_MARKER_DIR).join(VAULT_MANIFEST_FILE);
+            fs::read(&manifest_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<VaultManifest>(&bytes).ok())
+                .filter(|m| m.kind == VaultKind::Memory)
+                .and_then(|m| {
+                    validate_vault_kind_and_scope(m.kind, m.memory_scope)
+                        .ok()
+                        .and(m.memory_scope)
+                })
+        } else {
+            None
+        };
 
     let (target_vault, created_new_vault) = resolve_or_create_import_target_vault(
         storage,
@@ -550,7 +554,9 @@ pub(crate) fn execute_import_vault_from_directory(
         req.target_vault_id.as_deref(),
         req.new_vault_name.as_deref(),
         src_dir.file_name().and_then(|s| s.to_str()),
-        req.import_as_memory_scope.map(Into::into).or(detected_memory_scope),
+        req.import_as_memory_scope
+            .map(Into::into)
+            .or(detected_memory_scope),
     )?;
     let vault_id = target_vault.vault_id;
     let vault_root = target_vault.root_path.clone();
@@ -896,9 +902,11 @@ fn copy_file_atomically(
     let copy_res = (|| -> Result<(), MobileError> {
         loop {
             check_cancel(cancel)?;
-            let read_n = reader.read(&mut buf).map_err(|err| MobileError::SourceUnreadable {
-                detail: format!("读取源文件失败: {err}"),
-            })?;
+            let read_n = reader
+                .read(&mut buf)
+                .map_err(|err| MobileError::SourceUnreadable {
+                    detail: format!("读取源文件失败: {err}"),
+                })?;
             if read_n == 0 {
                 break;
             }
@@ -1009,9 +1017,10 @@ fn strip_shared_root_segment(entries: &mut [(String, &ZipCentralEntry)]) {
     if first_root.is_empty() {
         return;
     }
-    let all_share = entries
-        .iter()
-        .all(|(p, _)| p.split_once('/').is_some_and(|(r, rest)| r == first_root && !rest.is_empty()));
+    let all_share = entries.iter().all(|(p, _)| {
+        p.split_once('/')
+            .is_some_and(|(r, rest)| r == first_root && !rest.is_empty())
+    });
     if all_share {
         let prefix_len = first_root.len() + 1;
         for (p, _) in entries.iter_mut() {
@@ -1167,9 +1176,11 @@ impl StreamingZipWriter {
         if use_store {
             loop {
                 check_cancel(cancel)?;
-                let n = src.read(&mut buf).map_err(|err| MobileError::SourceUnreadable {
-                    detail: format!("读取待导出文件失败 `{relative_path}`: {err}"),
-                })?;
+                let n = src
+                    .read(&mut buf)
+                    .map_err(|err| MobileError::SourceUnreadable {
+                        detail: format!("读取待导出文件失败 `{relative_path}`: {err}"),
+                    })?;
                 if n == 0 {
                     break;
                 }
@@ -1183,9 +1194,11 @@ impl StreamingZipWriter {
             let mut encoder = DeflateEncoder::new(&mut self.writer, Compression::fast());
             loop {
                 check_cancel(cancel)?;
-                let n = src.read(&mut buf).map_err(|err| MobileError::SourceUnreadable {
-                    detail: format!("读取待导出文件失败 `{relative_path}`: {err}"),
-                })?;
+                let n = src
+                    .read(&mut buf)
+                    .map_err(|err| MobileError::SourceUnreadable {
+                        detail: format!("读取待导出文件失败 `{relative_path}`: {err}"),
+                    })?;
                 if n == 0 {
                     break;
                 }
@@ -1219,7 +1232,9 @@ impl StreamingZipWriter {
                 .seek(SeekFrom::Start(
                     local_header_offset + 30 + name_bytes.len() as u64 + 4,
                 ))
-                .map_err(|err| MobileError::internal(format!("回写 ZIP64 扩展头定位失败: {err}")))?;
+                .map_err(|err| {
+                    MobileError::internal(format!("回写 ZIP64 扩展头定位失败: {err}"))
+                })?;
             write_u64_le(&mut self.writer, uncompressed_size)?;
             write_u64_le(&mut self.writer, compressed_size)?;
         } else {
@@ -1408,7 +1423,9 @@ fn parse_zip_central_directory(file: &mut File) -> Result<Vec<ZipCentralEntry>, 
         })?
         .len();
     if file_len < 22 {
-        return Err(MobileError::invalid_input("文件不是有效的标准 ZIP 归档（长度不足）"));
+        return Err(MobileError::invalid_input(
+            "文件不是有效的标准 ZIP 归档（长度不足）",
+        ));
     }
 
     let tail_len = file_len.min(65_535 + 22) as usize;
@@ -1441,7 +1458,9 @@ fn parse_zip_central_directory(file: &mut File) -> Result<Vec<ZipCentralEntry>, 
     let mut cd_size = read_u32_le(&tail[eocd_idx + 12..eocd_idx + 16]) as u64;
     let mut cd_offset = read_u32_le(&tail[eocd_idx + 16..eocd_idx + 20]) as u64;
 
-    if (total_entries == u16::MAX as u64 || cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64)
+    if (total_entries == u16::MAX as u64
+        || cd_size == u32::MAX as u64
+        || cd_offset == u32::MAX as u64)
         && eocd_abs_offset >= 20
     {
         file.seek(SeekFrom::Start(eocd_abs_offset - 20))
@@ -1455,10 +1474,11 @@ fn parse_zip_central_directory(file: &mut File) -> Result<Vec<ZipCentralEntry>, 
             })?;
         if read_u32_le(&locator[0..4]) == ZIP_SIG_ZIP64_LOCATOR {
             let z64_offset = read_u64_le(&locator[8..16]);
-            file.seek(SeekFrom::Start(z64_offset))
-                .map_err(|err| MobileError::SourceUnreadable {
+            file.seek(SeekFrom::Start(z64_offset)).map_err(|err| {
+                MobileError::SourceUnreadable {
                     detail: format!("读取 ZIP64 EOCD 失败: {err}"),
-                })?;
+                }
+            })?;
             let mut z64 = [0u8; 56];
             file.read_exact(&mut z64)
                 .map_err(|err| MobileError::SourceUnreadable {
@@ -1622,7 +1642,9 @@ fn read_zip_entry_to_bytes(
     let mut buf = [0u8; 8192];
 
     let read_res = match entry.method {
-        ZIP_METHOD_STORE => copy_stream_into_vec(limited, &mut out, &mut crc, max_bytes, &mut buf, cancel),
+        ZIP_METHOD_STORE => {
+            copy_stream_into_vec(limited, &mut out, &mut crc, max_bytes, &mut buf, cancel)
+        }
         ZIP_METHOD_DEFLATE => {
             let decoder = DeflateDecoder::new(limited);
             copy_stream_into_vec(decoder, &mut out, &mut crc, max_bytes, &mut buf, cancel)
@@ -1783,9 +1805,11 @@ fn stream_decode_to_writer<R: Read>(
     let mut total = 0u64;
     loop {
         check_cancel(cancel)?;
-        let n = reader.read(buf).map_err(|err| MobileError::SourceUnreadable {
-            detail: format!("读取或解压 ZIP 流失败: {err}"),
-        })?;
+        let n = reader
+            .read(buf)
+            .map_err(|err| MobileError::SourceUnreadable {
+                detail: format!("读取或解压 ZIP 流失败: {err}"),
+            })?;
         if n == 0 {
             break;
         }

@@ -27,11 +27,6 @@ use crate::memory_view::{
 };
 use crate::quick_note::{execute_capture_quick_note, execute_list_inbox_notes};
 use crate::sync::MobileSyncCoordinator;
-use crate::vault_archive::{
-    ExportVaultZipInput, ExportVaultZipResult, ImportVaultDirectoryInput, ImportVaultResult,
-    ImportVaultZipInput, execute_export_vault_to_zip, execute_import_vault_from_directory,
-    execute_import_vault_from_zip,
-};
 use crate::sync_types::{
     AttachmentGovernanceInput, AttachmentGovernanceReportDto, AttachmentMetaDto,
     BindVaultSyncInput, ClearSyncCacheResultDto, DownloadAttachmentInput,
@@ -49,6 +44,11 @@ use crate::types::{
     RecoveryItem, RenameDocumentInput, RenameDocumentResult, SaveDocumentInput, SaveDocumentResult,
     SearchPage, SearchVaultRequest, StorageBreakdownDto, SyncBadgeDto, TagSummaryDto,
     VaultEntryItem,
+};
+use crate::vault_archive::{
+    ExportVaultZipInput, ExportVaultZipResult, ImportVaultDirectoryInput, ImportVaultResult,
+    ImportVaultZipInput, execute_export_vault_to_zip, execute_import_vault_from_directory,
+    execute_import_vault_from_zip,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 100;

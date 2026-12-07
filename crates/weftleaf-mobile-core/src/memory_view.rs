@@ -174,16 +174,14 @@ pub(crate) fn execute_list_memory_cards(
             .filter(|d| !d.trim().is_empty())
             .unwrap_or_else(|| effective_description(&header));
         let tags = header.tags;
-        let source_id = db_meta
-            .map(|m| m.source_id.to_string())
-            .or_else(|| {
-                storage
-                    .state_db()
-                    .find_source_identity_by_path(vault_id, &file.relative_path)
-                    .ok()
-                    .flatten()
-                    .map(|id| id.source_id.to_string())
-            });
+        let source_id = db_meta.map(|m| m.source_id.to_string()).or_else(|| {
+            storage
+                .state_db()
+                .find_source_identity_by_path(vault_id, &file.relative_path)
+                .ok()
+                .flatten()
+                .map(|id| id.source_id.to_string())
+        });
         let is_protected = db_meta
             .map(|m| m.protected)
             .unwrap_or(vault.memory_scope == Some(MemoryScope::Global));

@@ -1627,9 +1627,7 @@ impl MobileSyncCoordinator {
             .get_object(vault_id, source_id)?
             .filter(|o| !o.base_deleted)
             .ok_or_else(|| {
-                MobileError::permission_denied(
-                    "该附件尚未完成云端同步，禁止取消固定或移除本机原件",
-                )
+                MobileError::permission_denied("该附件尚未完成云端同步，禁止取消固定或移除本机原件")
             })?;
         let rel_path = obj
             .base_path
@@ -2068,9 +2066,8 @@ fn stream_hash_file(path: &Path) -> Result<SourceRevision, MobileError> {
 
 fn stream_copy_atomic(src_path: &Path, dest_path: &Path) -> Result<(), MobileError> {
     if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            MobileError::permission_denied(format!("无法创建目标目录: {err}"))
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|err| MobileError::permission_denied(format!("无法创建目标目录: {err}")))?;
     }
     let file_name = dest_path
         .file_name()
@@ -2088,11 +2085,11 @@ fn stream_copy_atomic(src_path: &Path, dest_path: &Path) -> Result<(), MobileErr
     let mut buf = vec![0u8; IMPORT_STREAM_BUF_BYTES];
     let copy_res = (|| -> Result<(), MobileError> {
         loop {
-            let n = reader.read(&mut buf).map_err(|err| {
-                MobileError::SourceUnreadable {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|err| MobileError::SourceUnreadable {
                     detail: format!("读取源文件失败: {err}"),
-                }
-            })?;
+                })?;
             if n == 0 {
                 break;
             }

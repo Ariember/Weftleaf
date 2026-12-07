@@ -1175,9 +1175,18 @@ async fn offline_pin_from_cache_and_safe_unpin_never_deletes_remote_or_unsynced(
     let sb_a = MobileSandbox::new();
     let engine_a = sb_a.open_engine();
     let vault_a = engine_a.create_local_vault("设备A".to_string()).unwrap();
-    pair_and_bind(&engine_a, &vault_a.vault_id, &server.base_url, &server_id, &code_a, "A");
+    pair_and_bind(
+        &engine_a,
+        &vault_a.vault_id,
+        &server.base_url,
+        &server_id,
+        &code_a,
+        "A",
+    );
 
-    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
     let src_tmp = sb_a._root.path().join("photo-m3.png");
     std::fs::write(&src_tmp, &payload).unwrap();
     let imported = engine_a
@@ -1216,8 +1225,14 @@ async fn offline_pin_from_cache_and_safe_unpin_never_deletes_remote_or_unsynced(
     let sb_b = MobileSandbox::new();
     let engine_b = sb_b.open_engine();
     let vault_b = engine_b.create_local_vault("设备B".to_string()).unwrap();
-    let (_device_b, token_b) =
-        pair_and_bind(&engine_b, &vault_b.vault_id, &server.base_url, &server_id, &code_b, "B");
+    let (_device_b, token_b) = pair_and_bind(
+        &engine_b,
+        &vault_b.vault_id,
+        &server.base_url,
+        &server_id,
+        &code_b,
+        "B",
+    );
 
     engine_b
         .run_sync_pass(
@@ -1232,7 +1247,9 @@ async fn offline_pin_from_cache_and_safe_unpin_never_deletes_remote_or_unsynced(
         )
         .expect("lazy sync B");
 
-    let list_b = engine_b.list_vault_attachments(vault_b.vault_id.clone()).unwrap();
+    let list_b = engine_b
+        .list_vault_attachments(vault_b.vault_id.clone())
+        .unwrap();
     assert_eq!(list_b.len(), 1);
     assert_eq!(list_b[0].state, AttachmentStateDto::RemoteOnly);
     let sid = list_b[0].source_id.clone();
@@ -1282,10 +1299,15 @@ async fn offline_pin_from_cache_and_safe_unpin_never_deletes_remote_or_unsynced(
         .expect("unpin keep cached");
     assert_eq!(after_unpin_cached.state, AttachmentStateDto::Cached);
     assert!(!pinned_path.exists());
-    assert!(PathBuf::from(after_unpin_cached.local_path.expect("cached path")).starts_with(&sb_b.cache_dir));
+    assert!(
+        PathBuf::from(after_unpin_cached.local_path.expect("cached path"))
+            .starts_with(&sb_b.cache_dir)
+    );
 
     // Re-hydrate auth & run sync: MUST NOT infer a remote delete!
-    engine_b.configure_vault_auth(vault_b.vault_id.clone(), token_b).unwrap();
+    engine_b
+        .configure_vault_auth(vault_b.vault_id.clone(), token_b)
+        .unwrap();
     let sync_after_unpin = engine_b
         .run_sync_pass(
             RunSyncPassInput {

@@ -1,0 +1,275 @@
+name: Server Docker CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+      - "server-v*"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".dockerignore"
+      - "crates/weftleaf-core/**"
+      - "crates/weftleaf-sync/**"
+      - "crates/weftleaf-server/**"
+      - "packaging/server/**"
+      - ".github/workflows/server-docker.yml"
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: "Push multi-arch image (linux/amd64, linux/arm64) to GHCR"
+        required: false
+        type: boolean
+        default: false
+      image_tag:
+        description: "Optional extra tag when pushing via workflow_dispatch (e.g. edge)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: server-docker-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: weftleaf-server
+  REGISTRY: ghcr.io
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_ci: ${{ steps.filter.outputs.run_ci }}
+      should_publish: ${{ steps.filter.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Evaluate triggers and relevant paths
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUN_CI="false"
+          SHOULD_PUBLISH="false"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* || "${GITHUB_REF}" == refs/tags/server-v* ]]; then
+            RUN_CI="true"
+            SHOULD_PUBLISH="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            RUN_CI="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RUN_CI="true"
+            if [[ "${{ inputs.push_image }}" == "true" ]]; then
+              SHOULD_PUBLISH="true"
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              CHANGED="$(git diff --name-only HEAD~1 HEAD)"
+              if echo "${CHANGED}" | grep -Eq '^(Cargo\.(toml|lock)|\.dockerignore|crates/weftleaf-(core|sync|server)/|packaging/server/|\.github/workflows/server-docker\.yml)'; then
+                RUN_CI="true"
+              fi
+            else
+              RUN_CI="true"
+            fi
+          fi
+
+          echo "run_ci=${RUN_CI}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
+          echo "Detected run_ci=${RUN_CI}, should_publish=${SHOULD_PUBLISH}"
+
+  linux-test:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify Rust toolchain
+        run: rustc --version && cargo --version
+
+      - name: Check weftleaf-sync protocol-only isolation
+        run: cargo check -p weftleaf-sync --no-default-features --locked
+
+      - name: Lint server crates
+        run: cargo clippy -p weftleaf-core -p weftleaf-sync -p weftleaf-server --all-targets --locked -- -D warnings
+
+      - name: Run weftleaf-server unit and HTTP conformance tests on Linux
+        run: cargo test -p weftleaf-server --locked
+
+  docker-verify:
+    needs: [detect-changes, linux-test]
+    if: needs.detect-changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate docker-compose configuration
+        run: docker compose -f packaging/server/docker-compose.yml config -q
+
+      - name: Set up QEMU for arm64 container smoke test
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build weftleaf-server image (linux/${{ matrix.arch }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/server/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: weftleaf-server:ci-${{ matrix.arch }}
+          cache-from: type=gha,scope=weftleaf-server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=weftleaf-server-${{ matrix.arch }}
+
+      - name: Smoke test container (non-root, read-only rootfs, healthz, pair, gc, backup, restore)
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="weftleaf-server:ci-${{ matrix.arch }}"
+          NAME="weftleaf-server-ci-${{ matrix.arch }}"
+          DATA_DIR="$(mktemp -d)"
+
+          cleanup() {
+            docker rm -f "${NAME}" >/dev/null 2>&1 || true
+            rm -rf "${DATA_DIR}" || true
+          }
+          trap cleanup EXIT
+
+          echo "=== Image metadata (${IMAGE}) ==="
+          docker image inspect "${IMAGE}" --format 'Arch={{.Architecture}} OS={{.Os}} SizeBytes={{.Size}}'
+
+          # Match non-root container UID/GID (10001:10001)
+          sudo chown -R 10001:10001 "${DATA_DIR}"
+
+          UID_OUT="$(docker run --rm --platform "linux/${{ matrix.arch }}" --entrypoint id "${IMAGE}" -u)"
+          test "${UID_OUT}" = "10001"
+
+          docker run -d \
+            --name "${NAME}" \
+            --platform "linux/${{ matrix.arch }}" \
+            --read-only \
+            --tmpfs /tmp \
+            --security-opt no-new-privileges:true \
+            -p 127.0.0.1:18787:8787 \
+            -v "${DATA_DIR}:/data" \
+            -e WEFTLEAF_DATA_DIR=/data \
+            -e WEFTLEAF_LISTEN=0.0.0.0:8787 \
+            -e WEFTLEAF_PUBLIC_URL=https://sync.example.com \
+            "${IMAGE}"
+
+          echo "=== Waiting for /healthz ==="
+          READY="false"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18787/healthz | grep -q '"status":"ok"'; then
+              READY="true"
+              break
+            fi
+            sleep 1
+          done
+          if [[ "${READY}" != "true" ]]; then
+            docker logs "${NAME}" || true
+            exit 1
+          fi
+
+          echo "=== Running CLI smoke ops (vault, pair, gc, backup, restore) ==="
+          docker exec "${NAME}" weftleaf-server vault create --name Notes
+          PAIR_OUT="$(docker exec "${NAME}" weftleaf-server pair --vault Notes --ttl 10m --public-url https://sync.example.com)"
+          echo "${PAIR_OUT}" | grep -q '"code"'
+          docker exec "${NAME}" weftleaf-server gc --mark-only
+          docker exec "${NAME}" weftleaf-server backup --out /data/backups/ci-smoke
+
+          docker stop "${NAME}"
+          RESTORE_OUT="$(docker run --rm \
+            --platform "linux/${{ matrix.arch }}" \
+            --read-only \
+            --tmpfs /tmp \
+            -v "${DATA_DIR}:/data" \
+            -e WEFTLEAF_DATA_DIR=/data \
+            "${IMAGE}" restore --from /data/backups/ci-smoke)"
+          echo "${RESTORE_OUT}"
+          echo "${RESTORE_OUT}" | grep -q "vaults_epoch_rotated=1"
+
+  docker-publish:
+    needs: [detect-changes, docker-verify]
+    if: needs.detect-changes.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & OCI labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=match,pattern=^server-v(\d+\.\d+\.\d+(?:[-+].*)?)$,group=1
+            type=match,pattern=^server-v(\d+\.\d+)\.\d+$,group=1
+            type=sha,prefix=sha-
+            type=raw,value=${{ inputs.image_tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.image_tag != '' }}
+
+      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: |
+            type=gha,scope=weftleaf-server-amd64
+            type=gha,scope=weftleaf-server-arm64
+          cache-to: type=gha,mode=max,scope=weftleaf-server-release
+
+      - name: Verify multi-arch manifest list in GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(echo "${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')"
+          MANIFEST_REF="${REPO_LOWER}@${{ steps.push.outputs.digest }}"
+          echo "Inspecting ${MANIFEST_REF}"
+          OUT="$(docker buildx imagetools inspect "${MANIFEST_REF}")"
+          echo "${OUT}"
+          echo "${OUT}" | grep -q "linux/amd64"
+          echo "${OUT}" | grep -q "linux/arm64"

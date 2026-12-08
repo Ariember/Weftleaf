@@ -2068,6 +2068,34 @@ impl WeftleafApp {
         cx.notify();
     }
 
+    /// Adds every not-yet-favorited vault-relative path in `relative_paths` to the current vault's
+    /// favorites, persisting configuration once when at least one entry was added.
+    pub(crate) fn favorite_note_paths(
+        &mut self,
+        relative_paths: &[String],
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(vault_root) = self.vault.as_ref().map(|v| v.root_path.clone()) else {
+            return 0;
+        };
+        let mut added = 0usize;
+        for relative_path in relative_paths {
+            if self.user_config.is_favorite(&vault_root, relative_path) {
+                continue;
+            }
+            match self.user_config.toggle_favorite(&vault_root, relative_path) {
+                FavoriteToggleOutcome::Added => added += 1,
+                FavoriteToggleOutcome::LimitReached => break,
+                FavoriteToggleOutcome::Removed | FavoriteToggleOutcome::InvalidPath => {}
+            }
+        }
+        if added > 0 {
+            self.persist_user_config(cx);
+            cx.notify();
+        }
+        added
+    }
+
     pub(crate) fn rename_favorite_note(
         &mut self,
         old_rel: &str,

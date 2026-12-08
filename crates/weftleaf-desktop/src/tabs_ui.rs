@@ -14,15 +14,16 @@ use gpui_kit::{
 };
 use weftleaf_core::{
     CreateDocumentRequest, DeleteDocumentRequest, FilePreviewCategory, OperationId,
-    RenameDocumentRequest, SaveDocumentOutcome, VaultKind, is_markdown_path,
+    RenameDocumentRequest, SaveDocumentOutcome, VaultKind, is_markdown_path, strip_canvas_ext,
     validate_user_file_stem,
 };
 use weftleaf_markdown::MermaidDisplayMode;
 
 use crate::canvas_state::CanvasSession;
+use crate::file_preview_view::category_icon;
 use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, sized_icon};
 use crate::split_panes::{PaneId, SplitAxis};
-use crate::tabs::{TabId, TabTarget};
+use crate::tabs::{TabId, TabManager, TabTarget};
 use crate::ui::Segmented;
 use crate::view_models::{
     ActiveOverlay, EditorSession, InspectorTab, NavigationHistory, PendingNavigation, SaveState,
@@ -1685,6 +1686,146 @@ impl WeftleafApp {
         popup
     }
 
+    /// Dropdown menu for the tab-bar chevron (`v`) next to the right sidebar toggle.
+    pub(crate) fn build_pane_tab_list_menu(
+        app: WeakEntity<Self>,
+        pane_id: PaneId,
+        mut popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let Some(entity) = app.upgrade() else {
+            return popup;
+        };
+        let state = {
+            let view = entity.read(cx);
+            let is_active_pane = view.split_layout.active_pane() == pane_id;
+            let (tabs_ref, pane_graph_open, pane_session, pane_canvas, pane_fp) = if is_active_pane
+            {
+                (
+                    &view.tabs,
+                    view.graph_open,
+                    view.session.as_ref(),
+                    view.canvas_session.as_ref(),
+                    view.file_preview.as_ref(),
+                )
+            } else if let Some(pane) = view.inactive_panes.get(&pane_id) {
+                (
+                    &pane.tabs,
+                    pane.graph_open,
+                    pane.session.as_ref(),
+                    pane.canvas_session.as_ref(),
+                    pane.file_preview.as_ref(),
+                )
+            } else {
+                return popup;
+            };
+
+            let active_live_title = if pane_graph_open {
+                Some("关系图谱".to_string())
+            } else if let Some(s) = pane_session {
+                let name = s
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&s.relative_path);
+                Some(display_note_name(name).to_string())
+            } else if let Some(c) = pane_canvas {
+                let name = c
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&c.relative_path);
+                Some(strip_canvas_ext(name).to_string())
+            } else {
+                pane_fp.map(|fp| {
+                    fp.preview
+                        .relative_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&fp.preview.relative_path)
+                        .to_string()
+                })
+            };
+
+            let palette = view.palette;
+            TabListMenuState::from_pane_tabs(
+                tabs_ref,
+                view.vault.is_some(),
+                |rel| view.is_path_favorited(rel),
+                active_live_title.as_deref(),
+                |rel| category_icon(FilePreviewCategory::from_path(rel), palette).0,
+            )
+        };
+
+        popup = popup.min_w(px(220.0)).check_side(Side::Right);
+        let viewport_h = window.viewport_size().height;
+        if viewport_h > px(0.0) {
+            let max_h = (viewport_h - px(80.0)).min(px(520.0)).max(px(200.0));
+            popup = popup.scrollable(true).max_h(max_h);
+        }
+
+        // ── Group 1: Stacked tabs (unavailable) & bookmark current pane tabs ──
+        popup = popup.item(
+            PopupMenuItem::new("堆叠标签页")
+                .icon(sized_icon(WeftleafIcon::Layers, 14.0))
+                .disabled(!state.can_stack_tabs()),
+        );
+        {
+            let app = app.clone();
+            let paths = state.unfavorited_paths.clone();
+            popup = popup.item(
+                PopupMenuItem::new(state.bookmark_label())
+                    .icon(sized_icon(WeftleafIcon::Bookmark, 14.0))
+                    .disabled(!state.can_bookmark_tabs())
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.favorite_note_paths(&paths, cx);
+                        });
+                    }),
+            );
+        }
+
+        // ── Group 2: Close all unpinned tabs in this pane ──
+        popup = popup.separator();
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("全部关闭")
+                    .icon(sized_icon(WeftleafIcon::Close, 14.0))
+                    .disabled(!state.can_close_all())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
+                            view.request_close_all_tabs(window, cx);
+                        });
+                    }),
+            );
+        }
+
+        // ── Group 3: Open tabs list with leading icon and active right checkmark ──
+        if !state.entries.is_empty() {
+            popup = popup.separator();
+            for entry in state.entries {
+                let app = app.clone();
+                let tab_id = entry.tab_id;
+                popup = popup.item(
+                    PopupMenuItem::new(entry.title)
+                        .icon(sized_icon(entry.icon, 14.0))
+                        .checked(entry.is_active)
+                        .on_click(move |_, window, cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.activate_pane(pane_id, window, cx);
+                                view.request_switch_tab(tab_id, window, cx);
+                            });
+                        }),
+                );
+            }
+        }
+
+        popup
+    }
+
     /// Right-click context menu for a workspace tab in a specific split pane's TabBar.
     pub(crate) fn build_pane_tab_context_menu(
         app: WeakEntity<Self>,
@@ -2909,6 +3050,109 @@ impl WeftleafApp {
     }
 }
 
+/// One tab entry shown in the tab-bar dropdown menu (`v`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TabListMenuEntry {
+    pub tab_id: TabId,
+    pub title: String,
+    pub icon: WeftleafIcon,
+    pub is_active: bool,
+}
+
+/// Pure, unit-testable state backing the tab-bar dropdown menu (`v`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TabListMenuState {
+    pub has_vault: bool,
+    pub total_bookmarkable_count: usize,
+    pub unfavorited_paths: Vec<String>,
+    pub has_any_closable: bool,
+    pub entries: Vec<TabListMenuEntry>,
+}
+
+impl TabListMenuState {
+    pub(crate) fn from_pane_tabs<F, I>(
+        tabs: &TabManager,
+        has_vault: bool,
+        mut is_favorited: F,
+        active_live_title: Option<&str>,
+        mut preview_icon: I,
+    ) -> Self
+    where
+        F: FnMut(&str) -> bool,
+        I: FnMut(&str) -> WeftleafIcon,
+    {
+        let active_id = tabs.active_id();
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut total_bookmarkable_count = 0usize;
+        let mut unfavorited_paths = Vec::new();
+        let mut entries = Vec::with_capacity(tabs.tabs().len());
+
+        for tab in tabs.tabs() {
+            let is_active = active_id == Some(tab.id);
+            if let Some(rel) = tab.target.relative_path() {
+                let dedup_key = rel.to_ascii_lowercase();
+                if seen_paths.insert(dedup_key) {
+                    total_bookmarkable_count += 1;
+                    if !is_favorited(rel) {
+                        unfavorited_paths.push(rel.to_string());
+                    }
+                }
+            }
+
+            let title = if is_active {
+                active_live_title
+                    .map(str::to_string)
+                    .unwrap_or_else(|| tab.title())
+            } else {
+                tab.title()
+            };
+            let icon = match &tab.target {
+                TabTarget::Empty => WeftleafIcon::File,
+                TabTarget::Graph => WeftleafIcon::GitFork,
+                TabTarget::Note { .. } => WeftleafIcon::FileText,
+                TabTarget::Canvas { .. } => WeftleafIcon::LayoutDashboard,
+                TabTarget::FilePreview { relative_path } => preview_icon(relative_path),
+            };
+            entries.push(TabListMenuEntry {
+                tab_id: tab.id,
+                title,
+                icon,
+                is_active,
+            });
+        }
+
+        Self {
+            has_vault,
+            total_bookmarkable_count,
+            unfavorited_paths,
+            has_any_closable: tabs.has_any_closable_tabs(),
+            entries,
+        }
+    }
+
+    pub(crate) fn can_stack_tabs(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn can_bookmark_tabs(&self) -> bool {
+        self.has_vault && !self.unfavorited_paths.is_empty()
+    }
+
+    pub(crate) fn bookmark_label(&self) -> String {
+        if !self.unfavorited_paths.is_empty() {
+            format!("收藏当前 {} 个标签页", self.unfavorited_paths.len())
+        } else if self.total_bookmarkable_count > 0 {
+            format!("已收藏当前 {} 个标签页", self.total_bookmarkable_count)
+        } else {
+            "收藏当前 0 个标签页".to_string()
+        }
+    }
+
+    pub(crate) fn can_close_all(&self) -> bool {
+        self.has_any_closable
+    }
+}
+
 /// Pure capability state for the workspace tab context menu, extracted for unit testing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TabContextMenuState {
@@ -3404,5 +3648,107 @@ mod tests {
         assert!(!no_vault.can_reveal_in_os());
         assert!(no_vault.can_reveal_in_sidebar());
         assert!(no_vault.can_copy_path());
+    }
+
+    #[test]
+    fn tab_list_menu_state_tracks_bookmarks_close_all_and_active_tab() {
+        let mut tabs = TabManager::new();
+        let tab1 = tabs.open_new_tab(
+            TabTarget::Note {
+                relative_path: "课程/实验报告.md".to_string(),
+            },
+            ViewMode::Preview,
+            MermaidDisplayMode::Diagram,
+            false,
+        );
+        let tab2 = tabs.open_new_tab(
+            TabTarget::Note {
+                relative_path: "课程/数字信号处理知识点.md".to_string(),
+            },
+            ViewMode::Preview,
+            MermaidDisplayMode::Diagram,
+            false,
+        );
+        // Duplicate open tab of the same note should only be counted once for bookmarking.
+        let tab3 = tabs.open_new_tab(
+            TabTarget::Note {
+                relative_path: "课程/数字信号处理知识点.md".to_string(),
+            },
+            ViewMode::Source,
+            MermaidDisplayMode::Diagram,
+            false,
+        );
+        let tab_empty = tabs.open_new_tab(
+            TabTarget::Empty,
+            ViewMode::Preview,
+            MermaidDisplayMode::Diagram,
+            false,
+        );
+        assert!(tabs.set_active(tab2));
+
+        // 1 of 2 unique file tabs already favorited -> label reports remaining 1.
+        let state = TabListMenuState::from_pane_tabs(
+            &tabs,
+            true,
+            |rel| rel == "课程/实验报告.md",
+            Some("数字信号处理知识点"),
+            |_| WeftleafIcon::File,
+        );
+        assert!(!state.can_stack_tabs());
+        assert!(state.can_bookmark_tabs());
+        assert_eq!(state.bookmark_label(), "收藏当前 1 个标签页");
+        assert_eq!(
+            state.unfavorited_paths,
+            vec!["课程/数字信号处理知识点.md".to_string()]
+        );
+        assert!(state.can_close_all());
+        assert_eq!(state.entries.len(), 4);
+        assert_eq!(state.entries[0].tab_id, tab1);
+        assert_eq!(state.entries[0].title, "实验报告");
+        assert_eq!(state.entries[0].icon, WeftleafIcon::FileText);
+        assert!(!state.entries[0].is_active);
+        assert_eq!(state.entries[1].tab_id, tab2);
+        assert_eq!(state.entries[1].title, "数字信号处理知识点");
+        assert!(state.entries[1].is_active);
+        assert_eq!(state.entries[2].tab_id, tab3);
+        assert!(!state.entries[2].is_active);
+        assert_eq!(state.entries[3].tab_id, tab_empty);
+        assert_eq!(state.entries[3].icon, WeftleafIcon::File);
+
+        // When every file tab is already favorited, bookmark action becomes disabled.
+        let all_fav =
+            TabListMenuState::from_pane_tabs(&tabs, true, |_| true, None, |_| WeftleafIcon::File);
+        assert!(!all_fav.can_bookmark_tabs());
+        assert_eq!(all_fav.bookmark_label(), "已收藏当前 2 个标签页");
+
+        // Without an open vault, bookmarking is disabled even when paths exist.
+        let no_vault =
+            TabListMenuState::from_pane_tabs(&tabs, false, |_| false, None, |_| WeftleafIcon::File);
+        assert!(!no_vault.can_bookmark_tabs());
+        assert_eq!(no_vault.bookmark_label(), "收藏当前 2 个标签页");
+
+        // When all remaining tabs are pinned and non-file-backed, close-all and bookmark are disabled.
+        let mut pinned_only = TabManager::new();
+        let g = pinned_only.open_new_tab(
+            TabTarget::Graph,
+            ViewMode::Preview,
+            MermaidDisplayMode::Diagram,
+            true,
+        );
+        assert_eq!(pinned_only.toggle_pin(g), Some(true));
+        let pinned_state = TabListMenuState::from_pane_tabs(
+            &pinned_only,
+            true,
+            |_| false,
+            None,
+            |_| WeftleafIcon::File,
+        );
+        assert!(!pinned_state.can_bookmark_tabs());
+        assert_eq!(pinned_state.bookmark_label(), "收藏当前 0 个标签页");
+        assert!(!pinned_state.can_close_all());
+        assert_eq!(pinned_state.entries.len(), 1);
+        assert_eq!(pinned_state.entries[0].tab_id, g);
+        assert_eq!(pinned_state.entries[0].icon, WeftleafIcon::GitFork);
+        assert!(pinned_state.entries[0].is_active);
     }
 }

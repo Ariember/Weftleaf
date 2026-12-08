@@ -224,6 +224,7 @@ define_weftleaf_icons! {
     ChevronDown => "chevron-down.svg",
     ChevronsDownUp => "chevrons-down-up.svg",
     ChevronsUpDown => "chevrons-up-down.svg",
+    Layers => "layers.svg",
     EllipsisVertical => "ellipsis-vertical.svg",
     Close => "close.svg",
 

@@ -24,7 +24,10 @@ use weftleaf_markdown::{MarkdownTheme, MermaidDisplayMode};
 
 use crate::commands::effective_shortcut_label_display;
 use crate::file_preview_view::category_icon;
-use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon};
+use crate::icons::{
+    WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
+    sized_icon_button,
+};
 use crate::image_paste::PasteInsertTarget;
 use crate::inline_edit::note_file_stem;
 use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry};
@@ -1081,14 +1084,41 @@ impl WeftleafApp {
         let inspector_enabled =
             !self.graph_open && (self.session.is_some() || self.vault.is_some());
         let show_inspector_btn = !self.is_popout && is_top_right;
+        let show_tab_list_btn = !tabs_ref.is_empty();
+        let app_for_tab_list = app_weak.clone();
 
         let right_controls = div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
+            .gap(px(2.0))
             .h_full()
-            .pl(px(2.0))
+            .pl(px(4.0))
+            .when(!show_inspector_btn && !is_touching_top, |el| el.pr(px(4.0)))
+            .when(show_tab_list_btn, |el| {
+                el.child(
+                    sized_icon_button(
+                        ("tab-bar-list-menu", pane_id.0),
+                        WeftleafIcon::ChevronDown,
+                        "标签页列表",
+                        icon_size::TOOLBAR,
+                        icon_size::COMPACT_BUTTON,
+                    )
+                    .dropdown_menu_with_anchor(
+                        Anchor::TopRight,
+                        move |popup: PopupMenu, window, cx| {
+                            Self::build_pane_tab_list_menu(
+                                app_for_tab_list.clone(),
+                                pane_id,
+                                popup,
+                                window,
+                                cx,
+                            )
+                        },
+                    ),
+                )
+            })
             .when(show_inspector_btn, |el| {
                 el.child(
                     compact_icon_button(
@@ -1312,7 +1342,6 @@ impl WeftleafApp {
             .min_w_0()
             .max_width(px(210.0))
             .track_scroll(scroll_ref)
-            .menu(true)
             .last_empty_space(new_tab_and_drag)
             .children(tab_elements)
             .on_click(cx.listener(move |view, ix: &usize, window, cx| {

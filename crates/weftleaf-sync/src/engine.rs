@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
@@ -60,6 +60,7 @@ pub struct SyncPassReport {
 
 pub struct SyncEngine<S: SyncStore> {
     store: Arc<S>,
+    http: OnceLock<reqwest::Client>,
     faults: Arc<dyn SyncFaultInjector>,
     inline_max_bytes: u64,
     preferred_part_size: u64,
@@ -69,6 +70,7 @@ impl<S: SyncStore> SyncEngine<S> {
     pub fn new(store: Arc<S>) -> Self {
         Self {
             store,
+            http: OnceLock::new(),
             faults: Arc::new(NoopFaultInjector),
             inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
             preferred_part_size: DEFAULT_PART_SIZE,
@@ -92,6 +94,15 @@ impl<S: SyncStore> SyncEngine<S> {
 
     pub fn store(&self) -> &Arc<S> {
         &self.store
+    }
+
+    /// Reuses transport connections across passes; each request keeps its own vault credential.
+    pub fn http_client(
+        &self,
+        url: &str,
+        token: Option<String>,
+    ) -> Result<SyncHttpClient, SyncError> {
+        SyncHttpClient::pooled(url, token, &self.http)
     }
 
     /// Scans local vault files and enqueues any new/edited/renamed/deleted objects into `sync_outbox`.

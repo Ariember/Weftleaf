@@ -245,6 +245,13 @@ async fn pair_security_guards_and_bidirectional_cjk_bom_crlf_sync() {
         "device_token must stay strictly in memory/Keystore and never touch state.sqlite"
     );
     assert!(!token_a.is_empty());
+    assert!(matches!(
+        engine_b.open_sync_events(vault_b.vault_id.clone(), false),
+        Err(MobileError::PermissionDenied { .. })
+    ));
+    let events = engine_b
+        .open_sync_events(vault_b.vault_id.clone(), true)
+        .unwrap();
 
     // 5. Peer A writes a UTF-8 BOM + CRLF Chinese note and syncs up.
     let raw_bom_crlf = b"\xEF\xBB\xBF# \xE7\xAC\xBA\xE7\xBB\x87\xE4\xBA\x91\xE5\x90\x8C\xE6\xAD\xA5\r\n\r\n\xE7\xAC\xAC\xE4\xB8\x80\xE8\xA1\x8C\xE4\xB8\xAD\xE6\x96\x87\xE5\x86\x85\xE5\xAE\xB9\r\n";
@@ -266,6 +273,12 @@ async fn pair_security_guards_and_bidirectional_cjk_bom_crlf_sync() {
         .expect("sync pass a");
     assert!(rep_a.bootstrapped);
     assert_eq!(rep_a.pushed_commits, 1);
+    let change = tokio::time::timeout(std::time::Duration::from_secs(3), events.next_change())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.latest_cursor, rep_a.applied_cursor);
+    drop(events);
 
     // 6. Peer B bootstraps & pulls, automatically indexes FTS5, and preserves BOM+CRLF byte-for-byte.
     let rep_b = engine_b

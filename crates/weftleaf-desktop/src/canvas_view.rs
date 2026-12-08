@@ -739,7 +739,7 @@ impl WeftleafApp {
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let Ok(state) = client
-                .check_document_state(vault_id, source_id, expected_rev)
+                .check_document_state(vault_id, source_id, expected_rev.clone())
                 .await
             else {
                 return;
@@ -763,8 +763,12 @@ impl WeftleafApp {
                             && let Ok(parsed) = CanvasDocument::parse(&reloaded.content)
                         {
                             let _ = this.update_in(cx, |view, window, cx| {
-                                if let Some(canvas) = view.canvas_session.as_mut()
+                                if view.canvas_ui.inline_edit.is_none()
+                                    && let Some(canvas) = view.canvas_session.as_mut()
                                     && canvas.source_id == source_id
+                                    && reloaded.source_id == source_id
+                                    && canvas.base_revision == expected_rev
+                                    && !matches!(canvas.save_state, SaveState::Saving)
                                     && !canvas.dirty
                                 {
                                     canvas.base_revision = reloaded.revision;

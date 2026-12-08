@@ -79,6 +79,10 @@ enum ClientCommand {
         request: Box<ServiceRequest>,
         reply: oneshot::Sender<Result<ServiceResponse, CoreError>>,
     },
+    WatchSync {
+        vault_id: VaultId,
+        changed: mpsc::Sender<()>,
+    },
     ShutdownDaemonAndExit,
     Shutdown,
 }
@@ -130,6 +134,14 @@ impl ServiceClientHandle {
                                         .await;
                                 let _ = reply.send(res);
                             }
+                            ClientCommand::WatchSync { vault_id, changed } => {
+                                // A waiting subscription must never occupy the editor's request pipe.
+                                tokio::spawn(watch_sync_changes(
+                                    profile.clone(),
+                                    vault_id,
+                                    changed,
+                                ));
+                            }
                             ClientCommand::ShutdownDaemonAndExit => {
                                 info!(
                                     "desktop IPC worker requesting daemon shutdown before exiting"
@@ -170,6 +182,15 @@ impl ServiceClientHandle {
 
     pub fn profile_display(&self) -> &str {
         &self.profile_display
+    }
+
+    pub async fn subscribe_sync_changes(&self, vault_id: VaultId) -> mpsc::Receiver<()> {
+        let (changed, rx) = mpsc::channel(1);
+        let _ = self
+            .tx
+            .send(ClientCommand::WatchSync { vault_id, changed })
+            .await;
+        rx
     }
 
     pub fn profile_dir(&self) -> std::path::PathBuf {
@@ -1086,6 +1107,43 @@ fn protocol_mismatch(expected: &str, got: ServiceResponse) -> CoreError {
         ErrorCode::ProtocolMismatch,
         format!("expected {expected} response, got {got:?}"),
     )
+}
+
+async fn watch_sync_changes(profile: ProfilePaths, vault_id: VaultId, changed: mpsc::Sender<()>) {
+    let Ok(Some(mut conn)) = weftleaf_protocol::try_connect_existing(
+        &profile,
+        ClientKind::Desktop,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+    else {
+        return;
+    };
+    if !conn
+        .handshake
+        .has_capability(weftleaf_protocol::CAPABILITY_SYNC_WATCH)
+    {
+        return;
+    }
+    let mut generation = None;
+    loop {
+        let request = ServiceRequest::WaitForSyncChange {
+            vault_id,
+            generation,
+        };
+        let result = tokio::select! {
+            _ = changed.closed() => return,
+            res = conn.client.send_request_with_timeout(request, Duration::from_secs(35)) => res,
+        };
+        let Ok(ServiceResponse::SyncChangeGeneration(Some(next))) = result else {
+            return;
+        };
+        if generation != Some(next) {
+            generation = Some(next);
+            // A queued refresh already reads the latest applied state.
+            let _ = changed.try_send(());
+        }
+    }
 }
 
 fn missing_capability_error(daemon_version: &str, required_cap: &str) -> CoreError {

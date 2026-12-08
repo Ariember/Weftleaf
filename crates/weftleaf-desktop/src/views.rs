@@ -1722,6 +1722,7 @@ impl WeftleafApp {
 
     pub(crate) fn clear_active_vault_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.vault = None;
+        self.sync_ui.clear_for_vault_switch();
         self.current_dir.clear();
         self.file_tree.reset();
         self._tree_tasks.clear();
@@ -1783,7 +1784,7 @@ impl WeftleafApp {
                         if matches!(view.active_overlay, Some(ActiveOverlay::QuickCapture)) {
                             view.refresh_inbox_notes(cx);
                         }
-                        view.refresh_sync_status_lightweight(cx);
+                        view.refresh_sync_status_lightweight_in_window(window, cx);
                         view.current_dir.clear();
                         view.file_tree.reset();
                         view._tree_tasks.clear();
@@ -3999,25 +4000,9 @@ impl WeftleafApp {
                             && let Ok(reloaded) = client.open_document(vault_id, located_path).await
                         {
                             let _ = this.update_in(cx, |view, window, cx| {
-                                if let Some(current) = &view.session
-                                    && current.source_id == source_id
-                                    && current.base_revision == known_rev
-                                    && !current.dirty
-                                    && !matches!(current.save_state, SaveState::Saving)
-                                {
-                                    let text = reloaded.content.clone();
-                                    let new_rev = reloaded.revision.clone();
-                                    view.dismiss_inline_block_edit();
-                                    let reloaded_session = EditorSession::from_opened(reloaded);
-                                    view.sync_active_tab_document(&reloaded_session);
-                                    view.sync_saved_source_all_panes(source_id, &new_rev, None, cx);
-                                    view.session = Some(reloaded_session);
-                                    view.editor.reload_preserving_cursor(
-                                        source_id, new_rev, &text, window, cx,
-                                    );
-                                    view.refresh_active_note_metadata(window, cx);
-                                    cx.notify();
-                                }
+                                view.apply_external_document(
+                                    reloaded, source_id, &known_rev, window, cx,
+                                );
                             });
                         }
                     }
@@ -4062,28 +4047,9 @@ impl WeftleafApp {
                                 };
                                 if let Ok(reloaded) = reloaded {
                                     let _ = this.update_in(cx, |view, window, cx| {
-                                        if let Some(current) = &view.session
-                                            && current.source_id == source_id
-                                            && current.base_revision == known_rev
-                                            && !current.dirty
-                                            && !matches!(current.save_state, SaveState::Saving)
-                                        {
-                                            let text = reloaded.content.clone();
-                                            let new_rev = reloaded.revision.clone();
-                                            view.dismiss_inline_block_edit();
-                                            let reloaded_session =
-                                                EditorSession::from_opened(reloaded);
-                                            view.sync_active_tab_document(&reloaded_session);
-                                            view.sync_saved_source_all_panes(
-                                                source_id, &new_rev, None, cx,
-                                            );
-                                            view.session = Some(reloaded_session);
-                                            view.editor.reload_preserving_cursor(
-                                                source_id, new_rev, &text, window, cx,
-                                            );
-                                            view.refresh_active_note_metadata(window, cx);
-                                            cx.notify();
-                                        }
+                                        view.apply_external_document(
+                                            reloaded, source_id, &known_rev, window, cx,
+                                        );
                                     });
                                 }
                             }
@@ -4133,26 +4099,9 @@ impl WeftleafApp {
                                     client.open_document(vault_id, located_path).await
                             {
                                 let _ = this.update_in(cx, |view, window, cx| {
-                                    if let Some(current) = &view.session
-                                        && current.source_id == source_id
-                                        && !current.dirty
-                                        && !matches!(current.save_state, SaveState::Saving)
-                                    {
-                                        let text = reloaded.content.clone();
-                                        let new_rev = reloaded.revision.clone();
-                                        view.dismiss_inline_block_edit();
-                                        let reloaded_session = EditorSession::from_opened(reloaded);
-                                        view.sync_active_tab_document(&reloaded_session);
-                                        view.sync_saved_source_all_panes(
-                                            source_id, &new_rev, None, cx,
-                                        );
-                                        view.session = Some(reloaded_session);
-                                        view.editor.reload_preserving_cursor(
-                                            source_id, new_rev, &text, window, cx,
-                                        );
-                                        view.refresh_active_note_metadata(window, cx);
-                                        cx.notify();
-                                    }
+                                    view.apply_external_document(
+                                        reloaded, source_id, &known_rev, window, cx,
+                                    );
                                 });
                                 return;
                             }
@@ -4160,6 +4109,8 @@ impl WeftleafApp {
                         let _ = this.update_in(cx, |view, window, cx| {
                             if let Some(session) = view.session.as_mut()
                                 && session.source_id == source_id
+                                && session.base_revision == known_rev
+                                && !matches!(session.save_state, SaveState::Saving)
                             {
                                 session.external_notice =
                                     Some(ExternalChangeNotice::DeletedExternally);
@@ -4174,6 +4125,39 @@ impl WeftleafApp {
                 }
             });
         self._external_check_task = Some(task);
+    }
+
+    fn apply_external_document(
+        &mut self,
+        opened: weftleaf_core::OpenedDocument,
+        source_id: SourceId,
+        known_revision: &SourceRevision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = &self.session else { return };
+        if current.vault_id != opened.vault_id
+            || current.source_id != source_id
+            || opened.source_id != source_id
+            || &current.base_revision != known_revision
+            || current.dirty
+            || matches!(current.save_state, SaveState::Saving)
+            || self.inline_edit.is_some()
+            || self.inline_title_edit.is_some()
+            || self.editor.is_composing(cx)
+        {
+            return;
+        }
+        let text = opened.content.clone();
+        let revision = opened.revision.clone();
+        let session = EditorSession::from_opened(opened);
+        self.sync_active_tab_document(&session);
+        self.sync_saved_source_all_panes(source_id, &revision, None, cx);
+        self.session = Some(session);
+        self.editor
+            .reload_preserving_cursor(source_id, revision, &text, window, cx);
+        self.refresh_active_note_metadata(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn execute_pending_navigation(

@@ -35,7 +35,7 @@ use weftleaf_storage::{
 use weftleaf_sync::{
     AttachmentSyncPolicy, ChangeKind, ENC_MODE_PLAIN_V1, LocalVaultSyncAdapter, MaterializedState,
     OutboxStatus, PAIRING_QR_VERSION, PairDeviceRequest, PairingQrPayload, SyncEngine, SyncError,
-    SyncHttpClient, SyncOutboxItem, SyncStore, is_eager_mobile_path,
+    SyncOutboxItem, SyncStore, is_eager_mobile_path,
 };
 
 use crate::error::MobileError;
@@ -55,6 +55,28 @@ const DEFAULT_RECOVERY_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_RECOVERY_PREVIEW_BYTES: usize = 512 * 1024;
 const IMPORT_STREAM_BUF_BYTES: usize = 64 * 1024;
 const MAX_IMPORT_ATTACHMENT_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(uniffi::Record)]
+pub struct RemoteSyncChange {
+    pub vault_epoch: String,
+    pub latest_cursor: u64,
+}
+
+#[derive(uniffi::Object)]
+pub struct MobileSyncEvents {
+    events: AsyncMutex<tokio::sync::mpsc::Receiver<weftleaf_sync::SyncEventNotification>>,
+}
+
+#[uniffi::export]
+impl MobileSyncEvents {
+    pub async fn next_change(&self) -> Option<RemoteSyncChange> {
+        let event = self.events.lock().await.recv().await?;
+        Some(RemoteSyncChange {
+            vault_epoch: event.vault_epoch,
+            latest_cursor: event.latest_cursor,
+        })
+    }
+}
 
 struct VaultRuntimeState {
     pass_lock: Arc<AsyncMutex<()>>,
@@ -97,6 +119,31 @@ impl Drop for MobileSyncCoordinator {
 }
 
 impl MobileSyncCoordinator {
+    pub(crate) fn open_sync_events(
+        &self,
+        vault_id: VaultId,
+        allow_insecure_http: bool,
+    ) -> Result<Arc<MobileSyncEvents>, MobileError> {
+        let binding = self
+            .storage
+            .state_db()
+            .get_sync_binding(vault_id)?
+            .ok_or_else(|| MobileError::not_found("当前笔记库尚未绑定云同步服务"))?;
+        if !binding.sync_enabled {
+            return Err(MobileError::permission_denied("当前笔记库已暂停云同步"));
+        }
+        let url = validate_server_url(&binding.server_url, allow_insecure_http)?;
+        let token = self
+            .get_token(vault_id)
+            .ok_or_else(|| MobileError::unauthorized("本地设备同步凭据缺失"))?;
+        let client = self.engine.http_client(&url, Some(token))?;
+        let remote = parse_vault_id(&binding.remote_vault_id)?;
+        let events = self.block_on(client.subscribe_events(remote))?;
+        Ok(Arc::new(MobileSyncEvents {
+            events: AsyncMutex::new(events),
+        }))
+    }
+
     pub(crate) fn new(
         storage: Arc<LocalVaultStorage>,
         layout: SandboxLayout,
@@ -240,7 +287,7 @@ impl MobileSyncCoordinator {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        let client = SyncHttpClient::new(&server_url, None)?;
+        let client = self.engine.http_client(&server_url, None)?;
         let resp = self.block_on(async {
             client
                 .pair_device(&PairDeviceRequest { code, device_name })
@@ -411,7 +458,7 @@ impl MobileSyncCoordinator {
             && let Ok(Some(binding)) = self.storage.state_db().get_sync_binding(vault_id)
             && let Some(token) = self.get_token(vault_id)
             && let Ok(valid_url) = validate_server_url(&binding.server_url, req.allow_insecure_http)
-            && let Ok(client) = SyncHttpClient::new(&valid_url, Some(token))
+            && let Ok(client) = self.engine.http_client(&valid_url, Some(token))
         {
             let device_id = binding.device_id.clone();
             if let Err(err) = self.block_on(async { client.revoke_device(&device_id).await }) {
@@ -844,7 +891,7 @@ impl MobileSyncCoordinator {
             AttachmentSyncPolicyDto::Lazy => AttachmentSyncPolicy::Lazy,
             AttachmentSyncPolicyDto::Eager => AttachmentSyncPolicy::Eager,
         };
-        let client = SyncHttpClient::new(&server_url, Some(token))?;
+        let client = self.engine.http_client(&server_url, Some(token))?;
         let combined_cancel = Arc::new(AtomicBool::new(false));
         let deadline = req.deadline_ms.map(Duration::from_millis);
         let sync_engine = Arc::clone(&self.engine);
@@ -1528,7 +1575,7 @@ impl MobileSyncCoordinator {
             ));
         };
 
-        let client = SyncHttpClient::new(&server_url, Some(token))?;
+        let client = self.engine.http_client(&server_url, Some(token))?;
         let sync_engine = Arc::clone(&self.engine);
         let transfer_id = format!("dl-{vault_id}-{source_id}-{blob_id}");
 

@@ -1295,6 +1295,19 @@ async fn handle_envelope(
                 None,
             );
         }
+        ServiceRequest::WaitForSyncChange {
+            vault_id,
+            generation,
+        } => {
+            let next = state.sync.wait_for_change(vault_id, generation).await;
+            return (
+                Envelope::new(
+                    request_id,
+                    MessagePayload::Response(ServiceResponse::SyncChangeGeneration(next)),
+                ),
+                None,
+            );
+        }
         ServiceRequest::TriggerSyncNow { vault_id } => {
             let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
             let res = state.sync.trigger_sync_now(vault_id).await;
@@ -1986,6 +1999,7 @@ fn dispatch_storage_request(
         | ServiceRequest::ShutdownDaemon
         | ServiceRequest::PairSyncVault(_)
         | ServiceRequest::TriggerSyncNow { .. }
+        | ServiceRequest::WaitForSyncChange { .. }
         | ServiceRequest::UnbindSyncVault(_) => {
             unreachable!("handled directly before blocking dispatch")
         }

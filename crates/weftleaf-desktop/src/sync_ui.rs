@@ -32,6 +32,7 @@ pub type AttachmentFilter = AttachmentGovernanceFilter;
 /// UI state owned by [`WeftleafApp`] for Settings → 云同步 and the status bar indicator.
 pub struct CloudSyncUiState {
     pub status: Option<SyncBindingStatus>,
+    change_watch: Option<gpui_kit::Task<()>>,
     pub recoveries: Vec<RecoveryDraftSummary>,
     pub governance: Option<AttachmentGovernanceReport>,
     pub attachment_filter: AttachmentFilter,
@@ -68,6 +69,7 @@ impl CloudSyncUiState {
         });
         Self {
             status: None,
+            change_watch: None,
             recoveries: Vec::new(),
             governance: None,
             attachment_filter: AttachmentFilter::All,
@@ -87,6 +89,7 @@ impl CloudSyncUiState {
     }
 
     pub fn clear_for_vault_switch(&mut self) {
+        self.change_watch = None;
         self.status = None;
         self.recoveries.clear();
         self.governance = None;
@@ -115,6 +118,47 @@ pub(crate) fn sync_cursor_advanced(
 }
 
 impl WeftleafApp {
+    fn watch_synced_content(
+        &mut self,
+        vault_id: weftleaf_core::VaultId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_ui.change_watch.is_some()
+            || !self
+                .daemon_capabilities
+                .iter()
+                .any(|cap| cap == weftleaf_protocol::CAPABILITY_SYNC_WATCH)
+        {
+            return;
+        }
+        let client = self.service_client.clone();
+        self.sync_ui.change_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut changes = client.subscribe_sync_changes(vault_id).await;
+            while changes.recv().await.is_some() {
+                if !this
+                    .update_in(cx, |view, window, cx| {
+                        if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
+                            return false;
+                        }
+                        view.refresh_synced_content(window, cx);
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |view, _| view.sync_ui.change_watch = None);
+        }));
+    }
+
+    fn refresh_synced_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_file_tree(window, cx);
+        self.check_active_document_external_state_with_rename_check(window, cx, true);
+        self.check_active_canvas_external_state(window, cx);
+    }
+
     /// Opens Settings directly to the **云同步** section and loads live status, conflicts, and
     /// attachment space governance data from `weftleafd`.
     pub(crate) fn open_settings_cloud_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,14 +224,15 @@ impl WeftleafApp {
                 }
                 if let Ok(st) = status_res {
                     let advanced = sync_cursor_advanced(view.sync_ui.status.as_ref(), &st);
+                    if st.bound && st.sync_enabled {
+                        view.watch_synced_content(vault_id, window, cx);
+                    } else {
+                        view.sync_ui.change_watch = None;
+                    }
                     view.unresolved_recoveries = st.unresolved_recovery_count;
                     view.sync_ui.status = Some(st);
                     if advanced {
-                        view.refresh_file_tree(window, cx);
-                        view.check_active_document_external_state_with_rename_check(
-                            window, cx, true,
-                        );
-                        view.check_active_canvas_external_state(window, cx);
+                        view.refresh_synced_content(window, cx);
                     }
                     cx.notify();
                 }

@@ -22,6 +22,7 @@ pub use error::MobileError;
 pub use memory_view::{
     ListMemoryCardsInput, MemoryCardDetailDto, MemoryCardPageDto, MemoryCardSummaryDto,
 };
+pub use sync::{MobileSyncEvents, RemoteSyncChange};
 pub use sync_types::{
     AttachmentGovernanceEntryDto, AttachmentGovernanceFilterDto, AttachmentGovernanceInput,
     AttachmentGovernanceReportDto, AttachmentGovernanceSortDto, AttachmentMetaDto,

@@ -90,7 +90,7 @@ enum Commands {
         #[command(subcommand)]
         action: VaultCommands,
     },
-    /// Manage revocable external AI clients (`codex`, `claude-code`, `cursor`, `generic`).
+    /// Manage revocable external MCP clients.
     Client {
         #[command(subcommand)]
         action: ClientCommands,

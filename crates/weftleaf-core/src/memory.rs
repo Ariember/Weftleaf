@@ -221,16 +221,13 @@ impl AiClientPreset {
             Self::Codex => "Codex",
             Self::ClaudeCode => "Claude Code",
             Self::Cursor => "Cursor",
-            Self::Generic => "通用 MCP 客户端",
+            Self::Generic => "MCP 客户端",
         }
     }
 
     pub const fn snippet_label_zh(self) -> &'static str {
         match self {
-            Self::Codex => "复制 Codex 配置（~/.codex/config.toml）",
-            Self::ClaudeCode => "复制 Claude Code 接入命令",
-            Self::Cursor => "复制 Cursor MCP JSON",
-            Self::Generic => "复制通用 MCP JSON",
+            Self::Codex | Self::ClaudeCode | Self::Cursor | Self::Generic => "复制标准 MCP JSON",
         }
     }
 }
@@ -1629,7 +1626,44 @@ fn is_placeholder_secret(value: &str) -> bool {
         || lower.starts_with('{')
 }
 
-// ── Single-Preset Client Config Snippets (Zero Raw Credentials) ──────────────
+// ── Standard MCP Client Configuration (Zero Raw Credentials) ─────────────────
+
+/// Structured standard MCP (`stdio`) server configuration for external AI clients.
+/// Credentials are NEVER embedded; `weftleaf-cli` resolves them from local profile storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandardMcpServerConfig {
+    pub server_name: String,
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl StandardMcpServerConfig {
+    /// Renders the standard `mcpServers` JSON snippet compatible with standard MCP clients.
+    pub fn to_mcp_servers_json(&self) -> String {
+        let args_json = self
+            .args
+            .iter()
+            .map(|a| format!("\"{}\"", escape_quoted(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"{}\": {{\n      \"command\": \"{}\",\n      \"args\": [{args_json}]\n    }}\n  }}\n}}\n",
+            escape_quoted(&self.server_name),
+            escape_quoted(&self.command)
+        )
+    }
+
+    /// Formats `args` as a single space-separated string (quoting arguments with whitespace)
+    /// for MCP clients whose GUI accepts separate Command + Arguments fields.
+    pub fn args_cli_string(&self) -> String {
+        self.args
+            .iter()
+            .map(|a| shell_quote_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
 
 fn mcp_client_args(client_slug: &str, profile_dir: Option<&str>) -> Vec<String> {
     let mut args = Vec::new();
@@ -1671,56 +1705,39 @@ fn shell_quote_arg(raw: &str) -> String {
     }
 }
 
-/// Renders the exact ONE configuration snippet needed for the chosen AI client preset.
+/// Builds the structured standard MCP (`stdio`) configuration for any external client.
+pub fn build_standard_mcp_config(
+    cli_exe_path: &str,
+    client_slug: &str,
+    profile_dir: Option<&str>,
+) -> StandardMcpServerConfig {
+    StandardMcpServerConfig {
+        server_name: "weftleaf".to_string(),
+        transport: "stdio".to_string(),
+        command: cli_exe_path.trim().to_string(),
+        args: mcp_client_args(client_slug, profile_dir),
+    }
+}
+
+/// Renders the standard MCP `mcpServers` JSON configuration snippet.
 /// Credentials are NEVER embedded in snippets; `weftleaf-cli` resolves them from local profile storage.
-pub fn format_client_mcp_snippet(
-    preset: AiClientPreset,
+pub fn format_standard_mcp_json(
     cli_exe_path: &str,
     client_slug: &str,
     profile_dir: Option<&str>,
 ) -> String {
-    let exe = cli_exe_path.trim();
-    let args = mcp_client_args(client_slug, profile_dir);
-    match preset {
-        AiClientPreset::Codex => {
-            let args_toml = args
-                .iter()
-                .map(|a| format!("\"{}\"", escape_quoted(a)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "[mcp_servers.weftleaf]\ncommand = \"{}\"\nargs = [{args_toml}]\n",
-                escape_quoted(exe)
-            )
-        }
-        AiClientPreset::ClaudeCode => {
-            let mut parts = vec![
-                "claude".to_string(),
-                "mcp".to_string(),
-                "add".to_string(),
-                "--scope".to_string(),
-                "user".to_string(),
-                "weftleaf".to_string(),
-                "--".to_string(),
-                shell_quote_arg(exe),
-            ];
-            for arg in &args {
-                parts.push(shell_quote_arg(arg));
-            }
-            parts.join(" ")
-        }
-        AiClientPreset::Cursor | AiClientPreset::Generic => {
-            let args_json = args
-                .iter()
-                .map(|a| format!("\"{}\"", escape_quoted(a)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "{{\n  \"mcpServers\": {{\n    \"weftleaf\": {{\n      \"command\": \"{}\",\n      \"args\": [{args_json}]\n    }}\n  }}\n}}\n",
-                escape_quoted(exe)
-            )
-        }
-    }
+    build_standard_mcp_config(cli_exe_path, client_slug, profile_dir).to_mcp_servers_json()
+}
+
+/// Renders the standard MCP JSON configuration snippet for an AI client.
+/// All external clients connect via the standard MCP `stdio` protocol regardless of legacy preset.
+pub fn format_client_mcp_snippet(
+    _preset: AiClientPreset,
+    cli_exe_path: &str,
+    client_slug: &str,
+    profile_dir: Option<&str>,
+) -> String {
+    format_standard_mcp_json(cli_exe_path, client_slug, profile_dir)
 }
 
 #[cfg(test)]
@@ -1806,34 +1823,39 @@ mod tests {
     }
 
     #[test]
-    fn client_snippets_contain_no_raw_token_and_match_presets() {
-        let codex = format_client_mcp_snippet(
-            AiClientPreset::Codex,
-            r"C:\Tools\weftleaf-cli.exe",
-            "codex",
-            None,
-        );
-        assert!(codex.contains("[mcp_servers.weftleaf]"));
-        assert!(codex.contains("\"--client\", \"codex\""));
-        assert!(!codex.contains("--token"));
+    fn standard_mcp_config_and_snippets_contain_no_raw_token() {
+        let cfg = build_standard_mcp_config(r"C:\Tools\weftleaf-cli.exe", "mcp-client", None);
+        assert_eq!(cfg.server_name, "weftleaf");
+        assert_eq!(cfg.transport, "stdio");
+        assert_eq!(cfg.command, r"C:\Tools\weftleaf-cli.exe");
+        assert_eq!(cfg.args, vec!["mcp", "serve", "--client", "mcp-client"]);
+        assert_eq!(cfg.args_cli_string(), "mcp serve --client mcp-client");
 
-        let claude = format_client_mcp_snippet(
-            AiClientPreset::ClaudeCode,
-            r"C:\Tools\weftleaf-cli.exe",
-            "claude-code",
-            None,
+        let json_str = cfg.to_mcp_servers_json();
+        assert!(json_str.contains("\"mcpServers\""));
+        assert!(json_str.contains("\"weftleaf\""));
+        assert!(json_str.contains("C:\\\\Tools\\\\weftleaf-cli.exe"));
+        assert!(json_str.contains("\"--client\", \"mcp-client\""));
+        assert!(!json_str.contains("--token"));
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid MCP JSON");
+        assert_eq!(
+            parsed["mcpServers"]["weftleaf"]["command"],
+            r"C:\Tools\weftleaf-cli.exe"
         );
-        assert!(claude.starts_with("claude mcp add --scope user weftleaf -- "));
-        assert!(claude.contains("--client claude-code"));
 
-        let cursor = format_client_mcp_snippet(
-            AiClientPreset::Cursor,
-            r"C:\Tools\weftleaf-cli.exe",
-            "cursor",
-            Some(r"E:\prof"),
-        );
-        assert!(cursor.contains("\"mcpServers\""));
-        assert!(cursor.contains("\"--profile-dir\""));
-        assert!(cursor.contains("\"--client\", \"cursor\""));
+        // Legacy presets all map to the unified standard MCP JSON format.
+        for preset in AiClientPreset::ALL {
+            let snippet = format_client_mcp_snippet(
+                preset,
+                r"C:\Tools\weftleaf-cli.exe",
+                "codex",
+                Some(r"E:\my prof"),
+            );
+            assert!(snippet.contains("\"mcpServers\""));
+            assert!(snippet.contains("\"--profile-dir\", \"E:\\\\my prof\""));
+            assert!(snippet.contains("\"--client\", \"codex\""));
+            assert!(!snippet.contains("--token"));
+            assert!(serde_json::from_str::<serde_json::Value>(&snippet).is_ok());
+        }
     }
 }

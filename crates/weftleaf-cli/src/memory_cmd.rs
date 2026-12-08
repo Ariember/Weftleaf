@@ -11,7 +11,7 @@ use weftleaf_core::{
     CreateVaultRequest, ForgetMemoryRequest, ListMemoriesRequest, ListMemoryEntriesRequest,
     MemoryId, MemoryScope, MoveMemoryRequest, ProjectId, ReadMemoryRequest, RememberRequest,
     ResolveSessionProjectRequest, SetMemoryProtectedRequest, UpdateMemoryRequest, VaultId,
-    VaultKind, format_client_mcp_snippet, normalize_client_slug,
+    VaultKind, build_standard_mcp_config, normalize_client_slug,
 };
 use weftleaf_protocol::{ClientKind, ProfilePaths, ensure_daemon_with_client};
 
@@ -46,9 +46,10 @@ pub enum VaultCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ClientCommands {
-    /// Add a revocable AI client (`codex`, `claude-code`, `cursor`, `generic`) and print its single MCP config snippet.
+    /// Add a revocable external MCP client and print its standard MCP (stdio) JSON config.
     Add {
-        #[arg(long, default_value = "codex")]
+        /// Legacy preset flag kept for backward compatibility (defaults to standard `generic`).
+        #[arg(long, default_value = "generic")]
         preset: String,
         #[arg(long)]
         name: Option<String>,
@@ -354,29 +355,27 @@ pub async fn run_client_cmd(profile: &ProfilePaths, action: ClientCommands) -> E
                         .ok()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "weftleaf-cli".to_string());
-                    let snippet = format_client_mcp_snippet(
-                        created.client.preset,
+                    let custom_profile = detect_custom_profile_arg(&profile.profile_dir);
+                    let mcp_config = build_standard_mcp_config(
                         &cli_exe,
                         &created.client.slug,
-                        None,
+                        custom_profile.as_deref(),
                     );
+                    let snippet = mcp_config.to_mcp_servers_json();
                     if json {
                         return print_json_result(serde_json::to_string_pretty(
                             &serde_json::json!({
                                 "client": created.client,
+                                "mcp_config": mcp_config,
                                 "snippet": snippet,
                             }),
                         ));
                     }
                     println!(
-                        "Added AI client `{}` ({}) [slug: {}]",
+                        "Added MCP client `{}` ({}) [slug: {}]",
                         created.client.display_name, created.client.client_id, created.client.slug
                     );
-                    println!(
-                        "\n{}:\n{}",
-                        created.client.preset.snippet_label_zh(),
-                        snippet
-                    );
+                    println!("\n标准 MCP 配置 (stdio):\n{snippet}");
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -1088,5 +1087,25 @@ pub async fn run_agent_cmd(
                 }
             }
         }
+    }
+}
+
+fn detect_custom_profile_arg(current_profile_dir: &std::path::Path) -> Option<String> {
+    let default_paths = ProfilePaths::resolve(None).ok()?;
+    let cur = current_profile_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let def = default_paths
+        .profile_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if cur == def {
+        None
+    } else {
+        Some(current_profile_dir.to_string_lossy().into_owned())
     }
 }

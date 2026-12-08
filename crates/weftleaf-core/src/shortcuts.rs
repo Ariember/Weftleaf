@@ -122,6 +122,33 @@ impl ShortcutSettings {
         Ok(canonical)
     }
 
+    /// Replaces one existing keystroke on `command_id` with a new canonical keystroke.
+    pub fn replace_binding(
+        &mut self,
+        command_id: &str,
+        defaults: &[&str],
+        old_keystroke: &str,
+        new_raw_keystroke: &str,
+    ) -> Result<String, &'static str> {
+        let canonical = canonicalize_keystroke(new_raw_keystroke).ok_or("不支持的按键组合")?;
+        if !is_safe_assignable_keystroke(&canonical) {
+            return Err("请使用 Ctrl / Alt / Win 组合键，或使用 F1–F12 功能键");
+        }
+        let target =
+            canonicalize_keystroke(old_keystroke).unwrap_or_else(|| old_keystroke.to_string());
+        let mut current = self.effective_bindings(command_id, defaults);
+        if let Some(slot) = current.iter_mut().find(|existing| **existing == target) {
+            *slot = canonical.clone();
+        } else if !current.iter().any(|existing| existing == &canonical) {
+            if current.len() >= SHORTCUT_MAX_BINDINGS_PER_COMMAND {
+                return Err("单个命令最多绑定 4 组快捷键");
+            }
+            current.push(canonical.clone());
+        }
+        self.set_command_bindings(command_id, defaults, current);
+        Ok(canonical)
+    }
+
     /// Removes one keystroke from `command_id`.
     pub fn remove_binding(&mut self, command_id: &str, defaults: &[&str], keystroke: &str) {
         let target = canonicalize_keystroke(keystroke).unwrap_or_else(|| keystroke.to_string());
@@ -538,5 +565,39 @@ mod tests {
             settings.overrides.get("unbound_cmd").unwrap(),
             &Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn replace_binding_updates_in_place_and_auto_cleans_defaults() {
+        let mut settings = ShortcutSettings::default();
+        let defaults = &["ctrl-p", "ctrl-k"];
+
+        // Replace first binding in place while keeping the second binding intact
+        settings
+            .replace_binding("quick_open", defaults, "ctrl-p", "ctrl-j")
+            .unwrap();
+        assert!(settings.is_customized("quick_open", defaults));
+        assert_eq!(
+            settings.effective_bindings("quick_open", defaults),
+            vec!["ctrl-j", "ctrl-k"]
+        );
+
+        // Reject unsafe keystroke without mutating current bindings
+        assert!(
+            settings
+                .replace_binding("quick_open", defaults, "ctrl-j", "a")
+                .is_err()
+        );
+        assert_eq!(
+            settings.effective_bindings("quick_open", defaults),
+            vec!["ctrl-j", "ctrl-k"]
+        );
+
+        // Replacing back to original default automatically drops the override entry
+        settings
+            .replace_binding("quick_open", defaults, "ctrl-j", "ctrl-p")
+            .unwrap();
+        assert!(!settings.is_customized("quick_open", defaults));
+        assert!(!settings.overrides.contains_key("quick_open"));
     }
 }

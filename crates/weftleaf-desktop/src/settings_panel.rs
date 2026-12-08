@@ -26,9 +26,8 @@ use weftleaf_core::{
     AUTO_SAVE_DELAY_MS_MIN, AutoUpdateMode, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN,
     EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN,
     IndexState, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX,
-    PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN,
-    SHORTCUT_MAX_BINDINGS_PER_COMMAND, ShortcutSettings, UI_ZOOM_MAX, UI_ZOOM_MIN,
-    UpdateDownloadSource, UserConfig, format_keystroke_compact, format_keystroke_display,
+    PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, ShortcutSettings,
+    UI_ZOOM_MAX, UI_ZOOM_MIN, UpdateDownloadSource, UserConfig, format_keystroke_compact, format_keystroke_display,
     format_relative_check_time, format_transfer_bytes,
 };
 use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView};
@@ -233,6 +232,7 @@ pub struct SettingsViewState {
     pub inbox_folder_input: Entity<InputState>,
     pub shortcut_filter_mode: ShortcutFilterMode,
     pub shortcut_recording_command: Option<&'static str>,
+    pub shortcut_recording_replace_chord: Option<String>,
     pub shortcut_hotkey_filter_listening: bool,
     pub shortcut_hotkey_filter_chord: Option<String>,
     pub shortcut_feedback_error: Option<String>,
@@ -598,6 +598,7 @@ impl SettingsViewState {
             inbox_folder_input,
             shortcut_filter_mode: ShortcutFilterMode::All,
             shortcut_recording_command: None,
+            shortcut_recording_replace_chord: None,
             shortcut_hotkey_filter_listening: false,
             shortcut_hotkey_filter_chord: None,
             shortcut_feedback_error: None,
@@ -664,6 +665,7 @@ impl SettingsViewState {
 
     pub fn cancel_shortcut_listening(&mut self) {
         self.shortcut_recording_command = None;
+        self.shortcut_recording_replace_chord = None;
         self.shortcut_hotkey_filter_listening = false;
         self.shortcut_feedback_error = None;
     }
@@ -2691,15 +2693,20 @@ impl WeftleafApp {
     pub(crate) fn start_recording_shortcut(
         &mut self,
         command_id: &'static str,
+        replace_chord: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.settings.shortcut_hotkey_filter_listening = false;
         self.settings.shortcut_feedback_error = None;
-        if self.settings.shortcut_recording_command == Some(command_id) {
+        if self.settings.shortcut_recording_command == Some(command_id)
+            && self.settings.shortcut_recording_replace_chord == replace_chord
+        {
             self.settings.shortcut_recording_command = None;
+            self.settings.shortcut_recording_replace_chord = None;
         } else {
             self.settings.shortcut_recording_command = Some(command_id);
+            self.settings.shortcut_recording_replace_chord = replace_chord;
             window.focus(&self.focus_handle, cx);
         }
         cx.notify();
@@ -2711,6 +2718,7 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.shortcut_recording_command = None;
+        self.settings.shortcut_recording_replace_chord = None;
         self.settings.shortcut_feedback_error = None;
         if self.settings.shortcut_hotkey_filter_listening {
             self.settings.shortcut_hotkey_filter_listening = false;
@@ -2820,16 +2828,28 @@ impl WeftleafApp {
         if let Some(cmd_id) = self.settings.shortcut_recording_command {
             let Some(meta) = find_command_meta(cmd_id) else {
                 self.settings.shortcut_recording_command = None;
+                self.settings.shortcut_recording_replace_chord = None;
                 cx.notify();
                 return true;
             };
-            match self
-                .user_config
-                .shortcuts
-                .add_binding(meta.id, meta.default_bindings, &canonical)
+            let result = if let Some(old_chord) =
+                self.settings.shortcut_recording_replace_chord.as_deref()
             {
+                self.user_config.shortcuts.replace_binding(
+                    meta.id,
+                    meta.default_bindings,
+                    old_chord,
+                    &canonical,
+                )
+            } else {
+                self.user_config
+                    .shortcuts
+                    .add_binding(meta.id, meta.default_bindings, &canonical)
+            };
+            match result {
                 Ok(_) => {
                     self.settings.shortcut_recording_command = None;
+                    self.settings.shortcut_recording_replace_chord = None;
                     self.settings.shortcut_feedback_error = None;
                     apply_keybindings(&self.user_config.shortcuts, cx);
                     self.persist_user_config(cx);
@@ -3232,7 +3252,6 @@ impl WeftleafApp {
                 let effective = shortcuts.effective_bindings(cmd.id, cmd.default_bindings);
                 let is_customized = shortcuts.is_customized(cmd.id, cmd.default_bindings);
                 let is_recording = recording_cmd == Some(cmd_id);
-                let can_add_more = effective.len() < SHORTCUT_MAX_BINDINGS_PER_COMMAND;
 
                 // Right-side binding pills & action controls
                 let mut right_controls = div()
@@ -3290,7 +3309,7 @@ impl WeftleafApp {
                                 .cursor_pointer()
                                 .hover(move |s| s.border_color(p.accent).text_color(p.accent))
                                 .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.start_recording_shortcut(cmd_id, window, cx);
+                                    view.start_recording_shortcut(cmd_id, None, window, cx);
                                 }))
                                 .child("未设置"),
                         );
@@ -3334,6 +3353,7 @@ impl WeftleafApp {
                             } else {
                                 p.text_primary
                             };
+                            let chord_for_edit = chord.clone();
                             let chord_for_remove = chord.clone();
 
                             right_controls = right_controls.child(
@@ -3352,9 +3372,23 @@ impl WeftleafApp {
                                     .when(!shortcuts_enabled, |el| el.opacity(0.55))
                                     .child(
                                         div()
+                                            .id(("shortcut-edit", idx * 8 + b_idx))
                                             .text_size(ui_rem(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pill_fg)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.text_color(p.accent))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("点击修改快捷键").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.start_recording_shortcut(
+                                                    cmd_id,
+                                                    Some(chord_for_edit.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
                                             .child(format_keystroke_display(chord)),
                                     )
                                     .child(
@@ -3388,21 +3422,6 @@ impl WeftleafApp {
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
                                     view.reset_single_shortcut(cmd_id, cx);
-                                },
-                            )),
-                        );
-                    }
-
-                    if can_add_more {
-                        right_controls = right_controls.child(
-                            status_bar_icon_button(
-                                ("shortcut-add", idx),
-                                WeftleafIcon::Plus,
-                                "自定义 / 添加快捷键",
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.start_recording_shortcut(cmd_id, window, cx);
                                 },
                             )),
                         );

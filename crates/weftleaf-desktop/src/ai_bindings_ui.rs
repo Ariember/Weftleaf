@@ -22,8 +22,7 @@ use gpui_kit::{
 use weftleaf_core::{
     AiClientPreset, AiClientStatus, AiClientSummary, ClientId, ConfigureMemoryStorageRequest,
     CreateAiClientRequest, MemoryStorageStatus, ProjectSummary, StandardMcpServerConfig,
-    VaultSummary, WEFTLEAF_USER_PROMPT_HINT, build_standard_mcp_config, format_standard_mcp_json,
-    normalize_client_slug,
+    VaultSummary, build_standard_mcp_config, format_standard_mcp_json, normalize_client_slug,
 };
 use weftleaf_markdown::{MarkdownTheme, highlight_code};
 use weftleaf_protocol::ProfilePaths;
@@ -704,60 +703,6 @@ impl WeftleafApp {
                                     view.submit_create_ai_client(window, cx);
                                 })),
                         ),
-                )
-                .into_any_element(),
-        );
-
-        // Optional single-line user-level prompt hint
-        rows.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .px(px(20.0))
-                .py(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(ui_rem(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_primary)
-                                .child(
-                                    "可选 · 客户端全局提示词（贴入用户级指令即可，无需逐仓库配置）",
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(ui_rem(11.5))
-                                .text_color(p.text_secondary)
-                                .child(WEFTLEAF_USER_PROMPT_HINT),
-                        ),
-                )
-                .child(
-                    labeled_icon_button(
-                        "copy-user-prompt-hint-btn",
-                        WeftleafIcon::Copy,
-                        "复制提示词",
-                        14.0,
-                        false,
-                    )
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.copy_ai_snippet(
-                            WEFTLEAF_USER_PROMPT_HINT.to_string(),
-                            "客户端全局提示词",
-                            cx,
-                        );
-                    })),
                 )
                 .into_any_element(),
         );

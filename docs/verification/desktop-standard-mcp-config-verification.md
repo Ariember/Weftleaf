@@ -12,7 +12,7 @@
 2. **CLI 接入输出收口（`weftleaf-cli`）**
    - `crates/weftleaf-cli/src/memory_cmd.rs` 的 `client add` 默认使用标准 `generic` 预设，在 `--json` 模式下同时返回 `mcp_config`（结构化对象）与 `snippet`（标准 MCP JSON），在文本模式下直接打印标准 `mcpServers` JSON，并保留自定义 `--profile-dir` 透传。
 3. **桌面端设置面板直接展示结构化 MCP 配置（`weftleaf-desktop`）**
-   - 移除 `crates/weftleaf-desktop/src/ai_bindings_ui.rs` 中「添加 AI 客户端」的 4 个 harness 预设按钮（Codex / Claude Code / Cursor / 通用 MCP 客户端），新增客户端默认创建标准 MCP 客户端（填写名称时自动推导安全 ASCII slug，留空默认 `MCP 客户端` / `mcp-client`）。
+   - 移除 `crates/weftleaf-desktop/src/ai_bindings_ui.rs` 中「添加 AI 客户端」的 4 个 harness 预设按钮（Codex / Claude Code / Cursor / 通用 MCP 客户端）以及底部冗余的「可选 · 客户端全局提示词」条目（MCP `initialize` 握手已自带服务端 `instructions`），新增客户端默认创建标准 MCP 客户端（填写名称时自动推导安全 ASCII slug，留空默认 `MCP 客户端` / `mcp-client`）。
    - 在「外部 AI 客户端（标准 MCP）」卡片中，活跃客户端默认自动展开（支持多客户端切换展开/收起），直接在卡片内展示：
      - 结构化字段行：`transport: stdio`、`server: weftleaf`、`command`、`args`（每项配独立一键复制按钮）；
      - 语法高亮且支持横向滚动的「标准 MCP 配置（JSON）」代码块（`mcpServers` 格式）与一键复制按钮。

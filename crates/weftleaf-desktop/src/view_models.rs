@@ -363,16 +363,21 @@ impl FilePreviewSession {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
+    /// Read-only rendered view: always stays rendered; text is selectable and copyable, never editable.
+    Reading,
     #[default]
+    /// Raw Markdown source editor (centered reading measure).
     Source,
+    /// Live preview: rendered view with in-place click-to-edit (Obsidian-style "实时阅览").
     Preview,
 }
 
 impl ViewMode {
-    pub const ALL: &'static [Self] = &[Self::Source, Self::Preview];
+    pub const ALL: &'static [Self] = &[Self::Reading, Self::Preview, Self::Source];
 
     pub fn from_config_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "reading" => Self::Reading,
             "preview" => Self::Preview,
             _ => Self::Source,
         }
@@ -380,36 +385,80 @@ impl ViewMode {
 
     pub fn as_config_str(self) -> &'static str {
         match self {
+            Self::Reading => "reading",
             Self::Source => "source",
             Self::Preview => "preview",
         }
     }
 
-    pub fn toggle(self) -> Self {
+    /// Whether this mode renders Markdown via `MarkdownView` (both Reading and Live Preview).
+    pub fn is_rendered(self) -> bool {
+        matches!(self, Self::Reading | Self::Preview)
+    }
+
+    /// Whether this mode is read-only rendered Reading view.
+    pub fn is_reading(self) -> bool {
+        matches!(self, Self::Reading)
+    }
+
+    /// Whether this mode is editable rendered Live Preview.
+    pub fn is_editable_preview(self) -> bool {
+        matches!(self, Self::Preview)
+    }
+
+    /// Whether this mode is raw Markdown source editing.
+    pub fn is_source(self) -> bool {
+        matches!(self, Self::Source)
+    }
+
+    /// Toggles editability while staying rendered (main header button & `Ctrl+Shift+V`):
+    /// - `Reading` <-> `Preview` (always stays rendered)
+    /// - `Source` -> `Reading`
+    pub fn toggle_editable(self) -> Self {
         match self {
-            Self::Source => Self::Preview,
-            Self::Preview => Self::Source,
+            Self::Reading => Self::Preview,
+            Self::Preview | Self::Source => Self::Reading,
         }
     }
 
-    pub fn toggle_tooltip(self) -> &'static str {
+    /// Icon shown on the top-right note header toggle button (represents the target action,
+    /// matching Obsidian: pencil when in Reading view, book when in Live Preview or Source mode).
+    pub fn header_toggle_icon(self) -> WeftleafIcon {
         match self {
-            Self::Source => "当前：源码 · 点击切换到预览 (Ctrl+Shift+V)",
-            Self::Preview => "当前：预览 · 点击切换到源码 (Ctrl+Shift+V)",
+            Self::Reading => WeftleafIcon::PenLine,
+            Self::Preview | Self::Source => WeftleafIcon::BookOpen,
+        }
+    }
+
+    pub fn header_toggle_tooltip(self) -> &'static str {
+        match self {
+            Self::Reading => "当前：阅读视图（仅可复制）· 点击切换到编辑模式 (Ctrl+Shift+V)",
+            Self::Preview => "当前：实时阅览（可编辑）· 点击切换到阅读视图 (Ctrl+Shift+V)",
+            Self::Source => "当前：源码模式 · 点击切换到阅读视图 (Ctrl+Shift+V)",
+        }
+    }
+
+    pub fn status_bar_tooltip(self) -> &'static str {
+        match self {
+            Self::Reading => "当前：阅读视图 · 点击切换视图模式",
+            Self::Preview => "当前：实时阅览 · 点击切换视图模式",
+            Self::Source => "当前：源码模式 · 点击切换视图模式",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Source => "源码",
-            Self::Preview => "预览",
+            Self::Reading => "阅读视图",
+            Self::Source => "源码模式",
+            Self::Preview => "实时阅览",
         }
     }
 
     pub fn icon(self) -> WeftleafIcon {
         match self {
-            Self::Source => WeftleafIcon::PenLine,
-            Self::Preview => WeftleafIcon::Eye,
+            Self::Reading => WeftleafIcon::BookOpen,
+            Self::Source => WeftleafIcon::Code,
+            Self::Preview => WeftleafIcon::PenLine,
         }
     }
 }
@@ -1533,12 +1582,27 @@ mod tests {
     }
 
     #[test]
-    fn view_mode_toggle_and_icons_cover_source_and_preview() {
-        assert_eq!(ViewMode::ALL, &[ViewMode::Source, ViewMode::Preview]);
-        assert_eq!(ViewMode::Source.icon(), WeftleafIcon::PenLine);
-        assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::Eye);
-        assert_eq!(ViewMode::Source.toggle(), ViewMode::Preview);
-        assert_eq!(ViewMode::Preview.toggle(), ViewMode::Source);
+    fn view_mode_toggle_and_icons_cover_reading_preview_and_source() {
+        assert_eq!(
+            ViewMode::ALL,
+            &[ViewMode::Reading, ViewMode::Preview, ViewMode::Source]
+        );
+        assert_eq!(ViewMode::Reading.icon(), WeftleafIcon::BookOpen);
+        assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::PenLine);
+        assert_eq!(ViewMode::Source.icon(), WeftleafIcon::Code);
+
+        assert_eq!(ViewMode::Reading.toggle_editable(), ViewMode::Preview);
+        assert_eq!(ViewMode::Preview.toggle_editable(), ViewMode::Reading);
+        assert_eq!(ViewMode::Source.toggle_editable(), ViewMode::Reading);
+        assert_eq!(ViewMode::Reading.header_toggle_icon(), WeftleafIcon::PenLine);
+        assert_eq!(ViewMode::Preview.header_toggle_icon(), WeftleafIcon::BookOpen);
+        assert_eq!(ViewMode::Source.header_toggle_icon(), WeftleafIcon::BookOpen);
+
+        assert!(ViewMode::Reading.is_rendered() && ViewMode::Reading.is_reading());
+        assert!(ViewMode::Preview.is_rendered() && ViewMode::Preview.is_editable_preview());
+        assert!(!ViewMode::Source.is_rendered() && ViewMode::Source.is_source());
+
+        assert_eq!(ViewMode::from_config_str("reading"), ViewMode::Reading);
         assert_eq!(ViewMode::from_config_str("preview"), ViewMode::Preview);
         assert_eq!(ViewMode::from_config_str("source"), ViewMode::Source);
         assert_eq!(ViewMode::from_config_str("split"), ViewMode::Source);

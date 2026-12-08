@@ -23,6 +23,7 @@ use crate::inline_flow::{
 };
 use crate::parser::{Inline, SourceSpan, TableAlign};
 use crate::render::{BlockActivateCallback, BlockActivation};
+use crate::selection::MarkdownSelectionController;
 use crate::text_shaper::TextShaper;
 use crate::theme::{MarkdownTheme, radius};
 
@@ -137,6 +138,7 @@ pub(crate) struct MarkdownTableView {
     pub rows: Vec<Vec<TableCellSpec>>,
     pub inline_math_click: bool,
     pub on_block_activate: Option<BlockActivateCallback>,
+    pub selection: Option<MarkdownSelectionController>,
 }
 
 impl MarkdownTableView {
@@ -263,6 +265,7 @@ impl RenderOnce for MarkdownTableView {
                     } else {
                         let align =
                             to_flow_align(self.alignments.get(c_idx).copied().unwrap_or_default());
+                        let is_last_col = c_idx + 1 == col_widths.len();
                         let flow = InlineFlowElement::new(
                             ("md-th", cell.cell_id),
                             &cell.inlines,
@@ -274,7 +277,9 @@ impl RenderOnce for MarkdownTableView {
                         )
                         .with_align(align)
                         .with_line_height(1.45)
-                        .with_inline_math_click(inline_math_click);
+                        .with_inline_math_click(inline_math_click)
+                        .with_selection(self.selection.clone())
+                        .with_separator_after(if is_last_col { "\n" } else { "\t" });
                         cdiv = cdiv.child(flow);
                         if top_level
                             && let (Some(cs), Some(on_act)) =
@@ -338,6 +343,7 @@ impl RenderOnce for MarkdownTableView {
                     } else {
                         let align =
                             to_flow_align(self.alignments.get(c_idx).copied().unwrap_or_default());
+                        let is_last_col = c_idx + 1 == col_widths.len();
                         let flow = InlineFlowElement::new(
                             ("md-td", cell.cell_id),
                             &cell.inlines,
@@ -349,7 +355,9 @@ impl RenderOnce for MarkdownTableView {
                         )
                         .with_align(align)
                         .with_line_height(1.5)
-                        .with_inline_math_click(inline_math_click);
+                        .with_inline_math_click(inline_math_click)
+                        .with_selection(self.selection.clone())
+                        .with_separator_after(if is_last_col { "\n" } else { "\t" });
                         cdiv = cdiv.child(flow);
                         if top_level
                             && let (Some(cs), Some(on_act)) =

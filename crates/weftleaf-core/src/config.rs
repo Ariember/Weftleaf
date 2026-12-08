@@ -325,6 +325,7 @@ impl UserConfig {
         };
 
         self.default_view_mode = match self.default_view_mode.trim().to_ascii_lowercase().as_str() {
+            "reading" => "reading".to_string(),
             "preview" => "preview".to_string(),
             _ => "source".to_string(),
         };
@@ -688,6 +689,14 @@ mod tests {
         assert_eq!(cfg.update_download_source, "auto");
         assert_eq!(cfg.window_width, None);
         assert_eq!(cfg.window_height, None);
+
+        // `reading` view mode is preserved cleanly in lowercase.
+        let mut reading = UserConfig {
+            default_view_mode: "READING".to_string(),
+            ..UserConfig::default()
+        };
+        reading.sanitize();
+        assert_eq!(reading.default_view_mode, "reading");
 
         // Legacy `split` view mode falls back cleanly to `source`.
         let mut legacy = UserConfig {

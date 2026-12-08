@@ -7,7 +7,9 @@
 
 use gpui_kit::{App, BorrowAppContext as _, Global, ScrollHandle, WeakEntity};
 use weftleaf_core::NoteMetadata;
-use weftleaf_markdown::{MarkdownScrollController, MermaidDisplayMode};
+use weftleaf_markdown::{
+    MarkdownScrollController, MarkdownSelectionController, MermaidDisplayMode,
+};
 
 use crate::canvas_state::CanvasSession;
 use crate::preview::PreviewCache;
@@ -332,6 +334,7 @@ pub struct PaneState {
     pub file_preview: Option<FilePreviewSession>,
     pub preview_loading: bool,
     pub preview_scroll: MarkdownScrollController,
+    pub preview_selection: MarkdownSelectionController,
     pub preview_cache: PreviewCache,
     pub source_mirror_scroll: ScrollHandle,
     pub note_metadata: Option<NoteMetadata>,
@@ -352,6 +355,7 @@ impl PaneState {
             file_preview: None,
             preview_loading: false,
             preview_scroll: MarkdownScrollController::new(),
+            preview_selection: MarkdownSelectionController::new(),
             preview_cache: PreviewCache::default(),
             source_mirror_scroll: ScrollHandle::new(),
             note_metadata: None,

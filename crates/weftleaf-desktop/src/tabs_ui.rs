@@ -783,7 +783,7 @@ impl WeftleafApp {
         if replace_mode && session.is_readonly() {
             return;
         }
-        if self.view_mode == ViewMode::Preview {
+        if self.view_mode.is_rendered() {
             self.set_view_mode(ViewMode::Source, window, cx);
         }
         self.editor.open_search(replace_mode, window, cx);
@@ -1980,12 +1980,12 @@ impl WeftleafApp {
             popup = popup.item(
                 PopupMenuItem::new("阅读视图")
                     .icon(sized_icon(WeftleafIcon::BookOpen, 14.0))
-                    .checked(state.is_note && state.view_mode == ViewMode::Preview)
+                    .checked(state.is_note && state.view_mode == ViewMode::Reading)
                     .disabled(!state.is_note)
                     .on_click(move |_, window, cx| {
                         let _ = app.update(cx, |view, cx| {
                             view.activate_pane(pane_id, window, cx);
-                            view.set_tab_view_mode(tab_id, ViewMode::Preview, window, cx);
+                            view.set_tab_view_mode(tab_id, ViewMode::Reading, window, cx);
                         });
                     }),
             );
@@ -2001,6 +2001,21 @@ impl WeftleafApp {
                         let _ = app.update(cx, |view, cx| {
                             view.activate_pane(pane_id, window, cx);
                             view.set_tab_view_mode(tab_id, ViewMode::Source, window, cx);
+                        });
+                    }),
+            );
+        }
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("实时阅览")
+                    .icon(sized_icon(WeftleafIcon::PenLine, 14.0))
+                    .checked(state.is_note && state.view_mode == ViewMode::Preview)
+                    .disabled(!state.is_note)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
+                            view.set_tab_view_mode(tab_id, ViewMode::Preview, window, cx);
                         });
                     }),
             );
@@ -2816,7 +2831,7 @@ impl WeftleafApp {
         let p = self.palette;
         let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
         let mode = self.view_mode;
-        let next_mode = mode.toggle();
+        let next_mode = mode.toggle_editable();
         let app_for_more = cx.entity().downgrade();
 
         let full_path_tip: SharedString = session.relative_path.clone().into();
@@ -3005,8 +3020,8 @@ impl WeftleafApp {
                             .child(
                                 compact_icon_button(
                                     "note-view-mode",
-                                    next_mode.icon(),
-                                    mode.toggle_tooltip(),
+                                    mode.header_toggle_icon(),
+                                    mode.header_toggle_tooltip(),
                                 )
                                 .on_click(cx.listener(
                                     move |view, _, window, cx| {

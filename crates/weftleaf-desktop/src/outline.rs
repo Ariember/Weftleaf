@@ -222,7 +222,7 @@ impl WeftleafApp {
         let cursor_line = self.editor.cursor_line(cx);
         match self.view_mode {
             ViewMode::Source => active_heading_for_line(headings, cursor_line),
-            ViewMode::Preview => self
+            ViewMode::Reading | ViewMode::Preview => self
                 .preview_scroll
                 .active_heading_index()
                 .filter(|&idx| idx < headings.len())

@@ -37,6 +37,7 @@ pub mod parser;
 pub mod pdf;
 pub mod render;
 pub mod scroll;
+pub mod selection;
 pub mod syntax;
 mod table;
 pub(crate) mod text_shaper;
@@ -65,5 +66,6 @@ pub use pdf::{
 };
 pub use render::{BlockActivation, ImageRenderRequest, MarkdownView};
 pub use scroll::MarkdownScrollController;
+pub use selection::MarkdownSelectionController;
 pub use syntax::{HighlightedLine, Language, TokenKind, highlight_code};
 pub use theme::{CalloutColors, CalloutKind, MarkdownTheme, MathTheme, MermaidTheme, SyntaxTheme};

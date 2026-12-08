@@ -79,6 +79,7 @@ pub struct MarkdownView<'a> {
     document_title: Option<String>,
     document_title_element: Option<AnyElement>,
     on_title_activate: Option<TitleActivateCallback>,
+    on_add_property: Option<TitleActivateCallback>,
     show_frontmatter: bool,
     compact_padding: bool,
     mermaid_scope: u64,
@@ -110,6 +111,7 @@ impl<'a> MarkdownView<'a> {
             document_title: None,
             document_title_element: None,
             on_title_activate: None,
+            on_add_property: None,
             show_frontmatter: true,
             compact_padding: false,
             mermaid_scope: 0,
@@ -148,6 +150,12 @@ impl<'a> MarkdownView<'a> {
     /// Invoked when the user clicks the rendered top-level note title to edit it inline.
     pub fn on_title_activate(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_title_activate = Some(Rc::new(handler));
+        self
+    }
+
+    /// Invoked when the user clicks the "+ 添加属性" action on the frontmatter panel header.
+    pub fn on_add_property(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_add_property = Some(Rc::new(handler));
         self
     }
 
@@ -404,6 +412,43 @@ impl<'a> MarkdownView<'a> {
 
         *id_counter += 1;
         let fm_id = *id_counter;
+        let on_add_property = self.on_add_property.clone();
+        let hover_bg = t.alias_chip_hover;
+        let mut header_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .mb(px(3.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.property_label)
+                    .child("笔记属性"),
+            );
+        if let Some(cb) = on_add_property {
+            header_row = header_row.child(
+                div()
+                    .id(("md-fm-add-prop", fm_id))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(radius::SM)
+                    .text_size(px(12.0))
+                    .text_color(t.property_label)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cb(window, cx);
+                    })
+                    .child("+ 添加属性"),
+            );
+        }
+
         let mut panel = div()
             .id(("md-frontmatter", fm_id))
             .flex()
@@ -414,14 +459,7 @@ impl<'a> MarkdownView<'a> {
             .mb(px(6.0))
             .border_b_1()
             .border_color(t.border_subtle)
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.property_label)
-                    .mb(px(3.0))
-                    .child("笔记属性"),
-            );
+            .child(header_row);
 
         for prop in &fm.properties {
             let key_lower = prop.key.to_ascii_lowercase();

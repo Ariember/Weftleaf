@@ -5,6 +5,7 @@ pub mod config;
 pub mod document;
 pub mod error;
 pub mod file_preview;
+pub mod frontmatter;
 pub mod index;
 #[cfg(feature = "markdown-parser")]
 pub mod markdown;
@@ -62,6 +63,12 @@ pub use file_preview::{
     is_image_path, is_markdown_path, language_label_for_path, mime_hint_for_path,
     parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
     validate_image_dimensions,
+};
+pub use frontmatter::{
+    ExistingFrontmatterProperty, ExistingPropertyAction, ExistingPropertyShape, FrontmatterEdit,
+    MAX_PROPERTY_KEY_CHARS, NotePropertyValue, find_existing_frontmatter_property,
+    format_property_yaml_preview, format_yaml_text_scalar, parse_property_list_input,
+    plan_upsert_frontmatter_property, validate_property_key, validate_property_number,
 };
 pub use index::{
     BacklinkEntry, DEFAULT_GRAPH_MAX_NODES, DEFAULT_QUICK_OPEN_LIMIT, DEFAULT_SEARCH_LIMIT,

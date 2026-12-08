@@ -1,21 +1,112 @@
 //! Document operations and modal workflows for Move File, Merge Note, and Version History.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use gpui_kit::{Context, Window};
 use similar::{ChangeTag, TextDiff};
 use weftleaf_core::{
-    BufferRevision, CreateDocumentSnapshotRequest, MergeDocumentsRequest, MoveDocumentRequest,
-    OperationId, QuickOpenRequest, RestoreDocumentSnapshotRequest, SaveDocumentOutcome,
-    SnapshotId, VaultKind, is_markdown_path, validate_relative_folder_path,
+    BufferRevision, CreateDocumentSnapshotRequest, ExistingPropertyAction, LineEnding,
+    MergeDocumentsRequest, MoveDocumentRequest, NotePropertyValue, OperationId, QuickOpenRequest,
+    RestoreDocumentSnapshotRequest, SaveDocumentOutcome, SnapshotId, VaultKind, is_markdown_path,
+    parse_property_list_input, plan_upsert_frontmatter_property, validate_property_key,
+    validate_relative_folder_path,
 };
 
+use crate::tabs::TabId;
 use crate::view_models::{
-    ActiveOverlay, MergeNoteModalState, MoveDocumentModalState, SaveState,
-    VersionHistoryModalState, VersionHistoryViewMode, parent_dir,
+    ActiveOverlay, AddPropertyModalState, MergeNoteModalState, MoveDocumentModalState,
+    PropertyValueKind, SaveState, VersionHistoryModalState, VersionHistoryViewMode, parent_dir,
 };
 use crate::views::{WeftleafApp, display_note_name};
 
 /// Maximum diff lines materialized in the Version History comparison view to keep rendering smooth.
 const MAX_DIFF_LINES: usize = 1_500;
+
+/// Quick-pick preset for common YAML frontmatter note properties.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PropertyPreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: PropertyValueKind,
+    pub prefill_today: bool,
+}
+
+pub(crate) const PROPERTY_PRESETS: &[PropertyPreset] = &[
+    PropertyPreset {
+        key: "tags",
+        label: "tags (标签)",
+        kind: PropertyValueKind::List,
+        prefill_today: false,
+    },
+    PropertyPreset {
+        key: "aliases",
+        label: "aliases (别名)",
+        kind: PropertyValueKind::List,
+        prefill_today: false,
+    },
+    PropertyPreset {
+        key: "description",
+        label: "description (简介)",
+        kind: PropertyValueKind::Text,
+        prefill_today: false,
+    },
+    PropertyPreset {
+        key: "date",
+        label: "date (日期)",
+        kind: PropertyValueKind::Text,
+        prefill_today: true,
+    },
+    PropertyPreset {
+        key: "author",
+        label: "author (作者)",
+        kind: PropertyValueKind::Text,
+        prefill_today: false,
+    },
+    PropertyPreset {
+        key: "status",
+        label: "status (状态)",
+        kind: PropertyValueKind::Text,
+        prefill_today: false,
+    },
+];
+
+/// Formats current UTC date as `YYYY-MM-DD` without extra date dependencies.
+pub(crate) fn current_date_ymd() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Builds a typed [`NotePropertyValue`] from the modal inputs for preview or commit.
+pub(crate) fn build_note_property_value(
+    key: &str,
+    kind: PropertyValueKind,
+    raw_value: &str,
+    bool_value: bool,
+) -> NotePropertyValue {
+    match kind {
+        PropertyValueKind::Text => NotePropertyValue::Text(raw_value.trim().to_string()),
+        PropertyValueKind::List => {
+            let is_tags = matches!(key.trim().to_ascii_lowercase().as_str(), "tags" | "tag");
+            NotePropertyValue::List(parse_property_list_input(raw_value, is_tags))
+        }
+        PropertyValueKind::Boolean => NotePropertyValue::Boolean(bool_value),
+        PropertyValueKind::Number => NotePropertyValue::Number(raw_value.trim().to_string()),
+    }
+}
 
 /// Option presented inside the "将文件移动到..." folder picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1257,6 +1348,231 @@ impl WeftleafApp {
             });
         });
         self._file_op_task = Some(task);
+    }
+
+    // ── Add Note Property ("增加笔记属性") ──────────────────────────────────
+
+    pub(crate) fn open_add_property_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            self.info_notice = Some("请先打开一篇 Markdown 笔记后再添加属性".to_string());
+            cx.notify();
+            return;
+        };
+        if !is_markdown_path(&session.relative_path) {
+            self.info_notice = Some("仅 Markdown 笔记支持 YAML frontmatter 属性".to_string());
+            cx.notify();
+            return;
+        }
+        if session.is_readonly() {
+            self.info_notice = Some("当前笔记为只读状态，无法添加属性".to_string());
+            cx.notify();
+            return;
+        }
+
+        let relative_path = session.relative_path.clone();
+        self.dismiss_inline_block_edit();
+        self.vault_switcher_open = false;
+        self.active_overlay = Some(ActiveOverlay::AddProperty(AddPropertyModalState {
+            relative_path,
+            value_kind: PropertyValueKind::Text,
+            bool_value: true,
+            append_to_existing_list: true,
+            error: None,
+        }));
+        self.property_key_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.property_value_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_add_property_dialog_for_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(is_note) = self.tabs.get(tab_id).map(|t| t.target.is_note()) else {
+            return;
+        };
+        if !is_note {
+            return;
+        }
+        if self.tabs.active_id() != Some(tab_id) {
+            self.request_switch_tab(tab_id, window, cx);
+            if self.tabs.active_id() != Some(tab_id) {
+                return;
+            }
+        }
+        self.open_add_property_dialog(window, cx);
+    }
+
+    pub(crate) fn apply_property_preset(
+        &mut self,
+        preset: PropertyPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ActiveOverlay::AddProperty(state)) = self.active_overlay.as_mut() else {
+            return;
+        };
+        state.value_kind = preset.kind;
+        state.error = None;
+        self.property_key_input.update(cx, |input, cx| {
+            input.set_value(preset.key, window, cx);
+        });
+        if preset.prefill_today {
+            let today = current_date_ymd();
+            self.property_value_input.update(cx, |input, cx| {
+                if input.value().trim().is_empty() {
+                    input.set_value(today, window, cx);
+                }
+                input.focus(window, cx);
+            });
+        } else if preset.kind != PropertyValueKind::Boolean {
+            self.property_value_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_add_property_kind(
+        &mut self,
+        kind: PropertyValueKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ActiveOverlay::AddProperty(state)) = self.active_overlay.as_mut() {
+            state.value_kind = kind;
+            state.error = None;
+            if kind != PropertyValueKind::Boolean
+                && !self.property_key_input.read(cx).value().trim().is_empty()
+            {
+                self.property_value_input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_add_property_bool(&mut self, value: bool, cx: &mut Context<Self>) {
+        if let Some(ActiveOverlay::AddProperty(state)) = self.active_overlay.as_mut() {
+            state.bool_value = value;
+            state.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_add_property_append_mode(&mut self, append: bool, cx: &mut Context<Self>) {
+        if let Some(ActiveOverlay::AddProperty(state)) = self.active_overlay.as_mut() {
+            state.append_to_existing_list = append;
+            state.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_add_property_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ActiveOverlay::AddProperty(state)) = self.active_overlay.clone() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            self.close_active_overlay(window, cx);
+            return;
+        };
+        if session.is_readonly() {
+            if let Some(ActiveOverlay::AddProperty(s)) = self.active_overlay.as_mut() {
+                s.error = Some("当前笔记为只读状态，无法写入属性".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        if session.relative_path != state.relative_path {
+            self.close_active_overlay(window, cx);
+            return;
+        }
+
+        let key_raw = self.property_key_input.read(cx).value().to_string();
+        let val_raw = self.property_value_input.read(cx).value().to_string();
+        let clean_key = match validate_property_key(&key_raw) {
+            Ok(k) => k,
+            Err(err) => {
+                if let Some(ActiveOverlay::AddProperty(s)) = self.active_overlay.as_mut() {
+                    s.error = Some(err);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let prop_value =
+            build_note_property_value(&clean_key, state.value_kind, &val_raw, state.bool_value);
+        let list_action = if state.append_to_existing_list {
+            ExistingPropertyAction::AppendList
+        } else {
+            ExistingPropertyAction::Replace
+        };
+        let default_eol = session
+            .explicit_eol_override
+            .unwrap_or(session.encoding.line_ending);
+        let effective_eol = match default_eol {
+            LineEnding::Crlf => LineEnding::Crlf,
+            LineEnding::Lf | LineEnding::Mixed | LineEnding::None => LineEnding::Lf,
+        };
+
+        let doc_text = self.editor.current_text(cx);
+        let edit = match plan_upsert_frontmatter_property(
+            &doc_text,
+            &clean_key,
+            &prop_value,
+            list_action,
+            effective_eol,
+        ) {
+            Ok(edit) => edit,
+            Err(err) => {
+                if let Some(ActiveOverlay::AddProperty(s)) = self.active_overlay.as_mut() {
+                    s.error = Some(err);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        if !edit.range.is_empty() || !edit.replacement.is_empty() {
+            let applied = self.editor.replace_byte_range(
+                edit.range,
+                &edit.replacement,
+                window,
+                cx,
+            );
+            if !applied {
+                if let Some(ActiveOverlay::AddProperty(s)) = self.active_overlay.as_mut() {
+                    s.error = Some("写入属性失败：文档缓冲区已变化，请重试".to_string());
+                }
+                cx.notify();
+                return;
+            }
+            self.flush_active_document_if_dirty(window, cx);
+        }
+
+        self.info_notice = Some(if edit.updated_existing {
+            format!("已更新笔记属性：{clean_key}")
+        } else {
+            format!("已添加笔记属性：{clean_key}")
+        });
+        self.close_active_overlay(window, cx);
     }
 }
 

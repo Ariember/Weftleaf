@@ -1006,6 +1006,37 @@ pub struct VersionHistoryModalState {
     pub notice: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PropertyValueKind {
+    #[default]
+    Text,
+    List,
+    Boolean,
+    Number,
+}
+
+impl PropertyValueKind {
+    pub const ALL: &'static [Self] = &[Self::Text, Self::List, Self::Boolean, Self::Number];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "文本",
+            Self::List => "列表",
+            Self::Boolean => "布尔",
+            Self::Number => "数字",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddPropertyModalState {
+    pub relative_path: String,
+    pub value_kind: PropertyValueKind,
+    pub bool_value: bool,
+    pub append_to_existing_list: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     QuickOpen,
@@ -1031,6 +1062,7 @@ pub enum ActiveOverlay {
     MoveDocument(MoveDocumentModalState),
     MergeNote(MergeNoteModalState),
     VersionHistory(VersionHistoryModalState),
+    AddProperty(AddPropertyModalState),
     ConfirmDeleteDocument {
         relative_path: String,
     },

@@ -1987,11 +1987,20 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup.item(
-            PopupMenuItem::new("增加笔记属性")
-                .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("增加笔记属性")
+                    .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
+                    .disabled(!state.can_add_property())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
+                            view.open_add_property_dialog_for_tab(tab_id, window, cx);
+                        });
+                    }),
+            );
+        }
         {
             let app = app.clone();
             popup = popup.item(
@@ -2325,11 +2334,20 @@ impl WeftleafApp {
                     }),
             );
         }
-        popup = popup.item(
-            PopupMenuItem::new("增加笔记属性")
-                .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
-                .disabled(true),
-        );
+        {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new("增加笔记属性")
+                    .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
+                    .disabled(!state.can_add_property())
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.activate_pane(pane_id, window, cx);
+                            view.open_add_property_dialog(window, cx);
+                        });
+                    }),
+            );
+        }
         {
             let app = app.clone();
             popup = popup.item(
@@ -2937,6 +2955,10 @@ impl TabContextMenuState {
         self.is_note && self.relative_path.is_some() && self.vault_root.is_some()
     }
 
+    pub(crate) fn can_add_property(&self) -> bool {
+        self.is_note && !self.is_readonly
+    }
+
     pub(crate) fn can_open_version_history(&self) -> bool {
         self.vault_root.is_some()
             && self
@@ -3042,6 +3064,12 @@ impl NoteMoreMenuState {
     pub(crate) fn can_merge(&self) -> bool {
         !self.relative_path.is_empty()
             && self.vault_root.is_some()
+            && is_markdown_path(&self.relative_path)
+    }
+
+    pub(crate) fn can_add_property(&self) -> bool {
+        !self.is_readonly
+            && !self.relative_path.is_empty()
             && is_markdown_path(&self.relative_path)
     }
 
@@ -3242,6 +3270,7 @@ mod tests {
         assert!(note_state.can_delete());
         assert!(note_state.can_export_pdf());
         assert!(note_state.can_merge());
+        assert!(note_state.can_add_property());
         assert!(note_state.can_open_version_history());
 
         let memory_note = TabContextMenuState {
@@ -3261,6 +3290,7 @@ mod tests {
         assert!(!readonly_pinned_note.can_move_to_new_window());
         assert!(readonly_pinned_note.can_find());
         assert!(!readonly_pinned_note.can_replace());
+        assert!(!readonly_pinned_note.can_add_property());
 
         let empty_tab = TabContextMenuState {
             pinned: false,
@@ -3286,6 +3316,7 @@ mod tests {
         assert!(!empty_tab.can_delete());
         assert!(!empty_tab.can_export_pdf());
         assert!(!empty_tab.can_merge());
+        assert!(!empty_tab.can_add_property());
         assert!(!empty_tab.can_open_version_history());
 
         let exe_preview = TabContextMenuState {
@@ -3323,6 +3354,7 @@ mod tests {
         assert!(note.can_export_pdf());
         assert!(note.can_move());
         assert!(note.can_merge());
+        assert!(note.can_add_property());
         assert!(note.can_open_version_history());
 
         let mem_note = NoteMoreMenuState {
@@ -3342,6 +3374,7 @@ mod tests {
         assert!(readonly_fav.can_toggle_favorite());
         assert!(readonly_fav.can_find());
         assert!(!readonly_fav.can_replace());
+        assert!(!readonly_fav.can_add_property());
 
         let no_vault = NoteMoreMenuState {
             vault_root: None,

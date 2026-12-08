@@ -690,6 +690,16 @@ impl WeftleafApp {
                     render_desktop_attachment(req, &attachments, theme)
                 });
 
+        if !readonly {
+            let weak_add_prop = cx.entity().downgrade();
+            view = view.on_add_property(move |window, cx| {
+                let _ = weak_add_prop.update(cx, |this, cx| {
+                    this.activate_pane(pane_id, window, cx);
+                    this.open_add_property_dialog(window, cx);
+                });
+            });
+        }
+
         if let Some((span, is_table_cell, editor_el)) = active_inline_editor {
             view = if is_table_cell {
                 view.active_edit_table_cell(span, editor_el)

@@ -36,7 +36,8 @@ use crate::ai_bindings_ui::AiBindingsState;
 use crate::canvas_state::CanvasSession;
 use crate::canvas_view::CanvasUiState;
 use crate::commands::{
-    CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseSplitPane, CloseTab,
+    AddNoteProperty, CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseSplitPane,
+    CloseTab,
     CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme, DecreaseFontSize,
     DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane, FocusSidebarFilter, GlobalSearch,
     IncreaseFontSize, InsertBlockquote, InsertBold, InsertBulletList, InsertCodeBlock,
@@ -244,6 +245,8 @@ pub struct WeftleafApp {
     pub(crate) rename_modal_input: Entity<InputState>,
     pub(crate) move_modal_input: Entity<InputState>,
     pub(crate) merge_modal_input: Entity<InputState>,
+    pub(crate) property_key_input: Entity<InputState>,
+    pub(crate) property_value_input: Entity<InputState>,
     pub(crate) pdf_export_prefs: PdfExportPrefs,
     pub(crate) pdf_last_export_dir: Option<std::path::PathBuf>,
     pub(crate) pdf_export_seq: u64,
@@ -376,6 +379,10 @@ impl WeftleafApp {
         });
         let merge_modal_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索要并入的目标笔记…"));
+        let property_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 tags、aliases、status、作者…"));
+        let property_value_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入属性值…"));
 
         let sidebar_filter_sub = cx.subscribe_in(
             &sidebar_filter_input,
@@ -584,6 +591,69 @@ impl WeftleafApp {
             },
         );
 
+        let property_key_sub = cx.subscribe_in(
+            &property_key_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    let key_val = view.property_key_input.read(cx).value().trim().to_string();
+                    let val_empty = view.property_value_input.read(cx).value().trim().is_empty();
+                    if let Some(ActiveOverlay::AddProperty(state)) = view.active_overlay.as_mut() {
+                        state.error = None;
+                        if val_empty
+                            && state.value_kind == crate::view_models::PropertyValueKind::Text
+                            && matches!(
+                                key_val.to_ascii_lowercase().as_str(),
+                                "tags" | "tag" | "aliases" | "alias"
+                            )
+                        {
+                            state.value_kind = crate::view_models::PropertyValueKind::List;
+                        }
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if view.property_key_input.read(cx).is_composing() {
+                        return;
+                    }
+                    if let Some(ActiveOverlay::AddProperty(state)) = view.active_overlay.as_ref() {
+                        if state.value_kind != crate::view_models::PropertyValueKind::Boolean
+                            && view.property_value_input.read(cx).value().trim().is_empty()
+                        {
+                            view.property_value_input.update(cx, |input, cx| {
+                                input.focus(window, cx);
+                            });
+                        } else {
+                            view.confirm_add_property_dialog(window, cx);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let property_value_sub = cx.subscribe_in(
+            &property_value_input,
+            window,
+            |view, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(ActiveOverlay::AddProperty(state)) = view.active_overlay.as_mut() {
+                        state.error = None;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    if view.property_value_input.read(cx).is_composing() {
+                        return;
+                    }
+                    if matches!(view.active_overlay, Some(ActiveOverlay::AddProperty(_))) {
+                        view.confirm_add_property_dialog(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             view.palette = apply_theme(
                 view.theme_pref,
@@ -777,6 +847,8 @@ impl WeftleafApp {
             rename_modal_input,
             move_modal_input,
             merge_modal_input,
+            property_key_input,
+            property_value_input,
             pdf_export_prefs: PdfExportPrefs::default(),
             pdf_last_export_dir: None,
             pdf_export_seq: 0,
@@ -856,6 +928,8 @@ impl WeftleafApp {
                 rename_modal_sub,
                 move_modal_sub,
                 merge_modal_sub,
+                property_key_sub,
+                property_value_sub,
                 appearance_sub,
                 activation_sub,
                 bounds_sub,
@@ -6640,6 +6714,9 @@ impl Render for WeftleafApp {
             // ── Notes & Files ──
             .on_action(cx.listener(|view, _: &NewCanvas, window, cx| {
                 view.create_untitled_canvas(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &AddNoteProperty, window, cx| {
+                view.open_add_property_dialog(window, cx);
             }))
             .on_action(cx.listener(|view, _: &ExportPdf, window, cx| {
                 view.open_export_pdf_for_active_note(window, cx);

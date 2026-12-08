@@ -14,22 +14,25 @@ use gpui_kit::{
     Styled as _, StyledImage as _, Window, div, img, px,
 };
 use weftleaf_core::{
-    ImageDimensions, ResolvedLinkTarget, SearchHit, ShortcutSettings, format_file_size,
+    ExistingPropertyShape, ImageDimensions, ResolvedLinkTarget, SearchHit, ShortcutSettings,
+    find_existing_frontmatter_property, format_file_size, format_property_yaml_preview,
+    validate_property_key,
 };
 
 use crate::ai_bindings_ui::format_relative_time_zh;
 use crate::commands::effective_shortcut_label_compact;
 use crate::doc_ops::{
-    DiffLineKind, compute_line_diff, display_folder_label, filtered_move_folders,
-    format_snapshot_reason,
+    DiffLineKind, PROPERTY_PRESETS, build_note_property_value, compute_line_diff,
+    display_folder_label, filtered_move_folders, format_snapshot_reason,
 };
 use crate::icons::{WeftleafIcon, sized_icon};
-use crate::theme::{WeftleafPalette, radius, ui_rem};
+use crate::theme::{WeftleafPalette, radius, resolve_mono_font, ui_rem};
 use crate::ui::{HoverFill, Segmented, elevation, motion};
 use crate::vault_manager::VaultManagerPage;
 use crate::view_models::{
-    ActiveOverlay, ImageLightboxState, MergeNoteModalState, MoveDocumentModalState,
-    VersionHistoryModalState, VersionHistoryViewMode, ViewMode,
+    ActiveOverlay, AddPropertyModalState, ImageLightboxState, MergeNoteModalState,
+    MoveDocumentModalState, PropertyValueKind, VersionHistoryModalState, VersionHistoryViewMode,
+    ViewMode,
 };
 use crate::views::{WeftleafApp, display_note_name};
 
@@ -56,6 +59,7 @@ pub enum PaletteCommandId {
     NextTab,
     PrevTab,
     SaveNote,
+    AddNoteProperty,
     ExportPdf,
     OpenVault,
     ManageVaults,
@@ -163,6 +167,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         shortcut_id: "save_document",
         label: "保存当前笔记",
         keywords: "save write 保存",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::AddNoteProperty,
+        shortcut_id: "add_note_property",
+        label: "增加笔记属性 (YAML Frontmatter)",
+        keywords: "property frontmatter metadata yaml tags aliases 属性 元数据 增加 添加",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ExportPdf,
@@ -376,6 +386,7 @@ impl WeftleafApp {
             PaletteCommandId::NextTab => self.cycle_tab(1, window, cx),
             PaletteCommandId::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
+            PaletteCommandId::AddNoteProperty => self.open_add_property_dialog(window, cx),
             PaletteCommandId::ExportPdf => self.open_export_pdf_for_active_note(window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ManageVaults => {
@@ -436,6 +447,7 @@ impl WeftleafApp {
                 | ActiveOverlay::MoveDocument(_)
                 | ActiveOverlay::MergeNote(_)
                 | ActiveOverlay::VersionHistory(_)
+                | ActiveOverlay::AddProperty(_)
                 | ActiveOverlay::ConfirmDeleteDocument { .. }
                 | ActiveOverlay::ExportPdf(_)
         );
@@ -454,6 +466,7 @@ impl WeftleafApp {
             ActiveOverlay::MoveDocument(_) => "overlay-enter-move",
             ActiveOverlay::MergeNote(_) => "overlay-enter-merge",
             ActiveOverlay::VersionHistory(_) => "overlay-enter-version-history",
+            ActiveOverlay::AddProperty(_) => "overlay-enter-add-property",
             ActiveOverlay::ConfirmDeleteDocument { .. } => "overlay-enter-confirm-delete",
             ActiveOverlay::ExportPdf(_) => "overlay-enter-export-pdf",
         };
@@ -487,6 +500,7 @@ impl WeftleafApp {
             ActiveOverlay::MoveDocument(state) => self.render_move_document_card(state, p, cx),
             ActiveOverlay::MergeNote(state) => self.render_merge_note_card(state, p, cx),
             ActiveOverlay::VersionHistory(state) => self.render_version_history_card(state, p, cx),
+            ActiveOverlay::AddProperty(state) => self.render_add_property_card(state, p, cx),
             ActiveOverlay::ConfirmDeleteDocument { relative_path } => {
                 self.render_confirm_delete_card(relative_path, p, cx)
             }
@@ -2394,6 +2408,398 @@ impl WeftleafApp {
                                     ),
                             )
                             .child(right_body),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_add_property_card(
+        &self,
+        state: &AddPropertyModalState,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let note_name = display_note_name(
+            state
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&state.relative_path),
+        );
+        let key_raw = self.property_key_input.read(cx).value().to_string();
+        let val_raw = self.property_value_input.read(cx).value().to_string();
+        let doc_text = self.editor.current_text(cx);
+        let existing = find_existing_frontmatter_property(&doc_text, &key_raw);
+        let existing_is_list = matches!(
+            existing.as_ref().map(|e| e.shape),
+            Some(ExistingPropertyShape::BlockList | ExistingPropertyShape::InlineList)
+        );
+
+        let key_trimmed = key_raw.trim();
+        let preview_yaml = if !key_trimmed.is_empty() && validate_property_key(key_trimmed).is_ok() {
+            let preview_key = existing
+                .as_ref()
+                .map(|e| e.key.as_str())
+                .unwrap_or(key_trimmed);
+            let val =
+                build_note_property_value(preview_key, state.value_kind, &val_raw, state.bool_value);
+            Some(format_property_yaml_preview(preview_key, &val).trim_end().to_string())
+        } else {
+            None
+        };
+
+        let value_placeholder = match state.value_kind {
+            PropertyValueKind::Text => "输入文本值（留空将写入空字符串 \"\"）…",
+            PropertyValueKind::List => "输入多个值，使用逗号分隔（如 Rust, GPUI, 笔记）…",
+            PropertyValueKind::Boolean => "",
+            PropertyValueKind::Number => "输入数字（如 10 或 3.14）…",
+        };
+        let value_label = match state.value_kind {
+            PropertyValueKind::Text => "属性值（文本）",
+            PropertyValueKind::List => "属性值（列表项，逗号分隔）",
+            PropertyValueKind::Boolean => "属性值（布尔）",
+            PropertyValueKind::Number => "属性值（数字）",
+        };
+        let mono_font = resolve_mono_font(&self.user_config, cx);
+
+        let mut presets_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for (idx, preset) in PROPERTY_PRESETS.iter().copied().enumerate() {
+            let active = key_trimmed.eq_ignore_ascii_case(preset.key);
+            presets_row = presets_row.child(
+                div()
+                    .id(("add-prop-preset", idx))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.border_subtle })
+                    .bg(if active { p.selected_bg } else { p.panel_bg })
+                    .text_size(ui_rem(11.5))
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover_bg))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.apply_property_preset(preset, window, cx);
+                    }))
+                    .child(preset.label),
+            );
+        }
+
+        let existing_notice = existing.as_ref().map(|ex| {
+            let detail = match ex.shape {
+                ExistingPropertyShape::BlockList | ExistingPropertyShape::InlineList => {
+                    if state.value_kind == PropertyValueKind::List && state.append_to_existing_list {
+                        format!(
+                            "该笔记已存在列表属性 `{}`（当前 {} 项），将自动去重追加新项。",
+                            ex.key,
+                            ex.existing_items.len()
+                        )
+                    } else {
+                        format!(
+                            "该笔记已存在列表属性 `{}`（当前 {} 项），确认后将替换原值。",
+                            ex.key,
+                            ex.existing_items.len()
+                        )
+                    }
+                }
+                ExistingPropertyShape::Nested => {
+                    format!("该笔记已存在嵌套属性 `{}`，确认后将替换为新值。", ex.key)
+                }
+                ExistingPropertyShape::Scalar | ExistingPropertyShape::Empty => {
+                    format!("该笔记已存在属性 `{}`，确认后将更新其值。", ex.key)
+                }
+            };
+            let show_append_toggle =
+                existing_is_list && state.value_kind == PropertyValueKind::List;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(radius::SM)
+                .bg(p.selected_bg.opacity(0.65))
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(ui_rem(11.5))
+                        .text_color(p.text_primary)
+                        .child(detail),
+                )
+                .when(show_append_toggle, |el| {
+                    el.child(
+                        Segmented::new("add-prop-list-mode", p)
+                            .compact()
+                            .selected(Some(if state.append_to_existing_list { 0 } else { 1 }))
+                            .item(
+                                "追加到列表",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_append_mode(true, cx);
+                                }),
+                            )
+                            .item(
+                                "覆盖原列表",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_append_mode(false, cx);
+                                }),
+                            ),
+                    )
+                })
+        });
+
+        let kind_idx = PropertyValueKind::ALL
+            .iter()
+            .position(|k| *k == state.value_kind)
+            .unwrap_or(0);
+        let mut kind_segmented = Segmented::new("add-prop-kind", p)
+            .compact()
+            .selected(Some(kind_idx));
+        for kind in PropertyValueKind::ALL.iter().copied() {
+            kind_segmented = kind_segmented.item(
+                kind.label(),
+                cx.listener(move |view, _, window, cx| {
+                    view.set_add_property_kind(kind, window, cx);
+                }),
+            );
+        }
+
+        let confirm_label = if existing.is_some() {
+            "更新属性"
+        } else {
+            "添加属性"
+        };
+
+        div()
+            .id("add-property-card")
+            .w(px(520.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(18.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(sized_icon(WeftleafIcon::CirclePlus, 16.0).text_color(p.accent))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("增加笔记属性"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.0))
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "为「{note_name}」写入 YAML frontmatter，无损保留原有属性与正文"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("add-prop-close")
+                            .ghost()
+                            .compact()
+                            .label("Esc")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("常用属性"),
+                    )
+                    .child(presets_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("属性名"),
+                    )
+                    .child(Input::new(&self.property_key_input).cleanable(true)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("值类型"),
+                    )
+                    .child(kind_segmented),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(value_label),
+                    )
+                    .child(if state.value_kind == PropertyValueKind::Boolean {
+                        Segmented::new("add-prop-bool", p)
+                            .compact()
+                            .selected(Some(if state.bool_value { 0 } else { 1 }))
+                            .item(
+                                "true（是）",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_bool(true, cx);
+                                }),
+                            )
+                            .item(
+                                "false（否）",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_bool(false, cx);
+                                }),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(Input::new(&self.property_value_input).cleanable(true))
+                            .child(
+                                div()
+                                    .text_size(ui_rem(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(value_placeholder),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            .when_some(existing_notice, |el, notice| el.child(notice))
+            .when_some(preview_yaml, |el, yaml| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .bg(p.panel_bg)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.0))
+                                .text_color(p.text_secondary)
+                                .child("YAML 写入预览"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font)
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_primary)
+                                .child(yaml),
+                        ),
+                )
+            })
+            .when_some(state.error.as_ref(), |el, err| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(radius::SM)
+                        .bg(p.status_err.opacity(0.12))
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_err)
+                        .child(err.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.0))
+                            .text_color(p.text_secondary)
+                            .child("支持 Ctrl+Z 撤销"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("add-prop-cancel")
+                                    .ghost()
+                                    .compact()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.close_active_overlay(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-prop-confirm")
+                                    .primary()
+                                    .compact()
+                                    .label(confirm_label)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.confirm_add_property_dialog(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()

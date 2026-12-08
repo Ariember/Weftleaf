@@ -31,6 +31,7 @@ actions!(
         CloseOverlay,
         // Notes & Files (default unassigned)
         NewCanvas,
+        AddNoteProperty,
         ExportPdf,
         DuplicateActiveNote,
         ReloadActiveTab,
@@ -281,6 +282,14 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         "new canvas whiteboard board 新建 白板 画布",
         &[],
         NewCanvas
+    ),
+    shortcut_cmd!(
+        "add_note_property",
+        NotesAndFiles,
+        "增加笔记属性 (YAML Frontmatter)",
+        "property frontmatter metadata yaml tags aliases 属性 元数据 增加 添加",
+        &[],
+        AddNoteProperty
     ),
     shortcut_cmd!(
         "export_pdf",

@@ -806,8 +806,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.as_ref() else {
-            self.info_notice = Some("当前没有可导出的 Markdown 笔记".to_string());
-            cx.notify();
             return;
         };
         let vault_id = session.vault_id;
@@ -828,8 +826,6 @@ impl WeftleafApp {
             return;
         };
         let TabTarget::Note { relative_path } = tab.target else {
-            self.info_notice = Some("仅 Markdown 笔记支持导出为 PDF".to_string());
-            cx.notify();
             return;
         };
         let Some(vault_id) = tab
@@ -863,8 +859,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         if !is_markdown_path(&relative_path) {
-            self.info_notice = Some("仅 Markdown 笔记支持导出为 PDF".to_string());
-            cx.notify();
             return;
         }
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
@@ -1451,14 +1445,6 @@ impl WeftleafApp {
                 }
                 match export_result {
                     Ok(Some(summary)) => {
-                        let file_display = chosen_for_ui
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("PDF");
-                        view.info_notice = Some(format!(
-                            "已导出 PDF（{} 页）：{file_display}",
-                            summary.page_count
-                        ));
                         if is_active_job
                             && let Some(ActiveOverlay::ExportPdf(d)) = view.active_overlay.as_mut()
                         {
@@ -1488,7 +1474,10 @@ impl WeftleafApp {
                             d.active_job_id = None;
                             d.error = Some(msg);
                         } else if !is_active_job {
-                            view.info_notice = Some(msg);
+                            view.banner_error = Some(weftleaf_core::CoreError::new(
+                                weftleaf_core::ErrorCode::Internal,
+                                msg,
+                            ));
                         }
                     }
                 }

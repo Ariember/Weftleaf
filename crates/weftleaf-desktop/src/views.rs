@@ -28,7 +28,7 @@ use weftleaf_core::{
     RecoveryDraftRequest, ResolveLinkRequest, SaveDocumentOutcome, SearchHit, SearchNotesRequest,
     SourceId, SourceRange, SourceRevision, TagSummary, UI_ZOOM_MAX, UI_ZOOM_MIN, UserConfig,
     VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
-    render_memory_markdown, strip_canvas_ext,
+    strip_canvas_ext,
 };
 use weftleaf_markdown::{MarkdownScrollController, MarkdownTheme, MermaidDisplayMode};
 
@@ -37,24 +37,23 @@ use crate::canvas_state::CanvasSession;
 use crate::canvas_view::CanvasUiState;
 use crate::commands::{
     AddNoteProperty, CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseSplitPane,
-    CloseTab,
-    CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme, DecreaseFontSize,
-    DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane, FocusSidebarFilter, GlobalSearch,
-    IncreaseFontSize, InsertBlockquote, InsertBold, InsertBulletList, InsertCodeBlock,
-    InsertHeading1, InsertHeading2, InsertHeading3, InsertHorizontalRule, InsertInlineCode,
-    InsertItalic, InsertLink, InsertOrderedList, InsertStrikethrough, InsertTaskItem,
-    InsertWikilink, InspectorTabBacklinks, InspectorTabOutgoingLinks, InspectorTabOutline,
-    InspectorTabProperties, InspectorTabTags, LocateActiveHeading, ManageVaults, ModePreview,
-    ModeSource, ModeSplit, NavigateBack, NavigateForward, NewCanvas, NewDocument, NewTab, NextTab,
-    OpenAiMemoryBindings, OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings,
-    OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll,
-    RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer,
-    RevealInSidebar, SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight,
-    SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight,
-    ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode,
-    ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap,
-    ToggleVaultSwitcher, TriggerCloudSync, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi,
-    apply_keybindings,
+    CloseTab, CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme,
+    DecreaseFontSize, DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane,
+    FocusSidebarFilter, GlobalSearch, IncreaseFontSize, InsertBlockquote, InsertBold,
+    InsertBulletList, InsertCodeBlock, InsertHeading1, InsertHeading2, InsertHeading3,
+    InsertHorizontalRule, InsertInlineCode, InsertItalic, InsertLink, InsertOrderedList,
+    InsertStrikethrough, InsertTaskItem, InsertWikilink, InspectorTabBacklinks,
+    InspectorTabOutgoingLinks, InspectorTabOutline, InspectorTabProperties, InspectorTabTags,
+    LocateActiveHeading, ManageVaults, ModePreview, ModeSource, ModeSplit, NavigateBack,
+    NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
+    OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings, OpenShortcutsSettings,
+    OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon,
+    RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer, RevealInSidebar,
+    SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight, SwitchDomainMemory,
+    SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight, ThemeSystem,
+    ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode, ToggleOutlineSearch,
+    TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap, ToggleVaultSwitcher,
+    TriggerCloudSync, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi, apply_keybindings,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -91,7 +90,7 @@ use crate::view_models::{
     ActiveOverlay, EditorSession, ExternalChangeNotice, FilePreviewSession, FileSortOrder,
     FileTree, ImageLightboxState, InspectorTab, NavTarget, NavigationHistory, PendingNavigation,
     SaveState, SettingsSection, SidebarTab, StaleLocateNotice, ViewMode, ancestor_dirs,
-    filter_favorite_paths, parent_dir,
+    filter_favorite_paths, initial_new_note_content, parent_dir,
 };
 
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -255,7 +254,6 @@ pub struct WeftleafApp {
     // Feedback, stale-locate banner, index & daemon status
     pub(crate) stale_locate_notice: Option<StaleLocateNotice>,
     pub(crate) banner_error: Option<CoreError>,
-    pub(crate) info_notice: Option<String>,
     pub(crate) daemon_loading: bool,
     pub(crate) daemon_capabilities: Vec<String>,
     pub(crate) daemon_status: Option<DaemonStatus>,
@@ -374,13 +372,12 @@ impl WeftleafApp {
         let rename_modal_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的名称…"));
         let move_modal_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("筛选文件夹，或输入新目录路径（如 归档/2026）…")
+            InputState::new(window, cx).placeholder("筛选文件夹，或输入新目录路径（如 归档/2026）…")
         });
         let merge_modal_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索要并入的目标笔记…"));
-        let property_key_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如 tags、aliases、status、作者…"));
+        let property_key_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("例如 tags、aliases、status、作者…"));
         let property_value_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入属性值…"));
 
@@ -855,7 +852,6 @@ impl WeftleafApp {
             pdf_export_cancel: None,
             stale_locate_notice: None,
             banner_error: None,
-            info_notice: None,
             daemon_loading: true,
             daemon_capabilities: Vec::new(),
             daemon_status: None,
@@ -1562,7 +1558,6 @@ impl WeftleafApp {
         self.apply_runtime_preferences(window, cx);
         self.sync_daemon_tray_mode(cx);
         self.refresh_daemon_status(cx);
-        self.info_notice = Some("已恢复默认软件设置".to_string());
         cx.notify();
     }
 
@@ -1641,8 +1636,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
-            self.info_notice = Some("请先打开一个笔记库目录".to_string());
-            cx.notify();
             return;
         };
         let client = self.service_client.clone();
@@ -1651,7 +1644,6 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 match res {
                     Ok(_) => {
-                        view.info_notice = Some("已触发后台增量索引扫描".to_string());
                         view.refresh_index_status(window, cx);
                     }
                     Err(err) => view.banner_error = Some(err),
@@ -1668,14 +1660,10 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
-            self.info_notice = Some("请先打开一个笔记库目录".to_string());
-            cx.notify();
             return;
         };
         self.index_rebuilding = true;
         self.banner_error = None;
-        self.info_notice =
-            Some("正在后台重建派生索引（state.sqlite 持久状态与恢复记录不受影响）…".to_string());
         cx.notify();
 
         let client = self.service_client.clone();
@@ -1684,16 +1672,7 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.index_rebuilding = false;
                 match res {
-                    Ok(report) => {
-                        view.info_notice = Some(format!(
-                            "派生索引重建完成：{} 篇笔记、{} 块、{} 条链接、{} 个标签（{} ms，gen {}）",
-                            report.indexed_files,
-                            report.total_chunks,
-                            report.total_links,
-                            report.total_tags,
-                            report.elapsed_ms,
-                            report.generation
-                        ));
+                    Ok(_report) => {
                         view.refresh_index_status(window, cx);
                         view.load_vault_tags(vault_id, window, cx);
                         view.refresh_active_note_metadata(window, cx);
@@ -1847,7 +1826,6 @@ impl WeftleafApp {
                         view.image_cache.clear();
                         view.index_status = None;
                         view.editor.clear_document_cache(window, cx);
-                        view.info_notice = None;
                         view.load_directory_listing(vault_id, String::new(), window, cx);
                         view.load_vault_tags(vault_id, window, cx);
                         view.refresh_index_status(window, cx);
@@ -2078,23 +2056,14 @@ impl WeftleafApp {
         let Some(vault_root) = self.vault.as_ref().map(|v| v.root_path.clone()) else {
             return;
         };
-        let label = favorite_entry_label(&relative_path);
         match self
             .user_config
             .toggle_favorite(&vault_root, &relative_path)
         {
-            FavoriteToggleOutcome::Added => {
+            FavoriteToggleOutcome::Added | FavoriteToggleOutcome::Removed => {
                 self.persist_user_config(cx);
-                self.info_notice = Some(format!("已加入收藏：{label}"));
             }
-            FavoriteToggleOutcome::Removed => {
-                self.persist_user_config(cx);
-                self.info_notice = Some(format!("已取消收藏：{label}"));
-            }
-            FavoriteToggleOutcome::LimitReached => {
-                self.info_notice = Some("收藏列表已达上限，无法继续添加".to_string());
-            }
-            FavoriteToggleOutcome::InvalidPath => {}
+            FavoriteToggleOutcome::LimitReached | FavoriteToggleOutcome::InvalidPath => {}
         }
         cx.notify();
     }
@@ -2558,7 +2527,6 @@ impl WeftleafApp {
         let seq = self.latest_open_seq;
         self.pending_navigation = None;
         self.banner_error = None;
-        self.info_notice = None;
         self.stale_locate_notice = None;
         self.note_metadata = None;
         self.preview_loading = false;
@@ -2640,7 +2608,6 @@ impl WeftleafApp {
         let seq = self.latest_open_seq;
         self.pending_navigation = None;
         self.banner_error = None;
-        self.info_notice = None;
         self.stale_locate_notice = None;
         self.note_metadata = None;
         self._auto_save_task = None;
@@ -2857,8 +2824,6 @@ impl WeftleafApp {
             return;
         }
         if self.vault.is_none() {
-            self.info_notice = Some("请先打开一个本地 Markdown 目录，再使用快速打开".to_string());
-            cx.notify();
             return;
         }
         self.dismiss_inline_block_edit();
@@ -2921,8 +2886,6 @@ impl WeftleafApp {
             return;
         }
         if self.vault.is_none() {
-            self.info_notice = Some("请先打开一个本地 Markdown 目录，再执行全库搜索".to_string());
-            cx.notify();
             return;
         }
         self.dismiss_inline_block_edit();
@@ -3080,12 +3043,6 @@ impl WeftleafApp {
                                         window,
                                         cx,
                                     );
-                                    if target.heading_matched == Some(false) {
-                                        view.info_notice = Some(
-                                            "目标笔记已打开，但指定标题锚点在当前版本中未找到"
-                                                .to_string(),
-                                        );
-                                    }
                                 } else {
                                     view.request_open_path(
                                         target.relative_path,
@@ -3213,13 +3170,11 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.create_and_open_note_impl(relative_path, false, window, cx);
+        self.create_and_open_note_impl(relative_path, false, false, window, cx);
     }
 
     pub(crate) fn create_untitled_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.vault.is_none() {
-            self.info_notice = Some("请先打开一个本地 Markdown 目录，再新建笔记".to_string());
-            cx.notify();
             return;
         }
         self.flush_active_document_if_dirty(window, cx);
@@ -3240,39 +3195,26 @@ impl WeftleafApp {
             format!("{}/未命名.md", self.current_dir)
         };
         self.banner_error = None;
-        self.info_notice = None;
-        self.create_and_open_note_impl(relative_path, true, window, cx);
+        self.create_and_open_note_impl(relative_path, true, true, window, cx);
     }
 
     fn create_and_open_note_impl(
         &mut self,
         relative_path: String,
         auto_rename_on_conflict: bool,
+        is_untitled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
             return;
         };
-        let stem = relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&relative_path)
-            .trim_end_matches(".md")
-            .trim_end_matches(".markdown");
         let is_memory_vault = self
             .vault
             .as_ref()
             .is_some_and(|v| v.kind == VaultKind::Memory);
-        let initial_content = if is_memory_vault {
-            render_memory_markdown(
-                "新记忆条目",
-                "一句话说明这条记忆何时生效",
-                "记录事实、原因及后续应用方式。\n",
-            )
-        } else {
-            format!("# {stem}\n\n")
-        };
+        let initial_content =
+            initial_new_note_content(&relative_path, is_memory_vault, is_untitled);
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -3662,8 +3604,6 @@ impl WeftleafApp {
             return;
         }
         if self.is_any_editor_composing(cx) {
-            self.info_notice = Some("输入法正在组合中，请先提交候选词再保存".to_string());
-            cx.notify();
             return;
         }
 
@@ -3671,11 +3611,6 @@ impl WeftleafApp {
             return;
         };
         if session.is_readonly() {
-            self.info_notice = Some(
-                "当前文件处于只读保护模式；若为混合换行文件，请先在上方提示栏选择显式转换"
-                    .to_string(),
-            );
-            cx.notify();
             return;
         }
         // Never overlap or cancel an in-flight save; doing so would drop its new_revision update
@@ -3704,7 +3639,6 @@ impl WeftleafApp {
         let client = self.service_client.clone();
         self._auto_save_task = None;
         self.banner_error = None;
-        self.info_notice = None;
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -3906,8 +3840,6 @@ impl WeftleafApp {
                                 window,
                                 cx,
                             );
-                            view.info_notice =
-                                Some(format!("已将当时的编辑内容另存为 `{}`", doc.relative_path));
                             cx.notify();
                             return;
                         }
@@ -3920,8 +3852,6 @@ impl WeftleafApp {
                         view.canvas_session = None;
                         view.canvas_ui.dismiss_all();
                         view.reset_outline_for_document_switch(window, cx);
-                        view.info_notice =
-                            Some(format!("已另存为独立副本：`{}`", doc.relative_path));
                         let buf_rev = view
                             .editor
                             .open_document(source_id, revision, &text, window, cx);
@@ -4066,9 +3996,6 @@ impl WeftleafApp {
                                 view.editor.reload_preserving_cursor(
                                     source_id, new_rev, &text, window, cx,
                                 );
-                                view.info_notice = Some(
-                                    "检测到文档在外部重命名，已自动跟随新路径".to_string(),
-                                );
                                 view.refresh_active_note_metadata(window, cx);
                                 cx.notify();
                             }
@@ -4130,10 +4057,6 @@ impl WeftleafApp {
                                         view.session = Some(reloaded_session);
                                         view.editor.reload_preserving_cursor(
                                             source_id, new_rev, &text, window, cx,
-                                        );
-                                        view.info_notice = Some(
-                                            "检测到外部修改（当前无未保存改动），已自动重新载入最新版本"
-                                                .to_string(),
                                         );
                                         view.refresh_active_note_metadata(window, cx);
                                         cx.notify();
@@ -4200,9 +4123,6 @@ impl WeftleafApp {
                                     view.session = Some(reloaded_session);
                                     view.editor.reload_preserving_cursor(
                                         source_id, new_rev, &text, window, cx,
-                                    );
-                                    view.info_notice = Some(
-                                        "检测到文档在外部重命名，已自动跟随新路径".to_string(),
                                     );
                                     view.refresh_active_note_metadata(window, cx);
                                     cx.notify();
@@ -4317,10 +4237,6 @@ impl WeftleafApp {
             if !matches!(session.save_state, SaveState::Saving) {
                 session.save_state = SaveState::Unsaved;
             }
-            self.info_notice = Some(format!(
-                "已解锁编辑：下次保存时将显式转换为 {} 换行符",
-                target.label()
-            ));
             cx.notify();
         }
     }
@@ -5610,11 +5526,38 @@ impl WeftleafApp {
         missing_desktop_capabilities(&self.daemon_capabilities)
     }
 
-    pub(crate) fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_banners(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let missing_caps = self.missing_daemon_capabilities();
+        let is_saving_now = self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.save_state, SaveState::Saving))
+            || self
+                .canvas_session
+                .as_ref()
+                .is_some_and(|c| matches!(c.save_state, SaveState::Saving));
+        let has_session_banner = self.session.as_ref().is_some_and(|s| {
+            matches!(
+                s.save_state,
+                SaveState::Conflict { .. } | SaveState::CommittedWithConflict { .. }
+            ) || s.external_notice.is_some()
+                || (matches!(s.read_mode, DocumentReadMode::ReadOnlyMixedLineEndings { .. })
+                    && s.explicit_eol_override.is_none())
+                || s.degraded_notice.is_some()
+        });
+        let has_any_banner = !missing_caps.is_empty()
+            || self.stale_locate_notice.is_some()
+            || (!is_saving_now && self.pending_navigation.is_some())
+            || has_session_banner
+            || self.banner_error.is_some()
+            || !self.config_warnings.is_empty();
+        if !has_any_banner {
+            return None;
+        }
+
         let p = self.palette;
         let mut stack = div().flex().flex_col().w_full().min_w_0().gap(px(6.0));
 
-        let missing_caps = self.missing_daemon_capabilities();
         if !missing_caps.is_empty() {
             stack = stack.child(
                 div()
@@ -5665,8 +5608,11 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
                     .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(8.0))
@@ -5678,6 +5624,8 @@ impl WeftleafApp {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(2.0))
                             .child(
                                 div()
@@ -5709,6 +5657,8 @@ impl WeftleafApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .flex_none()
                             .gap(px(6.0))
                             .when(!deleted, |el| {
                                 let label = match relocated {
@@ -5746,14 +5696,6 @@ impl WeftleafApp {
             );
         }
 
-        let is_saving_now = self
-            .session
-            .as_ref()
-            .is_some_and(|s| matches!(s.save_state, SaveState::Saving))
-            || self
-                .canvas_session
-                .as_ref()
-                .is_some_and(|c| matches!(c.save_state, SaveState::Saving));
         if !is_saving_now && let Some(pending) = self.pending_navigation.clone() {
             let target_desc = match &pending {
                 PendingNavigation::OpenDocument { relative_path, .. } => {
@@ -5790,8 +5732,12 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.0))
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(radius::MD)
@@ -5800,6 +5746,8 @@ impl WeftleafApp {
                     .border_color(p.status_warn_border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(ui_rem(12.0))
                             .text_color(p.text_primary)
                             .child(format!("当前笔记有未保存修改，确定要{target_desc}？")),
@@ -5808,6 +5756,8 @@ impl WeftleafApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .flex_none()
                             .gap(px(6.0))
                             .child(
                                 Button::new("nav-save-continue")
@@ -5951,8 +5901,12 @@ impl WeftleafApp {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.0))
                         .px(px(12.0))
                         .py(px(7.0))
                         .rounded(radius::MD)
@@ -5961,6 +5915,8 @@ impl WeftleafApp {
                         .border_color(p.status_warn_border)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(ui_rem(12.0))
                                 .text_color(p.text_primary)
                                 .child(msg),
@@ -5969,6 +5925,8 @@ impl WeftleafApp {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
+                                .flex_none()
                                 .gap(px(6.0))
                                 .child(
                                     Button::new("ext-save-copy")
@@ -6139,43 +6097,6 @@ impl WeftleafApp {
             );
         }
 
-        if let Some(info) = &self.info_notice {
-            stack = stack.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(radius::MD)
-                    .bg(p.accent_soft)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(ui_rem(12.0))
-                            .text_color(p.accent)
-                            .child(info.clone()),
-                    )
-                    .child(
-                        div().flex_none().child(
-                            Button::new("dismiss-info")
-                                .ghost()
-                                .compact()
-                                .label("知道了")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.info_notice = None;
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            );
-        }
-
         for (idx, warning) in self.config_warnings.iter().enumerate() {
             stack = stack.child(
                 div()
@@ -6215,7 +6136,7 @@ impl WeftleafApp {
             );
         }
 
-        stack
+        Some(stack.into_any_element())
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6301,6 +6222,10 @@ impl WeftleafApp {
             .flex_row()
             .items_center()
             .justify_between()
+            .w_full()
+            .min_w_0()
+            .gap(px(12.0))
+            .overflow_hidden()
             .h(px(28.0))
             .px(px(12.0))
             .bg(p.window_bg)
@@ -6312,6 +6237,9 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap(px(6.0))
                     .child(
@@ -6319,13 +6247,15 @@ impl WeftleafApp {
                             .id("status-service")
                             .flex()
                             .flex_row()
+                            .min_w_0()
+                            .overflow_hidden()
                             .items_center()
                             .gap(px(7.0))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(diag_text.clone()).build(window, cx)
                             })
-                            .child(div().size(px(7.0)).rounded_full().bg(dot_color))
-                            .child(status_text),
+                            .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot_color))
+                            .child(div().min_w_0().truncate().child(status_text)),
                     )
                     .when(self.vault.is_some() && !self.index_rebuilding, |el| {
                         el.child(
@@ -6382,6 +6312,8 @@ impl WeftleafApp {
                                     .id("status-sync-pill")
                                     .flex()
                                     .flex_row()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .items_center()
                                     .gap(px(5.0))
                                     .px(px(7.0))
@@ -6409,6 +6341,8 @@ impl WeftleafApp {
                                 .id("status-update-pill")
                                 .flex()
                                 .flex_row()
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .items_center()
                                 .gap(px(5.0))
                                 .px(px(7.0))
@@ -6431,13 +6365,17 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
-                    .gap(px(16.0))
+                    .gap(px(12.0))
                     .when(
                         metrics.is_composing || self.is_inline_edit_composing(cx),
                         |el| {
                             el.child(
                                 div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_color(p.accent)
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("输入法组合中"),
@@ -6449,10 +6387,22 @@ impl WeftleafApp {
                             .note_metadata
                             .as_ref()
                             .map(|meta| format!("{} 条反向链接", meta.backlinks.len()));
-                        el.when_some(backlink_badge, |el, badge| el.child(badge))
-                            .child(format!("行 {}，列 {}", metrics.line, metrics.column))
-                            .child(format!("{} 字", metrics.char_count))
-                            .child(encoding_text)
+                        el.when_some(backlink_badge, |el, badge| {
+                            el.child(div().flex_none().whitespace_nowrap().child(badge))
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .child(format!("行 {}，列 {}", metrics.line, metrics.column)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .child(format!("{} 字", metrics.char_count)),
+                        )
+                        .child(div().flex_none().whitespace_nowrap().child(encoding_text))
                     })
                     .when_some(
                         self.session
@@ -6477,14 +6427,14 @@ impl WeftleafApp {
                                 })
                             })
                             .flatten(),
-                        |el, summary| el.child(summary),
+                        |el, summary| el.child(div().min_w_0().truncate().child(summary)),
                     )
                     .when_some(
                         self.session
                             .is_none()
                             .then(|| self.file_preview.as_ref().map(file_preview_status_summary))
                             .flatten(),
-                        |el, summary| el.child(summary),
+                        |el, summary| el.child(div().min_w_0().truncate().child(summary)),
                     ),
             )
     }

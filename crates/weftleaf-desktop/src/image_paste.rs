@@ -332,8 +332,6 @@ impl WeftleafApp {
         };
 
         if self.active_image_pastes >= MAX_CONCURRENT_IMAGE_PASTES {
-            self.info_notice = Some("已有图片正在保存，请稍候再粘贴".to_string());
-            cx.notify();
             return true;
         }
 
@@ -344,7 +342,6 @@ impl WeftleafApp {
 
         self.active_image_pastes = self.active_image_pastes.saturating_add(1);
         self.banner_error = None;
-        self.info_notice = Some("正在保存粘贴的图片…".to_string());
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -405,11 +402,8 @@ impl WeftleafApp {
                     view.refresh_browsed_directory(vault_id, &assets, window, cx);
                 }
                 view.banner_error = error;
-                if entries.is_empty() {
-                    view.info_notice = None;
-                } else {
+                if !entries.is_empty() {
                     let mut markdown_parts = Vec::with_capacity(entries.len());
-                    let mut saved_paths = Vec::with_capacity(entries.len());
 
                     for entry in entries {
                         let rel_md = entry.saved.markdown_relative_path.clone();
@@ -423,7 +417,6 @@ impl WeftleafApp {
                             dims,
                         );
                         markdown_parts.push(format_markdown_image(&entry.alt_text, &rel_md));
-                        saved_paths.push(rel_md);
                     }
 
                     let same_vault = view.vault.as_ref().map(|v| v.vault_id) == Some(vault_id);
@@ -433,11 +426,10 @@ impl WeftleafApp {
                         .is_some_and(|s| s.source_id == source_id && !s.is_readonly());
 
                     let markdown_snippet = markdown_parts.join("\n\n");
-                    let inserted = if same_vault && same_editable_doc {
+                    if same_vault && same_editable_doc {
                         match &target {
                             PasteInsertTarget::MainEditor => {
                                 view.editor.replace_selection(&markdown_snippet, window, cx);
-                                true
                             }
                             PasteInsertTarget::InlineBlock(input) => {
                                 let still_active = view
@@ -448,26 +440,10 @@ impl WeftleafApp {
                                     input.update(cx, |state, cx| {
                                         state.replace(markdown_snippet, window, cx);
                                     });
-                                    true
-                                } else {
-                                    false
                                 }
                             }
                         }
-                    } else {
-                        false
-                    };
-
-                    let summary = if saved_paths.len() == 1 {
-                        saved_paths[0].clone()
-                    } else {
-                        format!("{} 张图片（{} 等）", saved_paths.len(), saved_paths[0])
-                    };
-                    view.info_notice = Some(if inserted {
-                        format!("已粘贴图片至 {summary}")
-                    } else {
-                        format!("图片已保存至 {summary}（目标编辑区已切换，未自动插入链接）")
-                    });
+                    }
                 }
                 cx.notify();
             });

@@ -8,7 +8,7 @@ use weftleaf_core::{
     DocumentSnapshotSummary, DocumentWriteOptions, ErrorCode, FilePreviewContent, ImageDimensions,
     LineEnding, LocalImageFormat, OpenedDocument, OpenedFilePreview, OperationId, QuickOpenItem,
     RecoveryDraftSummary, ResolvedLinkTarget, SaveDocumentRequest, SnapshotId, SourceId,
-    SourceRevision, TextEncodingInfo, VaultId,
+    SourceRevision, TextEncodingInfo, VaultId, render_memory_markdown,
 };
 
 use crate::icons::WeftleafIcon;
@@ -1161,6 +1161,35 @@ impl NavigationHistory {
     }
 }
 
+/// Returns the initial Markdown body for a newly created note.
+///
+/// Memory vaults receive the structured memory entry template; untitled notes start with an empty
+/// body so they do not duplicate the Obsidian-style inline filename title (`未命名`); explicitly
+/// named notes created from unresolved wikilinks keep a matching H1 heading.
+pub(crate) fn initial_new_note_content(
+    relative_path: &str,
+    is_memory_vault: bool,
+    is_untitled: bool,
+) -> String {
+    if is_memory_vault {
+        return render_memory_markdown(
+            "新记忆条目",
+            "一句话说明这条记忆何时生效",
+            "记录事实、原因及后续应用方式。\n",
+        );
+    }
+    if is_untitled {
+        return String::new();
+    }
+    let stem = relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(relative_path)
+        .trim_end_matches(".md")
+        .trim_end_matches(".markdown");
+    format!("# {stem}\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1535,5 +1564,17 @@ mod tests {
         let cjk = filter_favorite_paths(&favorites, "互信息");
         assert_eq!(cjk, vec![&favorites[0]]);
         assert!(filter_favorite_paths(&favorites, "不存在").is_empty());
+    }
+
+    #[test]
+    fn initial_new_note_content_leaves_untitled_notes_empty() {
+        assert_eq!(initial_new_note_content("未命名.md", false, true), "");
+        assert_eq!(initial_new_note_content("目录/未命名.md", false, true), "");
+        assert_eq!(
+            initial_new_note_content("docs/设计文档.md", false, false),
+            "# 设计文档\n\n"
+        );
+        let mem = initial_new_note_content("memory-entry.md", true, true);
+        assert!(mem.contains("新记忆条目"));
     }
 }

@@ -654,8 +654,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         if self.vault.is_none() {
-            self.info_notice = Some("请先打开一个本地 Markdown 目录，再查看关系图谱".to_string());
-            cx.notify();
             return;
         }
         // When invoked as a workspace action (`record_history == true`), reuse an existing
@@ -711,7 +709,6 @@ impl WeftleafApp {
         self.note_metadata = None;
         self.preview_loading = false;
         self.active_overlay = None;
-        self.info_notice = None;
         let tab_id = self
             .tabs
             .ensure_active_tab(self.view_mode, self.mermaid_preview_mode);
@@ -1234,13 +1231,18 @@ impl WeftleafApp {
                     div()
                         .absolute()
                         .left(px(12.0))
+                        .right(px(12.0))
                         .bottom(px(12.0))
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .min_w_0()
+                                .max_w_full()
+                                .overflow_hidden()
                                 .px(px(10.0))
                                 .py(px(5.0))
                                 .rounded(radius::MD)
@@ -1259,6 +1261,9 @@ impl WeftleafApp {
                                 .when_some(hover_footer.0, |el, title| {
                                     el.child(
                                         div()
+                                            .flex_none()
+                                            .max_w(px(240.0))
+                                            .truncate()
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
@@ -1267,6 +1272,8 @@ impl WeftleafApp {
                                 })
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(11.5))
                                         .text_color(p.text_secondary)
                                         .child(hover_footer.1),

@@ -17,7 +17,7 @@ use crate::view_models::{
     ActiveOverlay, AddPropertyModalState, MergeNoteModalState, MoveDocumentModalState,
     PropertyValueKind, SaveState, VersionHistoryModalState, VersionHistoryViewMode, parent_dir,
 };
-use crate::views::{WeftleafApp, display_note_name};
+use crate::views::WeftleafApp;
 
 /// Maximum diff lines materialized in the Version History comparison view to keep rendering smooth.
 const MAX_DIFF_LINES: usize = 1_500;
@@ -376,7 +376,6 @@ impl WeftleafApp {
             state.error = None;
         }
         self.banner_error = None;
-        self.info_notice = None;
         cx.notify();
 
         let client = self.service_client.clone();
@@ -424,9 +423,6 @@ impl WeftleafApp {
                                 };
                             }
                             view.active_overlay = None;
-                            view.info_notice = Some(
-                                "保存时检测到外部冲突，已中止移动，请先处理冲突".to_string(),
-                            );
                             cx.notify();
                         });
                         return;
@@ -446,9 +442,6 @@ impl WeftleafApp {
                                 };
                             }
                             view.active_overlay = None;
-                            view.info_notice = Some(
-                                "保存时存在外部写入冲突，已中止移动，请先确认内容".to_string(),
-                            );
                             cx.notify();
                         });
                         return;
@@ -550,8 +543,6 @@ impl WeftleafApp {
                             view.refresh_memory_workspace_lists(cx);
                         }
 
-                        let dest_label = display_folder_label(parent_dir(&new_rel));
-                        view.info_notice = Some(format!("已移动至：{dest_label}"));
                         view.restore_focus(window, cx);
                     }
                     Err(err) => {
@@ -757,7 +748,6 @@ impl WeftleafApp {
             state.error = None;
         }
         self.banner_error = None;
-        self.info_notice = None;
         cx.notify();
 
         let client = self.service_client.clone();
@@ -811,9 +801,6 @@ impl WeftleafApp {
                                 };
                             }
                             view.active_overlay = None;
-                            view.info_notice = Some(
-                                "保存时检测到外部冲突，已中止合并，请先处理冲突".to_string(),
-                            );
                             cx.notify();
                         });
                         return;
@@ -833,9 +820,6 @@ impl WeftleafApp {
                                 };
                             }
                             view.active_overlay = None;
-                            view.info_notice = Some(
-                                "保存时存在外部写入冲突，已中止合并，请先确认内容".to_string(),
-                            );
                             cx.notify();
                         });
                         return;
@@ -955,18 +939,6 @@ impl WeftleafApp {
                         {
                             view.refresh_memory_workspace_lists(cx);
                         }
-
-                        let src_name = display_note_name(
-                            source_rel.rsplit('/').next().unwrap_or(&source_rel),
-                        );
-                        let dst_name = display_note_name(
-                            target_rel.rsplit('/').next().unwrap_or(&target_rel),
-                        );
-                        view.info_notice = Some(if res.source_deleted {
-                            format!("已将〈{src_name}〉合并至〈{dst_name}〉，原笔记已移至回收站")
-                        } else {
-                            format!("已将〈{src_name}〉合并至〈{dst_name}〉")
-                        });
                     }
                     Err(err) => {
                         if let Some(ActiveOverlay::MergeNote(state)) = view.active_overlay.as_mut()
@@ -1316,14 +1288,7 @@ impl WeftleafApp {
                                 "当前文档内容已与所选版本一致".to_string()
                             });
                         }
-                        let name = display_note_name(
-                            restored
-                                .relative_path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&restored.relative_path),
-                        );
-                        view.info_notice = Some(format!("已恢复历史版本：{name}"));
+                        let _ = &restored.relative_path;
                     }
                     Err(err) => {
                         if let Some(ActiveOverlay::VersionHistory(state)) =
@@ -1358,18 +1323,12 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.as_ref() else {
-            self.info_notice = Some("请先打开一篇 Markdown 笔记后再添加属性".to_string());
-            cx.notify();
             return;
         };
         if !is_markdown_path(&session.relative_path) {
-            self.info_notice = Some("仅 Markdown 笔记支持 YAML frontmatter 属性".to_string());
-            cx.notify();
             return;
         }
         if session.is_readonly() {
-            self.info_notice = Some("当前笔记为只读状态，无法添加属性".to_string());
-            cx.notify();
             return;
         }
 
@@ -1567,11 +1526,7 @@ impl WeftleafApp {
             self.flush_active_document_if_dirty(window, cx);
         }
 
-        self.info_notice = Some(if edit.updated_existing {
-            format!("已更新笔记属性：{clean_key}")
-        } else {
-            format!("已添加笔记属性：{clean_key}")
-        });
+        let _ = (&clean_key, edit.updated_existing);
         self.close_active_overlay(window, cx);
     }
 }

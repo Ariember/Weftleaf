@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _,
@@ -22,7 +23,7 @@ use weftleaf_core::{
 };
 use weftleaf_markdown::{MarkdownTheme, MermaidDiagramView, highlight_code};
 
-use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon, toolbar_icon_button};
+use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon};
 use crate::theme::{WeftleafPalette, radius, resolve_mono_font, resolve_text_font};
 use crate::ui::Segmented;
 use crate::view_models::{
@@ -89,7 +90,9 @@ impl WeftleafApp {
         let mut header_actions = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .flex_none()
+            .max_w_full()
             .items_center()
             .gap(px(4.0));
 
@@ -122,7 +125,7 @@ impl WeftleafApp {
                         format!("背景底色：{}（点击切换）", fp.image_backdrop.label());
                     header_actions = header_actions
                         .child(
-                            toolbar_icon_button("fp-zoom-out", WeftleafIcon::ZoomOut, "缩小")
+                            compact_icon_button("fp-zoom-out", WeftleafIcon::ZoomOut, "缩小")
                                 .disabled(!has_dims)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(fp) = view.file_preview.as_mut() {
@@ -134,6 +137,7 @@ impl WeftleafApp {
                         .child(
                             Button::new("fp-zoom-reset")
                                 .ghost()
+                                .compact()
                                 .label(zoom_label)
                                 .tooltip("在「适应窗口」与「100% 原始尺寸」之间切换")
                                 .disabled(!has_dims)
@@ -145,7 +149,7 @@ impl WeftleafApp {
                                 })),
                         )
                         .child(
-                            toolbar_icon_button("fp-zoom-in", WeftleafIcon::ZoomIn, "放大")
+                            compact_icon_button("fp-zoom-in", WeftleafIcon::ZoomIn, "放大")
                                 .disabled(!has_dims)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(fp) = view.file_preview.as_mut() {
@@ -155,7 +159,7 @@ impl WeftleafApp {
                                 })),
                         )
                         .child(
-                            toolbar_icon_button("fp-backdrop", WeftleafIcon::Palette, backdrop_tip)
+                            compact_icon_button("fp-backdrop", WeftleafIcon::Palette, backdrop_tip)
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(fp) = view.file_preview.as_mut() {
                                         fp.image_backdrop = fp.image_backdrop.cycle();
@@ -166,11 +170,9 @@ impl WeftleafApp {
                 } else if let Some(src) = svg_source {
                     let copy_text = src.clone();
                     header_actions = header_actions.child(
-                        toolbar_icon_button("fp-copy-svg", WeftleafIcon::Copy, "复制 SVG 源码")
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                        compact_icon_button("fp-copy-svg", WeftleafIcon::Copy, "复制 SVG 源码")
+                            .on_click(cx.listener(move |_view, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                                view.info_notice = Some("已复制 SVG 源码到剪贴板".to_string());
-                                cx.notify();
                             })),
                     );
                 }
@@ -220,11 +222,9 @@ impl WeftleafApp {
                     text.clone()
                 };
                 header_actions = header_actions.child(
-                    toolbar_icon_button("fp-copy-text", WeftleafIcon::Copy, "复制预览内容")
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                    compact_icon_button("fp-copy-text", WeftleafIcon::Copy, "复制预览内容")
+                        .on_click(cx.listener(move |_view, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                            view.info_notice = Some("已复制预览文本到剪贴板".to_string());
-                            cx.notify();
                         })),
                 );
 
@@ -233,6 +233,7 @@ impl WeftleafApp {
                     header_actions = header_actions.child(
                         Button::new("fp-edit-as-text")
                             .outline()
+                            .compact()
                             .label("文本编辑")
                             .tooltip("在源码编辑器中以 UTF-8 打开并编辑此文件")
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -246,15 +247,22 @@ impl WeftleafApp {
 
         // Common actions: Refresh, Reveal in Explorer, Open with System App
         header_actions = header_actions
-            .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(p.border))
             .child(
-                toolbar_icon_button("fp-refresh", WeftleafIcon::RefreshCw, "重新载入预览")
+                div()
+                    .flex_none()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(4.0))
+                    .bg(p.border),
+            )
+            .child(
+                compact_icon_button("fp-refresh", WeftleafIcon::RefreshCw, "重新载入预览")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.open_file_preview_now(rel_for_refresh.clone(), false, window, cx);
                     })),
             )
             .child(
-                toolbar_icon_button(
+                compact_icon_button(
                     "fp-reveal-explorer",
                     WeftleafIcon::FolderSearch,
                     "在文件资源管理器中显示",
@@ -265,7 +273,7 @@ impl WeftleafApp {
             )
             .when(allow_system_open, |el| {
                 el.child(
-                    toolbar_icon_button(
+                    compact_icon_button(
                         "fp-open-system",
                         WeftleafIcon::ExternalLink,
                         "用系统默认应用打开",
@@ -276,67 +284,99 @@ impl WeftleafApp {
                 )
             });
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .pb(px(8.0))
-            .border_b_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .child(self.render_history_nav_buttons(cx))
-                    .child(div().w(px(1.0)).h(px(14.0)).bg(p.border))
-                    .child(sized_icon(cat_icon, icon_size::INLINE).text_color(cat_color))
-                    .when_some(dir_prefix, |el, dir| {
-                        el.child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(p.text_secondary)
-                                .child(format!("{dir} /")),
+        let full_path_tip: SharedString = preview.relative_path.clone().into();
+        let header =
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_x(px(10.0))
+                .gap_y(px(6.0))
+                .pb(px(8.0))
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .flex_basis(px(220.0))
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .child(self.render_history_nav_buttons(cx))
+                        .child(div().flex_none().w(px(1.0)).h(px(14.0)).bg(p.border))
+                        .child(
+                            div().flex_none().flex().items_center().child(
+                                sized_icon(cat_icon, icon_size::INLINE).text_color(cat_color),
+                            ),
                         )
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(filename),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(p.accent_soft)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent)
-                            .child(format_badge),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(p.hover_bg)
-                            .text_size(px(11.0))
-                            .text_color(p.text_secondary)
-                            .child("只读预览"),
-                    ),
-            )
-            .child(header_actions);
+                        .child(
+                            div()
+                                .id("fp-header-path")
+                                .flex()
+                                .flex_row()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(6.0))
+                                .overflow_hidden()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(full_path_tip.clone()).build(window, cx)
+                                })
+                                .when_some(dir_prefix, |el, dir| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_shrink(10.0)
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_secondary)
+                                            .child(format!("{dir} /")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_shrink(1.0)
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(filename),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.accent_soft)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .child(format_badge),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.hover_bg)
+                                .text_size(px(11.0))
+                                .text_color(p.text_secondary)
+                                .child("只读预览"),
+                        ),
+                )
+                .child(header_actions);
 
         let body: AnyElement = match &preview.content {
             FilePreviewContent::Image {
@@ -818,8 +858,13 @@ fn render_table_preview_body(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_x(px(10.0))
+                .gap_y(px(4.0))
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(radius::MD)
@@ -828,8 +873,13 @@ fn render_table_preview_body(
                 .border_color(p.border)
                 .text_size(px(12.0))
                 .text_color(p.text_secondary)
-                .child(summary_text)
-                .child(format!("编码：{encoding_label}")),
+                .child(div().min_w_0().truncate().child(summary_text))
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(format!("编码：{encoding_label}")),
+                ),
         )
         .when(truncated || table.truncated, |el| {
             el.child(
@@ -968,8 +1018,13 @@ fn render_code_preview_body(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap_x(px(10.0))
+                    .gap_y(px(4.0))
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(radius::MD)
@@ -978,8 +1033,13 @@ fn render_code_preview_body(
                     .border_color(p.border)
                     .text_size(px(12.0))
                     .text_color(p.text_secondary)
-                    .child(summary.to_string())
-                    .child(format!("{language_label} · {encoding_label}")),
+                    .child(div().min_w_0().truncate().child(summary.to_string()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(format!("{language_label} · {encoding_label}")),
+                    ),
             )
         })
         .when_some(parse_warning, |el, warn| {
@@ -1052,47 +1112,52 @@ fn render_archive_preview_body(
                 WeftleafIcon::File
             };
             let icon_color = if entry.is_dir { p.accent } else { p.icon };
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .border_b_1()
-                    .border_color(p.border)
-                    .when(idx % 2 == 1, |d| d.bg(p.sidebar_bg))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w_0()
-                            .child(sized_icon(icon, icon_size::LIST).text_color(icon_color))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_primary)
-                                    .child(entry.path.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.5))
-                            .text_color(p.text_secondary)
-                            .child(if entry.is_dir {
-                                "目录".to_string()
-                            } else {
-                                format_file_size(entry.uncompressed_bytes)
-                            }),
-                    ),
-            );
+            list =
+                list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .when(idx % 2 == 1, |d| d.bg(p.sidebar_bg))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_1()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(div().flex_none().flex().items_center().child(
+                                    sized_icon(icon, icon_size::LIST).text_color(icon_color),
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(p.text_primary)
+                                        .child(entry.path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .child(if entry.is_dir {
+                                    "目录".to_string()
+                                } else {
+                                    format_file_size(entry.uncompressed_bytes)
+                                }),
+                        ),
+                );
         }
     }
 
@@ -1107,8 +1172,13 @@ fn render_archive_preview_body(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap_x(px(10.0))
+                .gap_y(px(4.0))
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(radius::MD)
@@ -1117,11 +1187,16 @@ fn render_archive_preview_body(
                 .border_color(p.border)
                 .text_size(px(12.0))
                 .text_color(p.text_secondary)
-                .child(format!("{format_label} · 共 {total_entries} 个条目"))
-                .child(format!(
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{format_label} · 共 {total_entries} 个条目")),
+                )
+                .child(div().flex_none().whitespace_nowrap().child(format!(
                     "归档体积：{}",
                     format_file_size(archive_size_bytes)
-                )),
+                ))),
         )
         .when(truncated, |el| {
             el.child(

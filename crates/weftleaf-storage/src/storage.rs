@@ -7107,6 +7107,35 @@ mod tests {
     }
 
     #[test]
+    fn create_untitled_with_empty_content_auto_numbers_and_stays_empty() {
+        let (_tmp, storage, vault) = make_storage();
+
+        let d0 = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "未命名.md".to_string(),
+                content: String::new(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        assert_eq!(d0.relative_path, "未命名.md");
+        assert_eq!(d0.content, "");
+
+        let d1 = storage
+            .create_document(CreateDocumentRequest {
+                vault_id: vault.vault_id,
+                relative_path: "未命名.md".to_string(),
+                content: String::new(),
+                operation_id: OperationId::new(),
+                auto_rename_on_conflict: true,
+            })
+            .unwrap();
+        assert_eq!(d1.relative_path, "未命名 1.md");
+        assert_eq!(d1.content, "");
+    }
+
+    #[test]
     fn save_document_syncs_filename_with_primary_heading_and_avoids_collisions() {
         let (_tmp, storage, vault) = make_storage();
         let root = PathBuf::from(&vault.root_path);

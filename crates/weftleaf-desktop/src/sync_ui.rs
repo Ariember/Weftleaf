@@ -377,8 +377,6 @@ impl WeftleafApp {
             return;
         };
         if vault.kind != VaultKind::Notes {
-            self.info_notice = Some("当前处于 AI 记忆库，一期云同步仅支持普通笔记库".to_string());
-            cx.notify();
             return;
         }
         let vault_id = vault.vault_id;
@@ -401,10 +399,7 @@ impl WeftleafApp {
                             rep.conflicts_recorded,
                             rep.applied_cursor,
                         );
-                        view.sync_ui.notice_message = Some(summary.clone());
-                        if !matches!(view.active_overlay, Some(ActiveOverlay::Settings)) {
-                            view.info_notice = Some(summary);
-                        }
+                        view.sync_ui.notice_message = Some(summary);
                         if rep.pulled_changes > 0 || rep.bootstrapped || rep.auto_merged > 0 {
                             view.refresh_file_tree(window, cx);
                             view.check_active_document_external_state(window, cx);
@@ -414,9 +409,6 @@ impl WeftleafApp {
                     }
                     Err(err) => {
                         view.sync_ui.error_message = Some(format!("立即同步失败：{err}"));
-                        if !matches!(view.active_overlay, Some(ActiveOverlay::Settings)) {
-                            view.info_notice = Some(format!("云同步失败：{err}"));
-                        }
                         view.refresh_sync_status_lightweight(cx);
                     }
                 }
@@ -618,7 +610,6 @@ impl WeftleafApp {
         let seq = self.latest_open_seq;
         self.preview_loading = true;
         self.banner_error = None;
-        self.info_notice = None;
         cx.notify();
 
         let client = self.service_client.clone();

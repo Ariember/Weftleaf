@@ -2490,7 +2490,6 @@ impl WeftleafApp {
                             .update(cx, |input, cx| input.set_value(&clean, window, cx));
                         view.apply_runtime_preferences(window, cx);
                         view.refresh_inbox_notes(cx);
-                        view.info_notice = Some(format!("闪念收件箱目录已更新为 `{clean}/`"));
                         cx.notify();
                     })),
             );
@@ -2770,7 +2769,6 @@ impl WeftleafApp {
         self.settings.cancel_shortcut_listening();
         apply_keybindings(&self.user_config.shortcuts, cx);
         self.persist_user_config(cx);
-        self.info_notice = Some("已恢复全部快捷键为默认设置".to_string());
         cx.notify();
     }
 

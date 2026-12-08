@@ -217,6 +217,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(680.0), px(460.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Weftleaf · 笺织".into()),
                     appears_transparent: true,

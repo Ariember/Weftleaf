@@ -521,7 +521,6 @@ impl WeftleafApp {
                         view.quick_capture.reset_draft(window, cx);
                         view.quick_capture.notice_message =
                             Some(format!("已保存到 `{rel}`{att_hint}{sync_hint}"));
-                        view.info_notice = view.quick_capture.notice_message.clone();
                         view.refresh_file_tree(window, cx);
                         view.refresh_inbox_notes(cx);
                         if sync_bound {

@@ -1971,11 +1971,6 @@ impl WeftleafApp {
             return true;
         }
         let Some(staged) = self.update_state.staged_update().cloned() else {
-            if relaunch {
-                self.info_notice =
-                    Some("更新包尚未就绪，请等待下载或重新检查更新后再重启".to_string());
-                cx.notify();
-            }
             return !relaunch;
         };
 

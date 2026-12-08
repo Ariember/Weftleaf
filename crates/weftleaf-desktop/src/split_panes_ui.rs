@@ -27,7 +27,7 @@ use crate::file_preview_view::category_icon;
 use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon};
 use crate::image_paste::PasteInsertTarget;
 use crate::split_panes::{
-    MAX_SPLIT_PANES, PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry,
+    PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry,
 };
 use crate::tabs::{TabId, TabManager, TabTarget, WorkspaceTab};
 use crate::theme::{radius, resolve_text_font, ui_rem};
@@ -245,10 +245,6 @@ impl WeftleafApp {
             self.activate_pane(source_pane, window, cx);
         }
         if !self.split_layout.can_split() {
-            self.info_notice = Some(format!(
-                "最多同时打开 {MAX_SPLIT_PANES} 个分屏窗格，请先关闭部分分屏"
-            ));
-            cx.notify();
             return;
         }
 
@@ -309,9 +305,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         if !self.split_layout.can_split() {
-            self.info_notice = Some(format!(
-                "最多同时打开 {MAX_SPLIT_PANES} 个分屏窗格，已在当前标签页打开"
-            ));
             self.request_open_path_in_new_tab(relative_path, None, true, window, cx);
             return;
         }
@@ -579,6 +572,7 @@ impl WeftleafApp {
         let bounds = Bounds::new(popout_origin, popout_size);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(480.0), px(360.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title_str.into()),
                 appears_transparent: true,
@@ -603,7 +597,10 @@ impl WeftleafApp {
             }
             Err(err) => {
                 tracing::error!(error = ?err, "failed to open popout Weftleaf window");
-                self.info_notice = Some(format!("无法打开新窗口：{err}"));
+                self.banner_error = Some(weftleaf_core::CoreError::new(
+                    weftleaf_core::ErrorCode::Internal,
+                    format!("无法打开新窗口：{err}"),
+                ));
                 cx.notify();
             }
         }
@@ -654,8 +651,6 @@ impl WeftleafApp {
             return;
         };
         if move_tab && tab.pinned {
-            self.info_notice = Some("已锁定的标签页无法移动至新窗口，请先取消锁定".to_string());
-            cx.notify();
             return;
         }
         let close_source = move_tab.then_some((pane_id, tab_id));
@@ -1426,7 +1421,7 @@ impl WeftleafApp {
             .when(!self.graph_open && !canvas_open, |el| {
                 el.px(px(18.0)).py(px(12.0)).gap(px(10.0))
             })
-            .child(self.render_banners(cx))
+            .when_some(self.render_banners(cx), |el, banners| el.child(banners))
             .when_some(graph_pane, |el, graph| el.child(graph))
             .when_some(canvas_pane, |el, canvas_el| el.child(canvas_el))
             .when(!self.graph_open && !canvas_open, |el| {
@@ -1835,12 +1830,17 @@ impl WeftleafApp {
         let selected_mode = ViewMode::ALL.iter().position(|m| *m == mode);
         let app_for_more = cx.entity().downgrade();
 
+        let full_path_tip: gpui_kit::SharedString = session.relative_path.clone().into();
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .w_full()
+            .min_w_0()
+            .gap_x(px(10.0))
+            .gap_y(px(6.0))
             .pb(px(8.0))
             .border_b_1()
             .border_color(p.border)
@@ -1848,9 +1848,12 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
+                    .flex_1()
+                    .flex_basis(px(180.0))
                     .min_w_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
@@ -1887,39 +1890,57 @@ impl WeftleafApp {
                                 )),
                             ),
                     )
-                    .child(div().w(px(1.0)).h(px(14.0)).bg(p.border))
-                    .child(sized_icon(WeftleafIcon::FileText, icon_size::INLINE).text_color(p.icon))
-                    .when_some(
-                        session
-                            .relative_path
-                            .rsplit_once('/')
-                            .map(|(dir, _)| dir.replace('/', " / ")),
-                        |el, dir| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{dir} /")),
-                            )
-                        },
-                    )
+                    .child(div().flex_none().w(px(1.0)).h(px(14.0)).bg(p.border))
+                    .child(div().flex_none().flex().items_center().child(
+                        sized_icon(WeftleafIcon::FileText, icon_size::INLINE).text_color(p.icon),
+                    ))
                     .child(
                         div()
+                            .id(("inactive-note-header-path", pane_id.0))
+                            .flex()
+                            .flex_row()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(full_path_tip.clone()).build(window, cx)
+                            })
+                            .when_some(
+                                session
+                                    .relative_path
+                                    .rsplit_once('/')
+                                    .map(|(dir, _)| dir.replace('/', " / ")),
+                                |el, dir| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_shrink(10.0)
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_secondary)
+                                            .child(format!("{dir} /")),
+                                    )
+                                },
+                            )
                             .child(
-                                display_note_name(
-                                    session
-                                        .relative_path
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&session.relative_path),
-                                )
-                                .to_string(),
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(
+                                        display_note_name(
+                                            session
+                                                .relative_path
+                                                .rsplit('/')
+                                                .next()
+                                                .unwrap_or(&session.relative_path),
+                                        )
+                                        .to_string(),
+                                    ),
                             ),
                     )
                     .when(session.dirty, |el| {
@@ -1936,7 +1957,9 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .flex_none()
+                    .max_w_full()
                     .items_center()
                     .gap(px(8.0))
                     .when_some(save_badge, |el, state| {

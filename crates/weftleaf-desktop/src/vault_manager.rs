@@ -297,14 +297,10 @@ impl WeftleafApp {
                 match res {
                     Ok(vault) => {
                         let root_path = vault.root_path.clone();
-                        let display_name = vault.display_name.clone();
                         view.vault_manager.page = VaultManagerPage::Home;
                         view.vault_manager.error_message = None;
                         view.active_overlay = None;
                         view.request_open_vault(root_path, window, cx);
-                        view.info_notice = Some(format!(
-                            "已创建笔记库「{display_name}」并初始化 {VAULT_MARKER_DIR} 标记"
-                        ));
                     }
                     Err(err) => {
                         view.vault_manager.error_message = Some(err.message);
@@ -340,9 +336,7 @@ impl WeftleafApp {
                     if was_active {
                         view.clear_active_vault_state(window, cx);
                     }
-                    view.info_notice = Some(format!(
-                        "已从列表移除笔记库「{display_name}」（本地文件未被删除）"
-                    ));
+                    let _ = &display_name;
                     view.refresh_known_vaults(window, cx);
                     cx.notify();
                 }
@@ -1083,7 +1077,6 @@ impl WeftleafApp {
                                             copy_path.clone(),
                                         ));
                                         view.vault_manager.menu_vault_id = None;
-                                        view.info_notice = Some("已复制笔记库路径".to_string());
                                         cx.notify();
                                     },
                                 )),
@@ -1218,10 +1211,7 @@ impl WeftleafApp {
                     .icon(sized_icon(WeftleafIcon::Copy, 14.0))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
-                        let _ = app_copy.update(cx, |view, cx| {
-                            view.info_notice = Some("已复制笔记库路径".to_string());
-                            cx.notify();
-                        });
+                        let _ = &app_copy;
                     }),
             )
             .separator()

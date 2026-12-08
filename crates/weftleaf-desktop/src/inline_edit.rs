@@ -295,7 +295,6 @@ impl WeftleafApp {
                     cx.notify();
                 } else {
                     self.inline_title_edit = None;
-                    self.info_notice = Some(format!("重命名未生效：{msg}"));
                     cx.notify();
                 }
             }

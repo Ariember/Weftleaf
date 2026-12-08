@@ -440,7 +440,7 @@ impl WeftleafApp {
             self.image_cache.forget(&key);
         }
         if let Err(message) = self.trigger_remote_image_load(url, cx) {
-            self.info_notice = Some(message);
+            tracing::warn!(%message, "remote image load request skipped");
         }
         cx.notify();
     }
@@ -680,11 +680,8 @@ impl WeftleafApp {
                         this.commit_inline_title_edit(false, window, cx);
                     });
                 })
-                .on_copy_code(move |_code, _window, cx| {
-                    let _ = weak_copy.update(cx, |this, cx| {
-                        this.info_notice = Some("已复制代码块内容到剪贴板".to_string());
-                        cx.notify();
-                    });
+                .on_copy_code(move |_code, _window, _cx| {
+                    let _ = &weak_copy;
                 })
                 .image_renderer(move |req, theme| {
                     render_desktop_attachment(req, &attachments, theme)
@@ -1458,10 +1455,7 @@ impl RemoteMenu {
                 .icon(sized_icon(WeftleafIcon::Copy, 14.0))
                 .on_click(move |_, _window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                    let _ = app.update(cx, |view, cx| {
-                        view.info_notice = Some("已复制图片地址".to_string());
-                        cx.notify();
-                    });
+                    let _ = &app;
                 }),
         )
     }
@@ -1506,10 +1500,7 @@ impl LocalMenu {
                 .icon(sized_icon(WeftleafIcon::Copy, 14.0))
                 .on_click(move |_, _window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    let _ = app.update(cx, |view, cx| {
-                        view.info_notice = Some("已复制图片路径".to_string());
-                        cx.notify();
-                    });
+                    let _ = &app;
                 }),
         )
     }

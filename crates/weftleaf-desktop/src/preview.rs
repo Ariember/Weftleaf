@@ -32,7 +32,7 @@ use crate::inline_edit::{InlineTitleSurface, note_file_stem};
 use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
 use crate::split_panes::PaneId;
 use crate::theme::{radius, resolve_mono_font, resolve_text_font};
-use crate::view_models::{ImageLightboxState, ViewMode};
+use crate::view_models::ImageLightboxState;
 use crate::views::WeftleafApp;
 
 /// Maximum cached parsed documents (spec section 19.5: bounded derived preview cache).
@@ -489,7 +489,6 @@ impl WeftleafApp {
         let Some(session) = self.session.clone() else {
             return div().id(("preview-none", pane_id.0)).into_any_element();
         };
-        let view_mode = self.view_mode;
         let mermaid_mode = self.mermaid_preview_mode;
         let mermaid_gen = self.mermaid_mode_generation;
         let scroll = self.preview_scroll.clone();
@@ -498,7 +497,6 @@ impl WeftleafApp {
             true,
             &session,
             parsed,
-            view_mode,
             mermaid_mode,
             mermaid_gen,
             scroll,
@@ -514,7 +512,6 @@ impl WeftleafApp {
         is_active_pane: bool,
         session: &crate::view_models::EditorSession,
         parsed: Arc<MarkdownDocument>,
-        view_mode: ViewMode,
         mermaid_mode: weftleaf_markdown::MermaidDisplayMode,
         mermaid_mode_generation: u64,
         preview_scroll: weftleaf_markdown::MarkdownScrollController,
@@ -590,7 +587,6 @@ impl WeftleafApp {
         md_theme.wikilink_hover_bg = p.accent_soft;
         md_theme.blockquote_bar = p.accent.opacity(0.65);
         let note_title = compute_display_title(&from_rel);
-        let compact = view_mode == ViewMode::Split;
 
         let weak_link = cx.entity().downgrade();
         let weak_wiki = cx.entity().downgrade();
@@ -613,19 +609,17 @@ impl WeftleafApp {
             app: cx.entity().downgrade(),
         };
 
-        let allow_inline_block_edit = is_active_pane && view_mode == ViewMode::Preview;
-        let active_inline_editor = if allow_inline_block_edit {
+        let active_inline_editor = if is_active_pane {
             self.render_inline_block_editor(source_id, &md_theme, readonly, cx)
         } else {
             None
         };
-        let title_scale = if compact { 1.56 } else { 1.72 };
         let active_title_editor = if is_active_pane {
             self.render_inline_title_editor(
                 source_id,
                 InlineTitleSurface::Preview,
                 md_theme.body_font_family.clone(),
-                md_theme.base_font_size * title_scale,
+                md_theme.base_font_size * 1.72,
                 md_theme.text_heading,
                 10.0,
             )
@@ -635,7 +629,6 @@ impl WeftleafApp {
 
         let mut view =
             MarkdownView::new(("weftleaf-preview-scroll", pane_id.0), &parsed, &md_theme)
-                .compact_padding(compact)
                 .scroll_controller(preview_scroll)
                 .mermaid_scope(mermaid_scope)
                 .mermaid_default_mode(mermaid_mode)
@@ -680,16 +673,13 @@ impl WeftleafApp {
                 })
                 .image_renderer(move |req, theme| {
                     render_desktop_attachment(req, &attachments, theme)
+                })
+                .on_block_activate(move |activation, window, cx| {
+                    let _ = weak_block.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        this.activate_inline_block_edit(activation, window, cx);
+                    });
                 });
-
-        if view_mode == ViewMode::Preview {
-            view = view.on_block_activate(move |activation, window, cx| {
-                let _ = weak_block.update(cx, |this, cx| {
-                    this.activate_pane(pane_id, window, cx);
-                    this.activate_inline_block_edit(activation, window, cx);
-                });
-            });
-        }
 
         if !readonly {
             let weak_add_prop = cx.entity().downgrade();

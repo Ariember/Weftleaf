@@ -51,7 +51,6 @@ use crate::views::{StartupOptions, WeftleafApp};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliViewMode {
     Source,
-    Split,
     Preview,
     Graph,
 }
@@ -60,7 +59,6 @@ impl From<CliViewMode> for ViewMode {
     fn from(value: CliViewMode) -> Self {
         match value {
             CliViewMode::Source => Self::Source,
-            CliViewMode::Split => Self::Split,
             CliViewMode::Preview => Self::Preview,
             CliViewMode::Graph => Self::Source,
         }
@@ -118,7 +116,7 @@ struct Args {
     #[arg(long)]
     file: Vec<String>,
 
-    /// Optional initial workspace view mode (source, split, preview, graph).
+    /// Optional initial workspace view mode (source, preview, graph).
     #[arg(long, value_enum)]
     mode: Option<CliViewMode>,
 

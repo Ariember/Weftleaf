@@ -51,7 +51,6 @@ actions!(
         SwitchLastTab,
         // View & Layout (default unassigned)
         ModeSource,
-        ModeSplit,
         ModePreview,
         SplitRight,
         SplitDown,
@@ -464,8 +463,8 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
     shortcut_cmd!(
         "toggle_preview_mode",
         ViewAndLayout,
-        "循环切换视图（源码 / 分栏 / 预览）",
-        "toggle view mode source split preview 视图 源码 分栏 预览",
+        "切换源码 / 预览视图",
+        "toggle view mode source preview 视图 源码 预览 切换",
         &["ctrl-shift-v"],
         TogglePreviewMode
     ),
@@ -492,14 +491,6 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         "source view mode edit 源码 视图 编辑",
         &[],
         ModeSource
-    ),
-    shortcut_cmd!(
-        "mode_split",
-        ViewAndLayout,
-        "切换到分栏视图",
-        "split view mode 分栏 视图",
-        &[],
-        ModeSplit
     ),
     shortcut_cmd!(
         "mode_preview",

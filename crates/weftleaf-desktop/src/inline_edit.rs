@@ -410,8 +410,8 @@ impl WeftleafApp {
         }
     }
 
-    /// Called when the main source `EditorState` gains focus (e.g. clicking the left pane in Split
-    /// mode) so inline preview editing yields immediately.
+    /// Called when the main source `EditorState` gains focus so inline preview editing yields
+    /// immediately.
     pub(crate) fn on_main_editor_focus(&mut self, _source_id: SourceId, cx: &mut Context<Self>) {
         if self.inline_edit.take().is_some() {
             cx.notify();

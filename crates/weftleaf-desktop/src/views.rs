@@ -44,7 +44,7 @@ use crate::commands::{
     InsertHorizontalRule, InsertInlineCode, InsertItalic, InsertLink, InsertOrderedList,
     InsertStrikethrough, InsertTaskItem, InsertWikilink, InspectorTabBacklinks,
     InspectorTabOutgoingLinks, InspectorTabOutline, InspectorTabProperties, InspectorTabTags,
-    LocateActiveHeading, ManageVaults, ModePreview, ModeSource, ModeSplit, NavigateBack,
+    LocateActiveHeading, ManageVaults, ModePreview, ModeSource, NavigateBack,
     NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
     OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings, OpenShortcutsSettings,
     OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon,
@@ -1193,7 +1193,7 @@ impl WeftleafApp {
         let editor_mounted = !self.graph_open
             && self.active_overlay.is_none()
             && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
+            && self.view_mode == ViewMode::Source;
         if editor_mounted {
             self.editor.focus(window, cx);
         } else {
@@ -1493,7 +1493,7 @@ impl WeftleafApp {
     fn can_edit_markdown_now(&self) -> bool {
         !self.graph_open
             && self.active_overlay.is_none()
-            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split)
+            && self.view_mode == ViewMode::Source
             && self.session.as_ref().is_some_and(|s| !s.is_readonly())
     }
 
@@ -2100,12 +2100,10 @@ impl WeftleafApp {
         &self,
         session: &EditorSession,
         p: &WeftleafPalette,
-        compact: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let zoom = self.user_config.ui_zoom;
-        let title_scale = if compact { 1.56 } else { 1.72 };
-        let title_font_size = self.user_config.preview_font_size * zoom * title_scale;
+        let title_font_size = self.user_config.preview_font_size * zoom * 1.72;
         let title_font_family = resolve_text_font(&self.user_config, cx);
         let title_color = MarkdownTheme::for_dark(p.is_dark).text_heading;
         let is_memory_vault = self
@@ -2717,11 +2715,6 @@ impl WeftleafApp {
                 self.preview_scroll
                     .scroll_to_heading(heading_index, had_inline_edit);
             }
-            ViewMode::Split => {
-                self.editor.jump_to_line(line, window, cx);
-                self.preview_scroll
-                    .scroll_to_heading(heading_index, had_inline_edit);
-            }
             ViewMode::Source => {
                 self.editor.jump_to_line(line, window, cx);
             }
@@ -2740,10 +2733,6 @@ impl WeftleafApp {
         let line = line_1based.max(1);
         match self.view_mode {
             ViewMode::Preview => {
-                self.preview_scroll.scroll_to_line(line, had_inline_edit);
-            }
-            ViewMode::Split => {
-                self.editor.jump_to_line(line, window, cx);
                 self.preview_scroll.scroll_to_line(line, had_inline_edit);
             }
             ViewMode::Source => {
@@ -6656,7 +6645,7 @@ impl Render for WeftleafApp {
                 view.open_command_palette(window, cx);
             }))
             .on_action(cx.listener(|view, _: &TogglePreviewMode, window, cx| {
-                view.set_view_mode(view.view_mode.cycle(), window, cx);
+                view.set_view_mode(view.view_mode.toggle(), window, cx);
             }))
             .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| {
                 view.toggle_inspector(cx);
@@ -6756,9 +6745,6 @@ impl Render for WeftleafApp {
             // ── View & Layout ──
             .on_action(cx.listener(|view, _: &ModeSource, window, cx| {
                 view.set_view_mode(ViewMode::Source, window, cx);
-            }))
-            .on_action(cx.listener(|view, _: &ModeSplit, window, cx| {
-                view.set_view_mode(ViewMode::Split, window, cx);
             }))
             .on_action(cx.listener(|view, _: &ModePreview, window, cx| {
                 view.set_view_mode(ViewMode::Preview, window, cx);

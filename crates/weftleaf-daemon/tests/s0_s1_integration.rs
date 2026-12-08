@@ -412,7 +412,7 @@ async fn save_user_config_roundtrips_settings_and_updates_daemon_idle_timeout_li
         text_font_family: Some("Microsoft YaHei UI".to_string()),
         mono_font_family: Some("Cascadia Mono".to_string()),
         quick_font_size_adjustment: true,
-        default_view_mode: "split".to_string(),
+        default_view_mode: "preview".to_string(),
         inspector_open: true,
         editor_font_size: 18.0,
         editor_line_height: 1.8,

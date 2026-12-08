@@ -67,7 +67,6 @@ pub enum PaletteCommandId {
     ToggleInspector,
     ToggleGraph,
     ModeSource,
-    ModeSplit,
     ModePreview,
     SplitRight,
     SplitDown,
@@ -215,12 +214,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         shortcut_id: "mode_source",
         label: "视图：源码",
         keywords: "source edit mode 源码 编辑",
-    },
-    PaletteCommandEntry {
-        id: PaletteCommandId::ModeSplit,
-        shortcut_id: "mode_split",
-        label: "视图：分栏",
-        keywords: "split preview mode 分栏 预览",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModePreview,
@@ -396,7 +389,6 @@ impl WeftleafApp {
             PaletteCommandId::ToggleInspector => self.toggle_inspector(cx),
             PaletteCommandId::ToggleGraph => self.toggle_graph_view(window, cx),
             PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, window, cx),
-            PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, window, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
             PaletteCommandId::SplitRight => {
                 self.split_active_pane(crate::split_panes::SplitAxis::Horizontal, window, cx)

@@ -2664,7 +2664,7 @@ impl WeftleafApp {
     }
 
     /// Renders the per-tab Markdown note header bar (Obsidian-style breadcrumb + save badge +
-    /// Mermaid mode toggle + view mode segmented switch).
+    /// Mermaid mode toggle + single-button source/preview toggle).
     pub(crate) fn render_note_tab_header(
         &self,
         session: &EditorSession,
@@ -2675,7 +2675,7 @@ impl WeftleafApp {
         let p = self.palette;
         let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
         let mode = self.view_mode;
-        let selected_mode = ViewMode::ALL.iter().position(|m| *m == mode);
+        let next_mode = mode.toggle();
         let app_for_more = cx.entity().downgrade();
 
         let full_path_tip: SharedString = session.relative_path.clone().into();
@@ -2855,33 +2855,42 @@ impl WeftleafApp {
                         )
                     })
                     .child(
-                        ViewMode::ALL.iter().copied().fold(
-                            Segmented::new("note-view-mode", p)
-                                .compact()
-                                .selected(selected_mode),
-                            |seg, m| {
-                                seg.icon_item(
-                                    m.icon(),
-                                    format!("{} (Ctrl+Shift+V)", m.label()),
-                                    cx.listener(move |view, _, window, cx| {
-                                        view.set_view_mode(m, window, cx);
-                                    }),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                compact_icon_button(
+                                    "note-view-mode",
+                                    next_mode.icon(),
+                                    mode.toggle_tooltip(),
                                 )
-                            },
-                        ),
-                    )
-                    .child(
-                        compact_icon_button(
-                            "note-header-more",
-                            WeftleafIcon::EllipsisVertical,
-                            "更多选项",
-                        )
-                        .dropdown_menu_with_anchor(
-                            Anchor::TopRight,
-                            move |popup, window, cx| {
-                                Self::build_note_more_menu(app_for_more.clone(), popup, window, cx)
-                            },
-                        ),
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.set_view_mode(next_mode, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    "note-header-more",
+                                    WeftleafIcon::EllipsisVertical,
+                                    "更多选项",
+                                )
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopRight,
+                                    move |popup, window, cx| {
+                                        Self::build_note_more_menu(
+                                            app_for_more.clone(),
+                                            popup,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            ),
                     ),
             )
     }

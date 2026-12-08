@@ -1375,10 +1375,10 @@ impl WeftleafApp {
         let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
         let show_preview = !self.graph_open
             && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Split | ViewMode::Preview);
+            && self.view_mode == ViewMode::Preview;
         let show_editor = !self.graph_open
             && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
+            && self.view_mode == ViewMode::Source;
 
         let graph_pane = if self.graph_open {
             Some(self.render_graph_workspace(window, cx))
@@ -1467,7 +1467,6 @@ impl WeftleafApp {
                             })
                             .when(show_editor, |row| {
                                 let weak_for_paste = cx.entity().downgrade();
-                                let compact_title = self.view_mode == ViewMode::Split;
                                 row.child(
                                     div()
                                         .flex()
@@ -1476,12 +1475,7 @@ impl WeftleafApp {
                                         .min_w_0()
                                         .min_h_0()
                                         .h_full()
-                                        .child(self.render_source_document_title(
-                                            session,
-                                            &p,
-                                            compact_title,
-                                            cx,
-                                        ))
+                                        .child(self.render_source_document_title(session, &p, cx))
                                         .child(
                                             div().flex_1().min_w_0().min_h_0().w_full().child(
                                                 self.editor
@@ -1515,9 +1509,6 @@ impl WeftleafApp {
                                         .min_w_0()
                                         .min_h_0()
                                         .h_full()
-                                        .when(show_editor, |d| {
-                                            d.border_l_1().border_color(p.border)
-                                        })
                                         .child(prev),
                                 )
                             })
@@ -1667,8 +1658,8 @@ impl WeftleafApp {
                 )
                 .into_any_element()
         } else if let Some(session) = pane.session.clone() {
-            let show_preview = matches!(pane.view_mode, ViewMode::Split | ViewMode::Preview);
-            let show_editor = matches!(pane.view_mode, ViewMode::Source | ViewMode::Split);
+            let show_preview = pane.view_mode == ViewMode::Preview;
+            let show_editor = pane.view_mode == ViewMode::Source;
 
             let live_text = self
                 .editor
@@ -1697,7 +1688,6 @@ impl WeftleafApp {
                     false,
                     &session,
                     parsed,
-                    pane.view_mode,
                     pane.mermaid_preview_mode,
                     pane.mermaid_mode_generation,
                     pane.preview_scroll.clone(),
@@ -1722,7 +1712,6 @@ impl WeftleafApp {
                     pane_id,
                     &session,
                     &live_text,
-                    pane.view_mode == ViewMode::Split,
                     &pane.source_mirror_scroll,
                     cx,
                 )
@@ -1756,7 +1745,6 @@ impl WeftleafApp {
                                     .min_w_0()
                                     .min_h_0()
                                     .h_full()
-                                    .when(show_editor, |d| d.border_l_1().border_color(p.border))
                                     .child(prev),
                             )
                         }),
@@ -1826,7 +1814,7 @@ impl WeftleafApp {
     ) -> impl IntoElement + use<> {
         let p = self.palette;
         let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
-        let selected_mode = ViewMode::ALL.iter().position(|m| *m == mode);
+        let next_mode = mode.toggle();
         let app_for_more = cx.entity().downgrade();
 
         let full_path_tip: gpui_kit::SharedString = session.relative_path.clone().into();
@@ -2031,40 +2019,44 @@ impl WeftleafApp {
                         )
                     })
                     .child(
-                        ViewMode::ALL.iter().copied().fold(
-                            Segmented::new(("note-view-mode", pane_id.0), p)
-                                .compact()
-                                .selected(selected_mode),
-                            |seg, m| {
-                                seg.icon_item(
-                                    m.icon(),
-                                    format!("{} (Ctrl+Shift+V)", m.label()),
-                                    cx.listener(move |view, _, window, cx| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                compact_icon_button(
+                                    ("note-view-mode", pane_id.0),
+                                    next_mode.icon(),
+                                    mode.toggle_tooltip(),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         view.activate_pane(pane_id, window, cx);
-                                        view.set_view_mode(m, window, cx);
-                                    }),
+                                        view.set_view_mode(next_mode, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    ("note-header-more", pane_id.0),
+                                    WeftleafIcon::EllipsisVertical,
+                                    "更多选项",
                                 )
-                            },
-                        ),
-                    )
-                    .child(
-                        compact_icon_button(
-                            ("note-header-more", pane_id.0),
-                            WeftleafIcon::EllipsisVertical,
-                            "更多选项",
-                        )
-                        .dropdown_menu_with_anchor(
-                            Anchor::TopRight,
-                            move |popup: PopupMenu, window, cx| {
-                                Self::build_pane_note_more_menu(
-                                    app_for_more.clone(),
-                                    pane_id,
-                                    popup,
-                                    window,
-                                    cx,
-                                )
-                            },
-                        ),
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopRight,
+                                    move |popup: PopupMenu, window, cx| {
+                                        Self::build_pane_note_more_menu(
+                                            app_for_more.clone(),
+                                            pane_id,
+                                            popup,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            ),
                     ),
             )
     }
@@ -2076,7 +2068,6 @@ impl WeftleafApp {
         pane_id: PaneId,
         session: &EditorSession,
         text: &str,
-        compact_title: bool,
         scroll_handle: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2086,8 +2077,7 @@ impl WeftleafApp {
         let editor_font_size = self.user_config.editor_font_size * zoom;
         let show_line_numbers = self.user_config.editor_line_numbers;
         let display_title = note_file_stem(&session.relative_path).to_string();
-        let title_scale = if compact_title { 1.56 } else { 1.72 };
-        let title_font_size = self.user_config.preview_font_size * zoom * title_scale;
+        let title_font_size = self.user_config.preview_font_size * zoom * 1.72;
         let title_color = MarkdownTheme::for_dark(p.is_dark).text_heading;
 
         let mut lines_col = div()

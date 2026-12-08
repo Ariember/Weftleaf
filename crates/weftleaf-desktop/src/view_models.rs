@@ -365,16 +365,14 @@ impl FilePreviewSession {
 pub enum ViewMode {
     #[default]
     Source,
-    Split,
     Preview,
 }
 
 impl ViewMode {
-    pub const ALL: &'static [Self] = &[Self::Source, Self::Split, Self::Preview];
+    pub const ALL: &'static [Self] = &[Self::Source, Self::Preview];
 
     pub fn from_config_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "split" => Self::Split,
             "preview" => Self::Preview,
             _ => Self::Source,
         }
@@ -383,23 +381,27 @@ impl ViewMode {
     pub fn as_config_str(self) -> &'static str {
         match self {
             Self::Source => "source",
-            Self::Split => "split",
             Self::Preview => "preview",
         }
     }
 
-    pub fn cycle(self) -> Self {
+    pub fn toggle(self) -> Self {
         match self {
-            Self::Source => Self::Split,
-            Self::Split => Self::Preview,
+            Self::Source => Self::Preview,
             Self::Preview => Self::Source,
+        }
+    }
+
+    pub fn toggle_tooltip(self) -> &'static str {
+        match self {
+            Self::Source => "当前：源码 · 点击切换到预览 (Ctrl+Shift+V)",
+            Self::Preview => "当前：预览 · 点击切换到源码 (Ctrl+Shift+V)",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Source => "源码",
-            Self::Split => "分栏",
             Self::Preview => "预览",
         }
     }
@@ -407,7 +409,6 @@ impl ViewMode {
     pub fn icon(self) -> WeftleafIcon {
         match self {
             Self::Source => WeftleafIcon::PenLine,
-            Self::Split => WeftleafIcon::BookOpen,
             Self::Preview => WeftleafIcon::Eye,
         }
     }
@@ -1532,10 +1533,15 @@ mod tests {
     }
 
     #[test]
-    fn view_mode_icons_map_to_distinct_glyphs() {
+    fn view_mode_toggle_and_icons_cover_source_and_preview() {
+        assert_eq!(ViewMode::ALL, &[ViewMode::Source, ViewMode::Preview]);
         assert_eq!(ViewMode::Source.icon(), WeftleafIcon::PenLine);
-        assert_eq!(ViewMode::Split.icon(), WeftleafIcon::BookOpen);
         assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::Eye);
+        assert_eq!(ViewMode::Source.toggle(), ViewMode::Preview);
+        assert_eq!(ViewMode::Preview.toggle(), ViewMode::Source);
+        assert_eq!(ViewMode::from_config_str("preview"), ViewMode::Preview);
+        assert_eq!(ViewMode::from_config_str("source"), ViewMode::Source);
+        assert_eq!(ViewMode::from_config_str("split"), ViewMode::Source);
     }
 
     #[test]

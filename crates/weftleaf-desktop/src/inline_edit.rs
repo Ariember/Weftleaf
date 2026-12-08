@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use weftleaf_core::{SourceId, VaultKind, validate_user_file_stem};
 use weftleaf_markdown::{
-    BlockActivation, HorizontalScrollBox, LiveMathPreview, MarkdownTheme, MathView, SourceSpan,
+    BlockActivation, CalloutKind, HorizontalScrollBox, LiveMathPreview, MarkdownTheme, MathView, SourceSpan,
     display_math_initial_cursor_offset, extract_live_math_preview, find_inline_math_cursor_offset,
 };
 
@@ -824,7 +824,7 @@ impl WeftleafApp {
                 text_color: md_theme.text_primary,
                 margin_top: 0.0,
                 margin_bottom: 0.0,
-                is_blockquote: false,
+                surface: InlineSurface::Plain,
             }
         } else {
             detect_block_typography(current_text.as_ref(), md_theme)
@@ -856,13 +856,35 @@ impl WeftleafApp {
                     .unwrap_or(false)
             });
 
-        let mut editor_row = div().flex().flex_col().w_full().child(textarea);
-        if typo.is_blockquote {
-            editor_row = editor_row
-                .border_l_2()
-                .border_color(md_theme.blockquote_bar)
-                .pl(px(12.0));
-        }
+        // Paddings/borders mirror `MarkdownView`'s rendered cards so toggling into source keeps the box.
+        let editor_row = div().flex().flex_col().w_full().child(textarea);
+        let editor_row = match typo.surface {
+            InlineSurface::Plain => editor_row,
+            InlineSurface::Quote => editor_row
+                .py(px(10.0))
+                .px(px(14.0))
+                .rounded_r(radius::LG)
+                .bg(md_theme.blockquote_bg)
+                .border_l_4()
+                .border_color(md_theme.blockquote_bar),
+            InlineSurface::Callout(kind) => {
+                let colors = md_theme.callout_colors(kind);
+                editor_row
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .rounded(radius::LG)
+                    .bg(colors.bg)
+                    .border_1()
+                    .border_color(colors.border)
+            }
+            InlineSurface::Code => editor_row
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(radius::LG)
+                .bg(md_theme.code_bg)
+                .border_1()
+                .border_color(md_theme.code_border),
+        };
 
         let mut container = div()
             .id("md-inline-block-editor")
@@ -1225,7 +1247,16 @@ struct InlineBlockTypography {
     text_color: Hsla,
     margin_top: f32,
     margin_bottom: f32,
-    is_blockquote: bool,
+    surface: InlineSurface,
+}
+
+/// Visual container the inline editor wears so it keeps the rendered block's shape while editing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InlineSurface {
+    Plain,
+    Quote,
+    Callout(CalloutKind),
+    Code,
 }
 
 fn leading_indent_columns(line: &str) -> usize {
@@ -1250,28 +1281,16 @@ fn detect_block_typography(text: &str, md_theme: &MarkdownTheme) -> InlineBlockT
         && !text.contains('\n')
         && let Some(level) = parse_atx_heading_level(trimmed_start)
     {
-        let (scale, mt, mb, weight) = match level {
-            1 => (1.50, 18.0, 8.0, FontWeight::BOLD),
-            2 => (1.28, 18.0, 6.0, FontWeight::BOLD),
-            3 => (1.12, 14.0, 5.0, FontWeight::SEMIBOLD),
-            4 => (1.03, 12.0, 4.0, FontWeight::SEMIBOLD),
-            5 => (0.96, 10.0, 4.0, FontWeight::SEMIBOLD),
-            _ => (0.90, 8.0, 4.0, FontWeight::MEDIUM),
-        };
-        let color = if level <= 4 {
-            md_theme.text_heading
-        } else {
-            md_theme.text_secondary
-        };
+        let (font_size, mt, mb, weight, color) = md_theme.heading_metrics(level, false);
         return InlineBlockTypography {
             font_family: md_theme.body_font_family.clone(),
-            font_size: md_theme.base_font_size * scale,
+            font_size,
             font_weight: weight,
             line_height: 1.38,
             text_color: color,
             margin_top: mt,
             margin_bottom: mb,
-            is_blockquote: false,
+            surface: InlineSurface::Plain,
         };
     }
 
@@ -1283,6 +1302,21 @@ fn detect_block_typography(text: &str, md_theme: &MarkdownTheme) -> InlineBlockT
         || trimmed_start.starts_with('|')
         || (text.contains('\n') && trimmed_start.starts_with("---"));
 
+    let is_fenced_code = trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~");
+    if is_fenced_code {
+        // Same metrics as `CodeBlockView` rows.
+        return InlineBlockTypography {
+            font_family: md_theme.mono_font_family.clone(),
+            font_size: (md_theme.base_font_size - 2.0).max(12.5),
+            font_weight: FontWeight::NORMAL,
+            line_height: 1.58,
+            text_color: md_theme.syntax.plain,
+            margin_top: 8.0,
+            margin_bottom: 8.0,
+            surface: InlineSurface::Code,
+        };
+    }
+
     if is_mono_block {
         return InlineBlockTypography {
             font_family: md_theme.mono_font_family.clone(),
@@ -1292,20 +1326,29 @@ fn detect_block_typography(text: &str, md_theme: &MarkdownTheme) -> InlineBlockT
             text_color: md_theme.text_primary,
             margin_top: 4.0,
             margin_bottom: 4.0,
-            is_blockquote: false,
+            surface: InlineSurface::Plain,
         };
     }
 
-    let is_blockquote = trimmed_start.starts_with('>');
+    let surface = match trimmed_start.strip_prefix('>') {
+        None => InlineSurface::Plain,
+        Some(rest) => match rest.trim_start().strip_prefix("[!") {
+            Some(kw) => InlineSurface::Callout(CalloutKind::from_keyword(
+                kw.split(']').next().unwrap_or_default(),
+            )),
+            None => InlineSurface::Quote,
+        },
+    };
+    let quoted = surface != InlineSurface::Plain;
     InlineBlockTypography {
         font_family: md_theme.body_font_family.clone(),
         font_size: md_theme.base_font_size,
         font_weight: FontWeight::NORMAL,
         line_height: md_theme.line_height_ratio.clamp(1.35, 1.95),
         text_color: md_theme.text_primary,
-        margin_top: 4.0,
-        margin_bottom: 4.0,
-        is_blockquote,
+        margin_top: if quoted { 8.0 } else { 4.0 },
+        margin_bottom: if quoted { 8.0 } else { 4.0 },
+        surface,
     }
 }
 
@@ -2238,10 +2281,19 @@ mod tests {
         let h2 = detect_block_typography("## 链接与歧义解析", &theme);
         assert!((h2.font_size - theme.base_font_size * 1.28).abs() < 0.01);
         assert_eq!(h2.font_weight, FontWeight::BOLD);
-        assert!(!h2.is_blockquote);
+        assert_eq!(h2.surface, InlineSurface::Plain);
+        let h1 = detect_block_typography("# 标题", &theme);
+        assert_eq!(h1.font_size, theme.heading_metrics(1, false).0);
 
         let quote = detect_block_typography("> 引用段落 $x=1$", &theme);
-        assert!(quote.is_blockquote);
+        assert_eq!(quote.surface, InlineSurface::Quote);
+        let callout = detect_block_typography("> [!warning] 注意
+> 内容", &theme);
+        assert_eq!(callout.surface, InlineSurface::Callout(CalloutKind::Warning));
+        let code = detect_block_typography("```rust
+fn a() {}
+```", &theme);
+        assert_eq!(code.surface, InlineSurface::Code);
         assert_eq!(quote.font_family, theme.body_font_family);
 
         let math = detect_block_typography("$$\nx = 1\n$$", &theme);

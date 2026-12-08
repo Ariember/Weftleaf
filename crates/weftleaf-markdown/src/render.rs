@@ -635,20 +635,8 @@ impl<'a> MarkdownView<'a> {
                     *c += 1;
                     idx
                 });
-                let h1_scale = if self.compact_padding { 1.46 } else { 1.56 };
-                let (font_px, mt_px, mb_px, weight) = match level {
-                    1 => (t.base_font_size * h1_scale, 18.0, 8.0, FontWeight::BOLD),
-                    2 => (t.base_font_size * 1.28, 18.0, 6.0, FontWeight::BOLD),
-                    3 => (t.base_font_size * 1.12, 14.0, 5.0, FontWeight::SEMIBOLD),
-                    4 => (t.base_font_size * 1.03, 12.0, 4.0, FontWeight::SEMIBOLD),
-                    5 => (t.base_font_size * 0.96, 10.0, 4.0, FontWeight::SEMIBOLD),
-                    _ => (t.base_font_size * 0.90, 8.0, 4.0, FontWeight::MEDIUM),
-                };
-                let heading_color = if *level <= 4 {
-                    t.text_heading
-                } else {
-                    t.text_secondary
-                };
+                let (font_px, mt_px, mb_px, weight, heading_color) =
+                    t.heading_metrics(*level, self.compact_padding);
                 let flow = InlineFlowElement::new(
                     ("md-h-flow", block_id),
                     inlines,

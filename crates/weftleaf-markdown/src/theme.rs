@@ -5,7 +5,7 @@
 //! soft lavender metadata pills, pastel tinted callout families, authentic TeX
 //! math styling, and custom-crafted code syntax highlight palettes.
 
-use gpui_kit::{Hsla, SharedString, rgb, rgba};
+use gpui_kit::{FontWeight, Hsla, SharedString, rgb, rgba};
 
 /// Unified corner-radius scale shared by the Markdown kit and the Weftleaf
 /// desktop shell, so every rounded rectangle sits on the same soft geometry.
@@ -592,6 +592,26 @@ impl MarkdownTheme {
     pub fn with_code_line_numbers(mut self, show: bool) -> Self {
         self.show_code_line_numbers = show;
         self
+    }
+
+    /// Heading `(font_px, margin_top, margin_bottom, weight, color)` shared by the preview and the
+    /// in-place source editor so clicking a heading to edit it never shifts the layout.
+    pub fn heading_metrics(&self, level: u8, compact: bool) -> (f32, f32, f32, FontWeight, Hsla) {
+        let h1_scale = if compact { 1.46 } else { 1.56 };
+        let (scale, mt, mb, weight) = match level {
+            1 => (h1_scale, 18.0, 8.0, FontWeight::BOLD),
+            2 => (1.28, 18.0, 6.0, FontWeight::BOLD),
+            3 => (1.12, 14.0, 5.0, FontWeight::SEMIBOLD),
+            4 => (1.03, 12.0, 4.0, FontWeight::SEMIBOLD),
+            5 => (0.96, 10.0, 4.0, FontWeight::SEMIBOLD),
+            _ => (0.90, 8.0, 4.0, FontWeight::MEDIUM),
+        };
+        let color = if level <= 4 {
+            self.text_heading
+        } else {
+            self.text_secondary
+        };
+        (self.base_font_size * scale, mt, mb, weight, color)
     }
 
     /// Resolves palette tokens for any [`CalloutKind`] in light or dark mode.

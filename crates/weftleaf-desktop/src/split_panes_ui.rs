@@ -144,6 +144,7 @@ impl WeftleafApp {
         std::mem::swap(&mut self.file_preview, &mut incoming.file_preview);
         std::mem::swap(&mut self.preview_loading, &mut incoming.preview_loading);
         std::mem::swap(&mut self.preview_scroll, &mut incoming.preview_scroll);
+        std::mem::swap(&mut self.preview_selection, &mut incoming.preview_selection);
         std::mem::swap(&mut self.preview_cache, &mut incoming.preview_cache);
         std::mem::swap(
             &mut self.active_source_mirror_scroll,
@@ -1404,10 +1405,10 @@ impl WeftleafApp {
         let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
         let show_preview = !self.graph_open
             && self.session.is_some()
-            && self.view_mode == ViewMode::Preview;
+            && self.view_mode.is_rendered();
         let show_editor = !self.graph_open
             && self.session.is_some()
-            && self.view_mode == ViewMode::Source;
+            && self.view_mode.is_source();
 
         let graph_pane = if self.graph_open {
             Some(self.render_graph_workspace(window, cx))
@@ -1496,38 +1497,75 @@ impl WeftleafApp {
                             })
                             .when(show_editor, |row| {
                                 let weak_for_paste = cx.entity().downgrade();
+                                let max_source_width =
+                                    self.user_config.preview_max_width * self.user_config.ui_zoom;
                                 row.child(
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .items_center()
                                         .flex_1()
                                         .min_w_0()
                                         .min_h_0()
                                         .h_full()
-                                        .child(self.render_source_document_title(session, &p, cx))
+                                        .w_full()
+                                        .px(px(40.0))
+                                        .pt(px(12.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, window, cx| {
+                                                view.editor.focus(window, cx);
+                                            }),
+                                        )
                                         .child(
-                                            div().flex_1().min_w_0().min_h_0().w_full().child(
-                                                self.editor
-                                                    .render_editor(
-                                                        &p,
-                                                        readonly,
-                                                        editor_font_family,
-                                                        editor_font_size,
-                                                        self.user_config.editor_line_height,
-                                                    )
-                                                    .on_paste(move |clipboard, window, cx| {
-                                                        weak_for_paste
-                                                            .update(cx, |view, cx| {
-                                                                view.handle_editor_paste(
-                                                                    clipboard,
-                                                                    PasteInsertTarget::MainEditor,
-                                                                    window,
-                                                                    cx,
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .w_full()
+                                                .max_w(px(max_source_width))
+                                                .mx_auto()
+                                                .min_w_0()
+                                                .min_h_0()
+                                                .h_full()
+                                                .child(self.render_source_document_title(
+                                                    session, &p, cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .min_h_0()
+                                                        .w_full()
+                                                        .child(
+                                                            self.editor
+                                                                .render_editor(
+                                                                    &p,
+                                                                    readonly,
+                                                                    editor_font_family,
+                                                                    editor_font_size,
+                                                                    self.user_config
+                                                                        .editor_line_height,
                                                                 )
-                                                            })
-                                                            .unwrap_or(false)
-                                                    }),
-                                            ),
+                                                                .on_paste(
+                                                                    move |clipboard, window, cx| {
+                                                                        weak_for_paste
+                                                                            .update(
+                                                                                cx,
+                                                                                |view, cx| {
+                                                                                    view.handle_editor_paste(
+                                                                                        clipboard,
+                                                                                        PasteInsertTarget::MainEditor,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .unwrap_or(false)
+                                                                    },
+                                                                ),
+                                                        ),
+                                                ),
                                         ),
                                 )
                             })
@@ -1687,8 +1725,8 @@ impl WeftleafApp {
                 )
                 .into_any_element()
         } else if let Some(session) = pane.session.clone() {
-            let show_preview = pane.view_mode == ViewMode::Preview;
-            let show_editor = pane.view_mode == ViewMode::Source;
+            let show_preview = pane.view_mode.is_rendered();
+            let show_editor = pane.view_mode.is_source();
 
             let live_text = self
                 .editor
@@ -1715,11 +1753,13 @@ impl WeftleafApp {
                 Some(self.render_markdown_preview_with(
                     pane_id,
                     false,
+                    pane.view_mode,
                     &session,
                     parsed,
                     pane.mermaid_preview_mode,
                     pane.mermaid_mode_generation,
                     pane.preview_scroll.clone(),
+                    pane.preview_selection.clone(),
                     window,
                     cx,
                 ))
@@ -1843,7 +1883,7 @@ impl WeftleafApp {
     ) -> impl IntoElement + use<> {
         let p = self.palette;
         let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
-        let next_mode = mode.toggle();
+        let next_mode = mode.toggle_editable();
         let app_for_more = cx.entity().downgrade();
 
         let full_path_tip: gpui_kit::SharedString = session.relative_path.clone().into();
@@ -2057,8 +2097,8 @@ impl WeftleafApp {
                             .child(
                                 compact_icon_button(
                                     ("note-view-mode", pane_id.0),
-                                    next_mode.icon(),
-                                    mode.toggle_tooltip(),
+                                    mode.header_toggle_icon(),
+                                    mode.header_toggle_tooltip(),
                                 )
                                 .on_click(cx.listener(
                                     move |view, _, window, cx| {
@@ -2165,13 +2205,18 @@ impl WeftleafApp {
             );
         }
 
+        let max_source_width = self.user_config.preview_max_width * zoom;
         div()
             .flex()
             .flex_col()
+            .items_center()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
+            .w_full()
+            .px(px(40.0))
+            .pt(px(12.0))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -2182,28 +2227,40 @@ impl WeftleafApp {
             )
             .child(
                 div()
-                    .flex_none()
-                    .w_full()
-                    .px(px(14.0))
-                    .pt(px(8.0))
-                    .pb(px(10.0))
-                    .font_family(editor_font_family)
-                    .text_size(px(title_font_size))
-                    .line_height(relative(1.28))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(title_color)
-                    .child(display_title),
-            )
-            .child(
-                div()
-                    .id(("inactive-source-scroll", pane_id.0))
+                    .flex()
+                    .flex_col()
                     .flex_1()
+                    .w_full()
+                    .max_w(px(max_source_width))
+                    .mx_auto()
                     .min_w_0()
                     .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(scroll_handle)
-                    .child(lines_col),
+                    .h_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .px(px(4.0))
+                            .pt(px(8.0))
+                            .pb(px(10.0))
+                            .font_family(editor_font_family)
+                            .text_size(px(title_font_size))
+                            .line_height(relative(1.28))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(title_color)
+                            .child(display_title),
+                    )
+                    .child(
+                        div()
+                            .id(("inactive-source-scroll", pane_id.0))
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(scroll_handle)
+                            .child(lines_col),
+                    ),
             )
             .into_any_element()
     }

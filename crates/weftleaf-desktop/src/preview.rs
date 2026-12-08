@@ -24,7 +24,8 @@ use weftleaf_core::{
     inspect_image_dimensions, is_image_path, validate_image_dimensions,
 };
 use weftleaf_markdown::{
-    ImageRenderRequest, MarkdownDocument, MarkdownTheme, MarkdownView, MdIcon,
+    ImageRenderRequest, MarkdownDocument, MarkdownSelectionController, MarkdownTheme, MarkdownView,
+    MdIcon,
 };
 
 use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
@@ -32,7 +33,7 @@ use crate::inline_edit::{InlineTitleSurface, note_file_stem};
 use crate::remote_image::{FetchError, display_file_name, display_host, validate_remote_url};
 use crate::split_panes::PaneId;
 use crate::theme::{radius, resolve_mono_font, resolve_text_font};
-use crate::view_models::ImageLightboxState;
+use crate::view_models::{ImageLightboxState, ViewMode};
 use crate::views::WeftleafApp;
 
 /// Maximum cached parsed documents (spec section 19.5: bounded derived preview cache).
@@ -491,15 +492,19 @@ impl WeftleafApp {
         };
         let mermaid_mode = self.mermaid_preview_mode;
         let mermaid_gen = self.mermaid_mode_generation;
+        let view_mode = self.view_mode;
         let scroll = self.preview_scroll.clone();
+        let selection = self.preview_selection.clone();
         self.render_markdown_preview_with(
             pane_id,
             true,
+            view_mode,
             &session,
             parsed,
             mermaid_mode,
             mermaid_gen,
             scroll,
+            selection,
             window,
             cx,
         )
@@ -510,17 +515,20 @@ impl WeftleafApp {
         &mut self,
         pane_id: PaneId,
         is_active_pane: bool,
+        view_mode: ViewMode,
         session: &crate::view_models::EditorSession,
         parsed: Arc<MarkdownDocument>,
         mermaid_mode: weftleaf_markdown::MermaidDisplayMode,
         mermaid_mode_generation: u64,
         preview_scroll: weftleaf_markdown::MarkdownScrollController,
+        preview_selection: MarkdownSelectionController,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
         let source_id = session.source_id;
-        let readonly = session.is_readonly();
+        let is_reading_mode = view_mode.is_reading();
+        let readonly = session.is_readonly() || is_reading_mode;
         let vault_id = session.vault_id;
         let from_rel = session.relative_path.clone();
         let (scope_hi, scope_lo) = session.source_id.as_uuid().as_u64_pair();
@@ -609,12 +617,12 @@ impl WeftleafApp {
             app: cx.entity().downgrade(),
         };
 
-        let active_inline_editor = if is_active_pane {
+        let active_inline_editor = if is_active_pane && !is_reading_mode {
             self.render_inline_block_editor(source_id, &md_theme, readonly, cx)
         } else {
             None
         };
-        let active_title_editor = if is_active_pane {
+        let active_title_editor = if is_active_pane && !is_reading_mode {
             self.render_inline_title_editor(
                 source_id,
                 InlineTitleSurface::Preview,
@@ -655,6 +663,25 @@ impl WeftleafApp {
                         this.open_search_with_tag(tag.clone(), window, cx);
                     });
                 })
+                .on_copy_code(move |_code, _window, _cx| {
+                    let _ = &weak_copy;
+                })
+                .image_renderer(move |req, theme| {
+                    render_desktop_attachment(req, &attachments, theme)
+                });
+
+        if is_reading_mode {
+            let weak_sel_focus = cx.entity().downgrade();
+            view = view
+                .selection_controller(preview_selection.clone())
+                .on_selection_focus(move |window, cx| {
+                    let _ = weak_sel_focus.update(cx, |this, cx| {
+                        this.activate_pane(pane_id, window, cx);
+                        window.focus(&this.focus_handle, cx);
+                    });
+                });
+        } else {
+            view = view
                 .on_task_toggle(move |marker_span, next_checked, window, cx| {
                     let _ = weak_task.update(cx, |this, cx| {
                         this.activate_pane(pane_id, window, cx);
@@ -668,18 +695,13 @@ impl WeftleafApp {
                         this.commit_inline_title_edit(false, window, cx);
                     });
                 })
-                .on_copy_code(move |_code, _window, _cx| {
-                    let _ = &weak_copy;
-                })
-                .image_renderer(move |req, theme| {
-                    render_desktop_attachment(req, &attachments, theme)
-                })
                 .on_block_activate(move |activation, window, cx| {
                     let _ = weak_block.update(cx, |this, cx| {
                         this.activate_pane(pane_id, window, cx);
                         this.activate_inline_block_edit(activation, window, cx);
                     });
                 });
+        }
 
         if !readonly {
             let weak_add_prop = cx.entity().downgrade();
@@ -703,7 +725,7 @@ impl WeftleafApp {
             view = view.document_title_element(title_el);
         } else if let Some(title) = note_title {
             view = view.document_title(title);
-            if !is_memory_vault {
+            if !is_memory_vault && !is_reading_mode {
                 view = view.on_title_activate(move |window, cx| {
                     let _ = weak_title.update(cx, |this, cx| {
                         this.activate_pane(pane_id, window, cx);
@@ -713,7 +735,60 @@ impl WeftleafApp {
             }
         }
 
-        view.into_element()
+        let rendered = view.into_element();
+        if is_reading_mode {
+            let sel_for_menu = preview_selection;
+            let weak_menu = cx.entity().downgrade();
+            div()
+                .id(("weftleaf-reading-ctx", pane_id.0))
+                .size_full()
+                .child(rendered)
+                .context_menu(move |popup: PopupMenu, _window, _cx| {
+                    let selected = sel_for_menu.selected_text();
+                    let all_text = sel_for_menu.all_plain_text();
+                    let sel_all = sel_for_menu.clone();
+                    let weak_all = weak_menu.clone();
+                    let has_sel = selected.is_some();
+                    popup
+                        .min_w(px(160.0))
+                        .item(
+                            PopupMenuItem::new("复制")
+                                .icon(sized_icon(WeftleafIcon::Copy, 14.0))
+                                .disabled(!has_sel)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(text) = selected.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("全选")
+                                .disabled(all_text.is_none())
+                                .on_click(move |_, window, cx| {
+                                    sel_all.select_all();
+                                    let _ = weak_all.update(cx, |this, cx| {
+                                        this.activate_pane(pane_id, window, cx);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("复制全文")
+                                .icon(sized_icon(WeftleafIcon::Copy, 14.0))
+                                .disabled(all_text.is_none())
+                                .on_click(move |_, _, cx| {
+                                    if let Some(text) = all_text.clone() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
+                                }),
+                        )
+                })
+                .into_any_element()
+        } else {
+            rendered
+        }
     }
 }
 

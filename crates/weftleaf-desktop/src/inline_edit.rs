@@ -159,6 +159,9 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.view_mode == crate::view_models::ViewMode::Reading {
+            return;
+        }
         if self
             .vault
             .as_ref()
@@ -438,7 +441,7 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view_mode != crate::view_models::ViewMode::Preview {
+        if !self.view_mode.is_editable_preview() {
             return;
         }
         let Some((source_id, readonly)) = self
@@ -580,6 +583,9 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.view_mode == crate::view_models::ViewMode::Reading {
+            return;
+        }
         let Some(session) = self.session.as_ref() else {
             return;
         };

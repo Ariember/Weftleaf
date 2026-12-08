@@ -50,6 +50,7 @@ use crate::views::{StartupOptions, WeftleafApp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliViewMode {
+    Reading,
     Source,
     Preview,
     Graph,
@@ -62,6 +63,7 @@ enum CliViewMode {
 impl From<CliViewMode> for ViewMode {
     fn from(value: CliViewMode) -> Self {
         match value {
+            CliViewMode::Reading => Self::Reading,
             CliViewMode::Source => Self::Source,
             CliViewMode::Preview | CliViewMode::Split => Self::Preview,
             CliViewMode::Graph => Self::Source,
@@ -271,6 +273,10 @@ mod tests {
     fn legacy_split_mode_falls_back_to_preview_and_stays_hidden_in_help() {
         use clap::CommandFactory as _;
 
+        let reading_args = Args::try_parse_from(["weftleaf", "--mode", "reading"]).unwrap();
+        assert_eq!(reading_args.mode, Some(CliViewMode::Reading));
+        assert_eq!(ViewMode::from(reading_args.mode.unwrap()), ViewMode::Reading);
+
         let args = Args::try_parse_from(["weftleaf", "--mode", "split"]).unwrap();
         assert_eq!(args.mode, Some(CliViewMode::Split));
         assert_eq!(ViewMode::from(args.mode.unwrap()), ViewMode::Preview);
@@ -286,6 +292,6 @@ mod tests {
             .filter(|v| !v.is_hide_set())
             .map(|v| v.get_name().to_string())
             .collect();
-        assert_eq!(visible_values, vec!["source", "preview", "graph"]);
+        assert_eq!(visible_values, vec!["reading", "source", "preview", "graph"]);
     }
 }

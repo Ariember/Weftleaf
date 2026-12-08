@@ -50,6 +50,7 @@ actions!(
         SwitchFirstTab,
         SwitchLastTab,
         // View & Layout (default unassigned)
+        ModeReading,
         ModeSource,
         ModePreview,
         SplitRight,
@@ -463,8 +464,8 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
     shortcut_cmd!(
         "toggle_preview_mode",
         ViewAndLayout,
-        "切换源码 / 预览视图",
-        "toggle view mode source preview 视图 源码 预览 切换",
+        "切换阅读视图 / 编辑模式",
+        "toggle view mode reading preview edit 视图 阅读 实时阅览 编辑 切换",
         &["ctrl-shift-v"],
         TogglePreviewMode
     ),
@@ -485,18 +486,26 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         ToggleGraph
     ),
     shortcut_cmd!(
+        "mode_reading",
+        ViewAndLayout,
+        "切换到阅读视图",
+        "reading view mode readonly copy 阅读 视图 只读 复制",
+        &[],
+        ModeReading
+    ),
+    shortcut_cmd!(
         "mode_source",
         ViewAndLayout,
-        "切换到源码视图",
-        "source view mode edit 源码 视图 编辑",
+        "切换到源码模式",
+        "source view mode raw markdown 源码 模式 视图",
         &[],
         ModeSource
     ),
     shortcut_cmd!(
         "mode_preview",
         ViewAndLayout,
-        "切换到预览视图",
-        "preview view mode read 预览 视图 阅读",
+        "切换到实时阅览",
+        "preview live edit view mode 预览 实时阅览 编辑 视图",
         &[],
         ModePreview
     ),

@@ -7,17 +7,17 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Selectable as _, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Context, Div, DragMoveEvent, Entity, ExternalPaths,
-    FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, WindowControlArea, div, img, px, relative, rgb,
+    Anchor, AnyElement, AppContext as _, ClipboardItem, Context, Div, DragMoveEvent, Entity,
+    ExternalPaths, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Pixels, Point,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, WindowControlArea, div, img, px, relative, rgb,
 };
 use weftleaf_core::{
     CoreError, CreateDocumentRequest, DaemonStatus, DirectoryEntryKind, DocumentExternalState,
@@ -30,7 +30,9 @@ use weftleaf_core::{
     VaultId, VaultKind, VaultSummary, generate_memory_slug, is_canvas_path, is_markdown_path,
     strip_canvas_ext,
 };
-use weftleaf_markdown::{MarkdownScrollController, MarkdownTheme, MermaidDisplayMode};
+use weftleaf_markdown::{
+    MarkdownScrollController, MarkdownSelectionController, MarkdownTheme, MermaidDisplayMode,
+};
 
 use crate::ai_bindings_ui::AiBindingsState;
 use crate::canvas_state::CanvasSession;
@@ -44,7 +46,7 @@ use crate::commands::{
     InsertHorizontalRule, InsertInlineCode, InsertItalic, InsertLink, InsertOrderedList,
     InsertStrikethrough, InsertTaskItem, InsertWikilink, InspectorTabBacklinks,
     InspectorTabOutgoingLinks, InspectorTabOutline, InspectorTabProperties, InspectorTabTags,
-    LocateActiveHeading, ManageVaults, ModePreview, ModeSource, NavigateBack,
+    LocateActiveHeading, ManageVaults, ModePreview, ModeReading, ModeSource, NavigateBack,
     NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
     OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings, OpenShortcutsSettings,
     OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon,
@@ -209,6 +211,7 @@ pub struct WeftleafApp {
     pub(crate) file_preview: Option<FilePreviewSession>,
     pub(crate) preview_loading: bool,
     pub(crate) preview_scroll: MarkdownScrollController,
+    pub(crate) preview_selection: MarkdownSelectionController,
     pub(crate) preview_cache: PreviewCache,
     pub(crate) image_cache: ImageCache,
     pub(crate) remote_images: RemoteImageFetcher,
@@ -805,6 +808,7 @@ impl WeftleafApp {
             file_preview: None,
             preview_loading: false,
             preview_scroll: MarkdownScrollController::new(),
+            preview_selection: MarkdownSelectionController::new(),
             preview_cache: PreviewCache::default(),
             image_cache: ImageCache::default(),
             remote_images: RemoteImageFetcher::default(),
@@ -2175,7 +2179,7 @@ impl WeftleafApp {
         div()
             .flex_none()
             .w_full()
-            .px(px(14.0))
+            .px(px(4.0))
             .pt(px(8.0))
             .pb(px(10.0))
             .child(content)
@@ -2675,6 +2679,7 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         self.preview_scroll.reset();
+        self.preview_selection.clear();
         self.outline_scroll.set_offset(Point::default());
         self.outline_scroll_to_active_pending.set(false);
         self.outline_collapsed.clear();
@@ -2739,7 +2744,7 @@ impl WeftleafApp {
         self.dismiss_inline_block_edit();
         let line = line_1based.max(1);
         match self.view_mode {
-            ViewMode::Preview => {
+            ViewMode::Reading | ViewMode::Preview => {
                 self.preview_scroll
                     .scroll_to_heading(heading_index, had_inline_edit);
             }
@@ -2760,7 +2765,7 @@ impl WeftleafApp {
         self.dismiss_inline_block_edit();
         let line = line_1based.max(1);
         match self.view_mode {
-            ViewMode::Preview => {
+            ViewMode::Reading | ViewMode::Preview => {
                 self.preview_scroll.scroll_to_line(line, had_inline_edit);
             }
             ViewMode::Source => {
@@ -4354,12 +4359,83 @@ impl WeftleafApp {
             self.graph.interaction.reset();
         }
         self.dismiss_inline_block_edit();
+        self.inline_title_edit = None;
+        self.preview_selection.clear();
         self.view_mode = mode;
         if let Some(tab) = self.tabs.active_mut() {
             tab.view_mode = mode;
         }
         self.restore_focus(window, cx);
         cx.notify();
+    }
+
+    /// Handles `Ctrl+C`, `Ctrl+A`, and `Escape` for rendered text selection in Reading view.
+    fn handle_reading_view_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.view_mode != ViewMode::Reading
+            || self.active_overlay.is_some()
+            || self.graph_open
+            || self.session.is_none()
+        {
+            return false;
+        }
+        let m = &event.keystroke.modifiers;
+        let primary = m.control || m.secondary(cx);
+        let key = event.keystroke.key.as_str();
+        if primary && !m.alt && !m.shift && key.eq_ignore_ascii_case("c") {
+            if let Some(text) = self.preview_selection.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.stop_propagation();
+                return true;
+            }
+        } else if primary && !m.alt && !m.shift && key.eq_ignore_ascii_case("a") {
+            self.preview_selection.select_all();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        } else if !primary && !m.alt && key == "escape" && self.preview_selection.has_selection() {
+            self.preview_selection.clear();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// Builds the Obsidian-style 3-mode switcher popup triggered from the bottom status bar.
+    fn build_view_mode_menu(
+        app: WeakEntity<Self>,
+        popup: PopupMenu,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let mode = app
+            .upgrade()
+            .map(|e| e.read(cx).view_mode)
+            .unwrap_or(ViewMode::Reading);
+
+        let mut popup = popup.min_w(px(164.0)).check_side(Side::Right);
+        for (target_mode, label, icon) in [
+            (ViewMode::Reading, "阅读视图", WeftleafIcon::BookOpen),
+            (ViewMode::Source, "源码模式", WeftleafIcon::Code),
+            (ViewMode::Preview, "实时阅览", WeftleafIcon::PenLine),
+        ] {
+            let app = app.clone();
+            popup = popup.item(
+                PopupMenuItem::new(label)
+                    .icon(sized_icon(icon, 14.0))
+                    .checked(mode == target_mode)
+                    .on_click(move |_, window, cx| {
+                        let _ = app.update(cx, |view, cx| {
+                            view.set_view_mode(target_mode, window, cx);
+                        });
+                    }),
+            );
+        }
+        popup
     }
 
     fn render_sidebar_header(
@@ -6416,9 +6492,24 @@ impl WeftleafApp {
                             .note_metadata
                             .as_ref()
                             .map(|meta| format!("{} 条反向链接", meta.backlinks.len()));
+                        let mode = self.view_mode;
+                        let app_for_mode = cx.entity().downgrade();
                         el.when_some(backlink_badge, |el, badge| {
                             el.child(div().flex_none().whitespace_nowrap().child(badge))
                         })
+                        .child(
+                            status_bar_icon_button(
+                                "status-view-mode",
+                                mode.icon(),
+                                mode.status_bar_tooltip(),
+                            )
+                            .dropdown_menu_with_anchor(
+                                Anchor::BottomRight,
+                                move |popup, _window, cx| {
+                                    Self::build_view_mode_menu(app_for_mode.clone(), popup, cx)
+                                },
+                            ),
+                        )
                         .child(
                             div()
                                 .flex_none()
@@ -6634,7 +6725,9 @@ impl Render for WeftleafApp {
             .bg(p.window_bg)
             .text_color(p.text_primary)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                view.handle_canvas_key_down(event, window, cx);
+                if !view.handle_reading_view_key_down(event, window, cx) {
+                    view.handle_canvas_key_down(event, window, cx);
+                }
             }))
             .on_action(cx.listener(|view, _: &SaveDocument, window, cx| {
                 view.save_active_document(false, window, cx);
@@ -6673,7 +6766,7 @@ impl Render for WeftleafApp {
                 view.open_command_palette(window, cx);
             }))
             .on_action(cx.listener(|view, _: &TogglePreviewMode, window, cx| {
-                view.set_view_mode(view.view_mode.toggle(), window, cx);
+                view.set_view_mode(view.view_mode.toggle_editable(), window, cx);
             }))
             .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| {
                 view.toggle_inspector(cx);
@@ -6771,6 +6864,9 @@ impl Render for WeftleafApp {
                 view.switch_tab_edge(false, window, cx);
             }))
             // ── View & Layout ──
+            .on_action(cx.listener(|view, _: &ModeReading, window, cx| {
+                view.set_view_mode(ViewMode::Reading, window, cx);
+            }))
             .on_action(cx.listener(|view, _: &ModeSource, window, cx| {
                 view.set_view_mode(ViewMode::Source, window, cx);
             }))

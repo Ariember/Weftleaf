@@ -66,6 +66,7 @@ pub enum PaletteCommandId {
     ToggleSidebar,
     ToggleInspector,
     ToggleGraph,
+    ModeReading,
     ModeSource,
     ModePreview,
     SplitRight,
@@ -210,16 +211,22 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "graph network relation links 关系 图谱 网络 链接",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::ModeReading,
+        shortcut_id: "mode_reading",
+        label: "视图：阅读视图",
+        keywords: "reading view mode readonly copy 阅读 视图 只读 复制",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::ModeSource,
         shortcut_id: "mode_source",
-        label: "视图：源码",
-        keywords: "source edit mode 源码 编辑",
+        label: "视图：源码模式",
+        keywords: "source edit mode raw markdown 源码 模式 编辑",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModePreview,
         shortcut_id: "mode_preview",
-        label: "视图：预览",
-        keywords: "preview readonly markdown 预览 只读",
+        label: "视图：实时阅览",
+        keywords: "preview live edit markdown 预览 实时阅览 编辑",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::SplitRight,
@@ -388,6 +395,7 @@ impl WeftleafApp {
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommandId::ToggleInspector => self.toggle_inspector(cx),
             PaletteCommandId::ToggleGraph => self.toggle_graph_view(window, cx),
+            PaletteCommandId::ModeReading => self.set_view_mode(ViewMode::Reading, window, cx),
             PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, window, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
             PaletteCommandId::SplitRight => {

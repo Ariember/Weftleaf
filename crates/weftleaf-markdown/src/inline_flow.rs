@@ -17,6 +17,9 @@ use gpui_kit::{
 
 use crate::latex::{MathBox, MathStyle, layout_math_with, paint_math_box, parse_latex};
 use crate::parser::Inline;
+use crate::selection::{
+    MarkdownSelectionController, SelectableLine, SelectableSegment, SelectableSegmentKind,
+};
 use crate::text_shaper::{FontSpec, GpuiTextShaper, TextRunSpec, TextShaper};
 use crate::theme::MarkdownTheme;
 
@@ -80,6 +83,7 @@ pub(crate) struct PlacedItem<L = Box<ShapedLine>> {
     pub x: f32,
     pub width: f32,
     pub action: Option<InlineAction>,
+    pub plain_text: String,
     pub kind: PlacedKind<L>,
 }
 
@@ -135,6 +139,7 @@ struct HitTarget {
 pub struct InlineFlowPrepaintState {
     hitbox: Hitbox,
     targets: Vec<HitTarget>,
+    first_selection_line: Option<usize>,
 }
 
 /// Intrinsic horizontal width metrics for a sequence of inline spans (used by Markdown tables
@@ -378,6 +383,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
         },
         Pill {
             shaped: L,
+            plain_text: String,
             text_ascent: f32,
             text_descent: f32,
             bg: Hsla,
@@ -461,6 +467,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                 let descent = m.descent + pad_y;
                 measured.push(MeasuredAtom::Pill {
                     shaped,
+                    plain_text: text.clone(),
                     text_ascent: m.ascent,
                     text_descent: m.descent,
                     bg: theme.inline_code_bg,
@@ -495,6 +502,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                 let descent = m.descent + pad_y;
                 measured.push(MeasuredAtom::Pill {
                     shaped,
+                    plain_text: label,
                     text_ascent: m.ascent,
                     text_descent: m.descent,
                     bg: theme.tag_bg,
@@ -529,6 +537,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                 let descent = (m.descent + shift + pad_y).max(0.0);
                 measured.push(MeasuredAtom::Pill {
                     shaped,
+                    plain_text: format!("[^{label}]"),
                     text_ascent: m.ascent,
                     text_descent: m.descent,
                     bg: theme.tag_bg,
@@ -558,6 +567,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                 let descent = m.descent + pad_y;
                 measured.push(MeasuredAtom::Pill {
                     shaped,
+                    plain_text: raw.clone(),
                     text_ascent: m.ascent,
                     text_descent: m.descent,
                     bg: theme.surface_subtle,
@@ -755,12 +765,14 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                     }
 
                     let fs = (font_size * group_scale).max(10.0);
+                    let plain_text: String = runs.iter().map(|r| r.text.as_str()).collect();
                     let shaped = shaper.shape_runs(&runs, fs);
                     let w = shaper.metrics(&shaped).width;
                     placed.push(PlacedItem {
                         x,
                         width: w,
                         action: group_action,
+                        plain_text,
                         kind: PlacedKind::ShapedText {
                             shaped,
                             baseline_shift: group_shift * font_size,
@@ -774,6 +786,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                     match atom {
                         MeasuredAtom::Pill {
                             shaped,
+                            plain_text,
                             text_ascent,
                             text_descent,
                             bg,
@@ -793,6 +806,7 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                                 x: x + margin_x,
                                 width: pill_w,
                                 action,
+                                plain_text,
                                 kind: PlacedKind::Pill {
                                     shaped,
                                     text_ascent,
@@ -816,11 +830,13 @@ fn compute_inline_flow_atoms<S: TextShaper + ?Sized>(
                             right_margin,
                         } => {
                             let w = mbox.width;
+                            let plain_text = format!("${latex}$");
                             placed.push(PlacedItem {
                                 x: x + left_margin,
                                 width: w,
                                 action: inline_math_clickable
                                     .then_some(InlineAction::InlineMath { latex, occurrence }),
+                                plain_text,
                                 kind: PlacedKind::Math { mbox },
                             });
                             x += w + left_margin + right_margin;
@@ -870,6 +886,8 @@ pub struct InlineFlowElement {
     align: FlowAlign,
     inline_math_clickable: bool,
     on_click: Option<InlineClickHandler>,
+    selection: Option<MarkdownSelectionController>,
+    separator_after: &'static str,
     cache: Rc<RefCell<Option<FlowLayoutCache>>>,
 }
 
@@ -907,6 +925,8 @@ impl InlineFlowElement {
             align: FlowAlign::Left,
             inline_math_clickable: false,
             on_click,
+            selection: None,
+            separator_after: "\n",
             cache: Rc::new(RefCell::new(None)),
         }
     }
@@ -924,6 +944,19 @@ impl InlineFlowElement {
     /// Enables emitting [`InlineAction::InlineMath`] when clicking rendered `$...$` spans.
     pub fn with_inline_math_click(mut self, enabled: bool) -> Self {
         self.inline_math_clickable = enabled;
+        self
+    }
+
+    /// Attaches a [`MarkdownSelectionController`] for native rendered-text selection & copy.
+    pub fn with_selection(mut self, selection: Option<MarkdownSelectionController>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    /// Sets the separator appended after the final visual line of this flow when copied as part
+    /// of a multi-block selection (default `"\n"`, or `"\t"` between sibling table cells).
+    pub fn with_separator_after(mut self, sep: &'static str) -> Self {
+        self.separator_after = sep;
         self
     }
 
@@ -1009,6 +1042,8 @@ impl Element for InlineFlowElement {
                     align,
                     inline_math_clickable,
                     on_click: None,
+                    selection: None,
+                    separator_after: "\n",
                     cache: cache.clone(),
                 };
                 let computed = helper.compute_layout(max_w, window);
@@ -1045,21 +1080,28 @@ impl Element for InlineFlowElement {
             *self.cache.borrow_mut() = Some(computed);
         }
 
+        let mut first_selection_line = None;
         if let Some(layout) = self.cache.borrow().as_ref() {
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
             let bw = f32::from(bounds.size.width);
+            let block_id = self.selection.as_ref().map(|s| s.next_block_id());
+            let total_lines = layout.lines.len();
 
-            for line in &layout.lines {
+            for (line_idx, line) in layout.lines.iter().enumerate() {
                 let align_dx = match self.align {
                     FlowAlign::Left => 0.0,
                     FlowAlign::Center => ((bw - line.content_width) * 0.5).max(0.0),
                     FlowAlign::Right => (bw - line.content_width).max(0.0),
                 };
+                let mut plain_text = String::new();
+                let mut segments = Vec::new();
+
                 for item in &line.items {
+                    let item_x = ox + align_dx + item.x;
                     if let Some(action) = &item.action {
                         let rect = Bounds::new(
-                            point(px(ox + align_dx + item.x), px(oy + line.y_top)),
+                            point(px(item_x), px(oy + line.y_top)),
                             size(px(item.width), px(line.height)),
                         );
                         targets.push(HitTarget {
@@ -1067,11 +1109,70 @@ impl Element for InlineFlowElement {
                             action: action.clone(),
                         });
                     }
+
+                    if self.selection.is_some() && !item.plain_text.is_empty() {
+                        let byte_start = plain_text.len();
+                        plain_text.push_str(&item.plain_text);
+                        let byte_end = plain_text.len();
+                        let kind = match &item.kind {
+                            PlacedKind::ShapedText { shaped, .. } => {
+                                let mut stops = Vec::with_capacity(item.plain_text.len() + 1);
+                                for (b, _) in item.plain_text.char_indices() {
+                                    stops.push((b, item_x + f32::from(shaped.x_for_index(b))));
+                                }
+                                stops.push((
+                                    item.plain_text.len(),
+                                    item_x + f32::from(shaped.x_for_index(item.plain_text.len())),
+                                ));
+                                SelectableSegmentKind::Shaped(stops)
+                            }
+                            PlacedKind::Pill { shaped, pad_x, .. } => {
+                                let text_x = item_x + *pad_x;
+                                let mut stops = Vec::with_capacity(item.plain_text.len() + 1);
+                                for (b, _) in item.plain_text.char_indices() {
+                                    stops.push((b, text_x + f32::from(shaped.x_for_index(b))));
+                                }
+                                stops.push((
+                                    item.plain_text.len(),
+                                    text_x + f32::from(shaped.x_for_index(item.plain_text.len())),
+                                ));
+                                SelectableSegmentKind::Shaped(stops)
+                            }
+                            PlacedKind::Math { .. } => SelectableSegmentKind::Atomic,
+                        };
+                        segments.push(SelectableSegment {
+                            x_left: item_x,
+                            x_right: item_x + item.width,
+                            byte_start,
+                            byte_end,
+                            kind,
+                        });
+                    }
+                }
+
+                if let (Some(sel), Some(bid)) = (&self.selection, block_id) {
+                    let is_last = line_idx + 1 == total_lines;
+                    let sep = if is_last { self.separator_after } else { "" };
+                    let recorded = sel.push_line(SelectableLine {
+                        block_id: bid,
+                        y_top: oy + line.y_top,
+                        y_bottom: oy + line.y_top + line.height,
+                        plain_text,
+                        separator_after: sep,
+                        segments,
+                    });
+                    if first_selection_line.is_none() {
+                        first_selection_line = Some(recorded);
+                    }
                 }
             }
         }
 
-        InlineFlowPrepaintState { hitbox, targets }
+        InlineFlowPrepaintState {
+            hitbox,
+            targets,
+            first_selection_line,
+        }
     }
 
     fn paint(
@@ -1102,7 +1203,7 @@ impl Element for InlineFlowElement {
             Some(InlineAction::Link { .. } | InlineAction::WikiLink { .. } | InlineAction::Tag(_))
         ) {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
-        } else if is_hovered_box && self.inline_math_clickable {
+        } else if is_hovered_box && (self.inline_math_clickable || self.selection.is_some()) {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
         }
 
@@ -1110,14 +1211,35 @@ impl Element for InlineFlowElement {
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
             let bw = f32::from(bounds.size.width);
+            let sel_bg = self
+                .theme
+                .link
+                .opacity(if self.theme.is_dark { 0.34 } else { 0.22 });
 
-            for line in &layout.lines {
+            for (line_idx, line) in layout.lines.iter().enumerate() {
                 let align_dx = match self.align {
                     FlowAlign::Left => 0.0,
                     FlowAlign::Center => ((bw - line.content_width) * 0.5).max(0.0),
                     FlowAlign::Right => (bw - line.content_width).max(0.0),
                 };
                 let line_baseline_y = oy + line.baseline_y;
+
+                if let (Some(sel), Some(first_idx)) = (&self.selection, prepaint.first_selection_line)
+                    && let Some((sx1, sx2)) = sel.highlight_x_range(first_idx + line_idx)
+                {
+                    let sel_rect = Bounds::new(
+                        point(px(sx1), px(oy + line.y_top)),
+                        size(px((sx2 - sx1).max(2.0)), px(line.height)),
+                    );
+                    window.paint_quad(quad(
+                        sel_rect,
+                        Corners::all(px(2.0)),
+                        sel_bg,
+                        Edges::all(px(0.0)),
+                        transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
 
                 for item in &line.items {
                     let item_x = ox + align_dx + item.x;
@@ -1222,24 +1344,26 @@ impl Element for InlineFlowElement {
         if let Some(handler) = self.on_click.clone()
             && !targets.is_empty()
         {
-            let targets_down = Rc::new(
-                targets
-                    .iter()
-                    .map(|t| (t.bounds, t.action.clone()))
-                    .collect::<Vec<_>>(),
-            );
-            let hitbox_down = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && hitbox_down.is_hovered(window)
-                    && targets_down
+            if self.selection.is_none() {
+                let targets_down = Rc::new(
+                    targets
                         .iter()
-                        .any(|(b, _)| b.contains(&event.position))
-                {
-                    cx.stop_propagation();
-                }
-            });
+                        .map(|t| (t.bounds, t.action.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                let hitbox_down = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && hitbox_down.is_hovered(window)
+                        && targets_down
+                            .iter()
+                            .any(|(b, _)| b.contains(&event.position))
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+            }
 
             let targets_up = Rc::new(
                 targets
@@ -1248,10 +1372,12 @@ impl Element for InlineFlowElement {
                     .collect::<Vec<_>>(),
             );
             let hitbox_up = hitbox.clone();
+            let sel_for_up = self.selection.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble
                     && event.button == MouseButton::Left
                     && hitbox_up.is_hovered(window)
+                    && !sel_for_up.as_ref().is_some_and(|s| s.did_drag())
                     && let Some((_, action)) =
                         targets_up.iter().find(|(b, _)| b.contains(&event.position))
                 {

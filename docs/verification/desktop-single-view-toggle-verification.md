@@ -13,7 +13,7 @@
      - 当前为「源码」时显示预览图标（`Eye`），提示「当前：源码 · 点击切换到预览 (Ctrl+Shift+V)」，点击即切至预览；
      - 当前为「预览」时显示编辑图标（`PenLine`），提示「当前：预览 · 点击切换到源码 (Ctrl+Shift+V)」，点击即切至源码。
 3. **命令、快捷键、CLI 与渲染分支清理（[commands.rs](../../crates/weftleaf-desktop/src/commands.rs)、[overlays.rs](../../crates/weftleaf-desktop/src/overlays.rs)、[main.rs](../../crates/weftleaf-desktop/src/main.rs)、[views.rs](../../crates/weftleaf-desktop/src/views.rs)、[preview.rs](../../crates/weftleaf-desktop/src/preview.rs)、[outline.rs](../../crates/weftleaf-desktop/src/outline.rs)、[inline_edit.rs](../../crates/weftleaf-desktop/src/inline_edit.rs)、[ui.rs](../../crates/weftleaf-desktop/src/ui.rs)）**
-   - 移除 `ModeSplit` 动作、`mode_split` 快捷键条目、命令面板「视图：分栏」条目及 `--mode split` CLI 选项；`TogglePreviewMode`（`Ctrl+Shift+V`）文案更新为「切换源码 / 预览视图」并调用 `ViewMode::toggle()`。
+   - 移除 `ModeSplit` 动作、`mode_split` 快捷键条目、命令面板「视图：分栏」条目及公开 `--mode split` CLI 选项（保留隐藏向后兼容别名，旧脚本或命令传入 `--mode split` 时输出弃用警告并平滑回退至 `preview`）；`TogglePreviewMode`（`Ctrl+Shift+V`）文案更新为「切换源码 / 预览视图」并调用 `ViewMode::toggle()`。同步更新 `README.md` 与 `scripts/bench-compare-obsidian.ps1` 中的 `--mode split` 示例为 `--mode preview`。
    - 清理活跃/非活跃窗格渲染、大纲同步、标题排版与预览渲染中的 `ViewMode::Split` 双栏并排分支；多窗格左右/上下分屏（`SplitRight` / `SplitDown`）保持完整不受影响。
 
 ## 自动化验证记录（`--locked`）

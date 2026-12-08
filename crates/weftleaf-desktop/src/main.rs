@@ -38,7 +38,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use tracing::error;
+use tracing::{error, warn};
 use weftleaf_markdown::MermaidDisplayMode;
 use weftleaf_protocol::ProfilePaths;
 
@@ -53,13 +53,17 @@ enum CliViewMode {
     Source,
     Preview,
     Graph,
+    /// Legacy alias kept hidden from `--help` so existing scripts/commands using
+    /// `--mode split` still launch smoothly after single-view toggle replaced split mode.
+    #[value(hide = true)]
+    Split,
 }
 
 impl From<CliViewMode> for ViewMode {
     fn from(value: CliViewMode) -> Self {
         match value {
             CliViewMode::Source => Self::Source,
-            CliViewMode::Preview => Self::Preview,
+            CliViewMode::Preview | CliViewMode::Split => Self::Preview,
             CliViewMode::Graph => Self::Source,
         }
     }
@@ -155,6 +159,11 @@ fn main() {
         .try_init();
 
     let args = Args::parse();
+    if matches!(args.mode, Some(CliViewMode::Split)) {
+        warn!(
+            "legacy '--mode split' has been removed; falling back to '--mode preview' (press Ctrl+Shift+V to toggle source/preview)"
+        );
+    }
     let profile = match ProfilePaths::resolve(args.profile_dir.as_deref()) {
         Ok(p) => p,
         Err(err) => {
@@ -256,5 +265,27 @@ mod tests {
             assert_eq!(restarted.profile_dir, profile.profile_dir);
             assert_eq!(restarted.pipe_name, profile.pipe_name);
         }
+    }
+
+    #[test]
+    fn legacy_split_mode_falls_back_to_preview_and_stays_hidden_in_help() {
+        use clap::CommandFactory as _;
+
+        let args = Args::try_parse_from(["weftleaf", "--mode", "split"]).unwrap();
+        assert_eq!(args.mode, Some(CliViewMode::Split));
+        assert_eq!(ViewMode::from(args.mode.unwrap()), ViewMode::Preview);
+
+        let mode_arg = Args::command()
+            .get_arguments()
+            .find(|arg| arg.get_id() == "mode")
+            .cloned()
+            .expect("--mode argument should exist");
+        let visible_values: Vec<String> = mode_arg
+            .get_possible_values()
+            .into_iter()
+            .filter(|v| !v.is_hide_set())
+            .map(|v| v.get_name().to_string())
+            .collect();
+        assert_eq!(visible_values, vec!["source", "preview", "graph"]);
     }
 }

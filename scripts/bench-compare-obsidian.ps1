@@ -1258,7 +1258,7 @@ try {
     $v1ObsCdp = Join-Path $benchRoot "v1-obs-cdp"
     $v1WlIndex  = Measure-WeftleafIndexAndSearch -Label "V1" -VaultDir $v1Wl -ProfileDir $v1WlProf -Iterations $WeftleafQueryIterations
     $v1WlRun    = Measure-WeftleafRuntime -Label "V1-source" -VaultDir $v1Wl -ProfileDir $v1WlProf -ActiveFile "active-64k.md" -ViewMode "source" -WarmRuns $WarmStartupRuns -MeasureCold $true
-    $v1WlSplit  = Measure-WeftleafRuntime -Label "V1-split"  -VaultDir $v1Wl -ProfileDir $v1WlProf -ActiveFile "active-64k.md" -ViewMode "split"  -WarmRuns 2 -MeasureCold $false
+    $v1WlPreview = Measure-WeftleafRuntime -Label "V1-preview" -VaultDir $v1Wl -ProfileDir $v1WlProf -ActiveFile "active-64k.md" -ViewMode "preview" -WarmRuns 2 -MeasureCold $false
     $v1ObsRun   = Measure-ObsidianRuntimeClean -Label "V1" -VaultDir $v1Obs -UserDataDir $v1ObsUd -ActiveFile "active-64k.md" -WarmRuns $WarmStartupRuns -ColdSettleSeconds 10
     $v1ObsIndex = Measure-ObsidianColdIndexAndSearch -Label "V1" -VaultDir $v1Obs -UserDataDir $v1ObsCdp -CdpPort 19311 -ExpectedMdFiles $v1Meta.md_file_count -WarmIterations $ObsidianV1QueryIterations
     Write-Host ("  V1 done: WL warm={0}ms RAM={1}MiB SearchP50={2}ms | OBS warm={3}ms RAM={4}MiB SearchP50={5}ms" -f `
@@ -1310,7 +1310,7 @@ try {
                 obsidian = [ordered]@{ cold_meta = $v0ObsMeta; runtime = $v0ObsRun }
             }
             V1 = [ordered]@{
-                weftleaf = [ordered]@{ index = $v1WlIndex; runtime_source = $v1WlRun; runtime_split = $v1WlSplit }
+                weftleaf = [ordered]@{ index = $v1WlIndex; runtime_source = $v1WlRun; runtime_preview = $v1WlPreview }
                 obsidian = [ordered]@{ index_and_search = $v1ObsIndex; runtime = $v1ObsRun }
             }
             V2 = [ordered]@{

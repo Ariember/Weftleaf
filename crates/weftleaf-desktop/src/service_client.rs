@@ -129,6 +129,12 @@ impl ServiceClientHandle {
                                 let _ = reply.send(snapshot);
                             }
                             ClientCommand::ServiceCall { request, reply } => {
+                                // Rapid edits can cancel queued searches while the pipe is busy.
+                                if reply.is_closed()
+                                    && matches!(*request, ServiceRequest::SearchNotes(_))
+                                {
+                                    continue;
+                                }
                                 let res =
                                     send_request_with_reconnect(&profile, &mut conn, *request)
                                         .await;
@@ -1534,6 +1540,39 @@ mod tests {
                     pid: std::process::id(),
                 },
             )))
+        }
+
+        #[tokio::test]
+        async fn worker_skips_cancelled_search_but_delivers_queued_save() {
+            let profile = profile();
+            let server = serve(
+                &profile,
+                vec![
+                    health_reply(),
+                    Some(MessagePayload::Response(ServiceResponse::VaultsListed(
+                        vec![],
+                    ))),
+                    Some(MessagePayload::Response(ServiceResponse::UserConfigSaved)),
+                ],
+            );
+            let client = ServiceClientHandle::spawn(profile).unwrap();
+            let first = client.send_call(ServiceRequest::ListVaults);
+            let search = SearchNotesRequest {
+                vault_id: VaultId::new(),
+                query: "old query".into(),
+                tag_filter: None,
+                limit: None,
+                cursor: None,
+            };
+            drop(client.send_call(ServiceRequest::SearchNotes(search)));
+            let save = ServiceRequest::SaveUserConfig(Box::default());
+            drop(client.send_call(save.clone()));
+            client.shutdown();
+            first.await.unwrap().unwrap();
+            assert_eq!(
+                server.await.unwrap(),
+                vec![ServiceRequest::Health, ServiceRequest::ListVaults, save]
+            );
         }
 
         #[tokio::test]

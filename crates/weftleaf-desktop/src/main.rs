@@ -208,6 +208,8 @@ fn main() {
         open_empty_tab: false,
     };
 
+    // Connect to the daemon while GPUI initializes the graphics device.
+    let initial_status = service_client.request_status(0);
     gpui_kit::application()
         .with_assets(WeftleafAssets)
         .run(move |cx| {
@@ -240,7 +242,15 @@ fn main() {
             let client_for_window = service_client.clone();
             let startup_for_window = startup_options.clone();
             if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WeftleafApp::new(client_for_window, startup_for_window, window, cx))
+                cx.new(|cx| {
+                    WeftleafApp::new(
+                        client_for_window,
+                        initial_status,
+                        startup_for_window,
+                        window,
+                        cx,
+                    )
+                })
             }) {
                 error!(error = ?err, "failed to open Weftleaf main window");
                 service_client.shutdown();

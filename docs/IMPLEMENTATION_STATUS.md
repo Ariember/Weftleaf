@@ -3,6 +3,8 @@
 > 状态口径遵循 [WEFTLEAF_SPEC.md](WEFTLEAF_SPEC.md) 第 24.3 节：`未开始` / `进行中` / `已实现待验证` / `已验证` / `阻塞` / `暂缓`。  
 > 最后更新：2026-12-08
 
+2026-12-08 桌面性能复测：5,000 篇笔记的搜索退格回查由 180 ms 降至 83 ms，首次索引就绪由 3.29 s 降至 2.48 s。首窗、正文可见时间、进程资源与小库开销见[桌面启动与搜索复测](verification/desktop-startup-search-performance.md)。
+
 2026-12-08 云同步补充：桌面端通过独立 IPC 通知刷新打开的笔记，Android 前台通过 SSE 接收更新。双端复测见 [桌面端延迟记录](verification/stage2-desktop-sync-verification.md) 和 [移动端联调记录](verification/stage3-mobile-sync-verification.md)。
 
 ## 阶段总览

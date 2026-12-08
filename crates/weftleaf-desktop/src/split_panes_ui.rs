@@ -588,7 +588,8 @@ impl WeftleafApp {
 
         let client = self.service_client.clone();
         match gpui_kit::open_window(options, cx, move |win, cx| {
-            cx.new(|cx| WeftleafApp::new(client, startup, win, cx))
+            let initial_status = client.request_status(0);
+            cx.new(|cx| WeftleafApp::new(client, initial_status, startup, win, cx))
         }) {
             Ok(_) => {
                 if let Some((source_pane, source_tab)) = close_source {

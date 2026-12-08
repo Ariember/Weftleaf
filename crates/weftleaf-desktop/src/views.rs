@@ -98,7 +98,8 @@ use crate::view_models::{
 const RECOVERY_DEBOUNCE: Duration = Duration::from_millis(1500);
 const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const WINDOW_BOUNDS_PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const SIDEBAR_FILTER_DEBOUNCE: Duration = Duration::from_millis(120);
+const GLOBAL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(16);
 
 pub(crate) fn window_size_changed(
     prev_w: Option<f32>,
@@ -333,6 +334,7 @@ pub struct WeftleafApp {
 impl WeftleafApp {
     pub fn new(
         service_client: ServiceClientHandle,
+        initial_status: tokio::sync::oneshot::Receiver<DaemonSnapshot>,
         startup: StartupOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -938,7 +940,7 @@ impl WeftleafApp {
         };
 
         WindowRegistry::register(cx.entity().downgrade(), cx);
-        app.refresh_daemon_status(cx);
+        app.receive_daemon_status(initial_status, cx);
         app.bootstrap_config_and_vault(startup.vault, window, cx);
         app.start_gentle_external_watcher(window, cx);
         window.focus(&app.focus_handle, cx);
@@ -1567,11 +1569,19 @@ impl WeftleafApp {
 
     pub(crate) fn refresh_daemon_status(&mut self, cx: &mut Context<Self>) {
         self.latest_status_seq = self.latest_status_seq.saturating_add(1);
-        let seq = self.latest_status_seq;
         self.daemon_loading = true;
         cx.notify();
 
-        let rx = self.service_client.request_status(seq);
+        let rx = self.service_client.request_status(self.latest_status_seq);
+        self.receive_daemon_status(rx, cx);
+    }
+
+    fn receive_daemon_status(
+        &mut self,
+        rx: tokio::sync::oneshot::Receiver<DaemonSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.latest_status_seq;
         let task = cx.spawn(async move |this, cx| {
             let result = rx.await;
             let _ = this.update(cx, |view, cx| {
@@ -2238,7 +2248,9 @@ impl WeftleafApp {
 
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            cx.background_executor()
+                .timer(SIDEBAR_FILTER_DEBOUNCE)
+                .await;
             let res = client
                 .quick_open(QuickOpenRequest {
                     vault_id,
@@ -2936,7 +2948,7 @@ impl WeftleafApp {
 
     fn schedule_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            cx.background_executor().timer(GLOBAL_SEARCH_DEBOUNCE).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if matches!(view.active_overlay, Some(ActiveOverlay::GlobalSearch)) {
                     view.run_global_search(None, window, cx);
@@ -2978,7 +2990,9 @@ impl WeftleafApp {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if seq != view.latest_search_seq {
+                if seq != view.latest_search_seq
+                    || view.vault.as_ref().map(|vault| vault.vault_id) != Some(vault_id)
+                {
                     return;
                 }
                 view.search_loading = false;

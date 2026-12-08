@@ -1615,6 +1615,23 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(stale_err.code, ErrorCode::StaleRevision);
+
+        for (rebuild, search, query, path) in [
+            (vault_a.vault_id, vault_b.vault_id, "机密词", "secret_b.md"),
+            (vault_b.vault_id, vault_a.vault_id, "Extra", "extra.md"),
+        ] {
+            index.rebuild_vault_index(rebuild, &cancel).unwrap();
+            let results = index
+                .search_notes(&SearchNotesRequest {
+                    vault_id: search,
+                    query: query.into(),
+                    tag_filter: None,
+                    limit: None,
+                    cursor: None,
+                })
+                .unwrap();
+            assert!(results.hits.iter().any(|hit| hit.relative_path == path));
+        }
     }
 
     #[test]

@@ -711,14 +711,7 @@ impl IndexDb {
         let conn = self.lock_writer()?;
         let tx = conn.unchecked_transaction().map_err(map_index_sql_err)?;
         let vid = vault_id.to_string();
-        let has_other_vaults: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id != ?1 LIMIT 1)",
-                params![&vid],
-                |r| r.get::<_, i64>(0).map(|v| v != 0),
-            )
-            .map_err(map_index_sql_err)?;
-        if has_other_vaults {
+        if has_other_vaults(&tx, &vid)? {
             tx.execute(
                 "DELETE FROM fts_chunks WHERE rowid IN (SELECT chunk_id FROM chunks WHERE vault_id = ?1)",
                 params![&vid],
@@ -861,15 +854,8 @@ impl IndexDb {
 
         let cand_limit = (offset + limit * 5 + 80).clamp(120, 400);
         let candidates = if let Some(fts_expr) = &normalized.fts_match {
-            let has_other_vaults: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id != ?1 LIMIT 1)",
-                    params![&vid],
-                    |r| r.get::<_, i64>(0).map(|v| v != 0),
-                )
-                .map_err(map_index_sql_err)?;
             let mut clauses = Vec::with_capacity(3);
-            if has_other_vaults {
+            if has_other_vaults(&conn, &vid)? {
                 clauses.push(format!("vault_tok : \"{}\"", vault_fts_token(req.vault_id)));
             }
             if let Some(tf) = tag_filter_norm.as_deref() {
@@ -3080,13 +3066,21 @@ fn open_and_init_writer(db_path: &Path) -> Result<(Connection, Option<String>), 
 
 fn configure_writer_connection(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
+        "PRAGMA page_size = 8192;
+         PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
          PRAGMA cache_size = -4096;",
     )
     .map_err(map_index_sql_err)?;
+
+    // Keep automatic WAL checkpoints at the same byte interval for old and new indexes.
+    let page_size: u32 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(map_index_sql_err)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 4_096_000 / page_size)
+        .map_err(map_index_sql_err)?;
 
     let fk: i64 = conn
         .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -3258,6 +3252,17 @@ fn verify_fts5_table(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn has_other_vaults(conn: &Connection, vault_id: &str) -> Result<bool, CoreError> {
+    // Two index seeks also bound the common case where every source is in this vault.
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id < ?1)
+             OR EXISTS(SELECT 1 FROM sources WHERE vault_id > ?1)",
+        [vault_id],
+        |r| r.get(0),
+    )
+    .map_err(map_index_sql_err)
+}
+
 fn read_generation(conn: &Connection) -> Result<IndexGeneration, CoreError> {
     let raw: Option<String> = conn
         .query_row(
@@ -3350,6 +3355,29 @@ fn map_index_sql_err(err: rusqlite::Error) -> CoreError {
 mod tests {
     use super::*;
     use weftleaf_core::markdown::parse_markdown;
+
+    #[test]
+    fn reopening_an_existing_index_preserves_its_generation_and_page_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA page_size = 4096").unwrap();
+        create_index_schema(&conn).unwrap();
+        conn.execute(
+            "UPDATE index_meta SET value = '7' WHERE key = 'generation'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let index = IndexDb::open(&path).unwrap();
+        let conn = index.lock_writer().unwrap();
+        assert_eq!(read_generation(&conn).unwrap().value(), 7);
+        let page_size: u32 = conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page_size, 4096);
+    }
 
     #[test]
     fn fts_candidate_limit_keeps_first_chunks_with_equal_rank() {

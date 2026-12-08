@@ -11,7 +11,7 @@
 | 同步与治理核心契约 | `crates/weftleaf-core/src/sync.rs` | 纯 serde DTO：`SyncStateKind`、`SyncPairingRequest`、`SyncBindingStatus`、`SyncTriggerReport`、`SyncSetEnabledRequest`、`SyncUnbindRequest`、`AttachmentGovernanceReport`、`AttachmentGovernanceEntry`、`ClearSyncCacheResponse`（零 GPUI/SQLite/HTTP 依赖） | 已验证 |
 | 桌面 IPC 协议与凭据隔离 | `crates/weftleaf-protocol/src/{endpoint,messages,client}.rs` | 新增 `CAPABILITY_SYNC` 能力协商与 9 个 DesktopAdmin 专属 IPC 操作（`GetSyncStatus`/`ListSyncStatuses`/`PairSyncVault`/`TriggerSyncNow`/`SetSyncEnabled`/`UnbindSyncVault`/`InspectAttachmentGovernance`/`ClearSyncCache`/`OpenRecoveryPreview`），对外部 `AiClient` 连接全部硬拒绝；设备令牌单独落 `<profile>/sync/tokens/<vault_id>.token`，不入 `state.sqlite` 与 Vault 目录 | 已验证 |
 | 存储恢复预览与空间治理 | `crates/weftleaf-storage/src/{sync_db,storage}.rs` | 新增 `list_sync_bindings`；实现路径 Containment 校验的 `open_recovery_preview`（安全预览 `.weftleaf/recovery/` 内 `.md`/`.png`/`.pdf` 冲突副本）；实现流式 BLAKE3 哈希 + Markdown 引用统计的 `inspect_attachment_governance` 与仅清理本机可淘汰缓存的 `clear_evictable_cache_dirs` | 已验证 |
-| 后台同步协调器（`weftleafd`） | `crates/weftleaf-daemon/src/{sync_worker,indexer_worker,main}.rs` | 在有界 Tokio 运行时内接入 `SyncEngine<LocalVaultSyncAdapter>`：单 Vault 串行锁、3.5 秒本地保存/watcher 防抖（支持 `RemoteEchoSuppressor` 下行回声过滤）、SSE `/events` 实时唤醒 + 抖动指数退避重连 + 30 秒轮询兜底、下行后自动触发 FTS5 增量扫描、拒绝 `VaultKind::Memory` 绑定、支持配对 JSON 与 URL+配对码双模式、兼容非托盘空闲退出（仅活跃同步批次阻塞退出，空闲 SSE 不阻止退出） | 已验证 |
+| 后台同步协调器（`weftleafd`） | `crates/weftleaf-daemon/src/{sync_worker,indexer_worker,main}.rs` | 在有界 Tokio 运行时内接入 `SyncEngine<LocalVaultSyncAdapter>`：单 Vault 串行锁、从首个本地保存/watcher 事件起默认合并 120 ms（支持 `RemoteEchoSuppressor` 下行回声过滤）、SSE `/events` 实时唤醒 + 抖动指数退避重连 + 30 秒轮询兜底、下行后自动触发 FTS5 增量扫描、拒绝 `VaultKind::Memory` 绑定、支持配对 JSON 与 URL+配对码双模式、兼容非托盘空闲退出（仅活跃同步批次阻塞退出，空闲 SSE 不阻止退出） | 已验证 |
 | 命令行同步子命令（`weftleaf-cli`） | `crates/weftleaf-cli/src/{sync_cmd,main}.rs` | 全部经 IPC 调用 `weftleafd`：`sync status`/`pair`/`now`/`pause`/`resume`/`unbind`/`storage`/`clear-cache`；保持零 GPUI、零 SQLite、零 `weftleaf-sync`/`weftleaf-storage` 依赖 | 已验证 |
 | 桌面端云同步与治理 UI（`weftleaf-desktop`） | `crates/weftleaf-desktop/src/{sync_ui,settings_panel,service_client,views,view_models,commands,overlays}.rs` | 设置中心新增「云同步」专区（8 分区）：① 自托管配对与明示隐私边界说明、实时状态/SSE/游标/Outbox 展示、暂停恢复开关、立即同步与解绑确认；② 冲突恢复中心（打开原文件、内置预览原扩展名冲突副本、单项/全部标记已解决）；③ 附件与空间治理（严格区分「本机可清缓存」与「库中原件占用」，支持全部/重复/未引用筛选、预览与可撤销「移入回收站」）；底部状态栏新增可点击云同步/冲突胶囊提示；命令面板新增「打开云同步」与「立即云同步」 | 已实现待人工前台交互复核 |
 | Linux 容器构建修复 | `packaging/server/Dockerfile`、`.dockerignore` | 移除 Linux 构建阶段对 Windows 目标 `rust-toolchain.toml` 的拷贝并补充 `.dockerignore`，使 `docker build -f packaging/server/Dockerfile` 在标准 Linux 宿主机以 `--locked` 一次通过 | 已验证 |
@@ -65,3 +65,24 @@ cargo test -p weftleaf-core -p weftleaf-storage -p weftleaf-protocol -p weftleaf
 - 改动：`pill_badge` 加细描边并垂直居中，新增带状态圆点的 `status_pill`；云同步状态卡改为「状态头 + 4 项指标卡 + 可复制的等宽键值行」，自动同步开关有文字标签；未绑定时改为三步配对引导（服务端命令可一键复制，配对码移到第一位，每个字段带提示）；冲突中心与附件治理加了空状态、带图标的按钮，筛选改用 `Segmented`。
 - 已验证：`cargo build/clippy -D warnings/test -p weftleaf-desktop --locked` 均通过（139 passed）。
 - 未验证：Windows 真机 GUI 视觉/DPI 与窄窗口下 4 张指标卡的布局。
+
+## 2026-12-08 在线小笔记同步延迟
+
+Windows 回环 TCP、真实 Axum 服务和两个隔离配置的 `weftleafd` 进程，使用产品默认设置。初次同步完成、两端 SSE 已连接后，通过 A 端保存 IPC 对同一篇小笔记写入 20 个不同版本。每个版本确认后间隔 450 ms。以发出保存请求为起点，按相同过程比较，文件内容均逐字节核对。
+
+| 终点 | 样本 | 中位数 | P95 |
+| --- | ---: | ---: | ---: |
+| 优化前，B 端文件可读 | 20 | 3582 ms | 3601 ms |
+| 优化后，B 端文件可读 | 20 | 184 ms | 187 ms |
+| 优化后，B 端收到本地通知并通过编辑器使用的 IPC 读到新版本 | 20 | 186 ms | 189 ms |
+
+文件测量每 10 ms 检查一次。通知测量在库变更信号到达后打开笔记，并核对版本。可用 `cargo test --locked -p weftleaf-daemon --test stage2_sync_integration measure_online_note_latency -- --ignored --nocapture` 复测。以上耗时从保存开始，未计入自动保存前的输入等待或窗口绘制。
+
+两台本机客户端通过 SSH 隧道连接远端 Linux 上的隔离服务端容器（已有 v0.2.0 镜像、回环随机端口、内存卷）。两轮使用同一服务器，各用新的测试库，每轮 20 次真实保存。下面两行均已启用 120 ms 合并窗口和桌面 IPC 通知。
+
+| 跨网保存至对端收到通知、读回正确版本 | 中位数 | P95 |
+| --- | ---: | ---: |
+| 每轮同步新建 HTTP 连接池 | 871 ms | 983 ms |
+| 同一引擎复用 HTTP 连接池 | 567 ms | 729 ms |
+
+服务端版本和云同步协议保持兼容。连接复用仅共享 HTTP 传输，每个请求使用当前笔记库的凭据。本次测试未覆盖公网 HTTPS 反代、大库或大附件吞吐。

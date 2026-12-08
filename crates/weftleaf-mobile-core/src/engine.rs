@@ -805,6 +805,17 @@ impl MobileEngine {
         self.sync.scan_outbox(vid)
     }
 
+    /// Subscribes to wake-ups for a foreground vault. Dropping the handle closes the stream.
+    pub fn open_sync_events(
+        &self,
+        vault_id: String,
+        allow_insecure_http: bool,
+    ) -> Result<Arc<crate::MobileSyncEvents>, MobileError> {
+        self.ensure_open()?;
+        self.sync
+            .open_sync_events(parse_vault_id(&vault_id)?, allow_insecure_http)
+    }
+
     /// Executes a serialized, cancellable, deadline-bounded bidirectional sync pass.
     /// Shared by foreground sync triggers and Android `WorkManager` workers.
     pub fn run_sync_pass(

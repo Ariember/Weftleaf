@@ -52,6 +52,7 @@ pub const CAPABILITY_MEMORY_V2: &str = "memory_v2";
 pub const CAPABILITY_CONNECTION_AUTH: &str = "connection_auth";
 pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 pub const CAPABILITY_SYNC: &str = "sync";
+pub const CAPABILITY_SYNC_WATCH: &str = "sync_watch";
 pub const CAPABILITY_INBOX: &str = "inbox";
 
 /// Complete capability set advertised by a current `weftleafd` build.
@@ -78,6 +79,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_CONNECTION_AUTH,
     CAPABILITY_TRAY_LIFECYCLE,
     CAPABILITY_SYNC,
+    CAPABILITY_SYNC_WATCH,
     CAPABILITY_INBOX,
 ];
 
@@ -290,6 +292,10 @@ pub enum ServiceRequest {
     GetSyncStatus {
         vault_id: VaultId,
     },
+    WaitForSyncChange {
+        vault_id: VaultId,
+        generation: Option<u64>,
+    },
     ListSyncStatuses,
     PairSyncVault(SyncPairingRequest),
     TriggerSyncNow {
@@ -405,6 +411,7 @@ impl ServiceRequest {
             | Self::UnbindSyncVault(_)
             | Self::InspectAttachmentGovernance { .. }
             | Self::ClearSyncCache { .. } => CAPABILITY_SYNC,
+            Self::WaitForSyncChange { .. } => CAPABILITY_SYNC_WATCH,
         }
     }
 }
@@ -485,6 +492,7 @@ pub enum ServiceResponse {
     InboxNotesListed(ListInboxNotesResponse),
     // Stage 2: Cloud Sync & Attachment Space Governance responses
     SyncStatusLoaded(Box<SyncBindingStatus>),
+    SyncChangeGeneration(Option<u64>),
     SyncStatusesListed(Vec<SyncBindingStatus>),
     SyncVaultPaired(Box<SyncBindingStatus>),
     SyncTriggered(Box<SyncTriggerReport>),
@@ -616,6 +624,10 @@ mod tests {
                 limit: None,
             }),
             ServiceRequest::ListSyncStatuses,
+            ServiceRequest::WaitForSyncChange {
+                vault_id: VaultId::new(),
+                generation: None,
+            },
             ServiceRequest::GetSyncStatus {
                 vault_id: VaultId::new(),
             },

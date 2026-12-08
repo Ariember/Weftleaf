@@ -24,7 +24,7 @@ use weftleaf_core::{
     inspect_image_dimensions, is_image_path, validate_image_dimensions,
 };
 use weftleaf_markdown::{
-    Block, ImageRenderRequest, MarkdownDocument, MarkdownTheme, MarkdownView, MdIcon,
+    ImageRenderRequest, MarkdownDocument, MarkdownTheme, MarkdownView, MdIcon,
 };
 
 use crate::icons::{WeftleafIcon, compact_icon_button, sized_icon};
@@ -589,7 +589,7 @@ impl WeftleafApp {
         md_theme.link_underline = p.accent.opacity(0.45);
         md_theme.wikilink_hover_bg = p.accent_soft;
         md_theme.blockquote_bar = p.accent.opacity(0.65);
-        let note_title = compute_display_title(&from_rel, &parsed);
+        let note_title = compute_display_title(&from_rel);
         let compact = view_mode == ViewMode::Split;
 
         let weak_link = cx.entity().downgrade();
@@ -613,7 +613,8 @@ impl WeftleafApp {
             app: cx.entity().downgrade(),
         };
 
-        let active_inline_editor = if is_active_pane {
+        let allow_inline_block_edit = is_active_pane && view_mode == ViewMode::Preview;
+        let active_inline_editor = if allow_inline_block_edit {
             self.render_inline_block_editor(source_id, &md_theme, readonly, cx)
         } else {
             None
@@ -667,12 +668,6 @@ impl WeftleafApp {
                         this.toggle_task_checkbox(marker_span, next_checked, window, cx);
                     });
                 })
-                .on_block_activate(move |activation, window, cx| {
-                    let _ = weak_block.update(cx, |this, cx| {
-                        this.activate_pane(pane_id, window, cx);
-                        this.activate_inline_block_edit(activation, window, cx);
-                    });
-                })
                 .on_background_mouse_down(move |window, cx| {
                     let _ = weak_bg.update(cx, |this, cx| {
                         this.activate_pane(pane_id, window, cx);
@@ -686,6 +681,15 @@ impl WeftleafApp {
                 .image_renderer(move |req, theme| {
                     render_desktop_attachment(req, &attachments, theme)
                 });
+
+        if view_mode == ViewMode::Preview {
+            view = view.on_block_activate(move |activation, window, cx| {
+                let _ = weak_block.update(cx, |this, cx| {
+                    this.activate_pane(pane_id, window, cx);
+                    this.activate_inline_block_edit(activation, window, cx);
+                });
+            });
+        }
 
         if !readonly {
             let weak_add_prop = cx.entity().downgrade();
@@ -723,35 +727,16 @@ impl WeftleafApp {
     }
 }
 
-/// Computes the top-level Obsidian-style inline filename title when helpful (always shown when
-/// frontmatter properties exist or when the body doesn't already begin with the exact same H1).
-pub(crate) fn compute_display_title(relative_path: &str, doc: &MarkdownDocument) -> Option<String> {
+/// Computes the top-level Obsidian-style non-source note title from the file stem.
+///
+/// The note title is always independent of body Markdown content (including any leading `#`
+/// heading on line 1) so title and body never conflict or hide each other.
+pub(crate) fn compute_display_title(relative_path: &str) -> Option<String> {
     let file_stem = note_file_stem(relative_path);
     if file_stem.is_empty() {
         return None;
     }
-
-    let has_properties = doc
-        .frontmatter
-        .as_ref()
-        .is_some_and(|fm| !fm.properties.is_empty());
-    if has_properties {
-        return Some(file_stem.to_string());
-    }
-
-    let first_h1_matches = matches!(
-        doc.blocks.first(),
-        Some(Block::Heading {
-            level: 1,
-            plain_text,
-            ..
-        }) if plain_text.trim().eq_ignore_ascii_case(file_stem)
-    );
-    if first_h1_matches {
-        None
-    } else {
-        Some(file_stem.to_string())
-    }
+    Some(file_stem.to_string())
 }
 
 /// Owned per-render snapshot handed to the Markdown image renderer.
@@ -1708,5 +1693,22 @@ mod tests {
             t_fast,
             Some((t0, (100.0, 100.0), 42))
         ));
+    }
+
+    #[test]
+    fn display_title_always_uses_file_stem_independently_of_body() {
+        assert_eq!(
+            compute_display_title("未命名.md").as_deref(),
+            Some("未命名")
+        );
+        assert_eq!(
+            compute_display_title("notes/设计文档.md").as_deref(),
+            Some("设计文档")
+        );
+        assert_eq!(
+            compute_display_title("notes/guide.markdown").as_deref(),
+            Some("guide")
+        );
+        assert_eq!(compute_display_title(".md"), None);
     }
 }

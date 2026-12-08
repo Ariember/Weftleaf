@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnimationExt as _, Context, FontWeight, ImageSource, InteractiveElement as _, IntoElement,
@@ -1322,7 +1322,7 @@ impl WeftleafApp {
         let subtitle = if is_memory_vault && is_markdown {
             "将同时更新记忆文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
         } else if is_markdown {
-            "将同时更新文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
+            "仅更新笔记标题与文件名，不会修改正文内容，保留原有目录与扩展名。"
         } else {
             "将修改当前文件名称，保留原有目录与扩展名。"
         };
@@ -1642,7 +1642,11 @@ impl WeftleafApp {
                         Button::new("move-doc-confirm")
                             .primary()
                             .compact()
-                            .label(if state.busy { "移动中…" } else { "移动到此处" })
+                            .label(if state.busy {
+                                "移动中…"
+                            } else {
+                                "移动到此处"
+                            })
                             .disabled(state.busy || state.loading || options.is_empty())
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.confirm_move_document_selected(window, cx);
@@ -1658,9 +1662,7 @@ impl WeftleafApp {
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let selected_idx = state
-            .selected
-            .min(state.candidates.len().saturating_sub(1));
+        let selected_idx = state.selected.min(state.candidates.len().saturating_sub(1));
         let source_rel = state.source_relative_path.clone();
         let delete_source = state.delete_source;
         let busy = state.busy;
@@ -2100,10 +2102,9 @@ impl WeftleafApp {
                     lines_box.into_any_element()
                 }
                 VersionHistoryViewMode::Diff => {
-                    let (diff_lines, truncated) = compute_line_diff(snap_text, &state.current_content);
-                    let has_changes = diff_lines
-                        .iter()
-                        .any(|l| l.kind != DiffLineKind::Context);
+                    let (diff_lines, truncated) =
+                        compute_line_diff(snap_text, &state.current_content);
+                    let has_changes = diff_lines.iter().any(|l| l.kind != DiffLineKind::Context);
                     let mut diff_box = div()
                         .id("vh-diff-scroll")
                         .flex_1()
@@ -2131,9 +2132,7 @@ impl WeftleafApp {
                                 DiffLineKind::Added => {
                                     ("+", p.status_ok.opacity(0.14), p.status_ok)
                                 }
-                                DiffLineKind::Removed => {
-                                    ("-", p.status_err_bg, p.status_err)
-                                }
+                                DiffLineKind::Removed => ("-", p.status_err_bg, p.status_err),
                                 DiffLineKind::Context => {
                                     (" ", p.canvas.opacity(0.0), p.text_primary)
                                 }
@@ -2373,24 +2372,24 @@ impl WeftleafApp {
                                                     .icon(sized_icon(WeftleafIcon::Copy, 13.0))
                                                     .label("复制此版本")
                                                     .disabled(copy_content.is_none())
-                                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                                        if let Some(text) = copy_content.clone() {
-                                                            view.copy_text_with_notice(
-                                                                text,
-                                                                "已复制所选历史版本内容",
-                                                                cx,
-                                                            );
-                                                        }
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            if let Some(text) = copy_content.clone()
+                                                            {
+                                                                view.copy_text_with_notice(
+                                                                    text,
+                                                                    "已复制所选历史版本内容",
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 Button::new("vh-restore-snap")
                                                     .primary()
                                                     .compact()
-                                                    .icon(sized_icon(
-                                                        WeftleafIcon::RotateCcw,
-                                                        13.0,
-                                                    ))
+                                                    .icon(sized_icon(WeftleafIcon::RotateCcw, 13.0))
                                                     .label(if state.busy {
                                                         "恢复中…"
                                                     } else {
@@ -2436,14 +2435,23 @@ impl WeftleafApp {
         );
 
         let key_trimmed = key_raw.trim();
-        let preview_yaml = if !key_trimmed.is_empty() && validate_property_key(key_trimmed).is_ok() {
+        let preview_yaml = if !key_trimmed.is_empty() && validate_property_key(key_trimmed).is_ok()
+        {
             let preview_key = existing
                 .as_ref()
                 .map(|e| e.key.as_str())
                 .unwrap_or(key_trimmed);
-            let val =
-                build_note_property_value(preview_key, state.value_kind, &val_raw, state.bool_value);
-            Some(format_property_yaml_preview(preview_key, &val).trim_end().to_string())
+            let val = build_note_property_value(
+                preview_key,
+                state.value_kind,
+                &val_raw,
+                state.bool_value,
+            );
+            Some(
+                format_property_yaml_preview(preview_key, &val)
+                    .trim_end()
+                    .to_string(),
+            )
         } else {
             None
         };
@@ -2493,7 +2501,8 @@ impl WeftleafApp {
         let existing_notice = existing.as_ref().map(|ex| {
             let detail = match ex.shape {
                 ExistingPropertyShape::BlockList | ExistingPropertyShape::InlineList => {
-                    if state.value_kind == PropertyValueKind::List && state.append_to_existing_list {
+                    if state.value_kind == PropertyValueKind::List && state.append_to_existing_list
+                    {
                         format!(
                             "该笔记已存在列表属性 `{}`（当前 {} 项），将自动去重追加新项。",
                             ex.key,

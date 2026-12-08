@@ -1359,7 +1359,7 @@ impl WeftleafApp {
             //    system fonts, run TeX/Mermaid/Markdown PDF layout, and atomically commit on a
             //    background thread so the UI thread never blocks.
             let display_title = if job.prefs.include_title {
-                compute_display_title(&job.relative_path, &parsed)
+                compute_display_title(&job.relative_path)
             } else {
                 None
             };

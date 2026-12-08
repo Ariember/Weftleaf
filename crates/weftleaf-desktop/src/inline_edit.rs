@@ -253,7 +253,8 @@ impl WeftleafApp {
         }
     }
 
-    /// Commits an active inline title edit (renaming file + syncing primary H1 via daemon IPC).
+    /// Commits an active inline title edit (renaming the note title/filename via daemon IPC
+    /// without mutating body Markdown headings).
     pub(crate) fn commit_inline_title_edit(
         &mut self,
         from_enter: bool,
@@ -272,10 +273,14 @@ impl WeftleafApp {
 
         if trimmed.is_empty() || trimmed == edit.original_stem {
             self.inline_title_edit = None;
-            if from_enter && surface == InlineTitleSurface::Source {
-                self.editor.focus(window, cx);
-            } else if from_enter {
-                self.restore_focus(window, cx);
+            if from_enter {
+                if self.view_mode == crate::view_models::ViewMode::Preview
+                    && surface == InlineTitleSurface::Preview
+                {
+                    self.focus_body_after_preview_title_enter(window, cx);
+                } else {
+                    self.editor.focus(window, cx);
+                }
             }
             cx.notify();
             return;
@@ -286,8 +291,7 @@ impl WeftleafApp {
                 edit.submitting = true;
                 let rel = edit.relative_path.clone();
                 self.inline_title_edit = None;
-                let focus_editor = from_enter && surface == InlineTitleSurface::Source;
-                self.execute_rename_document(rel, clean_stem, focus_editor, window, cx);
+                self.execute_rename_document(rel, clean_stem, from_enter, window, cx);
             }
             Err(msg) => {
                 if from_enter {
@@ -298,6 +302,40 @@ impl WeftleafApp {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    /// After confirming the top title with Enter in Preview mode, move seamlessly into body line 1
+    /// when the body has no blocks yet; otherwise restore workspace focus without disrupting reading.
+    pub(crate) fn focus_body_after_preview_title_enter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_no_body_blocks = self
+            .current_parsed_markdown(cx)
+            .is_some_and(|parsed| parsed.blocks.is_empty());
+        if has_no_body_blocks {
+            let doc_text = self.editor.current_text(cx);
+            let span = if doc_text.trim().is_empty() {
+                SourceSpan::new(0, 0)
+            } else {
+                SourceSpan::new(doc_text.len(), doc_text.len())
+            };
+            self.activate_inline_block_edit(
+                BlockActivation {
+                    span,
+                    line: 1,
+                    is_display_math: false,
+                    is_table_cell: false,
+                    clicked_inline_math: None,
+                    click_position: None,
+                },
+                window,
+                cx,
+            );
+        } else {
+            self.restore_focus(window, cx);
         }
     }
 
@@ -317,11 +355,15 @@ impl WeftleafApp {
         }
         let error_hint = edit.error_hint.clone();
         let error_color = self.palette.status_err;
+        let line_height_px = (font_size * 1.28).ceil();
 
         let input_el = Input::new(&edit.input)
             .appearance(false)
             .bordered(false)
             .w_full()
+            .px_0()
+            .py_0()
+            .h(px(line_height_px))
             .font_family(font_family)
             .text_size(px(font_size))
             .font_weight(FontWeight::BOLD)
@@ -396,18 +438,45 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_id) = self.session.as_ref().map(|s| s.source_id) else {
+        if self.view_mode != crate::view_models::ViewMode::Preview {
+            return;
+        }
+        let Some((source_id, readonly)) = self
+            .session
+            .as_ref()
+            .map(|s| (s.source_id, s.is_readonly()))
+        else {
             return;
         };
-        let doc_text = self.editor.current_text(cx);
-        let Some(raw_slice) = activation.span.slice(&doc_text) else {
+
+        // Commit any in-progress top title rename before moving focus into a body block so
+        // clicking body line 1 right after typing a title never discards the title change.
+        if self.inline_title_edit.is_some() {
+            self.commit_inline_title_edit(false, window, cx);
+        }
+
+        let mut doc_text = self.editor.current_text(cx);
+        let mut target_span = activation.span;
+        if target_span.is_empty() && !doc_text.trim().is_empty() {
+            // Starting an empty body block after frontmatter-only content: ensure a blank-line
+            // separator at EOF so typing never corrupts the closing `---` fence.
+            let sep = empty_body_separator(&doc_text);
+            if !sep.is_empty() && !readonly {
+                let eof = doc_text.len();
+                let _ = self.editor.replace_byte_range(eof..eof, sep, window, cx);
+                doc_text = self.editor.current_text(cx);
+            }
+            target_span = SourceSpan::new(doc_text.len(), doc_text.len());
+        }
+
+        let Some(raw_slice) = target_span.slice(&doc_text) else {
             return;
         };
 
         // Re-clicking the already active span simply focuses (or jumps to the clicked inline math).
         if let Some(existing) = self.inline_edit.as_mut()
             && existing.source_id == source_id
-            && existing.span == activation.span
+            && existing.span == target_span
         {
             if let Some((latex, occurrence)) = activation.clicked_inline_math.as_ref()
                 && let Some(pos) = find_inline_math_cursor_offset(raw_slice, latex, *occurrence)
@@ -432,7 +501,6 @@ impl WeftleafApp {
 
         // Switching from another block: previous edits are already synced live into `self.editor`.
         self.inline_edit = None;
-        self.inline_title_edit = None;
 
         let cursor_offset = if let Some((latex, occurrence)) =
             activation.clicked_inline_math.as_ref()
@@ -490,7 +558,7 @@ impl WeftleafApp {
 
         self.inline_edit = Some(InlineBlockEdit {
             source_id,
-            span: activation.span,
+            span: target_span,
             synced_doc_len: doc_text.len(),
             started_as_display_math: activation.is_display_math,
             is_table_cell: activation.is_table_cell,
@@ -583,7 +651,8 @@ impl WeftleafApp {
             old_span,
             expected_doc_len,
             raw_block_text,
-            cursor,
+            selected_range,
+            is_composing,
             started_as_display_math,
             is_table_cell,
         )) = self.inline_edit.as_ref().and_then(|edit| {
@@ -595,7 +664,8 @@ impl WeftleafApp {
                 edit.span,
                 edit.synced_doc_len,
                 state.value().to_string(),
-                state.selected_range().end,
+                state.selected_range(),
+                state.is_composing(),
                 edit.started_as_display_math,
                 edit.is_table_cell,
             ))
@@ -603,6 +673,7 @@ impl WeftleafApp {
         else {
             return;
         };
+        let cursor = selected_range.end;
 
         let new_block_text = if is_table_cell {
             sanitize_table_cell_text(&raw_block_text)
@@ -664,6 +735,37 @@ impl WeftleafApp {
         }
         if !replaced {
             self.inline_edit = None;
+            cx.notify();
+            return;
+        }
+
+        // In Preview mode, when the user completes a single-line heading with Enter or finishes a
+        // top-level block with a blank line (outside open fences/math/frontmatter), immediately
+        // release the completed prefix so MarkdownView renders it live while the caret continues
+        // seamlessly on the new line.
+        if !is_table_cell
+            && !is_composing
+            && selected_range.start == selected_range.end
+            && let Some(split_at) =
+                compute_inline_block_split(&new_block_text, cursor, new_span.start)
+        {
+            let remaining = new_block_text[split_at..].to_string();
+            let remaining_span = SourceSpan::new(new_span.start + split_at, new_span.end);
+            let next_cursor = cursor.saturating_sub(split_at).min(remaining.len());
+            let next_live_math = extract_live_math_preview(&remaining, Some(next_cursor), false);
+            let remaining_decorations =
+                build_inline_source_decorations(&remaining, self.palette.is_dark);
+
+            if let Some(edit) = self.inline_edit.as_mut() {
+                edit.span = remaining_span;
+                edit.started_as_display_math = false;
+                edit.live_math = next_live_math;
+                edit.input.update(cx, |state, cx| {
+                    state.set_value(remaining, window, cx);
+                    state.set_selected_range(next_cursor..next_cursor, cx);
+                    state.set_decorations(remaining_decorations, cx);
+                });
+            }
         }
         cx.notify();
     }
@@ -945,6 +1047,139 @@ impl WeftleafApp {
         }
 
         Some((edit.span, edit.is_table_cell, container.into_any_element()))
+    }
+}
+
+/// Determines whether the leading completed block(s) inside an inline preview `Textarea` should be
+/// released back to `MarkdownView` for immediate live rendering while keeping the caret active on
+/// the trailing line.
+///
+/// Iteratively releases all completed leading blocks before `cursor` (e.g. a pasted heading plus
+/// paragraph), returning the total relative UTF-8 byte offset `split_at`
+/// (`0 < split_at <= cursor <= text.len()`).
+fn compute_inline_block_split(
+    text: &str,
+    cursor: usize,
+    block_start_in_doc: usize,
+) -> Option<usize> {
+    if cursor == 0 || cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let mut total = 0usize;
+    while let Some(step) =
+        compute_inline_block_split_once(&text[total..], cursor - total, block_start_in_doc + total)
+    {
+        if step == 0 || total + step > cursor {
+            break;
+        }
+        total += step;
+    }
+    (total > 0).then_some(total)
+}
+
+fn compute_inline_block_split_once(
+    text: &str,
+    cursor: usize,
+    block_start_in_doc: usize,
+) -> Option<usize> {
+    if cursor == 0 || cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+
+    let first_nl = text.find('\n')?;
+    let first_after_nl = first_nl + 1;
+    if cursor < first_after_nl {
+        return None;
+    }
+
+    let first_line = text[..first_nl]
+        .strip_suffix('\r')
+        .unwrap_or(&text[..first_nl]);
+    let first_trimmed = first_line.trim_start_matches([' ', '\t']);
+
+    // 1. Leading blank line before the caret: advance span past it so the new line never inherits
+    //    stale leading newlines that break heading/block typography.
+    if first_trimmed.is_empty() {
+        return Some(first_after_nl);
+    }
+
+    // 2. Single-line ATX heading (`#`..`######`): pressing Enter always terminates an ATX heading
+    //    in CommonMark, so release it immediately to render as a real heading.
+    if leading_indent_columns(first_line) < 4 && parse_atx_heading_level(first_trimmed).is_some() {
+        return Some(first_after_nl);
+    }
+
+    // 3. Blank-line termination (`\n\n` / `\r\n\r\n`) outside open fenced code blocks, display
+    //    math blocks, or YAML frontmatter.
+    let mut pos = 0usize;
+    let mut line_idx = 0usize;
+    let mut saw_non_empty = false;
+    let mut in_code_fence: Option<(u8, usize)> = None;
+    let mut in_display_math = false;
+    let mut in_frontmatter = false;
+    let mut split_candidate: Option<usize> = None;
+
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let Some(rel_nl) = rest.find('\n') else {
+            break;
+        };
+        let line_end = pos + rel_nl;
+        let after_nl = line_end + 1;
+        if after_nl > cursor {
+            break;
+        }
+        let line = text[pos..line_end]
+            .strip_suffix('\r')
+            .unwrap_or(&text[pos..line_end]);
+        let trimmed = line.trim();
+
+        if line_idx == 0 && block_start_in_doc == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            saw_non_empty = true;
+        } else if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+        } else if let Some((fence_ch, fence_len)) = in_code_fence {
+            if is_closing_code_fence(line, fence_ch, fence_len) {
+                in_code_fence = None;
+            }
+        } else if in_display_math {
+            if trimmed == "$$" {
+                in_display_math = false;
+            }
+        } else if trimmed.is_empty() {
+            if saw_non_empty {
+                split_candidate = Some(after_nl);
+            }
+        } else {
+            saw_non_empty = true;
+            if let Some((fence_ch, fence_len, _)) = parse_opening_code_fence(line) {
+                in_code_fence = Some((fence_ch, fence_len));
+            } else if trimmed == "$$" {
+                in_display_math = true;
+            }
+        }
+
+        pos = after_nl;
+        line_idx += 1;
+    }
+
+    split_candidate
+}
+
+fn empty_body_separator(doc_text: &str) -> &'static str {
+    if doc_text.trim().is_empty() || doc_text.ends_with("\r\n\r\n") || doc_text.ends_with("\n\n") {
+        ""
+    } else if doc_text.ends_with("\r\n") {
+        "\r\n"
+    } else if doc_text.ends_with('\n') {
+        "\n"
+    } else if doc_text.contains("\r\n") {
+        "\r\n\r\n"
+    } else {
+        "\n\n"
     }
 }
 
@@ -2019,5 +2254,101 @@ mod tests {
         let indented_tab = detect_block_typography("\t# 任务三（实验 10）", &theme);
         assert_eq!(indented_tab.font_family, theme.mono_font_family);
         assert_eq!(indented_tab.font_weight, FontWeight::NORMAL);
+    }
+
+    #[test]
+    fn empty_body_separator_preserves_frontmatter_and_eol() {
+        assert_eq!(empty_body_separator(""), "");
+        assert_eq!(empty_body_separator("   \n"), "");
+        assert_eq!(empty_body_separator("---\ntags: [a]\n---\n\n"), "");
+        assert_eq!(empty_body_separator("---\ntags: [a]\n---\n"), "\n");
+        assert_eq!(empty_body_separator("---\ntags: [a]\n---"), "\n\n");
+        assert_eq!(empty_body_separator("---\r\ntags: [a]\r\n---\r\n\r\n"), "");
+        assert_eq!(empty_body_separator("---\r\ntags: [a]\r\n---\r\n"), "\r\n");
+        assert_eq!(empty_body_separator("---\r\ntags: [a]\r\n---"), "\r\n\r\n");
+    }
+
+    #[test]
+    fn inline_block_split_releases_completed_atx_heading_on_enter() {
+        let text = "# 数字信号\n";
+        assert_eq!(
+            compute_inline_block_split(text, text.len(), 0),
+            Some(text.len())
+        );
+
+        // Splitting mid-heading keeps trailing text in the active inline editor.
+        let mid = "# 数字\n信号";
+        let after_nl = mid.find('\n').unwrap() + 1;
+        assert_eq!(compute_inline_block_split(mid, after_nl, 0), Some(after_nl));
+
+        // Caret still on line 1 does not split while user edits the heading itself.
+        assert_eq!(compute_inline_block_split(text, 2, 0), None);
+    }
+
+    #[test]
+    fn inline_block_split_advances_past_leading_blank_lines() {
+        assert_eq!(compute_inline_block_split("\n", 1, 15), Some(1));
+        assert_eq!(compute_inline_block_split("\r\n", 2, 15), Some(2));
+        assert_eq!(compute_inline_block_split("\n正文", 1, 15), Some(1));
+    }
+
+    #[test]
+    fn inline_block_split_respects_paragraphs_code_fences_math_and_frontmatter() {
+        // Single Enter inside a paragraph does not split.
+        let para_single = "第一行\n";
+        assert_eq!(
+            compute_inline_block_split(para_single, para_single.len(), 0),
+            None
+        );
+
+        // Blank line finishes a paragraph and splits immediately.
+        let para_blank = "第一行\n\n";
+        assert_eq!(
+            compute_inline_block_split(para_blank, para_blank.len(), 0),
+            Some(para_blank.len())
+        );
+
+        // Blank line inside an open code fence must NOT split.
+        let open_code = "```rust\nfn main() {\n\n";
+        assert_eq!(
+            compute_inline_block_split(open_code, open_code.len(), 0),
+            None
+        );
+
+        // Blank line AFTER closing code fence DOES split.
+        let closed_code = "```rust\nfn main() {}\n```\n\n";
+        assert_eq!(
+            compute_inline_block_split(closed_code, closed_code.len(), 0),
+            Some(closed_code.len())
+        );
+
+        // Blank line inside display math must NOT split; after closing `$$` DOES split.
+        let open_math = "$$\nx = 1\n\n";
+        assert_eq!(
+            compute_inline_block_split(open_math, open_math.len(), 0),
+            None
+        );
+        let closed_math = "$$\nx = 1\n$$\n\n";
+        assert_eq!(
+            compute_inline_block_split(closed_math, closed_math.len(), 0),
+            Some(closed_math.len())
+        );
+
+        // Blank line inside YAML frontmatter at doc start must NOT split; after `---` DOES split.
+        let open_fm = "---\ntags:\n\n";
+        assert_eq!(compute_inline_block_split(open_fm, open_fm.len(), 0), None);
+        let closed_fm = "---\ntags: [a]\n---\n\n";
+        assert_eq!(
+            compute_inline_block_split(closed_fm, closed_fm.len(), 0),
+            Some(closed_fm.len())
+        );
+
+        // Multi-block paste releases all completed leading blocks in one pass.
+        let pasted = "# 标题一\n\n第一段\n\n正在输入";
+        let expected = "# 标题一\n\n第一段\n\n".len();
+        assert_eq!(
+            compute_inline_block_split(pasted, pasted.len(), 0),
+            Some(expected)
+        );
     }
 }

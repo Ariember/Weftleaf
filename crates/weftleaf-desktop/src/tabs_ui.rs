@@ -993,18 +993,21 @@ impl WeftleafApp {
     }
 
     /// Renames `relative_path` via `weftleafd` IPC, flushing any unsaved edits on that active
-    /// document first and updating both the filename and primary H1 heading for Markdown notes.
+    /// document first. Normal Markdown notes only rename the title/filename without mutating body
+    /// headings; Memory vault entries keep their structured `#` header synchronized.
     pub(crate) fn execute_rename_document(
         &mut self,
         relative_path: String,
         new_name: String,
-        focus_editor_after: bool,
+        focus_body_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
+        let Some(vault) = self.vault.as_ref() else {
             return;
         };
+        let vault_id = vault.vault_id;
+        let is_memory_vault = vault.kind == VaultKind::Memory;
 
         // If renaming the currently active dirty Markdown note, flush it first (with title-sync
         // disabled so save doesn't race with our explicit rename) and pass its resulting revision.
@@ -1123,7 +1126,7 @@ impl WeftleafApp {
                     vault_id,
                     relative_path: relative_path.clone(),
                     new_name,
-                    sync_primary_heading: is_md,
+                    sync_primary_heading: is_md && is_memory_vault,
                     expected_revision: active_rev,
                     operation_id: OperationId::new(),
                 })
@@ -1220,8 +1223,12 @@ impl WeftleafApp {
                             }
                         }
 
-                        if focus_editor_after {
-                            view.editor.focus(window, cx);
+                        if focus_body_after {
+                            if view.view_mode == crate::view_models::ViewMode::Preview {
+                                view.focus_body_after_preview_title_enter(window, cx);
+                            } else {
+                                view.editor.focus(window, cx);
+                            }
                         }
                     }
                     Err(err) => {

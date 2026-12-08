@@ -277,7 +277,7 @@ impl Default for UserConfig {
             preview_load_remote_images: false,
             auto_save_file: true,
             auto_save_delay_ms: 200,
-            sync_filename_with_title: true,
+            sync_filename_with_title: false,
             recovery_drafts_enabled: true,
             close_to_tray: true,
             inbox_folder: DEFAULT_INBOX_FOLDER.to_string(),

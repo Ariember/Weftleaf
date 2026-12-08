@@ -20,15 +20,14 @@ use weftleaf_core::{
     BufferRevision, FilePreviewCategory, SourceId, SourceRevision, is_markdown_path,
     strip_canvas_ext,
 };
-use weftleaf_markdown::MermaidDisplayMode;
+use weftleaf_markdown::{MarkdownTheme, MermaidDisplayMode};
 
 use crate::commands::effective_shortcut_label_display;
 use crate::file_preview_view::category_icon;
 use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon};
 use crate::image_paste::PasteInsertTarget;
-use crate::split_panes::{
-    PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry,
-};
+use crate::inline_edit::note_file_stem;
+use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry};
 use crate::tabs::{TabId, TabManager, TabTarget, WorkspaceTab};
 use crate::theme::{radius, resolve_text_font, ui_rem};
 use crate::ui::Segmented;
@@ -2083,25 +2082,19 @@ impl WeftleafApp {
     ) -> AnyElement {
         let p = self.palette;
         let editor_font_family = resolve_text_font(&self.user_config, cx);
-        let editor_font_size = self.user_config.editor_font_size * self.user_config.ui_zoom;
+        let zoom = self.user_config.ui_zoom;
+        let editor_font_size = self.user_config.editor_font_size * zoom;
         let show_line_numbers = self.user_config.editor_line_numbers;
-        let file_name = session
-            .relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&session.relative_path);
-        let display_title = display_note_name(file_name).to_string();
-        let title_font_size = if compact_title {
-            editor_font_size * 1.48
-        } else {
-            editor_font_size * 1.68
-        };
+        let display_title = note_file_stem(&session.relative_path).to_string();
+        let title_scale = if compact_title { 1.56 } else { 1.72 };
+        let title_font_size = self.user_config.preview_font_size * zoom * title_scale;
+        let title_color = MarkdownTheme::for_dark(p.is_dark).text_heading;
 
         let mut lines_col = div()
             .flex()
             .flex_col()
             .w_full()
-            .font_family(editor_font_family)
+            .font_family(editor_font_family.clone())
             .text_size(px(editor_font_size))
             .line_height(relative(self.user_config.editor_line_height))
             .text_color(p.text_primary);
@@ -2170,11 +2163,16 @@ impl WeftleafApp {
             )
             .child(
                 div()
+                    .flex_none()
                     .w_full()
+                    .px(px(14.0))
+                    .pt(px(8.0))
                     .pb(px(10.0))
+                    .font_family(editor_font_family)
                     .text_size(px(title_font_size))
+                    .line_height(relative(1.28))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(p.text_primary)
+                    .text_color(title_color)
                     .child(display_title),
             )
             .child(

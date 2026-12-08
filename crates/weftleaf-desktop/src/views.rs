@@ -3170,7 +3170,7 @@ impl WeftleafApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.create_and_open_note_impl(relative_path, false, false, window, cx);
+        self.create_and_open_note_impl(relative_path, false, window, cx);
     }
 
     pub(crate) fn create_untitled_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3195,14 +3195,13 @@ impl WeftleafApp {
             format!("{}/未命名.md", self.current_dir)
         };
         self.banner_error = None;
-        self.create_and_open_note_impl(relative_path, true, true, window, cx);
+        self.create_and_open_note_impl(relative_path, true, window, cx);
     }
 
     fn create_and_open_note_impl(
         &mut self,
         relative_path: String,
         auto_rename_on_conflict: bool,
-        is_untitled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3213,8 +3212,7 @@ impl WeftleafApp {
             .vault
             .as_ref()
             .is_some_and(|v| v.kind == VaultKind::Memory);
-        let initial_content =
-            initial_new_note_content(&relative_path, is_memory_vault, is_untitled);
+        let initial_content = initial_new_note_content(is_memory_vault);
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -3628,10 +3626,10 @@ impl WeftleafApp {
             return;
         }
 
-        let (saved_buffer_rev, req) = session.begin_save(
-            || self.editor.current_text(cx),
-            self.user_config.sync_filename_with_title,
-        );
+        // Note title (top non-source inline title / filename) and body Markdown are strictly
+        // independent: saving body content (including leading `#` headings) must never hijack or
+        // rename the note title.
+        let (saved_buffer_rev, req) = session.begin_save(|| self.editor.current_text(cx), false);
         let target_source = session.source_id;
         let saved_eol = req.options.line_ending_override;
         let operation_id = req.operation_id;
@@ -3917,188 +3915,63 @@ impl WeftleafApp {
         let known_rev = session.base_revision.clone();
         let client = self.service_client.clone();
 
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let Ok(ext_state) = client
-                .check_document_state(vault_id, source_id, known_rev.clone())
-                .await
-            else {
-                return;
-            };
-
-            let locate_current_path = |client: crate::service_client::ServiceClientHandle,
-                                       known_rev: SourceRevision| async move {
-                let req = LocateSourceRequest {
-                    vault_id,
-                    source_id,
-                    expected_revision: known_rev,
-                    range: SourceRange {
-                        start_byte: 0,
-                        end_byte: 0,
-                        start_line: 1,
-                        end_line: 1,
-                    },
-                    expected_heading: None,
+        let task =
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(ext_state) = client
+                    .check_document_state(vault_id, source_id, known_rev.clone())
+                    .await
+                else {
+                    return;
                 };
-                match client.locate_source(req).await {
-                    Ok(LocateSourceResponse::Current { relative_path, .. }) => Some(relative_path),
-                    Ok(LocateSourceResponse::StaleRevision {
-                        relative_path,
-                        deleted: false,
-                        ..
-                    }) => Some(relative_path),
-                    _ => None,
-                }
-            };
 
-            match ext_state {
-                DocumentExternalState::Unchanged { .. } => {
-                    if !check_rename {
-                        return;
-                    }
-                    let Some(located_path) =
-                        locate_current_path(client.clone(), known_rev.clone()).await
-                    else {
-                        return;
+                let locate_current_path =
+                    |client: crate::service_client::ServiceClientHandle,
+                     known_rev: SourceRevision| async move {
+                        let req = LocateSourceRequest {
+                            vault_id,
+                            source_id,
+                            expected_revision: known_rev,
+                            range: SourceRange {
+                                start_byte: 0,
+                                end_byte: 0,
+                                start_line: 1,
+                                end_line: 1,
+                            },
+                            expected_heading: None,
+                        };
+                        match client.locate_source(req).await {
+                            Ok(LocateSourceResponse::Current { relative_path, .. }) => {
+                                Some(relative_path)
+                            }
+                            Ok(LocateSourceResponse::StaleRevision {
+                                relative_path,
+                                deleted: false,
+                                ..
+                            }) => Some(relative_path),
+                            _ => None,
+                        }
                     };
-                    if located_path == rel_path {
-                        return;
-                    }
-                    let is_dirty = this
-                        .update(cx, |view, _| {
-                            view.session
-                                .as_ref()
-                                .filter(|s| {
-                                    s.source_id == source_id
-                                        && s.base_revision == known_rev
-                                        && !matches!(s.save_state, SaveState::Saving)
-                                })
-                                .map(|s| s.dirty)
-                        })
-                        .ok()
-                        .flatten();
-                    if is_dirty == Some(false)
-                        && let Ok(reloaded) = client.open_document(vault_id, located_path).await
-                    {
-                        let _ = this.update_in(cx, |view, window, cx| {
-                            if let Some(current) = &view.session
-                                && current.source_id == source_id
-                                && current.base_revision == known_rev
-                                && !current.dirty
-                                && !matches!(current.save_state, SaveState::Saving)
-                            {
-                                let text = reloaded.content.clone();
-                                let new_rev = reloaded.revision.clone();
-                                view.dismiss_inline_block_edit();
-                                let reloaded_session = EditorSession::from_opened(reloaded);
-                                view.sync_active_tab_document(&reloaded_session);
-                                view.sync_saved_source_all_panes(source_id, &new_rev, None, cx);
-                                view.session = Some(reloaded_session);
-                                view.editor.reload_preserving_cursor(
-                                    source_id, new_rev, &text, window, cx,
-                                );
-                                view.refresh_active_note_metadata(window, cx);
-                                cx.notify();
-                            }
-                        });
-                    }
-                }
-                DocumentExternalState::ModifiedExternally {
-                    observed_revision, ..
-                } => {
-                    let is_dirty = this
-                        .update(cx, |view, _| {
-                            view.session
-                                .as_ref()
-                                .filter(|s| {
-                                    s.source_id == source_id
-                                        && s.base_revision == known_rev
-                                        && s.base_revision != observed_revision
-                                        && !matches!(s.save_state, SaveState::Saving)
-                                })
-                                .map(|s| s.dirty)
-                        })
-                        .ok()
-                        .flatten();
 
-                    match is_dirty {
-                        Some(false) => {
-                            let reloaded = match client
-                                .open_document(vault_id, rel_path.clone())
-                                .await
-                            {
-                                Ok(doc) => Ok(doc),
-                                Err(_) => {
-                                    if let Some(located_path) =
-                                        locate_current_path(client.clone(), known_rev.clone()).await
-                                    {
-                                        client.open_document(vault_id, located_path).await
-                                    } else {
-                                        Err(CoreError::new(
-                                            weftleaf_core::ErrorCode::NotFound,
-                                            "renamed document path unavailable",
-                                        ))
-                                    }
-                                }
-                            };
-                            if let Ok(reloaded) = reloaded {
-                                let _ = this.update_in(cx, |view, window, cx| {
-                                    if let Some(current) = &view.session
-                                        && current.source_id == source_id
-                                        && current.base_revision == known_rev
-                                        && !current.dirty
-                                        && !matches!(current.save_state, SaveState::Saving)
-                                    {
-                                        let text = reloaded.content.clone();
-                                        let new_rev = reloaded.revision.clone();
-                                        view.dismiss_inline_block_edit();
-                                        let reloaded_session = EditorSession::from_opened(reloaded);
-                                        view.sync_active_tab_document(&reloaded_session);
-                                        view.sync_saved_source_all_panes(source_id, &new_rev, None, cx);
-                                        view.session = Some(reloaded_session);
-                                        view.editor.reload_preserving_cursor(
-                                            source_id, new_rev, &text, window, cx,
-                                        );
-                                        view.refresh_active_note_metadata(window, cx);
-                                        cx.notify();
-                                    }
-                                });
-                            }
+                match ext_state {
+                    DocumentExternalState::Unchanged { .. } => {
+                        if !check_rename {
+                            return;
                         }
-                        Some(true) => {
-                            let _ = this.update_in(cx, |view, window, cx| {
-                                if let Some(session) = view.session.as_mut()
-                                    && session.source_id == source_id
-                                    && session.base_revision == known_rev
-                                    && session.base_revision != observed_revision
-                                    && !matches!(session.save_state, SaveState::Saving)
-                                {
-                                    session.external_notice = Some(
-                                        ExternalChangeNotice::ModifiedExternally {
-                                            observed_revision,
-                                        },
-                                    );
-                                    if session.dirty && view.user_config.recovery_drafts_enabled {
-                                        let rev = session.buffer_revision;
-                                        view.schedule_recovery_draft(rev, window, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            });
+                        let Some(located_path) =
+                            locate_current_path(client.clone(), known_rev.clone()).await
+                        else {
+                            return;
+                        };
+                        if located_path == rel_path {
+                            return;
                         }
-                        None => {}
-                    }
-                }
-                DocumentExternalState::DeletedExternally => {
-                    if let Some(located_path) =
-                        locate_current_path(client.clone(), known_rev.clone()).await
-                        && located_path != rel_path
-                    {
                         let is_dirty = this
                             .update(cx, |view, _| {
                                 view.session
                                     .as_ref()
                                     .filter(|s| {
                                         s.source_id == source_id
+                                            && s.base_revision == known_rev
                                             && !matches!(s.save_state, SaveState::Saving)
                                     })
                                     .map(|s| s.dirty)
@@ -4111,6 +3984,7 @@ impl WeftleafApp {
                             let _ = this.update_in(cx, |view, window, cx| {
                                 if let Some(current) = &view.session
                                     && current.source_id == source_id
+                                    && current.base_revision == known_rev
                                     && !current.dirty
                                     && !matches!(current.save_state, SaveState::Saving)
                                 {
@@ -4128,24 +4002,160 @@ impl WeftleafApp {
                                     cx.notify();
                                 }
                             });
-                            return;
                         }
                     }
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        if let Some(session) = view.session.as_mut()
-                            && session.source_id == source_id
-                        {
-                            session.external_notice = Some(ExternalChangeNotice::DeletedExternally);
-                            let rev = session.buffer_revision;
-                            if session.dirty && view.user_config.recovery_drafts_enabled {
-                                view.schedule_recovery_draft(rev, window, cx);
+                    DocumentExternalState::ModifiedExternally {
+                        observed_revision, ..
+                    } => {
+                        let is_dirty = this
+                            .update(cx, |view, _| {
+                                view.session
+                                    .as_ref()
+                                    .filter(|s| {
+                                        s.source_id == source_id
+                                            && s.base_revision == known_rev
+                                            && s.base_revision != observed_revision
+                                            && !matches!(s.save_state, SaveState::Saving)
+                                    })
+                                    .map(|s| s.dirty)
+                            })
+                            .ok()
+                            .flatten();
+
+                        match is_dirty {
+                            Some(false) => {
+                                let reloaded = match client
+                                    .open_document(vault_id, rel_path.clone())
+                                    .await
+                                {
+                                    Ok(doc) => Ok(doc),
+                                    Err(_) => {
+                                        if let Some(located_path) =
+                                            locate_current_path(client.clone(), known_rev.clone())
+                                                .await
+                                        {
+                                            client.open_document(vault_id, located_path).await
+                                        } else {
+                                            Err(CoreError::new(
+                                                weftleaf_core::ErrorCode::NotFound,
+                                                "renamed document path unavailable",
+                                            ))
+                                        }
+                                    }
+                                };
+                                if let Ok(reloaded) = reloaded {
+                                    let _ = this.update_in(cx, |view, window, cx| {
+                                        if let Some(current) = &view.session
+                                            && current.source_id == source_id
+                                            && current.base_revision == known_rev
+                                            && !current.dirty
+                                            && !matches!(current.save_state, SaveState::Saving)
+                                        {
+                                            let text = reloaded.content.clone();
+                                            let new_rev = reloaded.revision.clone();
+                                            view.dismiss_inline_block_edit();
+                                            let reloaded_session =
+                                                EditorSession::from_opened(reloaded);
+                                            view.sync_active_tab_document(&reloaded_session);
+                                            view.sync_saved_source_all_panes(
+                                                source_id, &new_rev, None, cx,
+                                            );
+                                            view.session = Some(reloaded_session);
+                                            view.editor.reload_preserving_cursor(
+                                                source_id, new_rev, &text, window, cx,
+                                            );
+                                            view.refresh_active_note_metadata(window, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                }
                             }
-                            cx.notify();
+                            Some(true) => {
+                                let _ = this.update_in(cx, |view, window, cx| {
+                                    if let Some(session) = view.session.as_mut()
+                                        && session.source_id == source_id
+                                        && session.base_revision == known_rev
+                                        && session.base_revision != observed_revision
+                                        && !matches!(session.save_state, SaveState::Saving)
+                                    {
+                                        session.external_notice =
+                                            Some(ExternalChangeNotice::ModifiedExternally {
+                                                observed_revision,
+                                            });
+                                        if session.dirty && view.user_config.recovery_drafts_enabled
+                                        {
+                                            let rev = session.buffer_revision;
+                                            view.schedule_recovery_draft(rev, window, cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                            None => {}
                         }
-                    });
+                    }
+                    DocumentExternalState::DeletedExternally => {
+                        if let Some(located_path) =
+                            locate_current_path(client.clone(), known_rev.clone()).await
+                            && located_path != rel_path
+                        {
+                            let is_dirty = this
+                                .update(cx, |view, _| {
+                                    view.session
+                                        .as_ref()
+                                        .filter(|s| {
+                                            s.source_id == source_id
+                                                && !matches!(s.save_state, SaveState::Saving)
+                                        })
+                                        .map(|s| s.dirty)
+                                })
+                                .ok()
+                                .flatten();
+                            if is_dirty == Some(false)
+                                && let Ok(reloaded) =
+                                    client.open_document(vault_id, located_path).await
+                            {
+                                let _ = this.update_in(cx, |view, window, cx| {
+                                    if let Some(current) = &view.session
+                                        && current.source_id == source_id
+                                        && !current.dirty
+                                        && !matches!(current.save_state, SaveState::Saving)
+                                    {
+                                        let text = reloaded.content.clone();
+                                        let new_rev = reloaded.revision.clone();
+                                        view.dismiss_inline_block_edit();
+                                        let reloaded_session = EditorSession::from_opened(reloaded);
+                                        view.sync_active_tab_document(&reloaded_session);
+                                        view.sync_saved_source_all_panes(
+                                            source_id, &new_rev, None, cx,
+                                        );
+                                        view.session = Some(reloaded_session);
+                                        view.editor.reload_preserving_cursor(
+                                            source_id, new_rev, &text, window, cx,
+                                        );
+                                        view.refresh_active_note_metadata(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                                return;
+                            }
+                        }
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            if let Some(session) = view.session.as_mut()
+                                && session.source_id == source_id
+                            {
+                                session.external_notice =
+                                    Some(ExternalChangeNotice::DeletedExternally);
+                                let rev = session.buffer_revision;
+                                if session.dirty && view.user_config.recovery_drafts_enabled {
+                                    view.schedule_recovery_draft(rev, window, cx);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
-            }
-        });
+            });
         self._external_check_task = Some(task);
     }
 
@@ -5541,8 +5551,10 @@ impl WeftleafApp {
                 s.save_state,
                 SaveState::Conflict { .. } | SaveState::CommittedWithConflict { .. }
             ) || s.external_notice.is_some()
-                || (matches!(s.read_mode, DocumentReadMode::ReadOnlyMixedLineEndings { .. })
-                    && s.explicit_eol_override.is_none())
+                || (matches!(
+                    s.read_mode,
+                    DocumentReadMode::ReadOnlyMixedLineEndings { .. }
+                ) && s.explicit_eol_override.is_none())
                 || s.degraded_notice.is_some()
         });
         let has_any_banner = !missing_caps.is_empty()

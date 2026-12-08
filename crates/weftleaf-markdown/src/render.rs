@@ -1554,9 +1554,20 @@ impl<'a> IntoElement for MarkdownView<'a> {
         {
             column = column.child(editor_el);
         } else if self.document.blocks.is_empty()
-            && self.document.frontmatter.is_none()
             && active_span.is_none()
-            && let Some(cb) = self.top_level_click_callback(SourceSpan::new(0, 0), 1, false)
+            && let Some(cb) = self.top_level_click_callback(
+                self.document
+                    .frontmatter
+                    .as_ref()
+                    .map_or(SourceSpan::new(0, 0), |fm| {
+                        SourceSpan::new(fm.span.end, fm.span.end)
+                    }),
+                self.document
+                    .frontmatter
+                    .as_ref()
+                    .map_or(1, |fm| fm.range.end_line + 1),
+                false,
+            )
         {
             column = column.child(
                 div()

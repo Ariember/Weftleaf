@@ -27,8 +27,8 @@ use weftleaf_core::{
     EDITOR_LINE_HEIGHT_MAX, EDITOR_LINE_HEIGHT_MIN, EDITOR_TAB_SIZE_MAX, EDITOR_TAB_SIZE_MIN,
     IndexState, PREVIEW_FONT_SIZE_MAX, PREVIEW_FONT_SIZE_MIN, PREVIEW_LINE_HEIGHT_MAX,
     PREVIEW_LINE_HEIGHT_MIN, PREVIEW_MAX_WIDTH_MAX, PREVIEW_MAX_WIDTH_MIN, ShortcutSettings,
-    UI_ZOOM_MAX, UI_ZOOM_MIN, UpdateDownloadSource, UserConfig, format_keystroke_compact, format_keystroke_display,
-    format_relative_check_time, format_transfer_bytes,
+    UI_ZOOM_MAX, UI_ZOOM_MIN, UpdateDownloadSource, UserConfig, format_keystroke_compact,
+    format_keystroke_display, format_relative_check_time, format_transfer_bytes,
 };
 use weftleaf_markdown::{MarkdownDocument, MarkdownTheme, MarkdownView};
 
@@ -2314,15 +2314,6 @@ impl WeftleafApp {
             }),
         );
 
-        let sync_filename_switch = Switch::new("set-sync-filename-with-title")
-            .checked(cfg.sync_filename_with_title)
-            .color(p.accent)
-            .accessibility_label("文件名与主标题保持同步")
-            .on_change(cx.listener(|view, checked: &bool, window, cx| {
-                view.user_config.sync_filename_with_title = *checked;
-                view.apply_runtime_preferences(window, cx);
-            }));
-
         let recovery_switch = Switch::new("set-recovery-drafts")
             .checked(cfg.recovery_drafts_enabled)
             .color(p.accent)
@@ -2590,12 +2581,6 @@ impl WeftleafApp {
                         "实时保存防抖延迟",
                         "连续键入时合并短时写盘，停止输入后立即落盘（100 ms–5 秒，默认 200 ms）。",
                         delay_slider,
-                        p,
-                    ),
-                    setting_row(
-                        "文件名与主标题保持同步",
-                        "保存时自动将文件名同步为文档的第一个一级标题（# 标题），重名时自动编号。",
-                        sync_filename_switch,
                         p,
                     ),
                 ],

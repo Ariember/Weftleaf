@@ -1163,14 +1163,10 @@ impl NavigationHistory {
 
 /// Returns the initial Markdown body for a newly created note.
 ///
-/// Memory vaults receive the structured memory entry template; untitled notes start with an empty
-/// body so they do not duplicate the Obsidian-style inline filename title (`未命名`); explicitly
-/// named notes created from unresolved wikilinks keep a matching H1 heading.
-pub(crate) fn initial_new_note_content(
-    relative_path: &str,
-    is_memory_vault: bool,
-    is_untitled: bool,
-) -> String {
+/// Memory vaults receive the structured memory entry template; normal notes (both untitled and
+/// explicitly named) always start with an empty body because the top non-source inline title
+/// represents the note title independently of body Markdown headings.
+pub(crate) fn initial_new_note_content(is_memory_vault: bool) -> String {
     if is_memory_vault {
         return render_memory_markdown(
             "新记忆条目",
@@ -1178,16 +1174,7 @@ pub(crate) fn initial_new_note_content(
             "记录事实、原因及后续应用方式。\n",
         );
     }
-    if is_untitled {
-        return String::new();
-    }
-    let stem = relative_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(relative_path)
-        .trim_end_matches(".md")
-        .trim_end_matches(".markdown");
-    format!("# {stem}\n\n")
+    String::new()
 }
 
 #[cfg(test)]
@@ -1567,14 +1554,9 @@ mod tests {
     }
 
     #[test]
-    fn initial_new_note_content_leaves_untitled_notes_empty() {
-        assert_eq!(initial_new_note_content("未命名.md", false, true), "");
-        assert_eq!(initial_new_note_content("目录/未命名.md", false, true), "");
-        assert_eq!(
-            initial_new_note_content("docs/设计文档.md", false, false),
-            "# 设计文档\n\n"
-        );
-        let mem = initial_new_note_content("memory-entry.md", true, true);
+    fn initial_new_note_content_leaves_normal_notes_empty() {
+        assert_eq!(initial_new_note_content(false), "");
+        let mem = initial_new_note_content(true);
         assert!(mem.contains("新记忆条目"));
     }
 }

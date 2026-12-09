@@ -782,8 +782,7 @@ impl<'a> MarkdownView<'a> {
                                 move |bounds: Bounds<gpui_kit::Pixels>, _, _| {
                                     let bid = sel.next_block_id();
                                     let x_left: f32 = bounds.origin.x.into();
-                                    let x_right: f32 =
-                                        (bounds.origin.x + bounds.size.width).into();
+                                    let x_right: f32 = (bounds.origin.x + bounds.size.width).into();
                                     let y_top: f32 = bounds.origin.y.into();
                                     let y_bottom: f32 =
                                         (bounds.origin.y + bounds.size.height).into();

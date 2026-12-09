@@ -8016,7 +8016,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "weftleaf-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "rmcp",
@@ -8029,7 +8029,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "pulldown-cmark",
@@ -8042,7 +8042,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -8062,7 +8062,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "directories",
@@ -8086,7 +8086,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-markdown"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "pulldown-cmark",
@@ -8095,7 +8095,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-pdf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "fontdb 0.24.0",
@@ -8111,7 +8111,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "directories",
@@ -8125,7 +8125,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -8150,7 +8150,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -8168,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "weftleaf-sync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",

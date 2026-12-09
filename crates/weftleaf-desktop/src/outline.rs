@@ -1073,9 +1073,10 @@ impl WeftleafApp {
     fn render_properties_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette;
         let has_note = self.session.is_some();
-        let can_add_property = self.session.as_ref().is_some_and(|s| {
-            !s.is_readonly() && weftleaf_core::is_markdown_path(&s.relative_path)
-        });
+        let can_add_property = self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.is_readonly() && weftleaf_core::is_markdown_path(&s.relative_path));
         let frontmatter = self
             .current_parsed_markdown(cx)
             .and_then(|parsed| parsed.frontmatter.clone());
@@ -1342,21 +1343,16 @@ impl WeftleafApp {
                 ))
                 .when(can_add_property, |el| {
                     el.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_center()
-                            .pt(px(2.0))
-                            .child(
-                                Button::new("inspector-props-empty-add")
-                                    .ghost()
-                                    .compact()
-                                    .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
-                                    .label("增加笔记属性")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_add_property_dialog(window, cx);
-                                    })),
-                            ),
+                        div().flex().flex_row().justify_center().pt(px(2.0)).child(
+                            Button::new("inspector-props-empty-add")
+                                .ghost()
+                                .compact()
+                                .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
+                                .label("增加笔记属性")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_add_property_dialog(window, cx);
+                                })),
+                        ),
                     )
                 });
         }

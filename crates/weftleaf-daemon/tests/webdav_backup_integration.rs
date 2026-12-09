@@ -432,7 +432,9 @@ async fn daemon_webdav_sync_and_local_webdav_backup_restore_end_to_end() {
     {
         let st = dav_state.lock().unwrap();
         assert_eq!(
-            st.files.get("Weftleaf/Sync/随笔/主文档.md").map(|(b, _)| b.as_slice()),
+            st.files
+                .get("Weftleaf/Sync/随笔/主文档.md")
+                .map(|(b, _)| b.as_slice()),
             Some(original_md.as_slice())
         );
     }

@@ -1599,9 +1599,18 @@ mod tests {
         assert_eq!(ViewMode::Reading.toggle_editable(), ViewMode::Preview);
         assert_eq!(ViewMode::Preview.toggle_editable(), ViewMode::Reading);
         assert_eq!(ViewMode::Source.toggle_editable(), ViewMode::Reading);
-        assert_eq!(ViewMode::Reading.header_toggle_icon(), WeftleafIcon::PenLine);
-        assert_eq!(ViewMode::Preview.header_toggle_icon(), WeftleafIcon::BookOpen);
-        assert_eq!(ViewMode::Source.header_toggle_icon(), WeftleafIcon::BookOpen);
+        assert_eq!(
+            ViewMode::Reading.header_toggle_icon(),
+            WeftleafIcon::PenLine
+        );
+        assert_eq!(
+            ViewMode::Preview.header_toggle_icon(),
+            WeftleafIcon::BookOpen
+        );
+        assert_eq!(
+            ViewMode::Source.header_toggle_icon(),
+            WeftleafIcon::BookOpen
+        );
 
         assert!(ViewMode::Reading.is_rendered() && ViewMode::Reading.is_reading());
         assert!(ViewMode::Preview.is_rendered() && ViewMode::Preview.is_editable_preview());

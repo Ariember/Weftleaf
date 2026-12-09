@@ -78,14 +78,17 @@ impl WebDavSyncEngine {
             return Err(SyncError::BadRequest(
                 scan.mount_marker_error
                     .map(|e| e.message)
-                    .unwrap_or_else(|| "笔记库挂载标记无效，已中止 WebDAV 同步以防止误删".to_string()),
+                    .unwrap_or_else(|| {
+                        "笔记库挂载标记无效，已中止 WebDAV 同步以防止误删".to_string()
+                    }),
             ));
         }
         if let Some(err) = scan.traversal_error {
             return Err(SyncError::Storage(err));
         }
 
-        let mut local_map: HashMap<String, LocalScannedFile> = HashMap::with_capacity(scan.files.len());
+        let mut local_map: HashMap<String, LocalScannedFile> =
+            HashMap::with_capacity(scan.files.len());
         for entry in &scan.files {
             check_cancel(cancel)?;
             let abs = resolve_within_vault(&vault.root_path, &entry.relative_path, true)?;
@@ -147,15 +150,8 @@ impl WebDavSyncEngine {
                 }
                 // Case 2: New remote file -> download & apply
                 (None, Some(rem), None) => {
-                    self.pull_remote_file(
-                        vault_id,
-                        client,
-                        remote_root,
-                        &rel_path,
-                        rem,
-                        None,
-                    )
-                    .await?;
+                    self.pull_remote_file(vault_id, client, remote_root, &rel_path, rem, None)
+                        .await?;
                     report.downloaded += 1;
                 }
                 // Case 3: Both exist without baseline (first sync)
@@ -163,7 +159,8 @@ impl WebDavSyncEngine {
                     let (remote_bytes, get_etag) = client.get_bytes(remote_root, &rel_path).await?;
                     let remote_rev = SourceRevision::from_bytes(&remote_bytes);
                     if remote_rev == loc.revision {
-                        let ancestor = self.maybe_save_ancestor(vault_id, &rel_path, &remote_bytes)?;
+                        let ancestor =
+                            self.maybe_save_ancestor(vault_id, &rel_path, &remote_bytes)?;
                         self.save_baseline(
                             vault_id,
                             &rel_path,
@@ -220,15 +217,8 @@ impl WebDavSyncEngine {
                     let remote_changed = !remote_matches_baseline(rem, b);
                     if remote_changed {
                         // Remote modified while local deleted -> restore remote so edits are not lost
-                        self.pull_remote_file(
-                            vault_id,
-                            client,
-                            remote_root,
-                            &rel_path,
-                            rem,
-                            None,
-                        )
-                        .await?;
+                        self.pull_remote_file(vault_id, client, remote_root, &rel_path, rem, None)
+                            .await?;
                         report.downloaded += 1;
                     } else {
                         client.delete(remote_root, &rel_path).await?;
@@ -269,11 +259,8 @@ impl WebDavSyncEngine {
                                 client.get_bytes(remote_root, &rel_path).await?;
                             let remote_rev = SourceRevision::from_bytes(&remote_bytes);
                             if remote_rev == loc.revision {
-                                let ancestor = self.maybe_save_ancestor(
-                                    vault_id,
-                                    &rel_path,
-                                    &remote_bytes,
-                                )?;
+                                let ancestor =
+                                    self.maybe_save_ancestor(vault_id, &rel_path, &remote_bytes)?;
                                 self.save_baseline(
                                     vault_id,
                                     &rel_path,
@@ -302,11 +289,8 @@ impl WebDavSyncEngine {
                                 client.get_bytes(remote_root, &rel_path).await?;
                             let remote_rev = SourceRevision::from_bytes(&remote_bytes);
                             if remote_rev == loc.revision {
-                                let ancestor = self.maybe_save_ancestor(
-                                    vault_id,
-                                    &rel_path,
-                                    &remote_bytes,
-                                )?;
+                                let ancestor =
+                                    self.maybe_save_ancestor(vault_id, &rel_path, &remote_bytes)?;
                                 self.save_baseline(
                                     vault_id,
                                     &rel_path,
@@ -323,8 +307,7 @@ impl WebDavSyncEngine {
                                 && let Some(ancestor_bytes) =
                                     self.load_ancestor(vault_id, anc_id)?
                             {
-                                let abs =
-                                    resolve_within_vault(&vault.root_path, &rel_path, true)?;
+                                let abs = resolve_within_vault(&vault.root_path, &rel_path, true)?;
                                 let local_bytes = std::fs::read(&abs)?;
                                 match three_way_merge_markdown(
                                     &ancestor_bytes,
@@ -333,11 +316,7 @@ impl WebDavSyncEngine {
                                 ) {
                                     MergeOutcome::Merged(merged_bytes) => {
                                         let put_etag = client
-                                            .put_bytes(
-                                                remote_root,
-                                                &rel_path,
-                                                merged_bytes.clone(),
-                                            )
+                                            .put_bytes(remote_root, &rel_path, merged_bytes.clone())
                                             .await?;
                                         self.apply_remote_bytes_and_baseline(
                                             vault_id,
@@ -754,8 +733,14 @@ mod tests {
                     }
                     body.truncate(content_len);
 
-                    let (status_line, extra_headers, resp_body) =
-                        handle_mock_dav(&st, &method, &raw_target, auth_header.as_deref(), &depth_header, body);
+                    let (status_line, extra_headers, resp_body) = handle_mock_dav(
+                        &st,
+                        &method,
+                        &raw_target,
+                        auth_header.as_deref(),
+                        &depth_header,
+                        body,
+                    );
 
                     let response = format!(
                         "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
@@ -797,7 +782,11 @@ mod tests {
             .to_string();
 
         match method {
-            "OPTIONS" => ("200 OK", "DAV: 1, 2\r\nServer: MockDAV/1.0\r\n".to_string(), Vec::new()),
+            "OPTIONS" => (
+                "200 OK",
+                "DAV: 1, 2\r\nServer: MockDAV/1.0\r\n".to_string(),
+                Vec::new(),
+            ),
             "MKCOL" => {
                 if !rel.is_empty() {
                     st.dirs.insert(rel);
@@ -820,11 +809,7 @@ mod tests {
                 ("201 Created", format!("ETag: \"{etag}\"\r\n"), Vec::new())
             }
             "GET" => match st.files.get(&rel) {
-                Some((data, etag)) => (
-                    "200 OK",
-                    format!("ETag: \"{etag}\"\r\n"),
-                    data.clone(),
-                ),
+                Some((data, etag)) => ("200 OK", format!("ETag: \"{etag}\"\r\n"), data.clone()),
                 None => ("404 Not Found", String::new(), Vec::new()),
             },
             "DELETE" => {
@@ -833,7 +818,8 @@ mod tests {
                 ("204 No Content", String::new(), Vec::new())
             }
             "PROPFIND" => {
-                let exists = rel.is_empty() || st.dirs.contains(&rel) || st.files.contains_key(&rel);
+                let exists =
+                    rel.is_empty() || st.dirs.contains(&rel) || st.files.contains_key(&rel);
                 if !exists {
                     return ("404 Not Found", String::new(), Vec::new());
                 }

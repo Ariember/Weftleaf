@@ -129,10 +129,7 @@ impl MoveFolderOption {
 
 /// Filters vault directories for the move-file picker and offers a "create new folder" option
 /// when the user enters a valid relative folder path that does not yet exist.
-pub(crate) fn filtered_move_folders(
-    folders: &[String],
-    raw_query: &str,
-) -> Vec<MoveFolderOption> {
+pub(crate) fn filtered_move_folders(folders: &[String], raw_query: &str) -> Vec<MoveFolderOption> {
     let trimmed = raw_query.trim();
     let needle = trimmed.to_ascii_lowercase();
     let mut out: Vec<MoveFolderOption> = folders
@@ -774,8 +771,7 @@ impl WeftleafApp {
                                 );
                                 view.editor
                                     .update_cached_revision(saved_sid, new_revision.clone());
-                                view.tabs
-                                    .sync_saved_source(saved_sid, &new_revision, None);
+                                view.tabs.sync_saved_source(saved_sid, &new_revision, None);
                             }
                             cx.notify();
                         });
@@ -860,9 +856,10 @@ impl WeftleafApp {
                         let source_rel = res.source_relative_path.clone();
 
                         // Reload target editor buffer if currently open or cached.
-                        let active_was_source = view.session.as_ref().is_some_and(|s| {
-                            s.relative_path.eq_ignore_ascii_case(&source_rel)
-                        });
+                        let active_was_source = view
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.relative_path.eq_ignore_ascii_case(&source_rel));
                         if let Some(session) = view.session.as_mut()
                             && session.relative_path.eq_ignore_ascii_case(&target_rel)
                         {
@@ -1163,8 +1160,7 @@ impl WeftleafApp {
                         session.acknowledge_save(new_revision.clone(), saved_buf_rev, saved_eol);
                         view.editor
                             .update_cached_revision(saved_sid, new_revision.clone());
-                        view.tabs
-                            .sync_saved_source(saved_sid, &new_revision, None);
+                        view.tabs.sync_saved_source(saved_sid, &new_revision, None);
                     }
                     cx.notify();
                 });
@@ -1245,7 +1241,9 @@ impl WeftleafApp {
                         restored_ok = true;
                         backup_id = restored.backup_snapshot_id;
                         if let Some(session) = view.session.as_mut()
-                            && session.relative_path.eq_ignore_ascii_case(&restored.relative_path)
+                            && session
+                                .relative_path
+                                .eq_ignore_ascii_case(&restored.relative_path)
                         {
                             session.base_revision = restored.new_revision.clone();
                             session.buffer_revision = BufferRevision::new(1);
@@ -1317,11 +1315,7 @@ impl WeftleafApp {
 
     // ── Add Note Property ("增加笔记属性") ──────────────────────────────────
 
-    pub(crate) fn open_add_property_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_add_property_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -1510,12 +1504,9 @@ impl WeftleafApp {
         };
 
         if !edit.range.is_empty() || !edit.replacement.is_empty() {
-            let applied = self.editor.replace_byte_range(
-                edit.range,
-                &edit.replacement,
-                window,
-                cx,
-            );
+            let applied = self
+                .editor
+                .replace_byte_range(edit.range, &edit.replacement, window, cx);
             if !applied {
                 if let Some(ActiveOverlay::AddProperty(s)) = self.active_overlay.as_mut() {
                     s.error = Some("写入属性失败：文档缓冲区已变化，请重试".to_string());
@@ -1572,10 +1563,26 @@ mod tests {
     fn compute_line_diff_marks_added_removed_and_context_lines() {
         let (lines, truncated) = compute_line_diff("a\nb\nc\n", "a\nb2\nc\nd\n");
         assert!(!truncated);
-        assert!(lines.iter().any(|l| l.kind == DiffLineKind::Context && l.text == "a"));
-        assert!(lines.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "b"));
-        assert!(lines.iter().any(|l| l.kind == DiffLineKind::Added && l.text == "b2"));
-        assert!(lines.iter().any(|l| l.kind == DiffLineKind::Added && l.text == "d"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Context && l.text == "a")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text == "b")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "b2")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text == "d")
+        );
     }
 
     #[test]

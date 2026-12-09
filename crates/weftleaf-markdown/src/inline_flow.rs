@@ -1224,7 +1224,8 @@ impl Element for InlineFlowElement {
                 };
                 let line_baseline_y = oy + line.baseline_y;
 
-                if let (Some(sel), Some(first_idx)) = (&self.selection, prepaint.first_selection_line)
+                if let (Some(sel), Some(first_idx)) =
+                    (&self.selection, prepaint.first_selection_line)
                     && let Some((sx1, sx2)) = sel.highlight_x_range(first_idx + line_idx)
                 {
                     let sel_rect = Bounds::new(

@@ -249,7 +249,10 @@ impl ProfilePaths {
         self.save_webdav_secret(format!("{vault_id}.sync.secret"), password)
     }
 
-    pub fn load_webdav_sync_password(&self, vault_id: VaultId) -> Result<Option<String>, CoreError> {
+    pub fn load_webdav_sync_password(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<Option<String>, CoreError> {
         self.load_webdav_secret(&format!("{vault_id}.sync.secret"))
     }
 

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Multi-arch single-container build for weftleaf-server (linux/amd64, linux/arm64)
 # Build locally from repository root:
-#   docker build -f packaging/server/Dockerfile -t weftleaf-server:0.2.0 .
+#   docker build -f packaging/server/Dockerfile -t weftleaf-server:0.3.0 .
 # Build multi-arch with Buildx:
 #   docker buildx build --platform linux/amd64,linux/arm64 -f packaging/server/Dockerfile .
 

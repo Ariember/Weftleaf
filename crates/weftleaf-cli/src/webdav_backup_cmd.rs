@@ -294,7 +294,10 @@ pub async fn run_webdav_cmd(profile: &ProfilePaths, action: WebDavCommands) -> E
                             println!("remote_path: {p}");
                         }
                         println!("tracked_files: {}", status.tracked_file_count);
-                        println!("unresolved_recoveries: {}", status.unresolved_recovery_count);
+                        println!(
+                            "unresolved_recoveries: {}",
+                            status.unresolved_recovery_count
+                        );
                         if let Some(err) = &status.last_error {
                             println!("last_error: {err}");
                         }
@@ -536,13 +539,20 @@ pub async fn run_backup_cmd(profile: &ProfilePaths, action: BackupCommands) -> E
                 webdav_remote_path,
                 clear_webdav_password,
             };
-            match client.send_request(ServiceRequest::ConfigureBackup(req)).await {
+            match client
+                .send_request(ServiceRequest::ConfigureBackup(req))
+                .await
+            {
                 Ok(ServiceResponse::BackupConfigLoaded(cfg)) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&*cfg));
                     } else {
                         println!("updated backup config for vault {}", cfg.vault_id);
-                        println!("target: {} | local_dir: {}", cfg.target_kind.label_zh(), cfg.effective_local_dir);
+                        println!(
+                            "target: {} | local_dir: {}",
+                            cfg.target_kind.label_zh(),
+                            cfg.effective_local_dir
+                        );
                     }
                     ExitCode::SUCCESS
                 }
@@ -575,7 +585,10 @@ pub async fn run_backup_cmd(profile: &ProfilePaths, action: BackupCommands) -> E
                 label,
                 output_path: output,
             };
-            match client.send_request(ServiceRequest::CreateBackupNow(req)).await {
+            match client
+                .send_request(ServiceRequest::CreateBackupNow(req))
+                .await
+            {
                 Ok(ServiceResponse::BackupCreated(resp)) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&*resp));
@@ -732,7 +745,10 @@ pub async fn run_backup_cmd(profile: &ProfilePaths, action: BackupCommands) -> E
                 target_root_path: target_dir,
                 new_vault_name: name,
             };
-            match client.send_request(ServiceRequest::RestoreBackup(req)).await {
+            match client
+                .send_request(ServiceRequest::RestoreBackup(req))
+                .await
+            {
                 Ok(ServiceResponse::BackupRestored(resp)) => {
                     if json {
                         return print_json_result(serde_json::to_string_pretty(&*resp));

@@ -226,12 +226,8 @@ pub fn export_vault_backup_zip(
         attachment_count,
         total_uncompressed_bytes,
     };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
-        CoreError::new(
-            ErrorCode::Internal,
-            format!("序列化备份清单失败: {err}"),
-        )
-    })?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| CoreError::new(ErrorCode::Internal, format!("序列化备份清单失败: {err}")))?;
 
     let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
     let tmp_path = parent.join(format!(".weftleaf-backup-{}.tmp", Uuid::new_v4()));
@@ -317,7 +313,10 @@ pub fn restore_backup_as_new_vault(
         let mut entries = fs::read_dir(target_root_path).map_err(|err| {
             CoreError::new(
                 ErrorCode::PermissionDenied,
-                format!("无法读取目标恢复目录 `{}`: {err}", target_root_path.display()),
+                format!(
+                    "无法读取目标恢复目录 `{}`: {err}",
+                    target_root_path.display()
+                ),
             )
         })?;
         if entries.next().is_some() {
@@ -355,7 +354,10 @@ pub fn restore_backup_as_new_vault(
     fs::create_dir_all(target_root_path).map_err(|err| {
         CoreError::new(
             ErrorCode::PermissionDenied,
-            format!("无法创建目标恢复目录 `{}`: {err}", target_root_path.display()),
+            format!(
+                "无法创建目标恢复目录 `{}`: {err}",
+                target_root_path.display()
+            ),
         )
     })?;
     let created = storage.open_vault_with_kind_and_name(
@@ -366,8 +368,15 @@ pub fn restore_backup_as_new_vault(
     )?;
     let vault_root = PathBuf::from(&created.root_path);
 
-    let (restored_files, skipped_system_files) =
-        extract_entries_into_vault(storage, created.vault_id, &vault_root, zip_path, &entries, strip_prefix.as_deref(), cancel)?;
+    let (restored_files, skipped_system_files) = extract_entries_into_vault(
+        storage,
+        created.vault_id,
+        &vault_root,
+        zip_path,
+        &entries,
+        strip_prefix.as_deref(),
+        cancel,
+    )?;
 
     Ok(RestoreArchiveOutcome {
         vault_id: created.vault_id,
@@ -424,7 +433,10 @@ pub fn restore_backup_into_existing_vault(
         .root_path
         .join(".weftleaf")
         .join("trash")
-        .join(format!("restore-{}", format_utc_timestamp_compact(now_unix_ms())));
+        .join(format!(
+            "restore-{}",
+            format_utc_timestamp_compact(now_unix_ms())
+        ));
     let mut archived_stale_files = 0u64;
 
     for existing in &scan.files {
@@ -544,9 +556,10 @@ fn extract_entries_into_vault(
             None
         };
         let rev = weftleaf_core::SourceRevision::from_bytes(&bytes);
-        let identity = storage
-            .state_db()
-            .get_or_create_source_identity(vault_id, &rel_path, Some(&rev))?;
+        let identity =
+            storage
+                .state_db()
+                .get_or_create_source_identity(vault_id, &rel_path, Some(&rev))?;
         storage.apply_remote_bytes(
             vault_id,
             identity.source_id,
@@ -809,7 +822,13 @@ impl ZipStreamWriter {
 
         let uncompressed_size = data.len() as u64;
         let compressed_size = payload.len() as u64;
-        self.write_local_header(&name_bytes, method, crc32, compressed_size, uncompressed_size)?;
+        self.write_local_header(
+            &name_bytes,
+            method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+        )?;
         self.writer.write_all(&payload).map_err(map_zip_io)?;
 
         self.entries.push(WrittenZipEntry {
@@ -923,8 +942,7 @@ impl ZipStreamWriter {
         compressed_size: u64,
         uncompressed_size: u64,
     ) -> Result<(), CoreError> {
-        let use_zip64 =
-            compressed_size >= u32::MAX as u64 || uncompressed_size >= u32::MAX as u64;
+        let use_zip64 = compressed_size >= u32::MAX as u64 || uncompressed_size >= u32::MAX as u64;
         self.write_local_header_raw(
             name,
             method,
@@ -1148,9 +1166,7 @@ fn read_zip_central_directory(zip_path: &Path) -> Result<Vec<ZipCentralEntry>, C
     let eocd_rel = (0..=tail_len.saturating_sub(22))
         .rev()
         .find(|&pos| read_u32_le(&tail, pos) == Some(ZIP_SIG_EOCD))
-        .ok_or_else(|| {
-            CoreError::new(ErrorCode::InvalidPath, "无效的 ZIP 归档（未找到 EOCD）")
-        })?;
+        .ok_or_else(|| CoreError::new(ErrorCode::InvalidPath, "无效的 ZIP 归档（未找到 EOCD）"))?;
     let eocd_abs = tail_start + eocd_rel as u64;
 
     let mut entry_count = read_u16_le(&tail, eocd_rel + 10).unwrap_or(0) as u64;
@@ -1280,7 +1296,8 @@ fn read_zip_entry_bytes(
     let name_len = read_u16_le(&local_hdr, 26).unwrap_or(0) as u64;
     let extra_len = read_u16_le(&local_hdr, 28).unwrap_or(0) as u64;
     let data_offset = entry.local_header_offset + 30 + name_len + extra_len;
-    file.seek(SeekFrom::Start(data_offset)).map_err(map_zip_io)?;
+    file.seek(SeekFrom::Start(data_offset))
+        .map_err(map_zip_io)?;
 
     let limited = file.take(entry.compressed_size);
     let mut out = Vec::with_capacity(entry.uncompressed_size.min(1024 * 1024) as usize);
@@ -1461,19 +1478,18 @@ mod tests {
             fs::read(restored_root.join("目录/测试笔记.md")).unwrap(),
             note_bytes
         );
-        assert_eq!(fs::read(restored_root.join("cover.png")).unwrap(), img_bytes);
+        assert_eq!(
+            fs::read(restored_root.join("cover.png")).unwrap(),
+            img_bytes
+        );
 
         // Mutate original vault and overwrite-restore: stale file must be moved to .weftleaf/trash/
         fs::write(vault_root.join("目录/测试笔记.md"), b"changed").unwrap();
         fs::write(vault_root.join("extra-new.md"), b"keep in trash").unwrap();
 
-        let overwrite_out = restore_backup_into_existing_vault(
-            &storage,
-            created.vault_id,
-            &zip_path,
-            &cancel,
-        )
-        .unwrap();
+        let overwrite_out =
+            restore_backup_into_existing_vault(&storage, created.vault_id, &zip_path, &cancel)
+                .unwrap();
         assert_eq!(overwrite_out.restored_files, 2);
         assert_eq!(overwrite_out.archived_stale_files, 1);
         assert_eq!(
@@ -1490,7 +1506,10 @@ mod tests {
                 found_trashed = true;
             }
         }
-        assert!(found_trashed, "stale file must be preserved in .weftleaf/trash");
+        assert!(
+            found_trashed,
+            "stale file must be preserved in .weftleaf/trash"
+        );
     }
 
     #[test]

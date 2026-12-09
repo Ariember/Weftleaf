@@ -118,10 +118,7 @@ impl BackupCoordinator {
     }
 
     fn vault_lock(&self, vault_id: VaultId) -> Arc<AsyncMutex<()>> {
-        let mut map = self
-            .vault_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.vault_locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(vault_id)
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
@@ -210,7 +207,12 @@ impl BackupCoordinator {
             }
         }
 
-        let webdav_url = match req.webdav_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let webdav_url = match req
+            .webdav_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(url) => Some(normalize_webdav_url(url)?),
             None => None,
         };
@@ -243,7 +245,8 @@ impl BackupCoordinator {
             if pw.is_empty() {
                 self.profile.remove_webdav_backup_password(req.vault_id);
             } else {
-                self.profile.save_webdav_backup_password(req.vault_id, &pw)?;
+                self.profile
+                    .save_webdav_backup_password(req.vault_id, &pw)?;
             }
         }
 
@@ -275,8 +278,10 @@ impl BackupCoordinator {
         let started = Instant::now();
         let lock = self.vault_lock(req.vault_id);
         let _vault_guard = lock.lock().await;
-        let _active_guard =
-            ActiveBackupGuard::enter(Arc::clone(&self.active_jobs), Arc::clone(&self.activity_notify));
+        let _active_guard = ActiveBackupGuard::enter(
+            Arc::clone(&self.active_jobs),
+            Arc::clone(&self.activity_notify),
+        );
 
         let vault = self.storage.state_db().get_vault(req.vault_id)?;
         let cfg = self.get_config(req.vault_id)?;
@@ -284,7 +289,12 @@ impl BackupCoordinator {
         let now_ms = now_unix_ms();
 
         // Explicit one-off local output path export
-        if let Some(out_raw) = req.output_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(out_raw) = req
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let out_path = PathBuf::from(out_raw);
             let storage = Arc::clone(&self.storage);
             let cancel = Arc::clone(&self.cancel_flag);
@@ -315,12 +325,8 @@ impl BackupCoordinator {
         }
 
         let target_kind = req.target_kind.unwrap_or(cfg.target_kind);
-        let file_name = build_backup_filename(
-            &vault.display_name,
-            trigger,
-            req.label.as_deref(),
-            now_ms,
-        );
+        let file_name =
+            build_backup_filename(&vault.display_name, trigger, req.label.as_deref(), now_ms);
 
         let local_dir = PathBuf::from(&cfg.effective_local_dir);
         let zip_work_path = if target_kind.includes_local() {
@@ -462,7 +468,10 @@ impl BackupCoordinator {
         if req.include_webdav
             && let Some(dav_url) = cfg.webdav_url.as_deref()
         {
-            match self.list_webdav_backups(req.vault_id, &vault.display_name, dav_url, &cfg).await {
+            match self
+                .list_webdav_backups(req.vault_id, &vault.display_name, dav_url, &cfg)
+                .await
+            {
                 Ok(list) => webdav_backups = list,
                 Err(err) => {
                     webdav_error = Some(err.message);
@@ -500,7 +509,11 @@ impl BackupCoordinator {
             BackupLocation::Local => {
                 let rec = self.storage.state_db().get_backup_record(key)?;
                 let (file_path, file_name, record_id) = if let Some(r) = rec {
-                    (PathBuf::from(&r.storage_path), r.file_name, Some(r.backup_id))
+                    (
+                        PathBuf::from(&r.storage_path),
+                        r.file_name,
+                        Some(r.backup_id),
+                    )
                 } else {
                     let clean_name = Path::new(key)
                         .file_name()
@@ -550,7 +563,9 @@ impl BackupCoordinator {
                     let clean = Path::new(key)
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .ok_or_else(|| CoreError::new(ErrorCode::InvalidPath, "无效的远端备份文件名"))?
+                        .ok_or_else(|| {
+                            CoreError::new(ErrorCode::InvalidPath, "无效的远端备份文件名")
+                        })?
                         .to_string();
                     (clean, None)
                 };
@@ -582,8 +597,10 @@ impl BackupCoordinator {
         &self,
         req: RestoreBackupRequest,
     ) -> Result<RestoreBackupResponse, CoreError> {
-        let _active_guard =
-            ActiveBackupGuard::enter(Arc::clone(&self.active_jobs), Arc::clone(&self.activity_notify));
+        let _active_guard = ActiveBackupGuard::enter(
+            Arc::clone(&self.active_jobs),
+            Arc::clone(&self.activity_notify),
+        );
 
         let key = req.backup_path_or_name.trim();
         if key.is_empty() {
@@ -639,21 +656,19 @@ impl BackupCoordinator {
                     Path::new(key)
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .ok_or_else(|| CoreError::new(ErrorCode::InvalidPath, "无效的远端备份文件名"))?
+                        .ok_or_else(|| {
+                            CoreError::new(ErrorCode::InvalidPath, "无效的远端备份文件名")
+                        })?
                         .to_string()
                 };
                 let client = self.build_webdav_client(vid, dav_url, &cfg)?;
                 let remote_dir = cfg.webdav_remote_path.as_deref().unwrap_or("");
-                let tmp = self
-                    .profile
-                    .cache_dir
-                    .join("restore-tmp")
-                    .join(format!(
-                        "restore-{}-{file_name}",
-                        weftleaf_core::OperationId::new()
-                            .to_string()
-                            .replace('-', "")
-                    ));
+                let tmp = self.profile.cache_dir.join("restore-tmp").join(format!(
+                    "restore-{}-{file_name}",
+                    weftleaf_core::OperationId::new()
+                        .to_string()
+                        .replace('-', "")
+                ));
                 client
                     .download_to_file(remote_dir, &file_name, &tmp, &self.cancel_flag)
                     .await
@@ -691,7 +706,9 @@ impl BackupCoordinator {
                     )
                 })
                 .await
-                .map_err(|err| CoreError::new(ErrorCode::Internal, format!("恢复线程异常: {err}")))??;
+                .map_err(|err| {
+                    CoreError::new(ErrorCode::Internal, format!("恢复线程异常: {err}"))
+                })??;
 
                 if let Some(indexer) = &self.indexer
                     && let Err(err) = indexer.trigger_scan(outcome.vault_id)
@@ -717,10 +734,7 @@ impl BackupCoordinator {
             }
             BackupRestoreMode::OverwriteExisting => {
                 let target_vault_id = req.vault_id.ok_or_else(|| {
-                    CoreError::new(
-                        ErrorCode::InvalidPath,
-                        "覆盖恢复模式必须指定目标笔记库 ID",
-                    )
+                    CoreError::new(ErrorCode::InvalidPath, "覆盖恢复模式必须指定目标笔记库 ID")
                 })?;
 
                 // Mandatory pre-restore safety backup BEFORE modifying any file in the target vault.
@@ -752,7 +766,9 @@ impl BackupCoordinator {
                     )
                 })
                 .await
-                .map_err(|err| CoreError::new(ErrorCode::Internal, format!("恢复线程异常: {err}")))??;
+                .map_err(|err| {
+                    CoreError::new(ErrorCode::Internal, format!("恢复线程异常: {err}"))
+                })??;
 
                 if let Some(indexer) = &self.indexer
                     && let Err(err) = indexer.trigger_scan(target_vault_id)
@@ -792,9 +808,10 @@ impl BackupCoordinator {
         exported: &BackupRecord,
         local_zip_path: &Path,
     ) -> Result<(BackupRecord, usize), CoreError> {
-        let dav_url = cfg.webdav_url.as_deref().ok_or_else(|| {
-            CoreError::new(ErrorCode::InvalidPath, "尚未配置 WebDAV 备份地址")
-        })?;
+        let dav_url = cfg
+            .webdav_url
+            .as_deref()
+            .ok_or_else(|| CoreError::new(ErrorCode::InvalidPath, "尚未配置 WebDAV 备份地址"))?;
         let remote_dir = cfg.webdav_remote_path.as_deref().unwrap_or("");
         let client = self.build_webdav_client(vault_id, dav_url, cfg)?;
         client
@@ -802,7 +819,12 @@ impl BackupCoordinator {
             .await
             .map_err(map_sync_err)?;
         client
-            .upload_file(remote_dir, &exported.file_name, local_zip_path, &self.cancel_flag)
+            .upload_file(
+                remote_dir,
+                &exported.file_name,
+                local_zip_path,
+                &self.cancel_flag,
+            )
             .await
             .map_err(map_sync_err)?;
 
@@ -924,12 +946,18 @@ impl BackupCoordinator {
         let mut pruned = 0usize;
         for stale in regular.into_iter().skip(max_retention) {
             let _ = std::fs::remove_file(&stale.storage_path);
-            let _ = self.storage.state_db().delete_backup_record(&stale.backup_id);
+            let _ = self
+                .storage
+                .state_db()
+                .delete_backup_record(&stale.backup_id);
             pruned += 1;
         }
         for stale in pre_restore.into_iter().skip(MAX_PRE_RESTORE_SAFETY_BACKUPS) {
             let _ = std::fs::remove_file(&stale.storage_path);
-            let _ = self.storage.state_db().delete_backup_record(&stale.backup_id);
+            let _ = self
+                .storage
+                .state_db()
+                .delete_backup_record(&stale.backup_id);
             pruned += 1;
         }
         Ok(pruned)
@@ -949,7 +977,10 @@ impl BackupCoordinator {
         let mut pruned = 0usize;
         for stale in all.into_iter().skip(max_retention) {
             let _ = client.delete(remote_dir, &stale.file_name).await;
-            let _ = self.storage.state_db().delete_backup_record(&stale.backup_id);
+            let _ = self
+                .storage
+                .state_db()
+                .delete_backup_record(&stale.backup_id);
             pruned += 1;
         }
         Ok(pruned)
@@ -995,8 +1026,8 @@ impl BackupCoordinator {
         };
         let now_ms = now_unix_ms();
         for cfg in configs {
-            let interval_ms = (clamp_backup_interval_minutes(cfg.interval_minutes) as i64)
-                .saturating_mul(60_000);
+            let interval_ms =
+                (clamp_backup_interval_minutes(cfg.interval_minutes) as i64).saturating_mul(60_000);
             let due = match cfg.last_backup_at_ms {
                 None => true,
                 Some(last) => now_ms.saturating_sub(last) >= interval_ms,

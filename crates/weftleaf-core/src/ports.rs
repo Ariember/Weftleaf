@@ -29,9 +29,7 @@ use crate::memory::{
     SetMemoryProtectedRequest, UndoMemoryActivityResponse, UpdateMemoryRequest,
     UpdateMemoryResponse,
 };
-use crate::model::{
-    ActivityId, ClientId, MemoryId, SnapshotId, SourceId, SourceRevision, VaultId,
-};
+use crate::model::{ActivityId, ClientId, MemoryId, SnapshotId, SourceId, SourceRevision, VaultId};
 use crate::vault::{
     CreateVaultRequest, DirectoryListing, ImportFilesRequest, ImportFilesResponse, MemoryScope,
     VaultKind, VaultSummary,

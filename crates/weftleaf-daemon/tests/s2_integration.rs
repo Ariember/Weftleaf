@@ -1292,7 +1292,11 @@ async fn move_merge_and_version_history_flow_through_daemon_ipc_and_converge_ind
     assert_eq!(moved.new_relative_path, "归档/2026/草稿.md");
     assert!(moved.created_dir);
 
-    let dirs = conn.client.list_vault_directories(vault.vault_id).await.unwrap();
+    let dirs = conn
+        .client
+        .list_vault_directories(vault.vault_id)
+        .await
+        .unwrap();
     assert!(dirs.contains(&"".to_string()));
     assert!(dirs.contains(&"归档".to_string()));
     assert!(dirs.contains(&"归档/2026".to_string()));

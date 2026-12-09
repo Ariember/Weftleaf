@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, SERVER, USER_AGENT};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, SERVER, USER_AGENT,
+};
 use reqwest::{Method, StatusCode};
 use weftleaf_core::{
     WebDavTestConnectionResponse, normalize_webdav_remote_path, normalize_webdav_url,
@@ -63,8 +65,8 @@ impl WebDavClient {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Result<Self, SyncError> {
-        let base_url = normalize_webdav_url(server_url)
-            .map_err(|e| SyncError::BadRequest(e.message))?;
+        let base_url =
+            normalize_webdav_url(server_url).map_err(|e| SyncError::BadRequest(e.message))?;
         let parsed = reqwest::Url::parse(&base_url)
             .map_err(|err| SyncError::BadRequest(format!("无效的 WebDAV 地址: {err}")))?;
         let base_path_prefix = percent_decode_path(parsed.path())
@@ -141,7 +143,10 @@ impl WebDavClient {
             .await
             .map_err(map_reqwest_err)?;
 
-        if matches!(opt_resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if matches!(
+            opt_resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
             return Err(SyncError::Unauthorized(format!(
                 "WebDAV 鉴权失败（HTTP {}），请检查用户名和应用密码",
                 opt_resp.status().as_u16()
@@ -433,7 +438,10 @@ impl WebDavClient {
             .await
             .map_err(map_reqwest_err)?;
 
-        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
             return Err(SyncError::Unauthorized(format!(
                 "WebDAV 下载备份鉴权失败（HTTP {}）",
                 resp.status().as_u16()
@@ -584,10 +592,7 @@ impl WebDavClient {
         });
 
         let mut headers = self.auth_headers();
-        headers.insert(
-            reqwest::header::CONTENT_LENGTH,
-            HeaderValue::from(file_len),
-        );
+        headers.insert(reqwest::header::CONTENT_LENGTH, HeaderValue::from(file_len));
 
         let resp = self
             .http
@@ -816,8 +821,8 @@ pub(crate) fn encode_path_segments(rel_path: &str) -> String {
 fn percent_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
         if is_unreserved {
             out.push(*byte as char);
         } else {
@@ -900,10 +905,7 @@ mod tests {
     fn encodes_and_decodes_unicode_and_special_path_segments() {
         let encoded = encode_path_segments("笔记/hello world#1/test%.md");
         assert_eq!(encoded, "%E7%AC%94%E8%AE%B0/hello%20world%231/test%25.md");
-        assert_eq!(
-            percent_decode_path(&encoded),
-            "笔记/hello world#1/test%.md"
-        );
+        assert_eq!(percent_decode_path(&encoded), "笔记/hello world#1/test%.md");
     }
 
     #[test]

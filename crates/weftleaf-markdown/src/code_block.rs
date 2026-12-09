@@ -202,18 +202,16 @@ impl IntoElement for CodeBlockView {
                 );
             }
             if let (Some(sel), Some(block_id)) = (&self.selection, code_block_sel_id) {
-                row = row.child(
-                    div().flex_shrink_0().child(SelectableCodeLine::new(
-                        ElementId::Name(SharedString::from(format!("{}-ln-{}", self.id, idx))),
-                        hl_line,
-                        t,
-                        code_font_size,
-                        code_line_height,
-                        sel_bg,
-                        block_id,
-                        sel.clone(),
-                    )),
-                );
+                row = row.child(div().flex_shrink_0().child(SelectableCodeLine::new(
+                    ElementId::Name(SharedString::from(format!("{}-ln-{}", self.id, idx))),
+                    hl_line,
+                    t,
+                    code_font_size,
+                    code_line_height,
+                    sel_bg,
+                    block_id,
+                    sel.clone(),
+                )));
             } else {
                 let line_text = if hl_line.text.is_empty() {
                     SharedString::from(" ")

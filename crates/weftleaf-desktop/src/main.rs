@@ -286,7 +286,10 @@ mod tests {
 
         let reading_args = Args::try_parse_from(["weftleaf", "--mode", "reading"]).unwrap();
         assert_eq!(reading_args.mode, Some(CliViewMode::Reading));
-        assert_eq!(ViewMode::from(reading_args.mode.unwrap()), ViewMode::Reading);
+        assert_eq!(
+            ViewMode::from(reading_args.mode.unwrap()),
+            ViewMode::Reading
+        );
 
         let args = Args::try_parse_from(["weftleaf", "--mode", "split"]).unwrap();
         assert_eq!(args.mode, Some(CliViewMode::Split));
@@ -303,6 +306,9 @@ mod tests {
             .filter(|v| !v.is_hide_set())
             .map(|v| v.get_name().to_string())
             .collect();
-        assert_eq!(visible_values, vec!["reading", "source", "preview", "graph"]);
+        assert_eq!(
+            visible_values,
+            vec!["reading", "source", "preview", "graph"]
+        );
     }
 }

@@ -11,11 +11,11 @@
 ; optional PATH entry — never user vaults or `%AppData%\Weftleaf` profile data.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.3.0"
 #endif
 
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.1.0.0"
+  #define AppNumericVersion "0.3.0.0"
 #endif
 
 #ifndef SourceDir

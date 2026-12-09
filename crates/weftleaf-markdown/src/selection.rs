@@ -277,7 +277,9 @@ impl SelectionInner {
             };
             let dx = horizontal_distance(line, x);
             let score = (dy, dx);
-            if score.0 < best_score.0 || ((score.0 - best_score.0).abs() < 0.5 && score.1 < best_score.1) {
+            if score.0 < best_score.0
+                || ((score.0 - best_score.0).abs() < 0.5 && score.1 < best_score.1)
+            {
                 best_score = score;
                 best_idx = idx;
             }
@@ -427,8 +429,7 @@ impl MarkdownSelectionController {
                 start_line -= 1;
             }
             let mut end_line = hit.line_idx;
-            while end_line + 1 < inner.lines.len()
-                && inner.lines[end_line + 1].block_id == block_id
+            while end_line + 1 < inner.lines.len() && inner.lines[end_line + 1].block_id == block_id
             {
                 end_line += 1;
             }
@@ -552,11 +553,7 @@ impl MarkdownSelectionController {
         }
         let x1 = line.x_for_byte_offset(b_start);
         let x2 = line.x_for_byte_offset(b_end);
-        if x2 > x1 {
-            Some((x1, x2))
-        } else {
-            None
-        }
+        if x2 > x1 { Some((x1, x2)) } else { None }
     }
 
     /// Extracts the plain text of the current selection for clipboard copying.
@@ -733,10 +730,7 @@ mod tests {
         assert!(ctrl.did_drag());
         ctrl.on_mouse_up(point(px(60.0), px(60.0)));
 
-        assert_eq!(
-            ctrl.selected_text().as_deref(),
-            Some("世界继续阅读\nHello")
-        );
+        assert_eq!(ctrl.selected_text().as_deref(), Some("世界继续阅读\nHello"));
         assert!(ctrl.highlight_x_range(0).is_some());
         assert!(ctrl.highlight_x_range(1).is_some());
         assert!(ctrl.highlight_x_range(2).is_some());
@@ -750,7 +744,7 @@ mod tests {
         ctrl.push_line(make_ascii_line(b0, 0.0, 20.0, "Click link", "\n"));
 
         ctrl.on_mouse_down(point(px(25.0), px(10.0)), 1, false);
-        ctrl.on_mouse_up(point(px(26.0), px(10.0)), );
+        ctrl.on_mouse_up(point(px(26.0), px(10.0)));
 
         assert!(!ctrl.did_drag());
         assert!(!ctrl.has_selection());

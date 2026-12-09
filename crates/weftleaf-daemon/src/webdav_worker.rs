@@ -254,8 +254,8 @@ impl WebDavSyncCoordinator {
                 _ => String::new(),
             },
         };
-        let client = WebDavClient::new(&url, req.username.trim(), password)
-            .map_err(map_webdav_err)?;
+        let client =
+            WebDavClient::new(&url, req.username.trim(), password).map_err(map_webdav_err)?;
         client
             .test_connection(&remote_path)
             .await
@@ -344,7 +344,12 @@ impl WebDavSyncCoordinator {
         }
 
         // Enforce mutual exclusion with self-hosted cloud sync.
-        if self.storage.state_db().get_sync_binding(req.vault_id)?.is_some() {
+        if self
+            .storage
+            .state_db()
+            .get_sync_binding(req.vault_id)?
+            .is_some()
+        {
             return Err(CoreError::new(
                 ErrorCode::RevisionConflict,
                 "当前笔记库已绑定自托管云同步服务，请先解绑后再启用 WebDAV 双向同步",
@@ -380,10 +385,13 @@ impl WebDavSyncCoordinator {
             .await
             .map_err(map_webdav_err)?;
 
-        let existing = self.storage.state_db().get_webdav_sync_binding(req.vault_id)?;
-        let endpoint_changed = existing.as_ref().is_some_and(|old| {
-            old.server_url != server_url || old.remote_path != remote_path
-        });
+        let existing = self
+            .storage
+            .state_db()
+            .get_webdav_sync_binding(req.vault_id)?;
+        let endpoint_changed = existing
+            .as_ref()
+            .is_some_and(|old| old.server_url != server_url || old.remote_path != remote_path);
         if endpoint_changed {
             self.storage
                 .state_db()
@@ -401,7 +409,9 @@ impl WebDavSyncCoordinator {
             last_error: None,
             updated_at_ms: now_unix_ms(),
         };
-        self.storage.state_db().upsert_webdav_sync_binding(&record)?;
+        self.storage
+            .state_db()
+            .upsert_webdav_sync_binding(&record)?;
 
         self.stop_vault(req.vault_id);
         if req.enabled {
@@ -420,7 +430,11 @@ impl WebDavSyncCoordinator {
         self: &Arc<Self>,
         req: WebDavSyncSetEnabledRequest,
     ) -> Result<WebDavSyncStatus, CoreError> {
-        let Some(mut binding) = self.storage.state_db().get_webdav_sync_binding(req.vault_id)? else {
+        let Some(mut binding) = self
+            .storage
+            .state_db()
+            .get_webdav_sync_binding(req.vault_id)?
+        else {
             return Err(CoreError::new(
                 ErrorCode::NotFound,
                 "当前笔记库尚未配置 WebDAV 双向同步",
@@ -431,7 +445,9 @@ impl WebDavSyncCoordinator {
         if req.enabled {
             binding.last_error = None;
         }
-        self.storage.state_db().upsert_webdav_sync_binding(&binding)?;
+        self.storage
+            .state_db()
+            .upsert_webdav_sync_binding(&binding)?;
 
         if req.enabled {
             self.ensure_vault_worker_started(req.vault_id);

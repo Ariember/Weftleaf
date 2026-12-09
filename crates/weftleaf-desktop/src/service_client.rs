@@ -35,9 +35,8 @@ use weftleaf_protocol::{
     CAPABILITY_ATTACHMENTS, CAPABILITY_BACKUP, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
     CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INBOX,
     CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_SYNC,
-    CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, CAPABILITY_WEBDAV_SYNC, ClientKind,
-    ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
-    ensure_daemon,
+    CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, CAPABILITY_WEBDAV_SYNC, ClientKind, ConnectedClient,
+    HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
@@ -601,7 +600,10 @@ impl ServiceClientHandle {
         }
     }
 
-    pub async fn list_vault_directories(&self, vault_id: VaultId) -> Result<Vec<String>, CoreError> {
+    pub async fn list_vault_directories(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<Vec<String>, CoreError> {
         match self
             .await_call(ServiceRequest::ListVaultDirectories { vault_id })
             .await?

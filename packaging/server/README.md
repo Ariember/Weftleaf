@@ -8,7 +8,7 @@
 
 ### 使用 GHCR 预构建多架构镜像（推荐，支持 `linux/amd64` 与 `linux/arm64`，免本机编译）
 
-发布版本标签（如 `v0.2.0` 或 `server-v0.2.0`）由 GitHub Actions 自动构建并推送至 GitHub Container Registry（GHCR）：
+发布版本标签（如 `v0.3.0` 或 `server-v0.3.0`）由 GitHub Actions 自动构建并推送至 GitHub Container Registry（GHCR）：
 
 ```bash
 export WEFTLEAF_SERVER_IMAGE="ghcr.io/ariember/weftleaf-server:latest"
@@ -18,7 +18,7 @@ docker compose -f packaging/server/docker-compose.yml pull
 docker compose -f packaging/server/docker-compose.yml up -d --no-build
 ```
 
-> 生产环境建议将 `latest` 固定为具体语义化版本标签（如 `ghcr.io/ariember/weftleaf-server:0.2.0`）。
+> 生产环境建议将 `latest` 固定为具体语义化版本标签（如 `ghcr.io/ariember/weftleaf-server:0.3.0`）。
 
 ### 从源码一键本地构建启动
 

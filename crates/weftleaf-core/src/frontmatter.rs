@@ -65,7 +65,9 @@ pub fn validate_property_key(raw: &str) -> Result<String, String> {
         return Err("请输入属性名".to_string());
     }
     if key.chars().count() > MAX_PROPERTY_KEY_CHARS {
-        return Err(format!("属性名长度不能超过 {MAX_PROPERTY_KEY_CHARS} 个字符"));
+        return Err(format!(
+            "属性名长度不能超过 {MAX_PROPERTY_KEY_CHARS} 个字符"
+        ));
     }
     if key.starts_with('-') || key.starts_with('?') || key.starts_with('#') {
         return Err("属性名不能以 `-`、`?` 或 `#` 开头".to_string());
@@ -97,7 +99,8 @@ pub fn parse_property_list_input(raw: &str, is_tags: bool) -> Vec<String> {
             continue;
         }
         let duplicate = if is_tags {
-            out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(cleaned))
+            out.iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(cleaned))
         } else {
             out.iter().any(|existing| existing == cleaned)
         };
@@ -168,7 +171,9 @@ fn render_property_block(
 ) -> String {
     match value {
         NotePropertyValue::Text(s) => format!("{key}: {}{eol}", format_yaml_text_scalar(s)),
-        NotePropertyValue::Boolean(b) => format!("{key}: {}{eol}", if *b { "true" } else { "false" }),
+        NotePropertyValue::Boolean(b) => {
+            format!("{key}: {}{eol}", if *b { "true" } else { "false" })
+        }
         NotePropertyValue::Number(n) => format!("{key}: {}{eol}", n.trim()),
         NotePropertyValue::List(items) => {
             if items.is_empty() {
@@ -335,13 +340,12 @@ fn locate_property_in_frontmatter(
         }
 
         let (shape, existing_items) = if !val.is_empty() {
-            if val.starts_with('[') && val.ends_with(']') {
-                let items = parse_yaml_inline_list(val, is_tags);
-                (ExistingPropertyShape::InlineList, items)
-            } else if matches!(
-                key.to_ascii_lowercase().as_str(),
-                "tags" | "tag" | "aliases" | "alias"
-            ) {
+            if (val.starts_with('[') && val.ends_with(']'))
+                || matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "tags" | "tag" | "aliases" | "alias"
+                )
+            {
                 let items = parse_yaml_inline_list(val, is_tags);
                 (ExistingPropertyShape::InlineList, items)
             } else {
@@ -407,9 +411,7 @@ pub fn plan_upsert_frontmatter_property(
     let normalized_value = match value {
         NotePropertyValue::Text(s) => NotePropertyValue::Text(s.clone()),
         NotePropertyValue::Boolean(b) => NotePropertyValue::Boolean(*b),
-        NotePropertyValue::Number(raw) => {
-            NotePropertyValue::Number(validate_property_number(raw)?)
-        }
+        NotePropertyValue::Number(raw) => NotePropertyValue::Number(validate_property_number(raw)?),
         NotePropertyValue::List(items) => {
             let is_tags = matches!(key.to_ascii_lowercase().as_str(), "tags" | "tag");
             let mut cleaned = Vec::new();
@@ -528,8 +530,7 @@ pub fn plan_upsert_frontmatter_property(
 
         // Insert new property cleanly right before the closing `---` / `...` delimiter.
         let mut insertion = String::new();
-        if bounds.closing_start > bounds.yaml_start
-            && !text[..bounds.closing_start].ends_with('\n')
+        if bounds.closing_start > bounds.yaml_start && !text[..bounds.closing_start].ends_with('\n')
         {
             insertion.push_str(eol);
         }
@@ -721,7 +722,8 @@ mod tests {
 
     #[test]
     fn appends_new_property_preserving_comments_unknown_keys_and_dot_closer() {
-        let doc = "---\n# keep comment\ncustom:\n  nested: true\ntags:\n  - 已有\n...\n\n正文原样\n";
+        let doc =
+            "---\n# keep comment\ncustom:\n  nested: true\ntags:\n  - 已有\n...\n\n正文原样\n";
         let edit = plan_upsert_frontmatter_property(
             doc,
             "rating",

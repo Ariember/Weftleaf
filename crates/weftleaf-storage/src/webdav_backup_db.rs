@@ -513,17 +513,19 @@ fn parse_webdav_binding_row(
     let last_synced_at_ms: Option<i64> = row.get(6)?;
     let last_error: Option<String> = row.get(7)?;
     let updated_at_ms: i64 = row.get(8)?;
-    Ok(VaultId::from_str(&vault_id_str).map(|vault_id| WebDavSyncBindingRecord {
-        vault_id,
-        server_url,
-        username,
-        remote_path,
-        sync_interval_secs: sync_interval_secs.max(0) as u64,
-        enabled: enabled != 0,
-        last_synced_at_ms,
-        last_error,
-        updated_at_ms,
-    }))
+    Ok(
+        VaultId::from_str(&vault_id_str).map(|vault_id| WebDavSyncBindingRecord {
+            vault_id,
+            server_url,
+            username,
+            remote_path,
+            sync_interval_secs: sync_interval_secs.max(0) as u64,
+            enabled: enabled != 0,
+            last_synced_at_ms,
+            last_error,
+            updated_at_ms,
+        }),
+    )
 }
 
 fn parse_webdav_entry_row(
@@ -539,18 +541,20 @@ fn parse_webdav_entry_row(
     let last_remote_size: Option<i64> = row.get(7)?;
     let ancestor_blob_id: Option<String> = row.get(8)?;
     let updated_at_ms: i64 = row.get(9)?;
-    Ok(VaultId::from_str(&vault_id_str).map(|vault_id| WebDavSyncEntryRecord {
-        vault_id,
-        relative_path,
-        path_fold_key,
-        last_local_hash,
-        last_local_size: last_local_size.map(|v| v.max(0) as u64),
-        last_remote_etag,
-        last_remote_modified,
-        last_remote_size: last_remote_size.map(|v| v.max(0) as u64),
-        ancestor_blob_id,
-        updated_at_ms,
-    }))
+    Ok(
+        VaultId::from_str(&vault_id_str).map(|vault_id| WebDavSyncEntryRecord {
+            vault_id,
+            relative_path,
+            path_fold_key,
+            last_local_hash,
+            last_local_size: last_local_size.map(|v| v.max(0) as u64),
+            last_remote_etag,
+            last_remote_modified,
+            last_remote_size: last_remote_size.map(|v| v.max(0) as u64),
+            ancestor_blob_id,
+            updated_at_ms,
+        }),
+    )
 }
 
 fn parse_backup_config_row(
@@ -569,21 +573,24 @@ fn parse_backup_config_row(
     let last_backup_at_ms: Option<i64> = row.get(10)?;
     let last_error: Option<String> = row.get(11)?;
     let updated_at_ms: i64 = row.get(12)?;
-    Ok(VaultId::from_str(&vault_id_str).map(|vault_id| BackupConfigRecord {
-        vault_id,
-        enabled: enabled != 0,
-        target_kind: BackupTargetKind::parse(&target_kind_str).unwrap_or(BackupTargetKind::Local),
-        local_dir,
-        include_attachments: include_attachments != 0,
-        interval_minutes: interval_minutes.max(0) as u64,
-        max_retention: max_retention.max(1) as usize,
-        webdav_url,
-        webdav_username,
-        webdav_remote_path,
-        last_backup_at_ms,
-        last_error,
-        updated_at_ms,
-    }))
+    Ok(
+        VaultId::from_str(&vault_id_str).map(|vault_id| BackupConfigRecord {
+            vault_id,
+            enabled: enabled != 0,
+            target_kind: BackupTargetKind::parse(&target_kind_str)
+                .unwrap_or(BackupTargetKind::Local),
+            local_dir,
+            include_attachments: include_attachments != 0,
+            interval_minutes: interval_minutes.max(0) as u64,
+            max_retention: max_retention.max(1) as usize,
+            webdav_url,
+            webdav_username,
+            webdav_remote_path,
+            last_backup_at_ms,
+            last_error,
+            updated_at_ms,
+        }),
+    )
 }
 
 fn parse_backup_record_row(
@@ -603,22 +610,24 @@ fn parse_backup_record_row(
     let attachment_count: i64 = row.get(11)?;
     let content_hash: String = row.get(12)?;
     let created_at_ms: i64 = row.get(13)?;
-    Ok(VaultId::from_str(&vault_id_str).map(|vault_id| BackupRecord {
-        backup_id,
-        vault_id,
-        vault_name,
-        trigger: BackupTriggerKind::parse(&trigger_str).unwrap_or(BackupTriggerKind::Manual),
-        location: BackupLocation::parse(&location_str).unwrap_or(BackupLocation::Local),
-        file_name,
-        storage_path,
-        archive_size_bytes: archive_size_bytes.max(0) as u64,
-        file_count: file_count.max(0) as u64,
-        markdown_count: markdown_count.max(0) as u64,
-        canvas_count: canvas_count.max(0) as u64,
-        attachment_count: attachment_count.max(0) as u64,
-        content_hash,
-        created_at_ms,
-    }))
+    Ok(
+        VaultId::from_str(&vault_id_str).map(|vault_id| BackupRecord {
+            backup_id,
+            vault_id,
+            vault_name,
+            trigger: BackupTriggerKind::parse(&trigger_str).unwrap_or(BackupTriggerKind::Manual),
+            location: BackupLocation::parse(&location_str).unwrap_or(BackupLocation::Local),
+            file_name,
+            storage_path,
+            archive_size_bytes: archive_size_bytes.max(0) as u64,
+            file_count: file_count.max(0) as u64,
+            markdown_count: markdown_count.max(0) as u64,
+            canvas_count: canvas_count.max(0) as u64,
+            attachment_count: attachment_count.max(0) as u64,
+            content_hash,
+            created_at_ms,
+        }),
+    )
 }
 
 fn now_unix_ms() -> i64 {

@@ -23,8 +23,9 @@ use gpui_kit::{
 };
 use weftleaf_core::{SourceId, VaultKind, validate_user_file_stem};
 use weftleaf_markdown::{
-    BlockActivation, CalloutKind, HorizontalScrollBox, LiveMathPreview, MarkdownTheme, MathView, SourceSpan,
-    display_math_initial_cursor_offset, extract_live_math_preview, find_inline_math_cursor_offset,
+    BlockActivation, CalloutKind, HorizontalScrollBox, LiveMathPreview, MarkdownTheme, MathView,
+    SourceSpan, display_math_initial_cursor_offset, extract_live_math_preview,
+    find_inline_math_cursor_offset,
 };
 
 use crate::image_paste::PasteInsertTarget;
@@ -2293,12 +2294,21 @@ mod tests {
 
         let quote = detect_block_typography("> 引用段落 $x=1$", &theme);
         assert_eq!(quote.surface, InlineSurface::Quote);
-        let callout = detect_block_typography("> [!warning] 注意
-> 内容", &theme);
-        assert_eq!(callout.surface, InlineSurface::Callout(CalloutKind::Warning));
-        let code = detect_block_typography("```rust
+        let callout = detect_block_typography(
+            "> [!warning] 注意
+> 内容",
+            &theme,
+        );
+        assert_eq!(
+            callout.surface,
+            InlineSurface::Callout(CalloutKind::Warning)
+        );
+        let code = detect_block_typography(
+            "```rust
 fn a() {}
-```", &theme);
+```",
+            &theme,
+        );
         assert_eq!(code.surface, InlineSurface::Code);
         assert_eq!(quote.font_family, theme.body_font_family);
 

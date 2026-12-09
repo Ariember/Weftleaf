@@ -555,8 +555,11 @@ impl WeftleafApp {
                 view.backup_ui.busy = false;
                 match res {
                     Ok(resp) => {
-                        view.backup_ui.notice_message =
-                            Some(format!("已删除{}备份：{}", resp.location.label_zh(), resp.file_name));
+                        view.backup_ui.notice_message = Some(format!(
+                            "已删除{}备份：{}",
+                            resp.location.label_zh(),
+                            resp.file_name
+                        ));
                         view.refresh_backup_panel(window, cx);
                     }
                     Err(err) => {
@@ -815,12 +818,7 @@ impl WeftleafApp {
             .gap(px(10.0))
             .px(px(20.0))
             .pb(px(14.0))
-            .child(stat_tile(
-                "本地备份",
-                format!("{local_count} 份"),
-                None,
-                p,
-            ))
+            .child(stat_tile("本地备份", format!("{local_count} 份"), None, p))
             .child(stat_tile(
                 "WebDAV 备份",
                 format!("{dav_count} 份"),
@@ -1043,11 +1041,7 @@ impl WeftleafApp {
         .into_any_element()
     }
 
-    fn render_backup_webdav_card(
-        &self,
-        p: WeftleafPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_backup_webdav_card(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.backup_ui.busy;
         let has_saved_pw = self
             .backup_ui
@@ -1190,11 +1184,7 @@ impl WeftleafApp {
         .into_any_element()
     }
 
-    fn render_backup_history_card(
-        &self,
-        p: WeftleafPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_backup_history_card(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.backup_ui.busy;
         let loading = self.backup_ui.loading;
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -1330,7 +1320,11 @@ impl WeftleafApp {
                 time_str
             )
         } else {
-            format!("{} · {}", format_file_size(rec.archive_size_bytes), time_str)
+            format!(
+                "{} · {}",
+                format_file_size(rec.archive_size_bytes),
+                time_str
+            )
         };
 
         let act_new = action.clone();

@@ -1,7 +1,7 @@
 services:
   weftleaf-server:
     container_name: weftleaf-server
-    image: ${WEFTLEAF_SERVER_IMAGE:-weftleaf-server:0.2.0}
+    image: ${WEFTLEAF_SERVER_IMAGE:-weftleaf-server:0.3.0}
     build:
       context: ../..
       dockerfile: packaging/server/Dockerfile

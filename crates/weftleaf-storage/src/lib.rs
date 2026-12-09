@@ -29,10 +29,10 @@ pub use storage::{
     AttachmentGovernanceQuery, LocalVaultStorage, RemoteAttachmentSnapshot, RemoteEchoSuppressor,
 };
 pub use sync_db::{SyncBindingRecord, SyncObjectRecord, SyncOutboxRecord, SyncTransferRecord};
-pub use webdav_backup_db::{BackupConfigRecord, WebDavSyncBindingRecord, WebDavSyncEntryRecord};
 pub use vault_scanner::{
     ScannedVaultFile, VaultFileKind, VaultScanReport, VaultScanScope, classify_vault_file_kind,
     scan_vault_files, verify_vault_mount_marker,
 };
 #[cfg(feature = "watcher")]
 pub use watcher::{VaultWatchHint, VaultWatcherManager};
+pub use webdav_backup_db::{BackupConfigRecord, WebDavSyncBindingRecord, WebDavSyncEntryRecord};

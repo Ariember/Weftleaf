@@ -317,11 +317,8 @@ impl StateDb {
             params![&vid],
         )
         .map_err(map_sql_err)?;
-        tx.execute(
-            "DELETE FROM sync_outbox WHERE vault_id = ?1",
-            params![&vid],
-        )
-        .map_err(map_sql_err)?;
+        tx.execute("DELETE FROM sync_outbox WHERE vault_id = ?1", params![&vid])
+            .map_err(map_sql_err)?;
         tx.execute(
             "DELETE FROM sync_objects WHERE vault_id = ?1",
             params![&vid],

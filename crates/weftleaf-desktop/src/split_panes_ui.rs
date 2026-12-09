@@ -1404,12 +1404,9 @@ impl WeftleafApp {
     ) -> AnyElement {
         let p = self.palette;
         let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
-        let show_preview = !self.graph_open
-            && self.session.is_some()
-            && self.view_mode.is_rendered();
-        let show_editor = !self.graph_open
-            && self.session.is_some()
-            && self.view_mode.is_source();
+        let show_preview =
+            !self.graph_open && self.session.is_some() && self.view_mode.is_rendered();
+        let show_editor = !self.graph_open && self.session.is_some() && self.view_mode.is_source();
 
         let graph_pane = if self.graph_open {
             Some(self.render_graph_workspace(window, cx))
@@ -1809,14 +1806,7 @@ impl WeftleafApp {
                         .gap(px(12.0))
                         .when_some(source_el, |row, src| row.child(src))
                         .when_some(preview_el, |row, prev| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .h_full()
-                                    .child(prev),
-                            )
+                            row.child(div().flex_1().min_w_0().min_h_0().h_full().child(prev))
                         }),
                 )
                 .into_any_element()

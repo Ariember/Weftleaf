@@ -961,8 +961,7 @@ impl WeftleafApp {
                         view.refresh_cloud_sync_panel(cx);
                     }
                     Err(err) => {
-                        view.sync_ui.error_message =
-                            Some(format!("绑定 WebDAV 同步失败：{err}"));
+                        view.sync_ui.error_message = Some(format!("绑定 WebDAV 同步失败：{err}"));
                     }
                 }
                 cx.notify();
@@ -1045,7 +1044,8 @@ impl WeftleafApp {
                         });
                     }
                     Err(err) => {
-                        view.sync_ui.error_message = Some(format!("切换 WebDAV 同步状态失败：{err}"));
+                        view.sync_ui.error_message =
+                            Some(format!("切换 WebDAV 同步状态失败：{err}"));
                     }
                 }
                 cx.notify();
@@ -1078,8 +1078,9 @@ impl WeftleafApp {
                     Ok(_) => {
                         view.sync_ui.change_watch = None;
                         view.sync_ui.webdav_status = None;
-                        view.sync_ui.notice_message =
-                            Some("已解除 WebDAV 同步绑定，所有本地笔记与附件均原样保留。".to_string());
+                        view.sync_ui.notice_message = Some(
+                            "已解除 WebDAV 同步绑定，所有本地笔记与附件均原样保留。".to_string(),
+                        );
                         view.refresh_cloud_sync_panel(cx);
                     }
                     Err(err) => {
@@ -1466,7 +1467,9 @@ impl WeftleafApp {
                             div()
                                 .text_size(ui_rem(12.0))
                                 .text_color(p.text_secondary)
-                                .child("仅移除本机 WebDAV 绑定、基线与密码，绝不删除本地或远端笔记。"),
+                                .child(
+                                    "仅移除本机 WebDAV 绑定、基线与密码，绝不删除本地或远端笔记。",
+                                ),
                         ),
                 )
                 .child(if self.sync_ui.confirm_unbind_webdav {

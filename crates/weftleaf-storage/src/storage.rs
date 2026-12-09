@@ -412,7 +412,9 @@ impl LocalVaultStorage {
             return Ok(None);
         }
         if apply_auto_throttle
-            && let Some(latest) = self.state_db.latest_document_snapshot(vault_id, source_id)?
+            && let Some(latest) = self
+                .state_db
+                .latest_document_snapshot(vault_id, source_id)?
         {
             if latest.revision == *revision {
                 return Ok(None);
@@ -3223,11 +3225,10 @@ impl VaultStoragePort for LocalVaultStorage {
         let target_rel = validate_relative_path(&req.target_relative_path, false)?;
 
         if source_rel.eq_ignore_ascii_case(&target_rel) {
-            return Err(CoreError::new(
-                ErrorCode::InvalidPath,
-                "不能将笔记合并到自身",
-            )
-            .with_operation_id(req.operation_id));
+            return Err(
+                CoreError::new(ErrorCode::InvalidPath, "不能将笔记合并到自身")
+                    .with_operation_id(req.operation_id),
+            );
         }
         if !is_markdown_path(&source_rel) || !is_markdown_path(&target_rel) {
             return Err(CoreError::new(
@@ -3266,20 +3267,19 @@ impl VaultStoragePort for LocalVaultStorage {
             .with_operation_id(req.operation_id));
         }
 
-        let source_identity = self
-            .state_db
-            .get_or_create_source_identity(req.vault_id, &source_rel, None)?;
-        let target_identity = self
-            .state_db
-            .get_or_create_source_identity(req.vault_id, &target_rel, None)?;
+        let source_identity =
+            self.state_db
+                .get_or_create_source_identity(req.vault_id, &source_rel, None)?;
+        let target_identity =
+            self.state_db
+                .get_or_create_source_identity(req.vault_id, &target_rel, None)?;
 
-        let (first_id, second_id) = if source_identity.source_id.to_string()
-            <= target_identity.source_id.to_string()
-        {
-            (source_identity.source_id, target_identity.source_id)
-        } else {
-            (target_identity.source_id, source_identity.source_id)
-        };
+        let (first_id, second_id) =
+            if source_identity.source_id.to_string() <= target_identity.source_id.to_string() {
+                (source_identity.source_id, target_identity.source_id)
+            } else {
+                (target_identity.source_id, source_identity.source_id)
+            };
         let lock_first = self.source_mutex(first_id);
         let _guard_first = lock_first.lock().map_err(|_| {
             CoreError::new(ErrorCode::Internal, "source lock poisoned")
@@ -3350,10 +3350,8 @@ impl VaultStoragePort for LocalVaultStorage {
             .with_recoverable(true));
         }
 
-        let merged_text = merge_markdown_contents(
-            &target_decoded.editor_text,
-            &source_decoded.editor_text,
-        );
+        let merged_text =
+            merge_markdown_contents(&target_decoded.editor_text, &source_decoded.editor_text);
         let merged_bytes = encode_utf8_document(&merged_text, target_decoded.encoding, None)
             .map_err(|err| err.with_operation_id(req.operation_id))?;
         validate_document_size(merged_bytes.len() as u64)
@@ -3393,12 +3391,9 @@ impl VaultStoragePort for LocalVaultStorage {
                 .with_operation_id(req.operation_id)
                 .with_recoverable(true));
         }
-        if let Err(err) = replace_existing_file_with_backup(
-            &target_abs,
-            &tmp_path,
-            &bak_path,
-            req.operation_id,
-        ) {
+        if let Err(err) =
+            replace_existing_file_with_backup(&target_abs, &tmp_path, &bak_path, req.operation_id)
+        {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -3568,11 +3563,9 @@ impl VaultStoragePort for LocalVaultStorage {
         })?;
         let disk_bytes = read_document_bytes(file)?;
         let current_revision = SourceRevision::from_bytes(&disk_bytes);
-        let identity = self.state_db.get_or_create_source_identity(
-            vault_id,
-            &rel,
-            Some(&current_revision),
-        )?;
+        let identity =
+            self.state_db
+                .get_or_create_source_identity(vault_id, &rel, Some(&current_revision))?;
         let (current_content, read_only) = match decode_utf8_document(&disk_bytes) {
             Ok(decoded) => (
                 decoded.editor_text,
@@ -3615,12 +3608,13 @@ impl VaultStoragePort for LocalVaultStorage {
         let history_root = Self::ensure_history_dir(&vault.root_path)?;
         let canon_history = canonicalize_vault_root(&history_root)?;
         let snap_abs = PathBuf::from(&snapshot_path_str);
-        let canon_snap = strip_verbatim_prefix(std::fs::canonicalize(&snap_abs).map_err(|err| {
-            CoreError::new(
-                ErrorCode::NotFound,
-                format!("版本快照文件已缺失或不可读: {err}"),
-            )
-        })?);
+        let canon_snap =
+            strip_verbatim_prefix(std::fs::canonicalize(&snap_abs).map_err(|err| {
+                CoreError::new(
+                    ErrorCode::NotFound,
+                    format!("版本快照文件已缺失或不可读: {err}"),
+                )
+            })?);
         if !path_is_within_root(&canon_snap, &canon_history) {
             return Err(CoreError::new(
                 ErrorCode::InvalidPath,
@@ -3668,9 +3662,9 @@ impl VaultStoragePort for LocalVaultStorage {
         })?;
         let disk_bytes = read_document_bytes(file)?;
         let revision = SourceRevision::from_bytes(&disk_bytes);
-        let identity = self
-            .state_db
-            .get_or_create_source_identity(req.vault_id, &rel, Some(&revision))?;
+        let identity =
+            self.state_db
+                .get_or_create_source_identity(req.vault_id, &rel, Some(&revision))?;
         let reason = req
             .reason
             .as_deref()
@@ -3711,16 +3705,15 @@ impl VaultStoragePort for LocalVaultStorage {
             .with_operation_id(req.operation_id)
         })?;
         if !meta.is_file() || is_reparse_or_symlink(&meta) {
-            return Err(CoreError::new(
-                ErrorCode::InvalidPath,
-                "仅支持恢复普通文件的历史版本",
-            )
-            .with_operation_id(req.operation_id));
+            return Err(
+                CoreError::new(ErrorCode::InvalidPath, "仅支持恢复普通文件的历史版本")
+                    .with_operation_id(req.operation_id),
+            );
         }
 
-        let Some((snap_summary, snapshot_path_str)) =
-            self.state_db
-                .get_document_snapshot(req.vault_id, req.snapshot_id)?
+        let Some((snap_summary, snapshot_path_str)) = self
+            .state_db
+            .get_document_snapshot(req.vault_id, req.snapshot_id)?
         else {
             return Err(CoreError::new(
                 ErrorCode::NotFound,
@@ -3752,11 +3745,10 @@ impl VaultStoragePort for LocalVaultStorage {
             .state_db
             .get_or_create_source_identity(req.vault_id, &rel, None)?;
         if snap_summary.source_id != identity.source_id {
-            return Err(CoreError::new(
-                ErrorCode::InvalidPath,
-                "所选版本快照不属于当前文档",
-            )
-            .with_operation_id(req.operation_id));
+            return Err(
+                CoreError::new(ErrorCode::InvalidPath, "所选版本快照不属于当前文档")
+                    .with_operation_id(req.operation_id),
+            );
         }
 
         let lock = self.source_mutex(identity.source_id);
@@ -3826,12 +3818,9 @@ impl VaultStoragePort for LocalVaultStorage {
                     .with_operation_id(req.operation_id)
                     .with_recoverable(true));
             }
-            if let Err(err) = replace_existing_file_with_backup(
-                &abs_path,
-                &tmp_path,
-                &bak_path,
-                req.operation_id,
-            ) {
+            if let Err(err) =
+                replace_existing_file_with_backup(&abs_path, &tmp_path, &bak_path, req.operation_id)
+            {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(err);
             }

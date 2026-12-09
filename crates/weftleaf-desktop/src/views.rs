@@ -35,13 +35,13 @@ use weftleaf_markdown::{
 };
 
 use crate::ai_bindings_ui::AiBindingsState;
+use crate::backup_ui::BackupUiState;
 use crate::canvas_state::CanvasSession;
 use crate::canvas_view::CanvasUiState;
 use crate::commands::{
     AddNoteProperty, CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseSplitPane,
     CloseTab, CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CreateBackupNow,
-    CycleTheme,
-    DecreaseFontSize, DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane,
+    CycleTheme, DecreaseFontSize, DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane,
     FocusSidebarFilter, GlobalSearch, IncreaseFontSize, InsertBlockquote, InsertBold,
     InsertBulletList, InsertCodeBlock, InsertHeading1, InsertHeading2, InsertHeading3,
     InsertHorizontalRule, InsertInlineCode, InsertItalic, InsertLink, InsertOrderedList,
@@ -50,14 +50,14 @@ use crate::commands::{
     LocateActiveHeading, ManageVaults, ModePreview, ModeReading, ModeSource, NavigateBack,
     NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
     OpenBackupSettings, OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings,
-    OpenShortcutsSettings,
-    OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon,
-    RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer, RevealInSidebar,
-    SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight, SwitchDomainMemory,
-    SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight, ThemeSystem,
-    ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode, ToggleOutlineSearch,
-    TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap, ToggleVaultSwitcher,
-    TriggerCloudSync, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi, apply_keybindings,
+    OpenShortcutsSettings, OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll,
+    RebuildIndex, RefreshDaemon, RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer,
+    RevealInSidebar, SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight,
+    SwitchDomainMemory, SwitchDomainNotes, SwitchFirstTab, SwitchLastTab, ThemeDark, ThemeLight,
+    ThemeSystem, ToggleGraph, ToggleInspector, ToggleLineNumbers, ToggleMermaidMode,
+    ToggleOutlineSearch, TogglePinTab, TogglePreviewMode, ToggleSidebar, ToggleSoftWrap,
+    ToggleVaultSwitcher, TriggerCloudSync, TriggerIndexScan, ZoomInUi, ZoomOutUi, ZoomResetUi,
+    apply_keybindings,
 };
 use crate::editor_adapter::EditorAdapter;
 use crate::file_preview_view::{category_icon, file_preview_status_summary};
@@ -81,7 +81,6 @@ use crate::settings_panel::SettingsViewState;
 use crate::sidebar_import::SidebarDropHover;
 use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitId, SplitLayout, WindowRegistry};
 use crate::split_panes_ui::TOP_TAB_BAR_HEIGHT;
-use crate::backup_ui::BackupUiState;
 use crate::sync_ui::CloudSyncUiState;
 use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::tabs_ui::{build_note_copy_path, build_wikilink_text};

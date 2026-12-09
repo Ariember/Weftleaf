@@ -3,6 +3,8 @@
 > 状态口径遵循 [WEFTLEAF_SPEC.md](WEFTLEAF_SPEC.md) 第 24.3 节：`未开始` / `进行中` / `已实现待验证` / `已验证` / `阻塞` / `暂缓`。  
 > 最后更新：2026-12-09
 
+2026-12-09 发布准备（`v0.3.0`）：工作区版本升级至 `0.3.0`（同步 `Cargo.lock` 与 Windows/Docker 打包配置），修复 `cargo fmt`、`clippy::if_same_then_else` 及 `config_store` 视图模式回环测试；详见 [v0.3.0 发布验证报告](verification/release-v0.3.0-verification.md)。
+
 2026-12-09 平台范围收敛：取消 Android 等移动端支持，主仓移除 `crates/weftleaf-mobile-core`、`uniffi`、`qrcode` 及 `[profile.release-mobile]`，自托管云同步、WebDAV 双向同步与本地/WebDAV 备份恢复仅保留 PC 端。
 
 2026-12-09 新增 WebDAV 与备份恢复：主仓全链路支持 RFC 4918 WebDAV 双向同步（含三方 Markdown 合并、冲突原扩展名副本、与自托管同步互斥）及本地 / WebDAV ZIP64 手动与定时轮转备份、带恢复前保护快照的安全恢复；详见 [WebDAV 与备份验证报告](verification/webdav-and-backup-verification.md)。

@@ -61,7 +61,7 @@ struct EchoEntry {
 }
 
 /// Metadata snapshot of a remote-only (`MetadataOnly`) lazy attachment tracked by `weftleaf-sync`,
-/// enabling cross-platform attachment governance analysis on mobile with 0 B downloaded.
+/// enabling attachment governance analysis without downloading remote bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAttachmentSnapshot {
     pub source_id: SourceId,
@@ -4367,10 +4367,10 @@ impl LocalVaultStorage {
 
     /// Cross-platform shared attachment space governance analyzer (`CLOUD_SYNC_SPEC` §01.4, §07.3).
     ///
-    /// Shared by Desktop (`weftleafd`), CLI, and Mobile (`weftleaf-mobile-core`):
+    /// Shared by Desktop (`weftleafd`) and CLI (`weftleaf-cli`):
     /// - Strictly separates `evictable_cache_dirs` from first-class Vault originals.
     /// - Detects attachment references in BOTH Markdown (`.md`) and JSON Canvas (`.canvas`) files.
-    /// - Optionally merges `remote_only_attachments` (mobile 0 B lazy `MetadataOnly` sync objects)
+    /// - Optionally merges `remote_only_attachments` (`MetadataOnly` sync objects)
     ///   using their synced BLAKE3 hashes and byte lengths without downloading a single byte.
     /// - Computes vault-wide summary totals BEFORE applying `query.filter`, `query.sort`, and `query.limit`.
     pub fn inspect_attachment_governance_with_query(
@@ -4562,7 +4562,7 @@ impl LocalVaultStorage {
             });
         }
 
-        // Merge remote-only lazy attachment metadata (0 B downloaded) when supplied (e.g. mobile).
+        // Merge remote-only lazy attachment metadata (0 B downloaded) when supplied.
         let mut remote_only_attachment_count = 0usize;
         let mut remote_only_attachment_bytes = 0u64;
         for remote in &query.remote_only_attachments {

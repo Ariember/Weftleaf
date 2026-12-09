@@ -30,10 +30,9 @@ for i in $(seq 1 30); do
 done
 
 echo ""
-echo "Generating initial one-time pairing code & QR for vault '${VAULT_NAME}':"
+echo "Generating initial one-time pairing code & JSON for vault '${VAULT_NAME}':"
 docker exec -it weftleaf-server weftleaf-server pair \
   --vault "${VAULT_NAME}" \
   --create-if-missing \
   --ttl 10m \
-  --public-url "${PUBLIC_URL}" \
-  --qr
+  --public-url "${PUBLIC_URL}"

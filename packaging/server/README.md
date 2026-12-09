@@ -49,15 +49,14 @@ sync.your-domain.com {
 
 ## 2. 常用运维命令
 
-### 签发一次性设备配对码与二维码
+### 签发一次性设备配对码与配对 JSON
 
 ```bash
 docker exec -it weftleaf-server weftleaf-server pair \
   --vault Notes \
   --create-if-missing \
   --ttl 10m \
-  --public-url https://sync.your-domain.com \
-  --qr
+  --public-url https://sync.your-domain.com
 ```
 
 ### 查看与撤销已配对设备

@@ -21,15 +21,15 @@ pub(crate) enum SyncCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Pair a local Notes vault with a weftleaf-server using a one-time pairing code or QR JSON.
+    /// Pair a local Notes vault with a weftleaf-server using a one-time pairing code or pairing JSON.
     Pair {
         /// Local Notes vault UUID or directory path.
         #[arg(long)]
         vault: String,
-        /// Server base URL (e.g. `https://sync.example.com`; optional if `--code` is QR JSON).
+        /// Server base URL (e.g. `https://sync.example.com`; optional if `--code` is pairing JSON).
         #[arg(long, default_value = "")]
         server: String,
-        /// One-time pairing code or full PairingQrPayload JSON emitted by `weftleaf-server pair --qr`.
+        /// One-time pairing code or full pairing JSON payload emitted by `weftleaf-server pair`.
         #[arg(long)]
         code: String,
         /// Optional human-readable device name shown on the sync server.

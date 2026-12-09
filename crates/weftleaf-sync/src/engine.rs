@@ -18,7 +18,7 @@ use crate::protocol::{
 use crate::store::{
     AttachmentSyncPolicy, ConflictCopyInput, MaterializedState, OutboxStatus, RemoteApplyResult,
     SyncBinding, SyncObject, SyncOutboxItem, SyncStore, SyncTransfer, TransferStatus,
-    is_eager_mobile_path, is_text_sync_path,
+    is_eager_document_path, is_text_sync_path,
 };
 
 /// Deterministic crash/fault injection hooks used by the black-box Conformance Test Suite to
@@ -604,7 +604,7 @@ impl<S: SyncStore> SyncEngine<S> {
             for obj in resp.objects {
                 let should_materialize = match policy {
                     AttachmentSyncPolicy::Eager => true,
-                    AttachmentSyncPolicy::Lazy => is_eager_mobile_path(&obj.path),
+                    AttachmentSyncPolicy::Lazy => is_eager_document_path(&obj.path),
                 };
 
                 let mut materialized_state = MaterializedState::MetadataOnly;
@@ -1493,7 +1493,7 @@ impl<S: SyncStore> SyncEngine<S> {
                 let should_materialize = match policy {
                     AttachmentSyncPolicy::Eager => true,
                     AttachmentSyncPolicy::Lazy => {
-                        is_eager_mobile_path(rel_path)
+                        is_eager_document_path(rel_path)
                             || existing
                                 .as_ref()
                                 .is_some_and(|e| e.materialized_state == MaterializedState::Pinned)

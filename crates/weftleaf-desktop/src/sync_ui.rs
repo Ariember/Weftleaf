@@ -44,7 +44,7 @@ pub struct CloudSyncUiState {
     pub attachment_filter: AttachmentFilter,
     pub server_url_input: Entity<InputState>,
     pub pairing_code_input: Entity<InputState>,
-    /// Multi-line field for `weftleaf-server pair --qr` JSON, so it stays readable.
+    /// Multi-line field for `weftleaf-server pair` JSON, so it stays readable.
     pub pairing_json_input: Entity<TextareaState>,
     /// Pairing form mode: `true` = paste JSON, `false` = one-time code + server URL.
     pub pair_with_json: bool,
@@ -75,7 +75,7 @@ impl CloudSyncUiState {
         let pairing_json_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 14)
-                .placeholder("粘贴 `weftleaf-server pair --qr` 输出的 JSON")
+                .placeholder("粘贴 `weftleaf-server pair` 输出的 JSON")
         });
         let device_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选设备名称（留空则自动使用本机主机名）")
@@ -1919,7 +1919,7 @@ impl WeftleafApp {
             .child(div().ml(px(30.0)).child(copyable_kv_row(
                 "sync-pair-cmd-copy",
                 "命令",
-                "weftleaf-server pair --vault <name> --qr".to_string(),
+                "weftleaf-server pair --vault <name>".to_string(),
                 mono.clone(),
                 p,
                 cx,
@@ -1962,7 +1962,7 @@ impl WeftleafApp {
                         let json_input = self.sync_ui.pairing_json_input.clone();
                         d.child(form_field(
                             "配对 JSON",
-                            "粘贴 --qr 命令输出，已包含服务端地址",
+                            "粘贴 `weftleaf-server pair` 输出的 JSON，已包含服务端地址",
                             Textarea::new(&self.sync_ui.pairing_json_input)
                                 .small()
                                 .w_full()

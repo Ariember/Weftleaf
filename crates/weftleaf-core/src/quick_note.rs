@@ -29,7 +29,7 @@ pub struct QuickNoteInlineImage {
     pub suggested_name: Option<String>,
 }
 
-/// Cross-platform offline fleeting-thought capture request shared by desktop, CLI, and mobile.
+/// Offline fleeting-thought capture request shared by desktop and CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureQuickNoteRequest {
     pub vault_id: VaultId,

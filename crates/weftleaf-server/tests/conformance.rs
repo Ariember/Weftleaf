@@ -947,7 +947,7 @@ async fn conformance_08_chunked_upload_range_resume_lazy_attachments_gc_and_sse(
     let server = TestServer::start_new().await;
     let vault = server.db.create_vault("MediaVault").unwrap();
     let node_a = TestClientNode::pair_and_init(&server, vault.vault_id, "Desktop-A").await;
-    let node_b = TestClientNode::pair_and_init(&server, vault.vault_id, "Android-B").await;
+    let node_b = TestClientNode::pair_and_init(&server, vault.vault_id, "Desktop-B").await;
 
     // Subscribe to SSE wake-up stream on Node B.
     let mut sse_rx = node_b
@@ -1028,7 +1028,7 @@ async fn conformance_08_chunked_upload_range_resume_lazy_attachments_gc_and_sse(
     assert!(node_b.exists("notes/index.md"));
     assert!(
         !node_b.exists("assets/clip.bin"),
-        "lazy mobile sync must download 0 B of attachments before user opens them"
+        "lazy attachment sync must download 0 B of attachments before explicitly requested"
     );
 
     let clip_obj = node_b

@@ -411,10 +411,10 @@ impl MarkdownTheme {
             border: rgb(0xE5E8EE).into(),
             border_subtle: rgb(0xEFF1F5).into(),
 
-            link: rgb(0x6D5CE7).into(),
-            link_hover: rgb(0x5240D6).into(),
-            link_underline: rgba(0x6D5CE778).into(),
-            wikilink_hover_bg: rgba(0x6D5CE714).into(),
+            link: rgb(0x3F3F46).into(),
+            link_hover: rgb(0x18181B).into(),
+            link_underline: rgba(0x3F3F4673).into(),
+            wikilink_hover_bg: rgba(0x18181B0D).into(),
 
             inline_code_bg: rgba(0x0F172A0E).into(),
             inline_code_border: rgba(0x0F172A18).into(),
@@ -426,13 +426,13 @@ impl MarkdownTheme {
             alias_chip_bg: rgba(0x00000000).into(),
             alias_chip_hover: rgb(0xF3F4F6).into(),
             alias_chip_text: rgb(0x2E3543).into(),
-            tag_bg: rgb(0xF0EEFF).into(),
-            tag_hover_bg: rgb(0xE4E0FF).into(),
-            tag_border: rgba(0x6355E024).into(),
-            tag_text: rgb(0x6355E0).into(),
+            tag_bg: rgb(0xF2F2F4).into(),
+            tag_hover_bg: rgb(0xE7E7EA).into(),
+            tag_border: rgba(0x18181B1A).into(),
+            tag_text: rgb(0x52525B).into(),
 
             blockquote_bg: rgb(0xF8FAFC).into(),
-            blockquote_bar: rgb(0x7C74E8).into(),
+            blockquote_bar: rgb(0xA1A1AA).into(),
             blockquote_text: rgb(0x475569).into(),
 
             code_bg: rgb(0xF8F9FB).into(),
@@ -448,7 +448,7 @@ impl MarkdownTheme {
             table_row_alt_bg: rgb(0xFBFCFE).into(),
             table_border: rgb(0xE5E8EE).into(),
 
-            checkbox_checked_bg: rgb(0x6355E0).into(),
+            checkbox_checked_bg: rgb(0x3F3F46).into(),
             checkbox_checked_fg: rgb(0xFFFFFF).into(),
             checkbox_border: rgb(0xCBD2DC).into(),
 
@@ -491,10 +491,10 @@ impl MarkdownTheme {
             border: rgb(0x2C3340).into(),
             border_subtle: rgb(0x252B36).into(),
 
-            link: rgb(0xA198FF).into(),
-            link_hover: rgb(0xC2BCFF).into(),
-            link_underline: rgba(0xA198FF78).into(),
-            wikilink_hover_bg: rgba(0xA198FF1C).into(),
+            link: rgb(0xD4D4D8).into(),
+            link_hover: rgb(0xFAFAFA).into(),
+            link_underline: rgba(0xD4D4D873).into(),
+            wikilink_hover_bg: rgba(0xFFFFFF14).into(),
 
             inline_code_bg: rgba(0xFFFFFF14).into(),
             inline_code_border: rgba(0xFFFFFF1C).into(),
@@ -506,13 +506,13 @@ impl MarkdownTheme {
             alias_chip_bg: rgba(0x00000000).into(),
             alias_chip_hover: rgb(0x262C37).into(),
             alias_chip_text: rgb(0xD3DAE6).into(),
-            tag_bg: rgba(0x8B80F93A).into(),
-            tag_hover_bg: rgba(0x8B80F952).into(),
-            tag_border: rgba(0xA69DFF4A).into(),
-            tag_text: rgb(0xC6BFFF).into(),
+            tag_bg: rgba(0xFFFFFF14).into(),
+            tag_hover_bg: rgba(0xFFFFFF22).into(),
+            tag_border: rgba(0xFFFFFF26).into(),
+            tag_text: rgb(0xD4D4D8).into(),
 
             blockquote_bg: rgb(0x1F242D).into(),
-            blockquote_bar: rgb(0x8B80F9).into(),
+            blockquote_bar: rgb(0x71717A).into(),
             blockquote_text: rgb(0xA8B3C6).into(),
 
             code_bg: rgb(0x151920).into(),
@@ -528,8 +528,8 @@ impl MarkdownTheme {
             table_row_alt_bg: rgb(0x1E232B).into(),
             table_border: rgb(0x2C3340).into(),
 
-            checkbox_checked_bg: rgb(0x7C71F2).into(),
-            checkbox_checked_fg: rgb(0xFFFFFF).into(),
+            checkbox_checked_bg: rgb(0xD4D4D8).into(),
+            checkbox_checked_fg: rgb(0x1C1C1F).into(),
             checkbox_border: rgb(0x454E61).into(),
 
             warn_bg: rgb(0x2E2414).into(),

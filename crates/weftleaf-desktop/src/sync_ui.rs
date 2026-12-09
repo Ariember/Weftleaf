@@ -14,7 +14,10 @@ use weftleaf_core::{
     AttachmentGovernanceEntry, AttachmentGovernanceFilter, AttachmentGovernanceReport,
     DeleteDocumentRequest, OperationId, RecoveryDraftSummary, RecoveryKind, SyncBindingStatus,
     SyncPairingRequest, SyncSetEnabledRequest, SyncStateKind, SyncUnbindRequest, VaultKind,
-    filter_attachment_governance_entries, format_file_size, is_canvas_path, is_markdown_path,
+    WEBDAV_SYNC_INTERVAL_SECS_DEFAULT, WebDavCredentialScope, WebDavSyncConfigureRequest,
+    WebDavSyncSetEnabledRequest, WebDavSyncStatus, WebDavSyncUnbindRequest,
+    WebDavTestConnectionRequest, filter_attachment_governance_entries, format_file_size,
+    is_canvas_path, is_markdown_path,
 };
 
 use crate::ai_bindings_ui::format_relative_time_zh;
@@ -32,6 +35,9 @@ pub type AttachmentFilter = AttachmentGovernanceFilter;
 /// UI state owned by [`WeftleafApp`] for Settings → 云同步 and the status bar indicator.
 pub struct CloudSyncUiState {
     pub status: Option<SyncBindingStatus>,
+    pub webdav_status: Option<WebDavSyncStatus>,
+    /// Unbound provider selector: `false` = Self-hosted server, `true` = WebDAV bi-directional sync.
+    pub use_webdav_tab: bool,
     change_watch: Option<gpui_kit::Task<()>>,
     pub recoveries: Vec<RecoveryDraftSummary>,
     pub governance: Option<AttachmentGovernanceReport>,
@@ -43,7 +49,14 @@ pub struct CloudSyncUiState {
     /// Pairing form mode: `true` = paste JSON, `false` = one-time code + server URL.
     pub pair_with_json: bool,
     pub device_name_input: Entity<InputState>,
+    // WebDAV bi-directional sync inputs
+    pub webdav_url_input: Entity<InputState>,
+    pub webdav_username_input: Entity<InputState>,
+    pub webdav_password_input: Entity<InputState>,
+    pub webdav_remote_path_input: Entity<InputState>,
+    pub webdav_interval_input: Entity<InputState>,
     pub confirm_unbind: bool,
+    pub confirm_unbind_webdav: bool,
     pub revoke_remote_on_unbind: bool,
     pub loading: bool,
     pub governance_loading: bool,
@@ -67,8 +80,31 @@ impl CloudSyncUiState {
         let device_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选设备名称（留空则自动使用本机主机名）")
         });
+        let webdav_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 https://dav.jianguoyun.com/dav 或 Nextcloud WebDAV 地址")
+        });
+        let webdav_username_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("WebDAV 账号（邮箱或用户名）"));
+        let webdav_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("应用密码（更新配置时留空则保留现有密码）")
+        });
+        let webdav_remote_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("Weftleaf/Notes")
+                .placeholder("远端目录，例如 Weftleaf/Notes（首次同步自动创建）")
+        });
+        let webdav_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(WEBDAV_SYNC_INTERVAL_SECS_DEFAULT.to_string())
+                .placeholder("轮询间隔秒数（范围 30–86400，默认 300）")
+        });
         Self {
             status: None,
+            webdav_status: None,
+            use_webdav_tab: false,
             change_watch: None,
             recoveries: Vec::new(),
             governance: None,
@@ -78,7 +114,13 @@ impl CloudSyncUiState {
             pairing_json_input,
             pair_with_json: true,
             device_name_input,
+            webdav_url_input,
+            webdav_username_input,
+            webdav_password_input,
+            webdav_remote_path_input,
+            webdav_interval_input,
             confirm_unbind: false,
+            confirm_unbind_webdav: false,
             revoke_remote_on_unbind: true,
             loading: false,
             governance_loading: false,
@@ -91,9 +133,11 @@ impl CloudSyncUiState {
     pub fn clear_for_vault_switch(&mut self) {
         self.change_watch = None;
         self.status = None;
+        self.webdav_status = None;
         self.recoveries.clear();
         self.governance = None;
         self.confirm_unbind = false;
+        self.confirm_unbind_webdav = false;
         self.error_message = None;
         self.notice_message = None;
     }
@@ -153,7 +197,7 @@ impl WeftleafApp {
         }));
     }
 
-    fn refresh_synced_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_synced_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_file_tree(window, cx);
         self.check_active_document_external_state_with_rename_check(window, cx, true);
         self.check_active_canvas_external_state(window, cx);
@@ -179,12 +223,14 @@ impl WeftleafApp {
         };
         if vault.kind != VaultKind::Notes {
             self.sync_ui.status = None;
+            self.sync_ui.webdav_status = None;
             return;
         }
         let vault_id = vault.vault_id;
         let client = self.service_client.clone();
         let task = cx.spawn(async move |this, cx| {
             let status_res = client.get_sync_status(vault_id).await;
+            let webdav_res = client.get_webdav_sync_status(vault_id).await;
             let _ = this.update(cx, |view, cx| {
                 if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
                     return;
@@ -192,8 +238,14 @@ impl WeftleafApp {
                 if let Ok(st) = status_res {
                     view.unresolved_recoveries = st.unresolved_recovery_count;
                     view.sync_ui.status = Some(st);
-                    cx.notify();
                 }
+                if let Ok(wst) = webdav_res {
+                    view.unresolved_recoveries = view
+                        .unresolved_recoveries
+                        .max(wst.unresolved_recovery_count);
+                    view.sync_ui.webdav_status = Some(wst);
+                }
+                cx.notify();
             });
         });
         self._sync_status_task = Some(task);
@@ -212,36 +264,52 @@ impl WeftleafApp {
         };
         if vault.kind != VaultKind::Notes {
             self.sync_ui.status = None;
+            self.sync_ui.webdav_status = None;
             return;
         }
         let vault_id = vault.vault_id;
         let client = self.service_client.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let status_res = client.get_sync_status(vault_id).await;
+            let webdav_res = client.get_webdav_sync_status(vault_id).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
                     return;
                 }
+                let mut should_watch = false;
+                let mut advanced = false;
                 if let Ok(st) = status_res {
-                    let advanced = sync_cursor_advanced(view.sync_ui.status.as_ref(), &st);
+                    advanced = sync_cursor_advanced(view.sync_ui.status.as_ref(), &st);
                     if st.bound && st.sync_enabled {
-                        view.watch_synced_content(vault_id, window, cx);
-                    } else {
-                        view.sync_ui.change_watch = None;
+                        should_watch = true;
                     }
                     view.unresolved_recoveries = st.unresolved_recovery_count;
                     view.sync_ui.status = Some(st);
-                    if advanced {
-                        view.refresh_synced_content(window, cx);
-                    }
-                    cx.notify();
                 }
+                if let Ok(wst) = webdav_res {
+                    if wst.bound && wst.enabled {
+                        should_watch = true;
+                    }
+                    view.unresolved_recoveries = view
+                        .unresolved_recoveries
+                        .max(wst.unresolved_recovery_count);
+                    view.sync_ui.webdav_status = Some(wst);
+                }
+                if should_watch {
+                    view.watch_synced_content(vault_id, window, cx);
+                } else {
+                    view.sync_ui.change_watch = None;
+                }
+                if advanced {
+                    view.refresh_synced_content(window, cx);
+                }
+                cx.notify();
             });
         });
         self._sync_status_task = Some(task);
     }
 
-    /// Loads full Cloud Sync status, unresolved recoveries, and attachment governance report.
+    /// Loads full Cloud Sync & WebDAV status, unresolved recoveries, and attachment governance report.
     pub(crate) fn refresh_cloud_sync_panel(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.as_ref() else {
             self.sync_ui.clear_for_vault_switch();
@@ -259,6 +327,11 @@ impl WeftleafApp {
         let task = cx.spawn(async move |this, cx| {
             let status_res = if is_notes {
                 Some(client.get_sync_status(vault_id).await)
+            } else {
+                None
+            };
+            let webdav_res = if is_notes {
+                Some(client.get_webdav_sync_status(vault_id).await)
             } else {
                 None
             };
@@ -290,6 +363,18 @@ impl WeftleafApp {
                     }
                 } else {
                     view.sync_ui.status = None;
+                }
+
+                if let Some(Ok(wst)) = webdav_res {
+                    if wst.bound {
+                        view.sync_ui.use_webdav_tab = true;
+                    }
+                    view.unresolved_recoveries = view
+                        .unresolved_recoveries
+                        .max(wst.unresolved_recovery_count);
+                    view.sync_ui.webdav_status = Some(wst);
+                } else if !is_notes {
+                    view.sync_ui.webdav_status = None;
                 }
 
                 if let Ok(recs) = recoveries_res {
@@ -412,6 +497,19 @@ impl WeftleafApp {
         });
         self._sync_task = Some(task);
         cx.notify();
+    }
+
+    pub(crate) fn trigger_active_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .sync_ui
+            .webdav_status
+            .as_ref()
+            .is_some_and(|st| st.bound)
+        {
+            self.trigger_webdav_sync_now(window, cx);
+        } else {
+            self.trigger_cloud_sync_now(window, cx);
+        }
     }
 
     pub(crate) fn trigger_cloud_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -702,9 +800,338 @@ impl WeftleafApp {
         cx.notify();
     }
 
+    fn test_webdav_sync_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let url = self
+            .sync_ui
+            .webdav_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            self.sync_ui.error_message = Some("请先填写 WebDAV 服务器地址。".to_string());
+            cx.notify();
+            return;
+        }
+        let username = self
+            .sync_ui
+            .webdav_username_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let pw_raw = self
+            .sync_ui
+            .webdav_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let remote_path = self
+            .sync_ui
+            .webdav_remote_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let req = WebDavTestConnectionRequest {
+            server_url: url,
+            username,
+            password: (!pw_raw.is_empty()).then_some(pw_raw),
+            remote_path,
+            fallback_vault_id: Some(vault.vault_id),
+            fallback_scope: Some(WebDavCredentialScope::Sync),
+        };
+
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        self.sync_ui.notice_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.test_webdav_connection(req).await;
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(resp) => {
+                        let exists_hint = if resp.remote_path_exists {
+                            "远端目录已存在"
+                        } else {
+                            "远端目录将在首次同步时自动创建"
+                        };
+                        view.sync_ui.notice_message = Some(format!(
+                            "WebDAV 连接成功（{} ms · {exists_hint}）",
+                            resp.latency_ms
+                        ));
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("WebDAV 连接测试失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn submit_configure_webdav_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let url = self
+            .sync_ui
+            .webdav_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            self.sync_ui.error_message = Some("请先填写 WebDAV 服务器地址。".to_string());
+            cx.notify();
+            return;
+        }
+        let username = self
+            .sync_ui
+            .webdav_username_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let pw_raw = self
+            .sync_ui
+            .webdav_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let remote_path = self
+            .sync_ui
+            .webdav_remote_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let interval_secs = self
+            .sync_ui
+            .webdav_interval_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(WEBDAV_SYNC_INTERVAL_SECS_DEFAULT);
+
+        let vault_id = vault.vault_id;
+        let req = WebDavSyncConfigureRequest {
+            vault_id,
+            server_url: url,
+            username,
+            password: (!pw_raw.is_empty()).then_some(pw_raw),
+            remote_path,
+            enabled: true,
+            sync_interval_secs: interval_secs,
+        };
+
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        self.sync_ui.notice_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.configure_webdav_sync(req).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(status) => {
+                        view.sync_ui.webdav_password_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        view.sync_ui.webdav_status = Some(status);
+                        view.sync_ui.notice_message =
+                            Some("WebDAV 双向同步已绑定并启动首次同步。".to_string());
+                        view.watch_synced_content(vault_id, window, cx);
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message =
+                            Some(format!("绑定 WebDAV 同步失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn trigger_webdav_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let vault_id = vault.vault_id;
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        self.sync_ui.notice_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.trigger_webdav_sync_now(vault_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(rep) => {
+                        view.sync_ui.notice_message = Some(format!(
+                            "WebDAV 同步完成（{} ms）：上传 {} · 下载 {} · 合并 {} · 冲突 {}",
+                            rep.elapsed_ms,
+                            rep.uploaded,
+                            rep.downloaded,
+                            rep.merged,
+                            rep.conflicts_recorded
+                        ));
+                        if rep.downloaded > 0 || rep.merged > 0 || rep.deleted_local > 0 {
+                            view.refresh_synced_content(window, cx);
+                        }
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("WebDAV 同步失败：{err}"));
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn toggle_webdav_sync_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let req = WebDavSyncSetEnabledRequest {
+            vault_id: vault.vault_id,
+            enabled,
+        };
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.set_webdav_sync_enabled(req).await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(st) => {
+                        view.sync_ui.webdav_status = Some(st);
+                        view.sync_ui.notice_message = Some(if enabled {
+                            "已恢复 WebDAV 自动同步。".to_string()
+                        } else {
+                            "已暂停 WebDAV 自动同步（本地笔记与基线保留）。".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("切换 WebDAV 同步状态失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn confirm_unbind_webdav_sync(&mut self, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let req = WebDavSyncUnbindRequest {
+            vault_id: vault.vault_id,
+        };
+        self.sync_ui.busy = true;
+        self.sync_ui.confirm_unbind_webdav = false;
+        self.sync_ui.error_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.unbind_webdav_sync(req).await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.sync_ui.change_watch = None;
+                        view.sync_ui.webdav_status = None;
+                        view.sync_ui.notice_message =
+                            Some("已解除 WebDAV 同步绑定，所有本地笔记与附件均原样保留。".to_string());
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("解绑 WebDAV 失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
     /// Compact pill displayed in the bottom status bar when the active Notes vault is bound
-    /// or has unresolved conflict recoveries.
+    /// (to either self-hosted sync or WebDAV) or has unresolved conflict recoveries.
     pub(crate) fn status_bar_sync_badge(&self) -> Option<(String, SyncStateKind, String)> {
+        if let Some(wst) = self.sync_ui.webdav_status.as_ref().filter(|s| s.bound) {
+            let label = if wst.unresolved_recovery_count > 0 {
+                format!("同步冲突 {}", wst.unresolved_recovery_count)
+            } else {
+                match wst.state {
+                    SyncStateKind::Syncing => "WebDAV 同步中…".to_string(),
+                    SyncStateKind::Paused => "WebDAV 已暂停".to_string(),
+                    SyncStateKind::AuthRequired => "WebDAV 凭据失效".to_string(),
+                    SyncStateKind::Error => "WebDAV 异常".to_string(),
+                    SyncStateKind::Idle => "WebDAV 已同步".to_string(),
+                    SyncStateKind::Unbound => return None,
+                }
+            };
+            let mut tip = Vec::new();
+            tip.push(format!("WebDAV 同步状态：{}", wst.state.label_zh()));
+            if let Some(url) = &wst.server_url {
+                tip.push(format!("服务器：{url}"));
+            }
+            if let Some(path) = &wst.remote_path
+                && !path.is_empty()
+            {
+                tip.push(format!("远端目录：{path}"));
+            }
+            tip.push(format!(
+                "已追踪 {} 个文件 · 冲突恢复 {}",
+                wst.tracked_file_count, wst.unresolved_recovery_count
+            ));
+            if let Some(ts) = wst.last_synced_at_ms {
+                tip.push(format!("上次同步：{}", format_relative_time_zh(ts)));
+            }
+            if let Some(err) = &wst.last_error {
+                tip.push(format!("最近错误：{err}"));
+            }
+            tip.push("点击打开「设置 → 云同步」".to_string());
+            return Some((label, wst.state, tip.join("\n")));
+        }
+
         let st = self.sync_ui.status.as_ref()?;
         if !st.bound && st.unresolved_recovery_count == 0 {
             return None;
@@ -867,8 +1294,230 @@ impl WeftleafApp {
     ) -> AnyElement {
         let busy = self.sync_ui.busy;
         let bound_status = self.sync_ui.status.as_ref().filter(|st| st.bound);
+        let bound_webdav = self.sync_ui.webdav_status.as_ref().filter(|st| st.bound);
         let mono = resolve_mono_font(&self.user_config, cx);
         let with_json = self.sync_ui.pair_with_json;
+        let use_webdav = self.sync_ui.use_webdav_tab;
+
+        if let Some(wst) = bound_webdav {
+            let state_color = match wst.state {
+                SyncStateKind::Idle => p.status_ok,
+                SyncStateKind::Syncing => p.accent,
+                SyncStateKind::Paused | SyncStateKind::Unbound => p.text_secondary,
+                SyncStateKind::AuthRequired | SyncStateKind::Error => p.status_err,
+            };
+            let last_sync_str = wst
+                .last_synced_at_ms
+                .map(format_relative_time_zh)
+                .unwrap_or_else(|| "尚未完成".to_string());
+            let enabled = wst.enabled;
+
+            let hero_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .px(px(20.0))
+                .py(px(16.0))
+                .child(icon_tile(WeftleafIcon::Network, state_color))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rem(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(vault_name.to_string()),
+                                )
+                                .child(pill_badge("WebDAV", p.accent_soft, p.accent))
+                                .child(status_pill(wst.state.label_zh(), state_color)),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child(format!("上次同步：{last_sync_str}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("webdav-sync-now-btn")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .label(if busy { "同步中…" } else { "立即同步" })
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.trigger_webdav_sync_now(window, cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("webdav-sync-enabled-switch")
+                                .checked(enabled)
+                                .on_click(cx.listener(|view, checked, _, cx| {
+                                    view.toggle_webdav_sync_enabled(*checked, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+
+            let stats_row = div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .px(px(20.0))
+                .pb(px(14.0))
+                .child(stat_tile(
+                    "已追踪文件",
+                    format!("{}", wst.tracked_file_count),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "同步周期",
+                    format!("{} 秒", wst.sync_interval_secs),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "待处理冲突",
+                    format!("{}", wst.unresolved_recovery_count),
+                    if wst.unresolved_recovery_count > 0 {
+                        Some(p.status_warn)
+                    } else {
+                        None
+                    },
+                    p,
+                ))
+                .into_any_element();
+
+            let details_row = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(20.0))
+                .py(px(12.0))
+                .child(copyable_kv_row(
+                    "webdav-url-copy",
+                    "WebDAV 地址",
+                    wst.server_url.clone().unwrap_or_default(),
+                    mono.clone(),
+                    p,
+                    cx,
+                ))
+                .child(copyable_kv_row(
+                    "webdav-path-copy",
+                    "远端目录",
+                    wst.remote_path
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string()),
+                    mono.clone(),
+                    p,
+                    cx,
+                ))
+                .when_some(wst.last_error.clone(), |el, err| {
+                    el.child(banner(WeftleafIcon::TriangleAlert, err, p.status_err))
+                })
+                .into_any_element();
+
+            let unbind_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(20.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(ui_rem(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child("解除 WebDAV 同步绑定"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child("仅移除本机 WebDAV 绑定、基线与密码，绝不删除本地或远端笔记。"),
+                        ),
+                )
+                .child(if self.sync_ui.confirm_unbind_webdav {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("webdav-unbind-cancel")
+                                .ghost()
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.sync_ui.confirm_unbind_webdav = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("webdav-unbind-confirm")
+                                .danger()
+                                .small()
+                                .label("确认解绑")
+                                .loading(busy)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.confirm_unbind_webdav_sync(cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    Button::new("webdav-unbind-trigger")
+                        .outline()
+                        .small()
+                        .label("解除绑定…")
+                        .disabled(busy)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.sync_ui.confirm_unbind_webdav = true;
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .into_any_element();
+
+            return settings_section_card(
+                "WebDAV 双向同步状态",
+                Some("支持三方 Markdown 合并 · 冲突保留原扩展名副本"),
+                p,
+                vec![hero_row, stats_row, details_row, unbind_row],
+            )
+            .into_any_element();
+        }
 
         if let Some(st) = bound_status {
             let state_color = match st.state {
@@ -1128,7 +1777,138 @@ impl WeftleafApp {
             .into_any_element();
         }
 
-        // Unbound state: guided pairing steps + explicit privacy notice.
+        // Unbound state: choose between Self-Hosted Cloud Sync and WebDAV bi-directional sync.
+        let provider_switch_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(12.0))
+            .child(
+                div()
+                    .text_size(ui_rem(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .child("同步方式（同一笔记库二选一）"),
+            )
+            .child(
+                Segmented::new("sync-provider-mode", p)
+                    .compact()
+                    .item(
+                        "自托管服务",
+                        cx.listener(|view, _, _, cx| {
+                            view.sync_ui.use_webdav_tab = false;
+                            cx.notify();
+                        }),
+                    )
+                    .item(
+                        "WebDAV 双向同步",
+                        cx.listener(|view, _, _, cx| {
+                            view.sync_ui.use_webdav_tab = true;
+                            cx.notify();
+                        }),
+                    )
+                    .selected(Some(if use_webdav { 1 } else { 0 })),
+            )
+            .into_any_element();
+
+        if use_webdav {
+            let webdav_form = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .px(px(20.0))
+                .py(px(14.0))
+                .child(form_field(
+                    "WebDAV 服务器地址",
+                    "支持坚果云、Nextcloud、群晖、Alist 等标准 RFC 4918 服务",
+                    Input::new(&self.sync_ui.webdav_url_input).small(),
+                    p,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(div().flex_1().child(form_field(
+                            "用户名",
+                            "WebDAV 账号或邮箱",
+                            Input::new(&self.sync_ui.webdav_username_input).small(),
+                            p,
+                        )))
+                        .child(div().flex_1().child(form_field(
+                            "应用密码",
+                            "独立保存于本机配置目录",
+                            Input::new(&self.sync_ui.webdav_password_input).small(),
+                            p,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(div().flex_1().child(form_field(
+                            "远端同步目录",
+                            "例如 Weftleaf/Notes",
+                            Input::new(&self.sync_ui.webdav_remote_path_input).small(),
+                            p,
+                        )))
+                        .child(div().flex_1().child(form_field(
+                            "轮询间隔（秒）",
+                            "30–86400 秒，本地编辑自动防抖上行",
+                            Input::new(&self.sync_ui.webdav_interval_input).small(),
+                            p,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("webdav-test-conn-btn")
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .label("测试连接")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.test_webdav_sync_connection(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("webdav-configure-submit-btn")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .label(if busy { "连接中…" } else { "绑定并开启 WebDAV 同步" })
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.submit_configure_webdav_sync(window, cx);
+                                })),
+                        ),
+                )
+                .child(banner(
+                    WeftleafIcon::Eye,
+                    format!("目标本地库：{vault_name} · 双向同步跳过 .weftleaf/ 内部目录，Markdown 并发修改支持自动三方合并，冲突时保留原扩展名副本。"),
+                    p.text_secondary,
+                ))
+                .into_any_element();
+
+            return settings_section_card(
+                "连接同步服务",
+                Some("支持自托管服务与标准 WebDAV 双向同步"),
+                p,
+                vec![provider_switch_row, webdav_form],
+            )
+            .into_any_element();
+        }
+
+        // Unbound state (Self-Hosted): guided pairing steps + explicit privacy notice.
         let step_server = div()
             .flex()
             .flex_col()
@@ -1269,10 +2049,10 @@ impl WeftleafApp {
             .into_any_element();
 
         settings_section_card(
-            "配对自托管同步服务",
-            Some("三步完成，本地笔记始终保留"),
+            "连接同步服务",
+            Some("支持自托管服务与标准 WebDAV 双向同步"),
             p,
-            vec![step_server, step_form, step_submit],
+            vec![provider_switch_row, step_server, step_form, step_submit],
         )
         .into_any_element()
     }
@@ -1849,7 +2629,7 @@ impl WeftleafApp {
 }
 
 /// Tinted inline message box (errors, notices, privacy hints).
-fn banner(icon: WeftleafIcon, text: impl Into<SharedString>, color: Hsla) -> Div {
+pub(crate) fn banner(icon: WeftleafIcon, text: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .flex()
         .flex_row()
@@ -1873,7 +2653,7 @@ fn banner(icon: WeftleafIcon, text: impl Into<SharedString>, color: Hsla) -> Div
 }
 
 /// Rounded tinted square holding a section icon (status hero, empty states).
-fn icon_tile(icon: WeftleafIcon, color: Hsla) -> Div {
+pub(crate) fn icon_tile(icon: WeftleafIcon, color: Hsla) -> Div {
     div()
         .flex_none()
         .flex()
@@ -1887,7 +2667,7 @@ fn icon_tile(icon: WeftleafIcon, color: Hsla) -> Div {
 }
 
 /// Compact metric tile: small caption above a bold value.
-fn stat_tile(
+pub(crate) fn stat_tile(
     label: &'static str,
     value: impl Into<SharedString>,
     emphasis: Option<Hsla>,
@@ -2012,12 +2792,13 @@ fn pretty_json(text: &str) -> Option<String> {
     serde_json::to_string_pretty(&value).ok()
 }
 
-fn form_field(
+pub(crate) fn form_field(
     label: &'static str,
-    hint: &'static str,
+    hint: impl Into<SharedString>,
     input: impl IntoElement,
     p: WeftleafPalette,
 ) -> Div {
+    let hint_text: SharedString = hint.into();
     div()
         .flex()
         .flex_col()
@@ -2035,20 +2816,22 @@ fn form_field(
                         .text_color(p.text_primary)
                         .child(label),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(ui_rem(11.5))
-                        .text_color(p.text_secondary)
-                        .child(hint),
-                ),
+                .when(!hint_text.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_rem(11.5))
+                            .text_color(p.text_secondary)
+                            .child(hint_text),
+                    )
+                }),
         )
         .child(input)
 }
 
 /// Centered-left empty state with an icon tile, title and explanation.
-fn empty_state(
+pub(crate) fn empty_state(
     icon: WeftleafIcon,
     color: Hsla,
     title: &'static str,

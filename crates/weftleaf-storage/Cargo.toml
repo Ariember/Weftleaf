@@ -10,6 +10,7 @@ watcher = ["dep:notify"]
 
 [dependencies]
 blake3.workspace = true
+flate2.workspace = true
 notify = { workspace = true, optional = true }
 rusqlite.workspace = true
 serde.workspace = true

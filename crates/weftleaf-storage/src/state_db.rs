@@ -14,7 +14,7 @@ use weftleaf_core::{
 
 use crate::path_security::{canonicalize_vault_root, path_is_within_root};
 
-pub const STATE_SCHEMA_VERSION: u32 = 7;
+pub const STATE_SCHEMA_VERSION: u32 = 8;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -292,6 +292,46 @@ impl StateDb {
             return Ok(());
         }
 
+        tx.execute(
+            "DELETE FROM webdav_sync_entries WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM webdav_sync_bindings WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM backup_records WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM backup_configs WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_transfers WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_objects WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_bindings WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
         tx.execute(
             "DELETE FROM document_snapshots WHERE vault_id = ?1",
             params![&vid],
@@ -1919,6 +1959,83 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
 
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (7, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
+    if current < 8 {
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE webdav_sync_bindings (
+                vault_id TEXT PRIMARY KEY REFERENCES vaults(vault_id),
+                server_url TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                remote_path TEXT NOT NULL DEFAULT '',
+                sync_interval_secs INTEGER NOT NULL DEFAULT 300,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_synced_at_ms INTEGER,
+                last_error TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE webdav_sync_entries (
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                relative_path TEXT NOT NULL,
+                path_fold_key TEXT NOT NULL,
+                last_local_hash TEXT,
+                last_local_size INTEGER,
+                last_remote_etag TEXT,
+                last_remote_modified TEXT,
+                last_remote_size INTEGER,
+                ancestor_blob_id TEXT,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (vault_id, relative_path)
+            );
+
+            CREATE TABLE backup_configs (
+                vault_id TEXT PRIMARY KEY REFERENCES vaults(vault_id),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                target_kind TEXT NOT NULL DEFAULT 'local',
+                local_dir TEXT NOT NULL DEFAULT '',
+                include_attachments INTEGER NOT NULL DEFAULT 1,
+                interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                max_retention INTEGER NOT NULL DEFAULT 10,
+                webdav_url TEXT,
+                webdav_username TEXT,
+                webdav_remote_path TEXT,
+                last_backup_at_ms INTEGER,
+                last_error TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE backup_records (
+                backup_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                vault_name TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                location TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                storage_path TEXT NOT NULL,
+                archive_size_bytes INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                markdown_count INTEGER NOT NULL,
+                canvas_count INTEGER NOT NULL,
+                attachment_count INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX idx_webdav_sync_entries_fold
+                ON webdav_sync_entries(vault_id, path_fold_key);
+            CREATE INDEX idx_backup_records_vault_loc
+                ON backup_records(vault_id, location, created_at_ms DESC);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (8, ?1)",
             params![now_unix_ms()],
         )
         .map_err(map_sql_err)?;

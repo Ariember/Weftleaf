@@ -8511,6 +8511,7 @@ name = "weftleaf-storage"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "flate2",
  "notify",
  "rusqlite",
  "serde",
@@ -8532,6 +8533,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "reqwest",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "similar",

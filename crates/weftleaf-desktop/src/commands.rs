@@ -106,6 +106,8 @@ actions!(
         OpenAiMemoryBindings,
         OpenCloudSyncSettings,
         TriggerCloudSync,
+        OpenBackupSettings,
+        CreateBackupNow,
         OpenShortcutsSettings,
         TriggerIndexScan,
         RebuildIndex,
@@ -875,18 +877,34 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
     shortcut_cmd!(
         "open_cloud_sync_settings",
         VaultAndSystem,
-        "打开云同步与冲突恢复中心",
-        "cloud sync pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
+        "打开云同步、WebDAV 与冲突恢复中心",
+        "cloud sync webdav pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
         &[],
         OpenCloudSyncSettings
     ),
     shortcut_cmd!(
         "trigger_cloud_sync",
         VaultAndSystem,
-        "立即同步当前笔记库",
-        "cloud sync now push pull 立即 同步 云同步",
+        "立即同步当前笔记库（云同步 / WebDAV）",
+        "cloud sync webdav now push pull 立即 同步 云同步",
         &[],
         TriggerCloudSync
+    ),
+    shortcut_cmd!(
+        "open_backup_settings",
+        VaultAndSystem,
+        "打开备份与恢复设置",
+        "backup restore zip webdav schedule retention 备份 恢复 定时 轮转 压缩包",
+        &[],
+        OpenBackupSettings
+    ),
+    shortcut_cmd!(
+        "create_backup_now",
+        VaultAndSystem,
+        "立即备份当前笔记库",
+        "backup now zip export snapshot webdav 立即 备份 导出 快照",
+        &[],
+        CreateBackupNow
     ),
     shortcut_cmd!(
         "open_shortcuts_settings",

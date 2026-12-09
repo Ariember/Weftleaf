@@ -816,6 +816,7 @@ impl WeftleafApp {
                 SettingsSection::Editor => self.render_settings_editor(p, cx),
                 SettingsSection::FilesAndLinks => self.render_settings_files_and_links(p, cx),
                 SettingsSection::CloudSync => self.render_settings_cloud_sync(p, cx),
+                SettingsSection::Backup => self.render_settings_backup(p, cx),
                 SettingsSection::AiAndMemory => self.render_settings_ai_and_memory(p, cx),
                 SettingsSection::Shortcuts => self.render_settings_shortcuts(p, cx),
             };
@@ -1171,6 +1172,9 @@ impl WeftleafApp {
                         SettingsSection::CloudSync => {
                             view.refresh_cloud_sync_panel(cx);
                         }
+                        SettingsSection::Backup => {
+                            view.refresh_backup_panel(window, cx);
+                        }
                         SettingsSection::AiAndMemory => {
                             view.refresh_known_vaults(window, cx);
                             view.refresh_ai_bindings_data(cx);
@@ -1218,6 +1222,13 @@ impl WeftleafApp {
                     sec == SettingsSection::CloudSync
                         && (self.unresolved_recoveries > 0
                             || self.sync_ui.status.as_ref().is_some_and(|st| {
+                                matches!(
+                                    st.state,
+                                    weftleaf_core::SyncStateKind::Error
+                                        | weftleaf_core::SyncStateKind::AuthRequired
+                                )
+                            })
+                            || self.sync_ui.webdav_status.as_ref().is_some_and(|st| {
                                 matches!(
                                     st.state,
                                     weftleaf_core::SyncStateKind::Error
@@ -4465,6 +4476,7 @@ fn section_icon(sec: SettingsSection) -> WeftleafIcon {
         SettingsSection::Editor => WeftleafIcon::PenLine,
         SettingsSection::FilesAndLinks => WeftleafIcon::FolderCog,
         SettingsSection::CloudSync => WeftleafIcon::Network,
+        SettingsSection::Backup => WeftleafIcon::Archive,
         SettingsSection::AiAndMemory => WeftleafIcon::SquareTerminal,
         SettingsSection::Shortcuts => WeftleafIcon::Command,
     }
@@ -4932,7 +4944,7 @@ mod tests {
             }
             prev_offset = Some(offset);
         }
-        assert_eq!(SettingsSection::ALL.len(), 8);
+        assert_eq!(SettingsSection::ALL.len(), 9);
         assert_eq!(SettingsSection::default(), SettingsSection::Appearance);
         assert_eq!(SettingsSection::CloudSync.status_badge(), Some("Beta"));
         assert_eq!(SettingsSection::AiAndMemory.status_badge(), Some("开发中"));

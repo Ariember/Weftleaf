@@ -21,6 +21,7 @@ pub mod text;
 pub mod tokenizer;
 pub mod update;
 pub mod vault;
+pub mod webdav_backup;
 
 pub use canvas::{
     CANVAS_DEFAULT_FILENAME, CanvasColorPreset, CanvasDocument, CanvasEdge, CanvasNode,
@@ -148,4 +149,17 @@ pub use vault::{
     MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MemoryScope,
     SkippedImportEntry, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR,
     VaultKind, VaultManifest, VaultStatus, VaultSummary, validate_vault_kind_and_scope,
+};
+pub use webdav_backup::{
+    BACKUP_INTERVAL_MINUTES_DEFAULT, BACKUP_INTERVAL_MINUTES_MAX, BACKUP_INTERVAL_MINUTES_MIN,
+    BACKUP_MAX_RETENTION_DEFAULT, BACKUP_MAX_RETENTION_MAX, BACKUP_MAX_RETENTION_MIN,
+    BackupConfig, BackupLocation, BackupRecord, BackupRestoreMode, BackupTargetKind,
+    BackupTriggerKind, ConfigureBackupRequest, CreateBackupRequest, CreateBackupResponse,
+    DeleteBackupRequest, DeleteBackupResponse, ListBackupsRequest, ListBackupsResponse,
+    RestoreBackupRequest, RestoreBackupResponse, WEBDAV_SYNC_INTERVAL_SECS_DEFAULT,
+    WEBDAV_SYNC_INTERVAL_SECS_MAX, WEBDAV_SYNC_INTERVAL_SECS_MIN, WebDavCredentialScope,
+    WebDavSyncConfigureRequest, WebDavSyncSetEnabledRequest, WebDavSyncStatus,
+    WebDavSyncTriggerReport, WebDavSyncUnbindRequest, WebDavTestConnectionRequest,
+    WebDavTestConnectionResponse, clamp_backup_interval_minutes, clamp_backup_max_retention,
+    clamp_webdav_sync_interval_secs, normalize_webdav_remote_path, normalize_webdav_url,
 };

@@ -536,6 +536,20 @@ mod tests {
             profile.clone(),
             Some(Arc::clone(&coordinator)),
             None,
+            shutdown_rx.clone(),
+            Arc::clone(&activity_notify),
+        );
+        let webdav = crate::webdav_worker::WebDavSyncCoordinator::start(
+            Arc::clone(&storage),
+            profile.clone(),
+            Some(Arc::clone(&coordinator)),
+            shutdown_rx.clone(),
+            Arc::clone(&activity_notify),
+        );
+        let backup = crate::backup_worker::BackupCoordinator::start(
+            Arc::clone(&storage),
+            profile.clone(),
+            Some(Arc::clone(&coordinator)),
             shutdown_rx,
             Arc::clone(&activity_notify),
         );
@@ -547,6 +561,8 @@ mod tests {
             memory,
             Some(coordinator),
             sync,
+            webdav,
+            backup,
             None,
             0,
             false,
@@ -741,6 +757,20 @@ mod tests {
             shutdown_rx.clone(),
             Arc::clone(&activity_notify),
         );
+        let webdav = crate::webdav_worker::WebDavSyncCoordinator::start(
+            Arc::clone(&storage),
+            profile.clone(),
+            Some(Arc::clone(&coordinator)),
+            shutdown_rx.clone(),
+            Arc::clone(&activity_notify),
+        );
+        let backup = crate::backup_worker::BackupCoordinator::start(
+            Arc::clone(&storage),
+            profile.clone(),
+            Some(Arc::clone(&coordinator)),
+            shutdown_rx.clone(),
+            Arc::clone(&activity_notify),
+        );
         let storage_port: Arc<dyn weftleaf_core::VaultStoragePort> = storage.clone();
         let state = Arc::new(DaemonState::new(
             profile,
@@ -749,6 +779,8 @@ mod tests {
             memory,
             Some(coordinator),
             sync,
+            webdav,
+            backup,
             None,
             0,
             false,

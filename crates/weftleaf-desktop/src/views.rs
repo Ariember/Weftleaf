@@ -39,7 +39,8 @@ use crate::canvas_state::CanvasSession;
 use crate::canvas_view::CanvasUiState;
 use crate::commands::{
     AddNoteProperty, CheckForUpdates, CloseAllTabs, CloseOtherTabs, CloseOverlay, CloseSplitPane,
-    CloseTab, CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CycleTheme,
+    CloseTab, CloseTabsToRight, CommandPalette, CopyRelativePath, CopyWikilink, CreateBackupNow,
+    CycleTheme,
     DecreaseFontSize, DuplicateActiveNote, DuplicateTab, ExportPdf, FocusNextPane,
     FocusSidebarFilter, GlobalSearch, IncreaseFontSize, InsertBlockquote, InsertBold,
     InsertBulletList, InsertCodeBlock, InsertHeading1, InsertHeading2, InsertHeading3,
@@ -48,7 +49,8 @@ use crate::commands::{
     InspectorTabOutgoingLinks, InspectorTabOutline, InspectorTabProperties, InspectorTabTags,
     LocateActiveHeading, ManageVaults, ModePreview, ModeReading, ModeSource, NavigateBack,
     NavigateForward, NewCanvas, NewDocument, NewTab, NextTab, OpenAiMemoryBindings,
-    OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings, OpenShortcutsSettings,
+    OpenBackupSettings, OpenCloudSyncSettings, OpenInNewWindow, OpenQuickCapture, OpenSettings,
+    OpenShortcutsSettings,
     OpenVaultDialog, OpenWithSystem, PrevTab, QuickOpen, QuitAll, RebuildIndex, RefreshDaemon,
     RefreshFileTree, ReloadActiveTab, ResetFontSize, RevealInExplorer, RevealInSidebar,
     SaveDocument, SidebarTabFavorites, SidebarTabFiles, SplitDown, SplitRight, SwitchDomainMemory,
@@ -79,6 +81,7 @@ use crate::settings_panel::SettingsViewState;
 use crate::sidebar_import::SidebarDropHover;
 use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitId, SplitLayout, WindowRegistry};
 use crate::split_panes_ui::TOP_TAB_BAR_HEIGHT;
+use crate::backup_ui::BackupUiState;
 use crate::sync_ui::CloudSyncUiState;
 use crate::tabs::{DefaultNavPlan, TabManager, TabTarget};
 use crate::tabs_ui::{build_note_copy_path, build_wikilink_text};
@@ -179,6 +182,7 @@ pub struct WeftleafApp {
     pub(crate) memory_gov: MemoryGovernanceState,
     pub(crate) ai_bindings: AiBindingsState,
     pub(crate) sync_ui: CloudSyncUiState,
+    pub(crate) backup_ui: BackupUiState,
     pub(crate) quick_capture: QuickCaptureUiState,
     pub(crate) vault: Option<VaultSummary>,
     pub(crate) known_vaults: Vec<VaultSummary>,
@@ -284,6 +288,7 @@ pub struct WeftleafApp {
     pub(crate) latest_memory_seq: u64,
     pub(crate) latest_ai_bindings_seq: u64,
     pub(crate) latest_sync_seq: u64,
+    pub(crate) latest_backup_seq: u64,
     pub(crate) latest_inbox_seq: u64,
     pub(crate) latest_doc_ops_seq: u64,
 
@@ -318,6 +323,7 @@ pub struct WeftleafApp {
     pub(crate) _ai_bindings_task: Option<Task<()>>,
     pub(crate) _sync_task: Option<Task<()>>,
     pub(crate) _sync_status_task: Option<Task<()>>,
+    pub(crate) _backup_task: Option<Task<()>>,
     pub(crate) _inbox_list_task: Option<Task<()>>,
     pub(crate) _inbox_submit_task: Option<Task<()>>,
     pub(crate) _inbox_paste_task: Option<Task<()>>,
@@ -730,6 +736,7 @@ impl WeftleafApp {
         let memory_gov = MemoryGovernanceState::new(window, cx);
         let ai_bindings = AiBindingsState::new(window, cx);
         let sync_ui = CloudSyncUiState::new(window, cx);
+        let backup_ui = BackupUiState::new(window, cx);
         let quick_capture = QuickCaptureUiState::new(window, cx);
         let open_settings_on_start = startup.open_settings;
         let open_quick_capture_on_start = startup.open_quick_capture;
@@ -784,6 +791,7 @@ impl WeftleafApp {
             memory_gov,
             ai_bindings,
             sync_ui,
+            backup_ui,
             quick_capture,
             known_vaults: Vec::new(),
             known_vaults_loading: false,
@@ -880,6 +888,7 @@ impl WeftleafApp {
             latest_memory_seq: 0,
             latest_ai_bindings_seq: 0,
             latest_sync_seq: 0,
+            latest_backup_seq: 0,
             latest_inbox_seq: 0,
             latest_doc_ops_seq: 0,
             _graph_task: None,
@@ -910,6 +919,7 @@ impl WeftleafApp {
             _ai_bindings_task: None,
             _sync_task: None,
             _sync_status_task: None,
+            _backup_task: None,
             _inbox_list_task: None,
             _inbox_submit_task: None,
             _inbox_paste_task: None,
@@ -1737,6 +1747,7 @@ impl WeftleafApp {
     pub(crate) fn clear_active_vault_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.vault = None;
         self.sync_ui.clear_for_vault_switch();
+        self.backup_ui.clear_for_vault_switch();
         self.current_dir.clear();
         self.file_tree.reset();
         self._tree_tasks.clear();
@@ -1789,6 +1800,7 @@ impl WeftleafApp {
                         };
                         view.memory_gov.clear();
                         view.sync_ui.clear_for_vault_switch();
+                        view.backup_ui.clear_for_vault_switch();
                         view.quick_capture.clear_for_vault_switch();
                         if !view.is_popout {
                             view.user_config.last_vault_path = Some(vault.root_path.clone());
@@ -7024,7 +7036,13 @@ impl Render for WeftleafApp {
                 view.open_settings_cloud_sync(window, cx);
             }))
             .on_action(cx.listener(|view, _: &TriggerCloudSync, window, cx| {
-                view.trigger_cloud_sync_now(window, cx);
+                view.trigger_active_sync_now(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &OpenBackupSettings, window, cx| {
+                view.open_settings_backup(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CreateBackupNow, window, cx| {
+                view.trigger_backup_now(window, cx);
             }))
             .on_action(cx.listener(|view, _: &OpenShortcutsSettings, window, cx| {
                 view.open_settings_shortcuts(window, cx);

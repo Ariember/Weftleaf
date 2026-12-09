@@ -1,31 +1,35 @@
 use serde::{Deserialize, Serialize};
 use weftleaf_core::{
     ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
-    AttachmentGovernanceSort, BacklinkEntry, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
-    ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
-    CreateAiClientRequest, CreateDocumentRequest, CreateDocumentSnapshotRequest,
-    CreateVaultRequest, CreatedAiClient, DaemonInstanceId, DaemonStatus, DeleteDocumentRequest,
+    AttachmentGovernanceSort, BacklinkEntry, BackupConfig, CaptureQuickNoteRequest,
+    CaptureQuickNoteResponse, ClearSyncCacheResponse, ClientId, ConfigLoadOutcome,
+    ConfigureBackupRequest, ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest,
+    CreateBackupRequest, CreateBackupResponse, CreateDocumentRequest,
+    CreateDocumentSnapshotRequest, CreateVaultRequest, CreatedAiClient, DaemonInstanceId,
+    DaemonStatus, DeleteBackupRequest, DeleteBackupResponse, DeleteDocumentRequest,
     DeleteDocumentResponse, DesktopUiIntent, DiagnosticsReport, DirectoryListing,
     DocumentExternalState, DocumentHistoryResponse, DocumentSnapshotDetail,
     DocumentSnapshotSummary, EnsureMemoryPartitionRequest, ForgetMemoryRequest,
     ForgetMemoryResponse, HealthInfo, ImportFilesRequest, ImportFilesResponse, IndexRebuildReport,
-    IndexStatus, ListInboxNotesRequest, ListInboxNotesResponse, ListMemoriesRequest,
-    ListMemoriesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
-    MemoryScope, MemoryStorageStatus, MergeDocumentsRequest, MergeDocumentsResponse,
-    MoveDocumentRequest, MoveDocumentResponse, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
-    ReadMemoryRequest, ReadMemoryResponse, RecoveryDraftRequest, RecoveryDraftSummary,
-    RelocateProjectRequest, RememberRequest, RememberResponse, RenameDocumentRequest,
-    RenameDocumentResponse, RequestId, ResolveLinkRequest, ResolveSessionProjectRequest,
-    ResolvedLink, RestoreDocumentSnapshotRequest, RestoreDocumentSnapshotResponse,
-    RollbackMemoryRequest, RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest,
-    SaveLocalImageRequest, SavedLocalImage, SearchNotesRequest, SearchNotesResponse,
-    SessionProjectContext, SetMemoryProtectedRequest, SnapshotId, SourceId, SourceRevision,
-    SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest, SyncTriggerReport,
-    SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse, UpdateMemoryRequest,
-    UpdateMemoryResponse, UserConfig, VaultGraph, VaultGraphRequest, VaultId, VaultKind,
-    VaultSummary,
+    IndexStatus, ListBackupsRequest, ListBackupsResponse, ListInboxNotesRequest,
+    ListInboxNotesResponse, ListMemoriesRequest, ListMemoriesResponse, ListMemoryEntriesRequest,
+    LocalImageAsset, LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry,
+    MemoryEntryDetail, MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus,
+    MergeDocumentsRequest, MergeDocumentsResponse, MoveDocumentRequest, MoveDocumentResponse,
+    MoveMemoryRequest, MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview,
+    ProjectSummary, QuickOpenItem, QuickOpenRequest, ReadMemoryRequest, ReadMemoryResponse,
+    RecoveryDraftRequest, RecoveryDraftSummary, RelocateProjectRequest, RememberRequest,
+    RememberResponse, RenameDocumentRequest, RenameDocumentResponse, RequestId, ResolveLinkRequest,
+    ResolveSessionProjectRequest, ResolvedLink, RestoreBackupRequest, RestoreBackupResponse,
+    RestoreDocumentSnapshotRequest, RestoreDocumentSnapshotResponse, RollbackMemoryRequest,
+    RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
+    SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SessionProjectContext,
+    SetMemoryProtectedRequest, SnapshotId, SourceId, SourceRevision, SyncBindingStatus,
+    SyncPairingRequest, SyncSetEnabledRequest, SyncTriggerReport, SyncUnbindRequest, TagSummary,
+    UndoMemoryActivityResponse, UpdateMemoryRequest, UpdateMemoryResponse, UserConfig, VaultGraph,
+    VaultGraphRequest, VaultId, VaultKind, VaultSummary, WebDavSyncConfigureRequest,
+    WebDavSyncSetEnabledRequest, WebDavSyncStatus, WebDavSyncTriggerReport,
+    WebDavSyncUnbindRequest, WebDavTestConnectionRequest, WebDavTestConnectionResponse,
 };
 
 use crate::PROTOCOL_MAJOR_VERSION;
@@ -54,6 +58,8 @@ pub const CAPABILITY_TRAY_LIFECYCLE: &str = "tray_lifecycle";
 pub const CAPABILITY_SYNC: &str = "sync";
 pub const CAPABILITY_SYNC_WATCH: &str = "sync_watch";
 pub const CAPABILITY_INBOX: &str = "inbox";
+pub const CAPABILITY_WEBDAV_SYNC: &str = "webdav_sync";
+pub const CAPABILITY_BACKUP: &str = "backup";
 
 /// Complete capability set advertised by a current `weftleafd` build.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -81,6 +87,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAPABILITY_SYNC,
     CAPABILITY_SYNC_WATCH,
     CAPABILITY_INBOX,
+    CAPABILITY_WEBDAV_SYNC,
+    CAPABILITY_BACKUP,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +323,26 @@ pub enum ServiceRequest {
     ClearSyncCache {
         vault_id: VaultId,
     },
+    // WebDAV bi-directional sync (DesktopAdmin only)
+    TestWebDavConnection(WebDavTestConnectionRequest),
+    GetWebDavSyncStatus {
+        vault_id: VaultId,
+    },
+    ConfigureWebDavSync(WebDavSyncConfigureRequest),
+    SetWebDavSyncEnabled(WebDavSyncSetEnabledRequest),
+    TriggerWebDavSyncNow {
+        vault_id: VaultId,
+    },
+    UnbindWebDavSync(WebDavSyncUnbindRequest),
+    // Local & WebDAV backup, rotation, and safe restore (DesktopAdmin only)
+    GetBackupConfig {
+        vault_id: VaultId,
+    },
+    ConfigureBackup(ConfigureBackupRequest),
+    CreateBackupNow(CreateBackupRequest),
+    ListBackups(ListBackupsRequest),
+    DeleteBackup(DeleteBackupRequest),
+    RestoreBackup(RestoreBackupRequest),
 }
 
 impl ServiceRequest {
@@ -412,6 +440,18 @@ impl ServiceRequest {
             | Self::InspectAttachmentGovernance { .. }
             | Self::ClearSyncCache { .. } => CAPABILITY_SYNC,
             Self::WaitForSyncChange { .. } => CAPABILITY_SYNC_WATCH,
+            Self::TestWebDavConnection(_)
+            | Self::GetWebDavSyncStatus { .. }
+            | Self::ConfigureWebDavSync(_)
+            | Self::SetWebDavSyncEnabled(_)
+            | Self::TriggerWebDavSyncNow { .. }
+            | Self::UnbindWebDavSync(_) => CAPABILITY_WEBDAV_SYNC,
+            Self::GetBackupConfig { .. }
+            | Self::ConfigureBackup(_)
+            | Self::CreateBackupNow(_)
+            | Self::ListBackups(_)
+            | Self::DeleteBackup(_)
+            | Self::RestoreBackup(_) => CAPABILITY_BACKUP,
         }
     }
 }
@@ -499,6 +539,17 @@ pub enum ServiceResponse {
     SyncVaultUnbound { vault_id: VaultId },
     AttachmentGovernanceLoaded(Box<AttachmentGovernanceReport>),
     SyncCacheCleared(ClearSyncCacheResponse),
+    // WebDAV bi-directional sync responses
+    WebDavConnectionTested(WebDavTestConnectionResponse),
+    WebDavSyncStatusLoaded(Box<WebDavSyncStatus>),
+    WebDavSyncTriggered(Box<WebDavSyncTriggerReport>),
+    WebDavSyncUnbound { vault_id: VaultId },
+    // Backup & restore responses
+    BackupConfigLoaded(Box<BackupConfig>),
+    BackupCreated(Box<CreateBackupResponse>),
+    BackupsListed(Box<ListBackupsResponse>),
+    BackupDeleted(DeleteBackupResponse),
+    BackupRestored(Box<RestoreBackupResponse>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -643,6 +694,19 @@ mod tests {
             ServiceRequest::ClearSyncCache {
                 vault_id: VaultId::new(),
             },
+            ServiceRequest::GetWebDavSyncStatus {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::TriggerWebDavSyncNow {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::GetBackupConfig {
+                vault_id: VaultId::new(),
+            },
+            ServiceRequest::ListBackups(ListBackupsRequest {
+                vault_id: VaultId::new(),
+                include_webdav: false,
+            }),
         ];
         for req in &denied {
             assert!(!req.is_allowed_for_ai_client());

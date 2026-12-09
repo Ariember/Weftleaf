@@ -81,6 +81,8 @@ pub enum PaletteCommandId {
     OpenAiMemoryBindings,
     OpenCloudSyncSettings,
     TriggerCloudSync,
+    OpenBackupSettings,
+    CreateBackupNow,
     CheckForUpdates,
     TriggerIndexScan,
     RebuildIndex,
@@ -291,14 +293,26 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     PaletteCommandEntry {
         id: PaletteCommandId::OpenCloudSyncSettings,
         shortcut_id: "open_cloud_sync_settings",
-        label: "打开云同步、冲突恢复中心与附件治理",
-        keywords: "cloud sync pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
+        label: "打开云同步、WebDAV 与冲突恢复中心",
+        keywords: "cloud sync webdav pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::TriggerCloudSync,
         shortcut_id: "trigger_cloud_sync",
-        label: "立即云同步当前笔记库",
-        keywords: "cloud sync now push pull 立即 同步 云同步",
+        label: "立即同步当前笔记库（云同步 / WebDAV）",
+        keywords: "cloud sync webdav now push pull 立即 同步 云同步",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::OpenBackupSettings,
+        shortcut_id: "open_backup_settings",
+        label: "打开备份与恢复设置",
+        keywords: "backup restore zip webdav schedule retention 备份 恢复 定时 轮转 压缩包",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CreateBackupNow,
+        shortcut_id: "create_backup_now",
+        label: "立即备份当前笔记库",
+        keywords: "backup now zip export snapshot webdav 立即 备份 导出 快照",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CheckForUpdates,
@@ -415,7 +429,9 @@ impl WeftleafApp {
             PaletteCommandId::OpenShortcutsSettings => self.open_settings_shortcuts(window, cx),
             PaletteCommandId::OpenAiMemoryBindings => self.open_settings_ai_bindings(window, cx),
             PaletteCommandId::OpenCloudSyncSettings => self.open_settings_cloud_sync(window, cx),
-            PaletteCommandId::TriggerCloudSync => self.trigger_cloud_sync_now(window, cx),
+            PaletteCommandId::TriggerCloudSync => self.trigger_active_sync_now(window, cx),
+            PaletteCommandId::OpenBackupSettings => self.open_settings_backup(window, cx),
+            PaletteCommandId::CreateBackupNow => self.trigger_backup_now(window, cx),
             PaletteCommandId::CheckForUpdates => {
                 self.open_settings_about_updates(window, cx);
                 self.check_for_updates(true, window, cx);

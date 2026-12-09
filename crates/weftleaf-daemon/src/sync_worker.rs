@@ -485,6 +485,17 @@ impl SyncCoordinator {
                 "一期云同步仅支持普通笔记库（Notes），AI 记忆库暂不支持云同步",
             ));
         }
+        if self
+            .storage
+            .state_db()
+            .get_webdav_sync_binding(req.vault_id)?
+            .is_some()
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                "当前笔记库已绑定 WebDAV 双向同步，请先解绑后再配对自托管云同步服务",
+            ));
+        }
 
         let (server_url, pairing_code, expected_server_id) = parse_pairing_input(&req)?;
         let device_name = req

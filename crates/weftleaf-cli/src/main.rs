@@ -2,6 +2,7 @@ mod inbox_cmd;
 mod mcp_bridge;
 mod memory_cmd;
 mod sync_cmd;
+mod webdav_backup_cmd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,6 +20,7 @@ use crate::inbox_cmd::InboxCommands;
 use crate::mcp_bridge::McpCommands;
 use crate::memory_cmd::{AgentCommands, ClientCommands, MemoryCommands, VaultCommands};
 use crate::sync_cmd::SyncCommands;
+use crate::webdav_backup_cmd::{BackupCommands, WebDavCommands};
 
 #[derive(Debug, Parser)]
 #[command(name = "weftleaf-cli", version, about = "Weftleaf command-line client")]
@@ -129,6 +131,16 @@ enum Commands {
         #[command(subcommand)]
         action: InboxCommands,
     },
+    /// Configure and run WebDAV bi-directional vault sync via weftleafd.
+    Webdav {
+        #[command(subcommand)]
+        action: WebDavCommands,
+    },
+    /// Create, schedule, list, delete, and safely restore local or WebDAV vault backups via weftleafd.
+    Backup {
+        #[command(subcommand)]
+        action: BackupCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,6 +235,12 @@ fn main() -> ExitCode {
             Commands::Mcp { action } => mcp_bridge::run_mcp_cmd(&profile, action).await,
             Commands::Sync { action } => sync_cmd::run_sync_cmd(&profile, action).await,
             Commands::Inbox { action } => inbox_cmd::run_inbox_cmd(&profile, action).await,
+            Commands::Webdav { action } => {
+                webdav_backup_cmd::run_webdav_cmd(&profile, action).await
+            }
+            Commands::Backup { action } => {
+                webdav_backup_cmd::run_backup_cmd(&profile, action).await
+            }
         }
     })
 }

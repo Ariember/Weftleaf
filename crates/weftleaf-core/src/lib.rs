@@ -5,6 +5,7 @@ pub mod config;
 pub mod document;
 pub mod error;
 pub mod file_preview;
+pub mod frontmatter;
 pub mod index;
 #[cfg(feature = "markdown-parser")]
 pub mod markdown;
@@ -20,6 +21,7 @@ pub mod text;
 pub mod tokenizer;
 pub mod update;
 pub mod vault;
+pub mod webdav_backup;
 
 pub use canvas::{
     CANVAS_DEFAULT_FILENAME, CanvasColorPreset, CanvasDocument, CanvasEdge, CanvasNode,
@@ -40,10 +42,15 @@ pub use config::{
     UserConfig, normalize_favorite_relative_path,
 };
 pub use document::{
-    ApplyRemoteBytesOutcome, CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse,
-    DocumentExternalState, DocumentReadMode, DocumentWriteOptions, OpenedDocument,
-    RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind, RenameDocumentRequest,
-    RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest, validate_user_file_stem,
+    ApplyRemoteBytesOutcome, CreateDocumentRequest, CreateDocumentSnapshotRequest,
+    DOCUMENT_AUTO_SNAPSHOT_MIN_INTERVAL_MS, DeleteDocumentRequest, DeleteDocumentResponse,
+    DocumentExternalState, DocumentHistoryResponse, DocumentReadMode, DocumentSnapshotDetail,
+    DocumentSnapshotSummary, DocumentWriteOptions, MAX_DOCUMENT_SNAPSHOTS_PER_SOURCE,
+    MergeDocumentsRequest, MergeDocumentsResponse, MoveDocumentRequest, MoveDocumentResponse,
+    OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary, RecoveryKind,
+    RenameDocumentRequest, RenameDocumentResponse, RestoreDocumentSnapshotRequest,
+    RestoreDocumentSnapshotResponse, SaveDocumentOutcome, SaveDocumentRequest,
+    validate_relative_folder_path, validate_user_file_stem,
 };
 pub use error::{CoreError, ErrorCode};
 pub use file_preview::{
@@ -57,6 +64,12 @@ pub use file_preview::{
     is_image_path, is_markdown_path, language_label_for_path, mime_hint_for_path,
     parse_delimited_table, parse_zip_central_directory, parse_zip_eocd, truncate_preview_text,
     validate_image_dimensions,
+};
+pub use frontmatter::{
+    ExistingFrontmatterProperty, ExistingPropertyAction, ExistingPropertyShape, FrontmatterEdit,
+    MAX_PROPERTY_KEY_CHARS, NotePropertyValue, find_existing_frontmatter_property,
+    format_property_yaml_preview, format_yaml_text_scalar, parse_property_list_input,
+    plan_upsert_frontmatter_property, validate_property_key, validate_property_number,
 };
 pub use index::{
     BacklinkEntry, DEFAULT_GRAPH_MAX_NODES, DEFAULT_QUICK_OPEN_LIMIT, DEFAULT_SEARCH_LIMIT,
@@ -83,13 +96,14 @@ pub use memory::{
     ProjectResolutionSource, ProjectSummary, ReadMemoryRequest, ReadMemoryResponse,
     RelocateProjectRequest, RememberRequest, RememberResponse, ResolveSessionProjectRequest,
     RollbackMemoryRequest, RollbackMemoryResponse, SessionProjectContext,
-    SetMemoryProtectedRequest, SimilarMemoryHint, UndoMemoryActivityResponse, UpdateMemoryRequest,
-    UpdateMemoryResponse, WEFTLEAF_MCP_INSTRUCTIONS, WEFTLEAF_USER_PROMPT_HINT, compute_rev_token,
-    detect_high_confidence_secret, effective_description, extract_memory_body,
-    extract_memory_header, format_client_mcp_snippet, generate_memory_partition_dir_name,
-    generate_memory_partition_slug, generate_memory_slug, generate_short_memory_id,
-    is_valid_short_memory_id, normalize_client_slug, normalize_one_line, normalize_tag,
-    normalize_tags, patch_memory_markdown, render_memory_markdown, truncate_chars,
+    SetMemoryProtectedRequest, SimilarMemoryHint, StandardMcpServerConfig,
+    UndoMemoryActivityResponse, UpdateMemoryRequest, UpdateMemoryResponse,
+    WEFTLEAF_MCP_INSTRUCTIONS, WEFTLEAF_USER_PROMPT_HINT, build_standard_mcp_config,
+    compute_rev_token, detect_high_confidence_secret, effective_description, extract_memory_body,
+    extract_memory_header, format_client_mcp_snippet, format_standard_mcp_json,
+    generate_memory_partition_dir_name, generate_memory_partition_slug, generate_memory_slug,
+    generate_short_memory_id, is_valid_short_memory_id, normalize_client_slug, normalize_one_line,
+    normalize_tag, normalize_tags, patch_memory_markdown, render_memory_markdown, truncate_chars,
 };
 pub use model::{
     ActivityId, BufferRevision, ClientId, DaemonInstanceId, IndexState, LineEnding, MemoryId,
@@ -135,4 +149,17 @@ pub use vault::{
     MAX_IMPORT_SOURCES, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_FILES, MemoryScope,
     SkippedImportEntry, VAULT_MANIFEST_FILE, VAULT_MANIFEST_SCHEMA_VERSION, VAULT_MARKER_DIR,
     VaultKind, VaultManifest, VaultStatus, VaultSummary, validate_vault_kind_and_scope,
+};
+pub use webdav_backup::{
+    BACKUP_INTERVAL_MINUTES_DEFAULT, BACKUP_INTERVAL_MINUTES_MAX, BACKUP_INTERVAL_MINUTES_MIN,
+    BACKUP_MAX_RETENTION_DEFAULT, BACKUP_MAX_RETENTION_MAX, BACKUP_MAX_RETENTION_MIN,
+    BackupConfig, BackupLocation, BackupRecord, BackupRestoreMode, BackupTargetKind,
+    BackupTriggerKind, ConfigureBackupRequest, CreateBackupRequest, CreateBackupResponse,
+    DeleteBackupRequest, DeleteBackupResponse, ListBackupsRequest, ListBackupsResponse,
+    RestoreBackupRequest, RestoreBackupResponse, WEBDAV_SYNC_INTERVAL_SECS_DEFAULT,
+    WEBDAV_SYNC_INTERVAL_SECS_MAX, WEBDAV_SYNC_INTERVAL_SECS_MIN, WebDavCredentialScope,
+    WebDavSyncConfigureRequest, WebDavSyncSetEnabledRequest, WebDavSyncStatus,
+    WebDavSyncTriggerReport, WebDavSyncUnbindRequest, WebDavTestConnectionRequest,
+    WebDavTestConnectionResponse, clamp_backup_interval_minutes, clamp_backup_max_retention,
+    clamp_webdav_sync_interval_secs, normalize_webdav_remote_path, normalize_webdav_url,
 };

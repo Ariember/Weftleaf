@@ -290,8 +290,6 @@ impl WeftleafApp {
     /// Creates a blank `.canvas` file in the current vault's **root directory** and opens it.
     pub(crate) fn create_untitled_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.vault.is_none() {
-            self.info_notice = Some("请先打开一个本地笔记库，再新建白板".to_string());
-            cx.notify();
             return;
         }
         self.flush_active_document_if_dirty(window, cx);
@@ -303,7 +301,6 @@ impl WeftleafApp {
             return;
         };
         self.banner_error = None;
-        self.info_notice = None;
         let client = self.service_client.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -403,7 +400,6 @@ impl WeftleafApp {
         let seq = self.latest_open_seq;
         self.pending_navigation = None;
         self.banner_error = None;
-        self.info_notice = None;
         self.stale_locate_notice = None;
         self.note_metadata = None;
         self.preview_loading = true;
@@ -569,8 +565,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         if self.canvas_ui.is_composing(cx) {
-            self.info_notice = Some("输入法正在组合中，请先提交候选词再保存".to_string());
-            cx.notify();
             return;
         }
         // Sync any in-progress inline edit text into `canvas.doc` without closing the active
@@ -581,8 +575,6 @@ impl WeftleafApp {
             return;
         };
         if canvas.is_readonly() {
-            self.info_notice = Some("当前白板文件处于只读模式".to_string());
-            cx.notify();
             return;
         }
         if matches!(canvas.save_state, SaveState::Saving) {
@@ -628,7 +620,6 @@ impl WeftleafApp {
         let client = self.service_client.clone();
         self.canvas_ui._canvas_auto_save_task = None;
         self.banner_error = None;
-        self.info_notice = None;
         cx.notify();
 
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -694,7 +685,6 @@ impl WeftleafApp {
                         let synced = canvas.clone();
                         view.sync_saved_source_all_panes(target_source, &new_revision, None, cx);
                         view.sync_active_tab_canvas(&synced);
-                        view.info_notice = Some("白板已保存，但存在并发冲突备份副本".to_string());
                     }
                     Ok(SaveDocumentOutcome::Conflict {
                         expected_revision,
@@ -710,10 +700,10 @@ impl WeftleafApp {
                             recovery_ref,
                             reason,
                         };
-                        view.info_notice = Some(
-                            "白板在磁盘上已被外部修改，已保留恢复副本；可右键标签页重新加载"
-                                .to_string(),
-                        );
+                        view.banner_error = Some(weftleaf_core::CoreError::new(
+                            weftleaf_core::ErrorCode::RevisionConflict,
+                            "白板在磁盘上已被外部修改，已保留恢复副本；可右键标签页重新加载",
+                        ));
                     }
                     Err(err) => {
                         canvas.save_state = SaveState::Error {
@@ -749,7 +739,7 @@ impl WeftleafApp {
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let Ok(state) = client
-                .check_document_state(vault_id, source_id, expected_rev)
+                .check_document_state(vault_id, source_id, expected_rev.clone())
                 .await
             else {
                 return;
@@ -773,8 +763,12 @@ impl WeftleafApp {
                             && let Ok(parsed) = CanvasDocument::parse(&reloaded.content)
                         {
                             let _ = this.update_in(cx, |view, window, cx| {
-                                if let Some(canvas) = view.canvas_session.as_mut()
+                                if view.canvas_ui.inline_edit.is_none()
+                                    && let Some(canvas) = view.canvas_session.as_mut()
                                     && canvas.source_id == source_id
+                                    && reloaded.source_id == source_id
+                                    && canvas.base_revision == expected_rev
+                                    && !matches!(canvas.save_state, SaveState::Saving)
                                     && !canvas.dirty
                                 {
                                     canvas.base_revision = reloaded.revision;
@@ -1529,85 +1523,116 @@ impl WeftleafApp {
                         ),
                 )
             })
-            // Top-left status pill
+            // Top floating bar row (keeps left status pill and right zoom/snap controls
+            // from overlapping each other in narrow windowed or split-pane layouts)
             .child(
                 div()
-                    .id("canvas-top-left-bar")
                     .absolute()
                     .left(px(14.0))
-                    .top(px(12.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(radius::MD)
-                    .bg(p.surface.opacity(0.94))
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(elevation::hovering(&p))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                    .child(sized_icon(WeftleafIcon::LayoutDashboard, 15.0).text_color(p.accent))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui_rem(11.0))
-                            .text_color(p.text_secondary.opacity(0.75))
-                            .child(format!("{node_count} 节点 · {edge_count} 连线")),
-                    )
-                    .when(is_saving, |el| {
-                        el.child(
-                            div()
-                                .text_size(ui_rem(11.0))
-                                .text_color(p.accent)
-                                .child("保存中…"),
-                        )
-                    })
-                    .when(!is_saving && dirty, |el| {
-                        el.child(
-                            div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(p.status_warn),
-                        )
-                    })
-                    .when(has_external_notice, |el| {
-                        el.child(
-                            div()
-                                .text_size(ui_rem(11.0))
-                                .text_color(p.status_warn)
-                                .child("磁盘已变更"),
-                        )
-                    }),
-            )
-            // Top-right Obsidian-style zoom, snap & undo/redo controls
-            .child(
-                div()
-                    .id("canvas-top-right-bar")
-                    .absolute()
                     .right(px(14.0))
                     .top(px(12.0))
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(radius::MD)
-                    .bg(p.surface.opacity(0.94))
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow(elevation::hovering(&p))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("canvas-top-left-bar")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .min_w_0()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(radius::MD)
+                            .bg(p.surface.opacity(0.94))
+                            .border_1()
+                            .border_color(p.border)
+                            .shadow(elevation::hovering(&p))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        sized_icon(WeftleafIcon::LayoutDashboard, 15.0)
+                                            .text_color(p.accent),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(ui_rem(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_size(ui_rem(11.0))
+                                    .text_color(p.text_secondary.opacity(0.75))
+                                    .child(format!("{node_count} 节点 · {edge_count} 连线")),
+                            )
+                            .when(is_saving, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_size(ui_rem(11.0))
+                                        .text_color(p.accent)
+                                        .child("保存中…"),
+                                )
+                            })
+                            .when(!is_saving && dirty, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(p.status_warn),
+                                )
+                            })
+                            .when(has_external_notice, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_size(ui_rem(11.0))
+                                        .text_color(p.status_warn)
+                                        .child("磁盘已变更"),
+                                )
+                            }),
+                    )
+                    // Top-right Obsidian-style zoom, snap & undo/redo controls
+                    .child(
+                        div()
+                            .id("canvas-top-right-bar")
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .flex_none()
+                            .max_w_full()
+                            .items_center()
+                            .gap(px(2.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(radius::MD)
+                            .bg(p.surface.opacity(0.94))
+                            .border_1()
+                            .border_color(p.border)
+                            .shadow(elevation::hovering(&p))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .child(
                         compact_icon_button("canvas-undo", WeftleafIcon::RotateCcw, "撤销 (Ctrl+Z)")
                             .disabled(!can_undo || is_readonly)
@@ -1717,6 +1742,7 @@ impl WeftleafApp {
                             cx.notify();
                         })),
                     ),
+                    ),
             )
             .when_some(selection_bar, |el, bar| el.child(bar))
             .when_some(inline_editor, |el, ed| el.child(ed))
@@ -1735,11 +1761,15 @@ impl WeftleafApp {
             .right_0()
             .flex()
             .justify_center()
+            .px(px(14.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
+                    .max_w_full()
                     .items_center()
+                    .justify_center()
                     .gap(px(4.0))
                     .px(px(8.0))
                     .py(px(5.0))

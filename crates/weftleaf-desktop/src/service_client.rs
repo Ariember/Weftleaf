@@ -5,30 +5,39 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use weftleaf_core::{
     ActivityId, AiClientSummary, AttachmentGovernanceFilter, AttachmentGovernanceReport,
-    AttachmentGovernanceSort, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
-    ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureMemoryStorageRequest, CoreError,
-    CreateAiClientRequest, CreateDocumentRequest, CreateVaultRequest, CreatedAiClient,
-    DaemonStatus, DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent, DirectoryListing,
-    DocumentExternalState, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
-    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListInboxNotesRequest,
-    ListInboxNotesResponse, ListMemoryEntriesRequest, LocalImageAsset, LocateSourceRequest,
-    LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail, MemoryEntrySummary, MemoryId,
-    MemoryScope, MemoryStorageStatus, MoveMemoryRequest, MoveMemoryResponse, NoteMetadata,
-    OpenedDocument, OpenedFilePreview, ProjectSummary, QuickOpenItem, QuickOpenRequest,
-    RecoveryDraftRequest, RecoveryDraftSummary, RelocateProjectRequest, RenameDocumentRequest,
-    RenameDocumentResponse, ResolveLinkRequest, ResolvedLink, RollbackMemoryRequest,
-    RollbackMemoryResponse, SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest,
-    SavedLocalImage, SearchNotesRequest, SearchNotesResponse, SetMemoryProtectedRequest, SourceId,
+    AttachmentGovernanceSort, BackupConfig, CaptureQuickNoteRequest, CaptureQuickNoteResponse,
+    ClearSyncCacheResponse, ClientId, ConfigLoadOutcome, ConfigureBackupRequest,
+    ConfigureMemoryStorageRequest, CoreError, CreateAiClientRequest, CreateBackupRequest,
+    CreateBackupResponse, CreateDocumentRequest, CreateDocumentSnapshotRequest, CreateVaultRequest,
+    CreatedAiClient, DaemonStatus, DeleteBackupRequest, DeleteBackupResponse,
+    DeleteDocumentRequest, DeleteDocumentResponse, DesktopUiIntent, DirectoryListing,
+    DocumentExternalState, DocumentHistoryResponse, DocumentSnapshotDetail,
+    DocumentSnapshotSummary, EnsureMemoryPartitionRequest, ErrorCode, ImportFilesRequest,
+    ImportFilesResponse, IndexRebuildReport, IndexStatus, ListBackupsRequest, ListBackupsResponse,
+    ListInboxNotesRequest, ListInboxNotesResponse, ListMemoryEntriesRequest, LocalImageAsset,
+    LocateSourceRequest, LocateSourceResponse, MemoryActivityEntry, MemoryEntryDetail,
+    MemoryEntrySummary, MemoryId, MemoryScope, MemoryStorageStatus, MergeDocumentsRequest,
+    MergeDocumentsResponse, MoveDocumentRequest, MoveDocumentResponse, MoveMemoryRequest,
+    MoveMemoryResponse, NoteMetadata, OpenedDocument, OpenedFilePreview, ProjectSummary,
+    QuickOpenItem, QuickOpenRequest, RecoveryDraftRequest, RecoveryDraftSummary,
+    RelocateProjectRequest, RenameDocumentRequest, RenameDocumentResponse, ResolveLinkRequest,
+    ResolvedLink, RestoreBackupRequest, RestoreBackupResponse, RestoreDocumentSnapshotRequest,
+    RestoreDocumentSnapshotResponse, RollbackMemoryRequest, RollbackMemoryResponse,
+    SaveDocumentOutcome, SaveDocumentRequest, SaveLocalImageRequest, SavedLocalImage,
+    SearchNotesRequest, SearchNotesResponse, SetMemoryProtectedRequest, SnapshotId, SourceId,
     SourceRevision, SyncBindingStatus, SyncPairingRequest, SyncSetEnabledRequest,
     SyncTriggerReport, SyncUnbindRequest, TagSummary, UndoMemoryActivityResponse, UserConfig,
-    VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary,
+    VaultGraph, VaultGraphRequest, VaultId, VaultKind, VaultSummary, WebDavSyncConfigureRequest,
+    WebDavSyncSetEnabledRequest, WebDavSyncStatus, WebDavSyncTriggerReport,
+    WebDavSyncUnbindRequest, WebDavTestConnectionRequest, WebDavTestConnectionResponse,
 };
 use weftleaf_protocol::{
-    CAPABILITY_ATTACHMENTS, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
+    CAPABILITY_ATTACHMENTS, CAPABILITY_BACKUP, CAPABILITY_DOCUMENT_MANAGE, CAPABILITY_DOCUMENTS,
     CAPABILITY_FILE_PREVIEW, CAPABILITY_GRAPH, CAPABILITY_IMPORT, CAPABILITY_INBOX,
     CAPABILITY_INDEX, CAPABILITY_LINKS, CAPABILITY_MEMORY_V2, CAPABILITY_SEARCH, CAPABILITY_SYNC,
-    CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, ClientKind, ConnectedClient, HandshakeResponse,
-    ProfilePaths, ServiceRequest, ServiceResponse, ensure_daemon,
+    CAPABILITY_VAULT, CAPABILITY_VAULT_MANAGE, CAPABILITY_WEBDAV_SYNC, ClientKind,
+    ConnectedClient, HandshakeResponse, ProfilePaths, ServiceRequest, ServiceResponse,
+    ensure_daemon,
 };
 
 /// Core daemon capabilities required by all features of the current desktop UI build.
@@ -47,6 +56,8 @@ pub const DESKTOP_REQUIRED_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY_V2,
     CAPABILITY_SYNC,
     CAPABILITY_INBOX,
+    CAPABILITY_WEBDAV_SYNC,
+    CAPABILITY_BACKUP,
 ];
 
 /// Returns which desktop-required capabilities are absent from the daemon's handshake list.
@@ -74,6 +85,10 @@ enum ClientCommand {
     ServiceCall {
         request: Box<ServiceRequest>,
         reply: oneshot::Sender<Result<ServiceResponse, CoreError>>,
+    },
+    WatchSync {
+        vault_id: VaultId,
+        changed: mpsc::Sender<()>,
     },
     ShutdownDaemonAndExit,
     Shutdown,
@@ -121,10 +136,24 @@ impl ServiceClientHandle {
                                 let _ = reply.send(snapshot);
                             }
                             ClientCommand::ServiceCall { request, reply } => {
+                                // Rapid edits can cancel queued searches while the pipe is busy.
+                                if reply.is_closed()
+                                    && matches!(*request, ServiceRequest::SearchNotes(_))
+                                {
+                                    continue;
+                                }
                                 let res =
                                     send_request_with_reconnect(&profile, &mut conn, *request)
                                         .await;
                                 let _ = reply.send(res);
+                            }
+                            ClientCommand::WatchSync { vault_id, changed } => {
+                                // A waiting subscription must never occupy the editor's request pipe.
+                                tokio::spawn(watch_sync_changes(
+                                    profile.clone(),
+                                    vault_id,
+                                    changed,
+                                ));
                             }
                             ClientCommand::ShutdownDaemonAndExit => {
                                 info!(
@@ -166,6 +195,15 @@ impl ServiceClientHandle {
 
     pub fn profile_display(&self) -> &str {
         &self.profile_display
+    }
+
+    pub async fn subscribe_sync_changes(&self, vault_id: VaultId) -> mpsc::Receiver<()> {
+        let (changed, rx) = mpsc::channel(1);
+        let _ = self
+            .tx
+            .send(ClientCommand::WatchSync { vault_id, changed })
+            .await;
+        rx
     }
 
     pub fn profile_dir(&self) -> std::path::PathBuf {
@@ -560,6 +598,96 @@ impl ServiceClientHandle {
         match self.await_call(ServiceRequest::RenameDocument(req)).await? {
             ServiceResponse::DocumentRenamed(res) => Ok(*res),
             other => Err(protocol_mismatch("DocumentRenamed", other)),
+        }
+    }
+
+    pub async fn list_vault_directories(&self, vault_id: VaultId) -> Result<Vec<String>, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListVaultDirectories { vault_id })
+            .await?
+        {
+            ServiceResponse::VaultDirectoriesListed(dirs) => Ok(dirs),
+            other => Err(protocol_mismatch("VaultDirectoriesListed", other)),
+        }
+    }
+
+    pub async fn move_document(
+        &self,
+        req: MoveDocumentRequest,
+    ) -> Result<MoveDocumentResponse, CoreError> {
+        match self.await_call(ServiceRequest::MoveDocument(req)).await? {
+            ServiceResponse::DocumentMoved(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentMoved", other)),
+        }
+    }
+
+    pub async fn merge_documents(
+        &self,
+        req: MergeDocumentsRequest,
+    ) -> Result<MergeDocumentsResponse, CoreError> {
+        match self.await_call(ServiceRequest::MergeDocuments(req)).await? {
+            ServiceResponse::DocumentsMerged(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentsMerged", other)),
+        }
+    }
+
+    pub async fn list_document_history(
+        &self,
+        vault_id: VaultId,
+        relative_path: String,
+    ) -> Result<DocumentHistoryResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::ListDocumentHistory {
+                vault_id,
+                relative_path,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentHistoryListed(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentHistoryListed", other)),
+        }
+    }
+
+    pub async fn read_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    ) -> Result<DocumentSnapshotDetail, CoreError> {
+        match self
+            .await_call(ServiceRequest::ReadDocumentSnapshot {
+                vault_id,
+                snapshot_id,
+            })
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotLoaded(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentSnapshotLoaded", other)),
+        }
+    }
+
+    pub async fn create_document_snapshot(
+        &self,
+        req: CreateDocumentSnapshotRequest,
+    ) -> Result<DocumentSnapshotSummary, CoreError> {
+        match self
+            .await_call(ServiceRequest::CreateDocumentSnapshot(req))
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotCreated(res) => Ok(res),
+            other => Err(protocol_mismatch("DocumentSnapshotCreated", other)),
+        }
+    }
+
+    pub async fn restore_document_snapshot(
+        &self,
+        req: RestoreDocumentSnapshotRequest,
+    ) -> Result<RestoreDocumentSnapshotResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::RestoreDocumentSnapshot(req))
+            .await?
+        {
+            ServiceResponse::DocumentSnapshotRestored(res) => Ok(*res),
+            other => Err(protocol_mismatch("DocumentSnapshotRestored", other)),
         }
     }
 
@@ -960,6 +1088,150 @@ impl ServiceClientHandle {
         }
     }
 
+    pub async fn test_webdav_connection(
+        &self,
+        req: WebDavTestConnectionRequest,
+    ) -> Result<WebDavTestConnectionResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::TestWebDavConnection(req))
+            .await?
+        {
+            ServiceResponse::WebDavConnectionTested(resp) => Ok(resp),
+            other => Err(protocol_mismatch("WebDavConnectionTested", other)),
+        }
+    }
+
+    pub async fn get_webdav_sync_status(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<WebDavSyncStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetWebDavSyncStatus { vault_id })
+            .await?
+        {
+            ServiceResponse::WebDavSyncStatusLoaded(st) => Ok(*st),
+            other => Err(protocol_mismatch("WebDavSyncStatusLoaded", other)),
+        }
+    }
+
+    pub async fn configure_webdav_sync(
+        &self,
+        req: WebDavSyncConfigureRequest,
+    ) -> Result<WebDavSyncStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::ConfigureWebDavSync(req))
+            .await?
+        {
+            ServiceResponse::WebDavSyncStatusLoaded(st) => Ok(*st),
+            other => Err(protocol_mismatch("WebDavSyncStatusLoaded", other)),
+        }
+    }
+
+    pub async fn set_webdav_sync_enabled(
+        &self,
+        req: WebDavSyncSetEnabledRequest,
+    ) -> Result<WebDavSyncStatus, CoreError> {
+        match self
+            .await_call(ServiceRequest::SetWebDavSyncEnabled(req))
+            .await?
+        {
+            ServiceResponse::WebDavSyncStatusLoaded(st) => Ok(*st),
+            other => Err(protocol_mismatch("WebDavSyncStatusLoaded", other)),
+        }
+    }
+
+    pub async fn trigger_webdav_sync_now(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<WebDavSyncTriggerReport, CoreError> {
+        match self
+            .await_call(ServiceRequest::TriggerWebDavSyncNow { vault_id })
+            .await?
+        {
+            ServiceResponse::WebDavSyncTriggered(rep) => Ok(*rep),
+            other => Err(protocol_mismatch("WebDavSyncTriggered", other)),
+        }
+    }
+
+    pub async fn unbind_webdav_sync(
+        &self,
+        req: WebDavSyncUnbindRequest,
+    ) -> Result<VaultId, CoreError> {
+        match self
+            .await_call(ServiceRequest::UnbindWebDavSync(req))
+            .await?
+        {
+            ServiceResponse::WebDavSyncUnbound { vault_id } => Ok(vault_id),
+            other => Err(protocol_mismatch("WebDavSyncUnbound", other)),
+        }
+    }
+
+    pub async fn get_backup_config(&self, vault_id: VaultId) -> Result<BackupConfig, CoreError> {
+        match self
+            .await_call(ServiceRequest::GetBackupConfig { vault_id })
+            .await?
+        {
+            ServiceResponse::BackupConfigLoaded(cfg) => Ok(*cfg),
+            other => Err(protocol_mismatch("BackupConfigLoaded", other)),
+        }
+    }
+
+    pub async fn configure_backup(
+        &self,
+        req: ConfigureBackupRequest,
+    ) -> Result<BackupConfig, CoreError> {
+        match self
+            .await_call(ServiceRequest::ConfigureBackup(req))
+            .await?
+        {
+            ServiceResponse::BackupConfigLoaded(cfg) => Ok(*cfg),
+            other => Err(protocol_mismatch("BackupConfigLoaded", other)),
+        }
+    }
+
+    pub async fn create_backup_now(
+        &self,
+        req: CreateBackupRequest,
+    ) -> Result<CreateBackupResponse, CoreError> {
+        match self
+            .await_call(ServiceRequest::CreateBackupNow(req))
+            .await?
+        {
+            ServiceResponse::BackupCreated(resp) => Ok(*resp),
+            other => Err(protocol_mismatch("BackupCreated", other)),
+        }
+    }
+
+    pub async fn list_backups(
+        &self,
+        req: ListBackupsRequest,
+    ) -> Result<ListBackupsResponse, CoreError> {
+        match self.await_call(ServiceRequest::ListBackups(req)).await? {
+            ServiceResponse::BackupsListed(resp) => Ok(*resp),
+            other => Err(protocol_mismatch("BackupsListed", other)),
+        }
+    }
+
+    pub async fn delete_backup(
+        &self,
+        req: DeleteBackupRequest,
+    ) -> Result<DeleteBackupResponse, CoreError> {
+        match self.await_call(ServiceRequest::DeleteBackup(req)).await? {
+            ServiceResponse::BackupDeleted(resp) => Ok(resp),
+            other => Err(protocol_mismatch("BackupDeleted", other)),
+        }
+    }
+
+    pub async fn restore_backup(
+        &self,
+        req: RestoreBackupRequest,
+    ) -> Result<RestoreBackupResponse, CoreError> {
+        match self.await_call(ServiceRequest::RestoreBackup(req)).await? {
+            ServiceResponse::BackupRestored(resp) => Ok(*resp),
+            other => Err(protocol_mismatch("BackupRestored", other)),
+        }
+    }
+
     async fn await_call(&self, req: ServiceRequest) -> Result<ServiceResponse, CoreError> {
         let read_only = request_is_read_only(&req);
         match self.send_call(req).await {
@@ -992,6 +1264,43 @@ fn protocol_mismatch(expected: &str, got: ServiceResponse) -> CoreError {
         ErrorCode::ProtocolMismatch,
         format!("expected {expected} response, got {got:?}"),
     )
+}
+
+async fn watch_sync_changes(profile: ProfilePaths, vault_id: VaultId, changed: mpsc::Sender<()>) {
+    let Ok(Some(mut conn)) = weftleaf_protocol::try_connect_existing(
+        &profile,
+        ClientKind::Desktop,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+    else {
+        return;
+    };
+    if !conn
+        .handshake
+        .has_capability(weftleaf_protocol::CAPABILITY_SYNC_WATCH)
+    {
+        return;
+    }
+    let mut generation = None;
+    loop {
+        let request = ServiceRequest::WaitForSyncChange {
+            vault_id,
+            generation,
+        };
+        let result = tokio::select! {
+            _ = changed.closed() => return,
+            res = conn.client.send_request_with_timeout(request, Duration::from_secs(35)) => res,
+        };
+        let Ok(ServiceResponse::SyncChangeGeneration(Some(next))) = result else {
+            return;
+        };
+        if generation != Some(next) {
+            generation = Some(next);
+            // A queued refresh already reads the latest applied state.
+            let _ = changed.try_send(());
+        }
+    }
 }
 
 fn missing_capability_error(daemon_version: &str, required_cap: &str) -> CoreError {
@@ -1117,8 +1426,11 @@ fn request_is_read_only(request: &ServiceRequest) -> bool {
             | ServiceRequest::GetDiagnostics
             | ServiceRequest::ListVaults
             | ServiceRequest::ListDirectory { .. }
+            | ServiceRequest::ListVaultDirectories { .. }
             | ServiceRequest::OpenDocument { .. }
             | ServiceRequest::CheckDocumentState { .. }
+            | ServiceRequest::ListDocumentHistory { .. }
+            | ServiceRequest::ReadDocumentSnapshot { .. }
             | ServiceRequest::ListRecoveries { .. }
             | ServiceRequest::LoadUserConfig
             | ServiceRequest::GetIndexStatus { .. }
@@ -1147,6 +1459,10 @@ fn request_is_read_only(request: &ServiceRequest) -> bool {
             | ServiceRequest::InspectAttachmentGovernance { .. }
             | ServiceRequest::ListInboxNotes(_)
             | ServiceRequest::TakePendingDesktopIntent
+            | ServiceRequest::TestWebDavConnection(_)
+            | ServiceRequest::GetWebDavSyncStatus { .. }
+            | ServiceRequest::GetBackupConfig { .. }
+            | ServiceRequest::ListBackups(_)
     )
 }
 
@@ -1214,6 +1530,8 @@ mod tests {
                 CAPABILITY_MEMORY_V2,
                 CAPABILITY_SYNC,
                 CAPABILITY_INBOX,
+                CAPABILITY_WEBDAV_SYNC,
+                CAPABILITY_BACKUP,
             ]
         );
 
@@ -1379,6 +1697,39 @@ mod tests {
                     pid: std::process::id(),
                 },
             )))
+        }
+
+        #[tokio::test]
+        async fn worker_skips_cancelled_search_but_delivers_queued_save() {
+            let profile = profile();
+            let server = serve(
+                &profile,
+                vec![
+                    health_reply(),
+                    Some(MessagePayload::Response(ServiceResponse::VaultsListed(
+                        vec![],
+                    ))),
+                    Some(MessagePayload::Response(ServiceResponse::UserConfigSaved)),
+                ],
+            );
+            let client = ServiceClientHandle::spawn(profile).unwrap();
+            let first = client.send_call(ServiceRequest::ListVaults);
+            let search = SearchNotesRequest {
+                vault_id: VaultId::new(),
+                query: "old query".into(),
+                tag_filter: None,
+                limit: None,
+                cursor: None,
+            };
+            drop(client.send_call(ServiceRequest::SearchNotes(search)));
+            let save = ServiceRequest::SaveUserConfig(Box::default());
+            drop(client.send_call(save.clone()));
+            client.shutdown();
+            first.await.unwrap().unwrap();
+            assert_eq!(
+                server.await.unwrap(),
+                vec![ServiceRequest::Health, ServiceRequest::ListVaults, save]
+            );
         }
 
         #[tokio::test]

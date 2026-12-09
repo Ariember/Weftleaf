@@ -2,9 +2,9 @@
 //!
 //! - **Windows**: Uses Win32 `ReplaceFileW` (flags = 0), `MoveFileExW` (no-overwrite), handle-locked
 //!   `ReplacementBackup` (`SetFileInformationByHandle`), and Recycle Bin deletion (`SHFileOperationW`).
-//! - **Non-Windows (Linux / Android / macOS)**: Uses same-directory temp file `write + sync_all`,
+//! - **Non-Windows (Linux / macOS)**: Uses same-directory temp file `write + sync_all`,
 //!   same-directory backup (`hard_link` fast path with staged `copy + sync_all + rename` fallback for
-//!   filesystems like Android FUSE that disallow hard links), parent-directory `fsync`, atomic
+//!   filesystems that disallow hard links), parent-directory `fsync`, atomic
 //!   `rename`, and post-rename parent-directory `fsync`.
 
 use std::fs::{File, OpenOptions};
@@ -120,7 +120,7 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
 ///
 /// - On Windows, uses Win32 `ReplaceFileW` with flags = `0` (explicitly NOT setting the unsupported
 ///   `REPLACEFILE_WRITE_THROUGH` flag per spec section 8.3 & Microsoft documentation).
-/// - On non-Windows (Linux / Android / macOS), flushes `replacement`, preserves `target` into a
+/// - On non-Windows (Linux / macOS), flushes `replacement`, preserves `target` into a
 ///   durable same-directory `backup` (hard-link fast path with staged `copy + sync_all + rename`
 ///   fallback), `fsync`s the parent directory, atomically `rename`s `replacement` onto `target`,
 ///   and `fsync`s the parent directory again.
@@ -279,7 +279,7 @@ fn create_durable_same_dir_backup(
         match std::fs::hard_link(target, backup) {
             Ok(()) => return Ok(()),
             Err(err) if is_hard_link_unsupported_or_denied(&err) => {
-                // Fall through to staged copy + sync_all + rename (e.g. Android FUSE / FAT).
+                // Fall through to staged copy + sync_all + rename (e.g. FUSE / FAT).
             }
             Err(err) => return Err(err),
         }

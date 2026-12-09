@@ -16,19 +16,20 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledText, Window, div, px, relative,
 };
 use weftleaf_core::{
     AiClientPreset, AiClientStatus, AiClientSummary, ClientId, ConfigureMemoryStorageRequest,
-    CreateAiClientRequest, MemoryStorageStatus, ProjectSummary, VaultSummary,
-    WEFTLEAF_USER_PROMPT_HINT, format_client_mcp_snippet,
+    CreateAiClientRequest, MemoryStorageStatus, ProjectSummary, StandardMcpServerConfig,
+    VaultSummary, build_standard_mcp_config, format_standard_mcp_json, normalize_client_slug,
 };
+use weftleaf_markdown::{MarkdownTheme, highlight_code};
 use weftleaf_protocol::ProfilePaths;
 
 use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon};
 use crate::settings_panel::{pill_badge, settings_section_card};
-use crate::theme::{WeftleafPalette, radius, ui_rem};
+use crate::theme::{WeftleafPalette, radius, resolve_mono_font, ui_rem};
 use crate::view_models::{ActiveOverlay, SettingsSection};
 use crate::views::WeftleafApp;
 
@@ -37,7 +38,8 @@ pub struct AiBindingsState {
     pub storage_status: Option<MemoryStorageStatus>,
     pub projects: Vec<ProjectSummary>,
     pub clients: Vec<AiClientSummary>,
-    pub selected_preset: AiClientPreset,
+    pub expanded_client_id: Option<ClientId>,
+    pub expanded_client_initialized: bool,
     pub client_name_input: Entity<InputState>,
     pub show_advanced_storage: bool,
     pub loading: bool,
@@ -49,13 +51,15 @@ pub struct AiBindingsState {
 impl AiBindingsState {
     pub fn new(window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
         let client_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选显示名称（留空则使用预设名称）")
+            InputState::new(window, cx)
+                .placeholder("可选客户端名称（如 Cursor / Claude，留空默认 MCP 客户端）")
         });
         Self {
             storage_status: None,
             projects: Vec::new(),
             clients: Vec::new(),
-            selected_preset: AiClientPreset::Codex,
+            expanded_client_id: None,
+            expanded_client_initialized: false,
             client_name_input,
             show_advanced_storage: false,
             loading: false,
@@ -67,6 +71,28 @@ impl AiBindingsState {
 
     /// Kept for vault-refresh hook compatibility; no manual partition defaults remain.
     pub fn sync_defaults(&mut self, _known_vaults: &[VaultSummary]) {}
+
+    /// Ensures one active client's structured MCP config is expanded by default on initial load
+    /// or when the previously expanded client is no longer active.
+    pub fn sync_expanded_client(&mut self) {
+        let active_selected = self.expanded_client_id.is_some_and(|id| {
+            self.clients
+                .iter()
+                .any(|c| c.client_id == id && c.status == AiClientStatus::Active)
+        });
+        if !active_selected {
+            self.expanded_client_id = None;
+        }
+        if (!self.expanded_client_initialized || !active_selected)
+            && let Some(first_active) = self
+                .clients
+                .iter()
+                .find(|c| c.status == AiClientStatus::Active)
+        {
+            self.expanded_client_id = Some(first_active.client_id);
+            self.expanded_client_initialized = true;
+        }
+    }
 }
 
 /// Resolves `weftleaf-cli.exe` adjacent to the currently running `weftleaf.exe`.
@@ -158,6 +184,7 @@ impl WeftleafApp {
                         view.ai_bindings.storage_status = Some(storage);
                         view.ai_bindings.projects = projects;
                         view.ai_bindings.clients = clients;
+                        view.ai_bindings.sync_expanded_client();
                     }
                     (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                         view.ai_bindings.error_message = Some(format!("加载 AI 记忆设置失败：{e}"));
@@ -210,7 +237,6 @@ impl WeftleafApp {
         if self.ai_bindings.busy {
             return;
         }
-        let preset = self.ai_bindings.selected_preset;
         let custom_name = self
             .ai_bindings
             .client_name_input
@@ -218,7 +244,10 @@ impl WeftleafApp {
             .value()
             .trim()
             .to_string();
-        let display_name = (!custom_name.is_empty()).then_some(custom_name);
+        let display_name = (!custom_name.is_empty()).then_some(custom_name.clone());
+        let slug = (!custom_name.is_empty())
+            .then(|| normalize_client_slug(&custom_name).ok())
+            .flatten();
 
         self.ai_bindings.busy = true;
         self.ai_bindings.error_message = None;
@@ -228,9 +257,9 @@ impl WeftleafApp {
         let task = cx.spawn_in(window, async move |this, cx| {
             let res = client
                 .create_ai_client(CreateAiClientRequest {
-                    preset,
+                    preset: AiClientPreset::Generic,
                     display_name,
-                    slug: None,
+                    slug,
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
@@ -243,18 +272,19 @@ impl WeftleafApp {
                         match save_res {
                             Ok(_) => {
                                 let (cli, prof) = view.current_cli_and_profile_for_snippets();
-                                let snippet = format_client_mcp_snippet(
-                                    created.client.preset,
+                                let snippet = format_standard_mcp_json(
                                     &cli,
                                     &created.client.slug,
                                     prof.as_deref(),
                                 );
                                 cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+                                view.ai_bindings.expanded_client_id = Some(created.client.client_id);
+                                view.ai_bindings.expanded_client_initialized = true;
                                 view.ai_bindings
                                     .client_name_input
                                     .update(cx, |i, cx| i.set_value("", window, cx));
                                 view.ai_bindings.copied_notice = Some(format!(
-                                    "已添加「{}」并自动复制配置片段（令牌已保存在本机，配置不含明文密钥）",
+                                    "已添加「{}」并复制标准 MCP JSON（令牌已保存在本机，配置不含明文密钥）",
                                     created.client.display_name
                                 ));
                                 view.refresh_ai_bindings_data(cx);
@@ -590,6 +620,8 @@ impl WeftleafApp {
 
     fn render_clients_card(&self, p: WeftleafPalette, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
+        let (cli_path, custom_profile) = self.current_cli_and_profile_for_snippets();
+        let mono_font = resolve_mono_font(&self.user_config, cx);
 
         if self.ai_bindings.clients.is_empty() {
             rows.push(
@@ -601,45 +633,25 @@ impl WeftleafApp {
                     .child(if self.ai_bindings.loading {
                         "正在加载已接入客户端…"
                     } else {
-                        "尚未接入外部 AI 客户端。在下方选择客户端类型并添加，每个客户端只需配置一次即可在所有授权仓库中自动使用记忆。"
+                        "尚未创建 MCP 接入凭据。在下方添加客户端后，此处将直接展示标准 MCP（stdio）结构化配置，复制粘贴到任意支持 MCP 的客户端即可使用。"
                     })
                     .into_any_element(),
             );
         } else {
             for (idx, c) in self.ai_bindings.clients.iter().enumerate() {
-                rows.push(self.render_client_row(idx, c, p, cx));
+                rows.push(self.render_client_row(
+                    idx,
+                    c,
+                    &cli_path,
+                    custom_profile.as_deref(),
+                    mono_font.clone(),
+                    p,
+                    cx,
+                ));
             }
         }
 
-        // Add client bar
-        let mut preset_pills = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-        for (p_idx, preset) in AiClientPreset::ALL.into_iter().enumerate() {
-            let selected = self.ai_bindings.selected_preset == preset;
-            preset_pills = preset_pills.child(
-                div()
-                    .id(("client-preset-pill", p_idx))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(radius::SM)
-                    .cursor_pointer()
-                    .text_size(ui_rem(12.0))
-                    .bg(if selected { p.accent_soft } else { p.surface })
-                    .border_1()
-                    .border_color(if selected { p.accent } else { p.border })
-                    .text_color(if selected { p.accent } else { p.text_primary })
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.ai_bindings.selected_preset = preset;
-                        cx.notify();
-                    }))
-                    .child(preset.default_display_name()),
-            );
-        }
-
+        // Add client bar (standard MCP, no harness presets)
         rows.push(
             div()
                 .flex()
@@ -650,12 +662,25 @@ impl WeftleafApp {
                 .bg(p.sidebar_bg.opacity(0.45))
                 .child(
                     div()
-                        .text_size(ui_rem(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child("添加 AI 客户端"),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child("添加 MCP 客户端"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.0))
+                                .text_color(p.text_secondary)
+                                .child("统一使用标准 MCP stdio 协议，无需区分客户端类型"),
+                        ),
                 )
-                .child(preset_pills)
                 .child(
                     div()
                         .flex()
@@ -673,7 +698,7 @@ impl WeftleafApp {
                                 .xsmall()
                                 .primary()
                                 .disabled(self.ai_bindings.busy)
-                                .label("添加并复制配置")
+                                .label("添加并复制 MCP 配置")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.submit_create_ai_client(window, cx);
                                 })),
@@ -682,80 +707,32 @@ impl WeftleafApp {
                 .into_any_element(),
         );
 
-        // Optional single-line user-level prompt hint
-        rows.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .px(px(20.0))
-                .py(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(ui_rem(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_primary)
-                                .child(
-                                    "可选 · 客户端全局提示词（贴入用户级指令即可，无需逐仓库配置）",
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(ui_rem(11.5))
-                                .text_color(p.text_secondary)
-                                .child(WEFTLEAF_USER_PROMPT_HINT),
-                        ),
-                )
-                .child(
-                    labeled_icon_button(
-                        "copy-user-prompt-hint-btn",
-                        WeftleafIcon::Copy,
-                        "复制提示词",
-                        14.0,
-                        false,
-                    )
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.copy_ai_snippet(
-                            WEFTLEAF_USER_PROMPT_HINT.to_string(),
-                            "客户端全局提示词",
-                            cx,
-                        );
-                    })),
-                )
-                .into_any_element(),
-        );
-
         settings_section_card(
-            "外部 AI 客户端",
-            Some("每客户端配置一次，令牌存于本机且随时可撤销"),
+            "外部 AI 客户端（标准 MCP）",
+            Some("标准 MCP (stdio) 接入，令牌存于本机且随时可撤销"),
             p,
             rows,
         )
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_client_row(
         &self,
         idx: usize,
         c: &AiClientSummary,
+        cli_path: &str,
+        custom_profile: Option<&str>,
+        mono_font: SharedString,
         p: WeftleafPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = c.status == AiClientStatus::Active;
         let cid = c.client_id;
-        let preset = c.preset;
-        let slug = c.slug.clone();
+        let expanded = active && self.ai_bindings.expanded_client_id == Some(cid);
+        let mcp_cfg = build_standard_mcp_config(cli_path, &c.slug, custom_profile);
+        let json_snippet = mcp_cfg.to_mcp_servers_json();
+        let json_for_header_btn = json_snippet.clone();
 
         let status_badge = if active {
             pill_badge("活跃", p.status_ok.opacity(0.14), p.status_ok)
@@ -780,14 +757,12 @@ impl WeftleafApp {
             (None, None) => "尚未收到工具调用".to_string(),
         };
 
-        div()
+        let header_row = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .px(px(20.0))
-            .py(px(12.0))
             .child(
                 div()
                     .flex()
@@ -799,6 +774,7 @@ impl WeftleafApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
@@ -809,6 +785,7 @@ impl WeftleafApp {
                                     .child(c.display_name.clone()),
                             )
                             .child(status_badge)
+                            .child(pill_badge("MCP stdio", p.accent_soft, p.accent))
                             .child(pill_badge(
                                 format!("--client {}", c.slug),
                                 p.hover_bg,
@@ -831,10 +808,29 @@ impl WeftleafApp {
                         .gap(px(6.0))
                         .flex_none()
                         .child(
+                            Button::new(("toggle-client-mcp-config-btn", idx))
+                                .xsmall()
+                                .ghost()
+                                .label(if expanded {
+                                    "收起配置"
+                                } else {
+                                    "查看配置"
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.ai_bindings.expanded_client_initialized = true;
+                                    if view.ai_bindings.expanded_client_id == Some(cid) {
+                                        view.ai_bindings.expanded_client_id = None;
+                                    } else {
+                                        view.ai_bindings.expanded_client_id = Some(cid);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             labeled_icon_button(
                                 ("copy-client-snippet-btn", idx),
                                 WeftleafIcon::Copy,
-                                preset.snippet_label_zh(),
+                                "复制 MCP JSON",
                                 14.0,
                                 false,
                             )
@@ -842,14 +838,11 @@ impl WeftleafApp {
                             .outline()
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
-                                    let (cli, prof) = view.current_cli_and_profile_for_snippets();
-                                    let snippet = format_client_mcp_snippet(
-                                        preset,
-                                        &cli,
-                                        &slug,
-                                        prof.as_deref(),
+                                    view.copy_ai_snippet(
+                                        json_for_header_btn.clone(),
+                                        "标准 MCP JSON",
+                                        cx,
                                     );
-                                    view.copy_ai_snippet(snippet, preset.snippet_label_zh(), cx);
                                 },
                             )),
                         )
@@ -871,7 +864,275 @@ impl WeftleafApp {
                             )),
                         ),
                 )
-            })
+            });
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(20.0))
+            .py(px(12.0))
+            .child(header_row);
+
+        if expanded {
+            container = container.child(self.render_structured_mcp_panel(
+                idx,
+                &mcp_cfg,
+                &json_snippet,
+                mono_font,
+                p,
+                cx,
+            ));
+        }
+
+        container.into_any_element()
+    }
+
+    fn render_structured_mcp_panel(
+        &self,
+        idx: usize,
+        cfg: &StandardMcpServerConfig,
+        json_snippet: &str,
+        mono_font: SharedString,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let md_theme = MarkdownTheme::for_dark(p.is_dark).with_mono_font_family(mono_font.clone());
+        let highlighted = highlight_code(Some("json"), json_snippet.trim_end());
+
+        let server_name_copy = cfg.server_name.clone();
+        let command_copy = cfg.command.clone();
+        let args_str = cfg.args_cli_string();
+        let args_copy = args_str.clone();
+        let json_copy = json_snippet.to_string();
+
+        let mut json_lines = div()
+            .id(("mcp-json-code-box", idx))
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(radius::SM)
+            .bg(md_theme.code_bg)
+            .border_1()
+            .border_color(md_theme.code_border)
+            .font_family(mono_font.clone())
+            .text_size(ui_rem(11.5))
+            .line_height(relative(1.5))
+            .text_color(md_theme.syntax.plain);
+
+        for hl_line in &highlighted {
+            let line_str = if hl_line.text.is_empty() {
+                SharedString::from(" ")
+            } else {
+                SharedString::from(hl_line.text.clone())
+            };
+            let runs = hl_line.to_gpui_highlights(&md_theme.syntax);
+            let styled = if runs.is_empty() {
+                StyledText::new(line_str)
+            } else {
+                StyledText::new(line_str).with_highlights(runs)
+            };
+            json_lines = json_lines.child(div().whitespace_nowrap().child(styled));
+        }
+
+        let field_row = |label: &'static str,
+                         value: String,
+                         copy_id: (&'static str, usize),
+                         copy_text: String,
+                         copy_label: &'static str,
+                         mono: SharedString,
+                         cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(74.0))
+                        .flex_none()
+                        .text_size(ui_rem(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(radius::SM)
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .font_family(mono)
+                        .text_size(ui_rem(11.5))
+                        .text_color(p.text_primary)
+                        .child(value),
+                )
+                .child(
+                    labeled_icon_button(copy_id, WeftleafIcon::Copy, "复制", 13.0, false)
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.copy_ai_snippet(copy_text.clone(), copy_label, cx);
+                        })),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(radius::MD)
+            .bg(p.sidebar_bg.opacity(0.6))
+            .border_1()
+            .border_color(p.border)
+            .child(
+                // Structured MCP fields for clients that use form-based MCP setup
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(74.0))
+                                            .flex_none()
+                                            .text_size(ui_rem(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .child("协议 / 名称"),
+                                    )
+                                    .child(pill_badge(
+                                        format!("transport: {}", cfg.transport),
+                                        p.accent_soft,
+                                        p.accent,
+                                    ))
+                                    .child(pill_badge(
+                                        format!("server: {}", cfg.server_name),
+                                        p.surface,
+                                        p.text_primary,
+                                    )),
+                            )
+                            .child(
+                                labeled_icon_button(
+                                    ("copy-mcp-server-name", idx),
+                                    WeftleafIcon::Copy,
+                                    "复制名称",
+                                    13.0,
+                                    false,
+                                )
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.copy_ai_snippet(
+                                            server_name_copy.clone(),
+                                            "MCP 服务名称",
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(field_row(
+                        "command",
+                        cfg.command.clone(),
+                        ("copy-mcp-command", idx),
+                        command_copy,
+                        "MCP 启动命令 (command)",
+                        mono_font.clone(),
+                        cx,
+                    ))
+                    .child(field_row(
+                        "args",
+                        args_str,
+                        ("copy-mcp-args", idx),
+                        args_copy,
+                        "MCP 启动参数 (args)",
+                        mono_font,
+                        cx,
+                    )),
+            )
+            .child(
+                // Standard mcpServers JSON block ready for copy-paste
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("标准 MCP 配置（JSON）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(11.0))
+                                            .text_color(p.text_secondary)
+                                            .child("令牌保存在本机，不含明文密钥"),
+                                    ),
+                            )
+                            .child(
+                                labeled_icon_button(
+                                    ("copy-mcp-json-inline", idx),
+                                    WeftleafIcon::Copy,
+                                    "复制 JSON",
+                                    13.0,
+                                    false,
+                                )
+                                .xsmall()
+                                .outline()
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.copy_ai_snippet(
+                                            json_copy.clone(),
+                                            "标准 MCP JSON",
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(json_lines),
+            )
             .into_any_element()
     }
 

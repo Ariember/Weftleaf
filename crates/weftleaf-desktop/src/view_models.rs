@@ -5,9 +5,10 @@ use std::sync::Arc;
 use gpui_kit::{Image, ImageFormat};
 use weftleaf_core::{
     BufferRevision, DirectoryEntry, DirectoryEntryKind, DirectoryListing, DocumentReadMode,
-    DocumentWriteOptions, ErrorCode, FilePreviewContent, ImageDimensions, LineEnding,
-    LocalImageFormat, OpenedDocument, OpenedFilePreview, OperationId, RecoveryDraftSummary,
-    ResolvedLinkTarget, SaveDocumentRequest, SourceId, SourceRevision, TextEncodingInfo, VaultId,
+    DocumentSnapshotSummary, DocumentWriteOptions, ErrorCode, FilePreviewContent, ImageDimensions,
+    LineEnding, LocalImageFormat, OpenedDocument, OpenedFilePreview, OperationId, QuickOpenItem,
+    RecoveryDraftSummary, ResolvedLinkTarget, SaveDocumentRequest, SnapshotId, SourceId,
+    SourceRevision, TextEncodingInfo, VaultId, render_memory_markdown,
 };
 
 use crate::icons::WeftleafIcon;
@@ -362,18 +363,21 @@ impl FilePreviewSession {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
+    /// Read-only rendered view: always stays rendered; text is selectable and copyable, never editable.
+    Reading,
     #[default]
+    /// Raw Markdown source editor (centered reading measure).
     Source,
-    Split,
+    /// Live preview: rendered view with in-place click-to-edit (Obsidian-style "实时阅览").
     Preview,
 }
 
 impl ViewMode {
-    pub const ALL: &'static [Self] = &[Self::Source, Self::Split, Self::Preview];
+    pub const ALL: &'static [Self] = &[Self::Reading, Self::Preview, Self::Source];
 
     pub fn from_config_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "split" => Self::Split,
+            "reading" => Self::Reading,
             "preview" => Self::Preview,
             _ => Self::Source,
         }
@@ -381,33 +385,80 @@ impl ViewMode {
 
     pub fn as_config_str(self) -> &'static str {
         match self {
+            Self::Reading => "reading",
             Self::Source => "source",
-            Self::Split => "split",
             Self::Preview => "preview",
         }
     }
 
-    pub fn cycle(self) -> Self {
+    /// Whether this mode renders Markdown via `MarkdownView` (both Reading and Live Preview).
+    pub fn is_rendered(self) -> bool {
+        matches!(self, Self::Reading | Self::Preview)
+    }
+
+    /// Whether this mode is read-only rendered Reading view.
+    pub fn is_reading(self) -> bool {
+        matches!(self, Self::Reading)
+    }
+
+    /// Whether this mode is editable rendered Live Preview.
+    pub fn is_editable_preview(self) -> bool {
+        matches!(self, Self::Preview)
+    }
+
+    /// Whether this mode is raw Markdown source editing.
+    pub fn is_source(self) -> bool {
+        matches!(self, Self::Source)
+    }
+
+    /// Toggles editability while staying rendered (main header button & `Ctrl+Shift+V`):
+    /// - `Reading` <-> `Preview` (always stays rendered)
+    /// - `Source` -> `Reading`
+    pub fn toggle_editable(self) -> Self {
         match self {
-            Self::Source => Self::Split,
-            Self::Split => Self::Preview,
-            Self::Preview => Self::Source,
+            Self::Reading => Self::Preview,
+            Self::Preview | Self::Source => Self::Reading,
+        }
+    }
+
+    /// Icon shown on the top-right note header toggle button (represents the target action,
+    /// matching Obsidian: pencil when in Reading view, book when in Live Preview or Source mode).
+    pub fn header_toggle_icon(self) -> WeftleafIcon {
+        match self {
+            Self::Reading => WeftleafIcon::PenLine,
+            Self::Preview | Self::Source => WeftleafIcon::BookOpen,
+        }
+    }
+
+    pub fn header_toggle_tooltip(self) -> &'static str {
+        match self {
+            Self::Reading => "当前：阅读视图（仅可复制）· 点击切换到编辑模式 (Ctrl+Shift+V)",
+            Self::Preview => "当前：实时阅览（可编辑）· 点击切换到阅读视图 (Ctrl+Shift+V)",
+            Self::Source => "当前：源码模式 · 点击切换到阅读视图 (Ctrl+Shift+V)",
+        }
+    }
+
+    pub fn status_bar_tooltip(self) -> &'static str {
+        match self {
+            Self::Reading => "当前：阅读视图 · 点击切换视图模式",
+            Self::Preview => "当前：实时阅览 · 点击切换视图模式",
+            Self::Source => "当前：源码模式 · 点击切换视图模式",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Source => "源码",
-            Self::Split => "分栏",
-            Self::Preview => "预览",
+            Self::Reading => "阅读视图",
+            Self::Source => "源码模式",
+            Self::Preview => "实时阅览",
         }
     }
 
     pub fn icon(self) -> WeftleafIcon {
         match self {
-            Self::Source => WeftleafIcon::PenLine,
-            Self::Split => WeftleafIcon::BookOpen,
-            Self::Preview => WeftleafIcon::Eye,
+            Self::Reading => WeftleafIcon::BookOpen,
+            Self::Source => WeftleafIcon::Code,
+            Self::Preview => WeftleafIcon::PenLine,
         }
     }
 }
@@ -878,6 +929,7 @@ pub enum SettingsSection {
     Editor,
     FilesAndLinks,
     CloudSync,
+    Backup,
     AiAndMemory,
     Shortcuts,
 }
@@ -890,6 +942,7 @@ impl SettingsSection {
         Self::Editor,
         Self::FilesAndLinks,
         Self::CloudSync,
+        Self::Backup,
         Self::AiAndMemory,
         Self::Shortcuts,
     ];
@@ -902,8 +955,9 @@ impl SettingsSection {
             Self::Editor => 3,
             Self::FilesAndLinks => 4,
             Self::CloudSync => 5,
-            Self::AiAndMemory => 6,
-            Self::Shortcuts => 7,
+            Self::Backup => 6,
+            Self::AiAndMemory => 7,
+            Self::Shortcuts => 8,
         }
     }
 
@@ -915,6 +969,7 @@ impl SettingsSection {
             Self::Editor => "编辑器",
             Self::FilesAndLinks => "文件与链接",
             Self::CloudSync => "云同步",
+            Self::Backup => "备份与恢复",
             Self::AiAndMemory => "AI 与记忆",
             Self::Shortcuts => "快捷键",
         }
@@ -927,7 +982,8 @@ impl SettingsSection {
             Self::Interface => "工作区默认视图、侧栏布局与整体缩放比例",
             Self::Editor => "源码编辑与阅读预览的字号、行高、版面与显示规则",
             Self::FilesAndLinks => "笔记库目录、实时自动保存、恢复草稿与派生索引",
-            Self::CloudSync => "自托管云同步配对、冲突恢复中心与附件空间治理",
+            Self::CloudSync => "自托管云同步 / WebDAV 双向同步、冲突恢复中心与附件空间治理",
+            Self::Backup => "本地与 WebDAV 手动/定时 ZIP 备份、保留轮转与带自动保护的安全恢复",
             Self::AiAndMemory => "外部 AI 总开关、一次接入客户端与允许自动识别的开发目录",
             Self::Shortcuts => "全局快捷键开关、自定义组合键绑定、冲突检测与按条件筛选",
         }
@@ -961,6 +1017,82 @@ impl std::fmt::Debug for ImageLightboxState {
 }
 
 #[derive(Debug, Clone)]
+pub struct MoveDocumentModalState {
+    pub relative_path: String,
+    pub current_dir: String,
+    pub folders: Vec<String>,
+    pub selected: usize,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeNoteModalState {
+    pub source_relative_path: String,
+    pub candidates: Vec<QuickOpenItem>,
+    pub selected: usize,
+    pub delete_source: bool,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionHistoryViewMode {
+    Preview,
+    Diff,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionHistoryModalState {
+    pub relative_path: String,
+    pub current_revision: Option<SourceRevision>,
+    pub current_content: String,
+    pub read_only: bool,
+    pub snapshots: Vec<DocumentSnapshotSummary>,
+    pub selected_id: Option<SnapshotId>,
+    pub selected_content: Option<String>,
+    pub loading_list: bool,
+    pub loading_snapshot: bool,
+    pub busy: bool,
+    pub view_mode: VersionHistoryViewMode,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PropertyValueKind {
+    #[default]
+    Text,
+    List,
+    Boolean,
+    Number,
+}
+
+impl PropertyValueKind {
+    pub const ALL: &'static [Self] = &[Self::Text, Self::List, Self::Boolean, Self::Number];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "文本",
+            Self::List => "列表",
+            Self::Boolean => "布尔",
+            Self::Number => "数字",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AddPropertyModalState {
+    pub relative_path: String,
+    pub value_kind: PropertyValueKind,
+    pub bool_value: bool,
+    pub append_to_existing_list: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     QuickOpen,
     QuickCapture,
@@ -982,6 +1114,10 @@ pub enum ActiveOverlay {
         is_markdown: bool,
         error: Option<String>,
     },
+    MoveDocument(MoveDocumentModalState),
+    MergeNote(MergeNoteModalState),
+    VersionHistory(VersionHistoryModalState),
+    AddProperty(AddPropertyModalState),
     ConfirmDeleteDocument {
         relative_path: String,
     },
@@ -1078,6 +1214,22 @@ impl NavigationHistory {
         self.back.clear();
         self.forward.clear();
     }
+}
+
+/// Returns the initial Markdown body for a newly created note.
+///
+/// Memory vaults receive the structured memory entry template; normal notes (both untitled and
+/// explicitly named) always start with an empty body because the top non-source inline title
+/// represents the note title independently of body Markdown headings.
+pub(crate) fn initial_new_note_content(is_memory_vault: bool) -> String {
+    if is_memory_vault {
+        return render_memory_markdown(
+            "新记忆条目",
+            "一句话说明这条记忆何时生效",
+            "记录事实、原因及后续应用方式。\n",
+        );
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -1435,10 +1587,30 @@ mod tests {
     }
 
     #[test]
-    fn view_mode_icons_map_to_distinct_glyphs() {
-        assert_eq!(ViewMode::Source.icon(), WeftleafIcon::PenLine);
-        assert_eq!(ViewMode::Split.icon(), WeftleafIcon::BookOpen);
-        assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::Eye);
+    fn view_mode_toggle_and_icons_cover_reading_preview_and_source() {
+        assert_eq!(
+            ViewMode::ALL,
+            &[ViewMode::Reading, ViewMode::Preview, ViewMode::Source]
+        );
+        assert_eq!(ViewMode::Reading.icon(), WeftleafIcon::BookOpen);
+        assert_eq!(ViewMode::Preview.icon(), WeftleafIcon::PenLine);
+        assert_eq!(ViewMode::Source.icon(), WeftleafIcon::Code);
+
+        assert_eq!(ViewMode::Reading.toggle_editable(), ViewMode::Preview);
+        assert_eq!(ViewMode::Preview.toggle_editable(), ViewMode::Reading);
+        assert_eq!(ViewMode::Source.toggle_editable(), ViewMode::Reading);
+        assert_eq!(ViewMode::Reading.header_toggle_icon(), WeftleafIcon::PenLine);
+        assert_eq!(ViewMode::Preview.header_toggle_icon(), WeftleafIcon::BookOpen);
+        assert_eq!(ViewMode::Source.header_toggle_icon(), WeftleafIcon::BookOpen);
+
+        assert!(ViewMode::Reading.is_rendered() && ViewMode::Reading.is_reading());
+        assert!(ViewMode::Preview.is_rendered() && ViewMode::Preview.is_editable_preview());
+        assert!(!ViewMode::Source.is_rendered() && ViewMode::Source.is_source());
+
+        assert_eq!(ViewMode::from_config_str("reading"), ViewMode::Reading);
+        assert_eq!(ViewMode::from_config_str("preview"), ViewMode::Preview);
+        assert_eq!(ViewMode::from_config_str("source"), ViewMode::Source);
+        assert_eq!(ViewMode::from_config_str("split"), ViewMode::Source);
     }
 
     #[test]
@@ -1454,5 +1626,12 @@ mod tests {
         let cjk = filter_favorite_paths(&favorites, "互信息");
         assert_eq!(cjk, vec![&favorites[0]]);
         assert!(filter_favorite_paths(&favorites, "不存在").is_empty());
+    }
+
+    #[test]
+    fn initial_new_note_content_leaves_normal_notes_empty() {
+        assert_eq!(initial_new_note_content(false), "");
+        let mem = initial_new_note_content(true);
+        assert!(mem.contains("新记忆条目"));
     }
 }

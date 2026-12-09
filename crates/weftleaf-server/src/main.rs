@@ -3,8 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use qrcode::QrCode;
-use qrcode::render::unicode;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use weftleaf_server::backup::{backup_server, restore_server};
@@ -39,7 +37,7 @@ enum Commands {
         #[command(subcommand)]
         action: VaultAction,
     },
-    /// Generate a one-time pairing code (and optional terminal QR code) for a vault.
+    /// Generate a one-time pairing code and JSON payload for a vault.
     Pair {
         /// Vault ID or display name (creates a default vault if none exists when `--create-if-missing` is set).
         #[arg(long)]
@@ -47,12 +45,9 @@ enum Commands {
         /// Expiry duration (e.g., `10m`, `600s`, `1h`).
         #[arg(long, default_value = "10m")]
         ttl: String,
-        /// Public HTTPS URL advertised in the pairing QR payload (falls back to `WEFTLEAF_PUBLIC_URL`).
+        /// Public HTTPS URL advertised in the pairing JSON payload (falls back to `WEFTLEAF_PUBLIC_URL`).
         #[arg(long)]
         public_url: Option<String>,
-        /// Render a terminal Unicode QR code for Android CameraX scanning.
-        #[arg(long)]
-        qr: bool,
         /// Create the vault automatically if no vault matches `--vault`.
         #[arg(long)]
         create_if_missing: bool,
@@ -173,7 +168,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             vault,
             ttl,
             public_url,
-            qr,
             create_if_missing,
         } => {
             let public_url = public_url
@@ -203,16 +197,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Pair Code:  {}", pair.code);
             println!("Expires ms: {}", pair.expires_at_ms);
             println!("JSON:       {payload_json}");
-            if qr {
-                let code = QrCode::new(payload_json.as_bytes())
-                    .map_err(|err| format!("failed to render pairing QR code: {err:?}"))?;
-                let rendered = code
-                    .render::<unicode::Dense1x2>()
-                    .dark_color(unicode::Dense1x2::Light)
-                    .light_color(unicode::Dense1x2::Dark)
-                    .build();
-                println!("\n{rendered}");
-            }
         }
         Commands::Device { action } => {
             let db = ServerDb::open(&data_dir)?;

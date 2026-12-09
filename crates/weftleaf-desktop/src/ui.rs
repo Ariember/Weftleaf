@@ -207,6 +207,7 @@ type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 /// Visual content of a [`Segmented`] option.
 enum SegmentedContent {
     Text(SharedString),
+    #[allow(dead_code)]
     Icon(WeftleafIcon),
 }
 
@@ -285,6 +286,7 @@ impl Segmented {
     }
 
     /// An icon-only option with a hover tooltip (e.g. view-mode switcher).
+    #[allow(dead_code)]
     pub fn icon_item(
         mut self,
         icon: WeftleafIcon,

@@ -97,8 +97,8 @@ impl TransferStatus {
 pub enum AttachmentSyncPolicy {
     /// Desktop default: materialize all files locally.
     Eager,
-    /// Mobile default: materialize `.md`/`.canvas`, leave attachments `metadata_only` (0 B downloaded
-    /// until explicitly opened or pinned offline).
+    /// Optional lazy mode: materialize `.md`/`.canvas`, leave binary attachments `metadata_only`
+    /// (0 B downloaded until explicitly downloaded).
     Lazy,
 }
 
@@ -333,7 +333,7 @@ pub fn is_text_sync_path(relative_path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-pub fn is_eager_mobile_path(relative_path: &str) -> bool {
+pub fn is_eager_document_path(relative_path: &str) -> bool {
     let lower = relative_path.to_ascii_lowercase();
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".canvas")
 }

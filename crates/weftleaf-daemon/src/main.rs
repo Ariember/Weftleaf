@@ -1,6 +1,8 @@
+mod backup_worker;
 mod indexer_worker;
 mod sync_worker;
 mod tray;
+mod webdav_worker;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -26,9 +28,11 @@ use weftleaf_storage::{
     AttachmentGovernanceQuery, LocalMemoryService, LocalVaultIndex, LocalVaultStorage,
 };
 
+use crate::backup_worker::BackupCoordinator;
 use crate::indexer_worker::IndexerCoordinator;
 use crate::sync_worker::SyncCoordinator;
 use crate::tray::{TrayAction, TrayHotkeyConfig, TrayStatusSnapshot};
+use crate::webdav_worker::WebDavSyncCoordinator;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,6 +71,8 @@ struct DaemonState {
     memory: Arc<dyn VaultMemoryPort>,
     indexer: Option<Arc<IndexerCoordinator>>,
     sync: Arc<SyncCoordinator>,
+    webdav: Arc<WebDavSyncCoordinator>,
+    backup: Arc<BackupCoordinator>,
     index_init_error: Option<String>,
     idle_timeout_secs: AtomicU64,
     idle_timeout_override: bool,
@@ -95,6 +101,8 @@ impl DaemonState {
         memory: Arc<dyn VaultMemoryPort>,
         indexer: Option<Arc<IndexerCoordinator>>,
         sync: Arc<SyncCoordinator>,
+        webdav: Arc<WebDavSyncCoordinator>,
+        backup: Arc<BackupCoordinator>,
         index_init_error: Option<String>,
         idle_timeout_secs: u64,
         idle_timeout_override: bool,
@@ -112,6 +120,8 @@ impl DaemonState {
             memory,
             indexer,
             sync,
+            webdav,
+            backup,
             index_init_error,
             idle_timeout_secs: AtomicU64::new(idle_timeout_secs),
             idle_timeout_override,
@@ -147,11 +157,22 @@ impl DaemonState {
         pids
     }
 
+    fn has_active_background_work(&self) -> bool {
+        self.sync.active_passes() > 0
+            || self.webdav.active_passes() > 0
+            || self.backup.active_jobs() > 0
+    }
+
+    fn notify_local_vault_change(&self, vault_id: weftleaf_core::VaultId) {
+        self.sync.notify_local_change(vault_id);
+        self.webdav.notify_local_change(vault_id);
+    }
+
     async fn finish_tray_quit(&self, deadline: Instant) {
         loop {
             if self.active_desktop_pids().is_empty()
                 && self.pending_operations.load(Ordering::SeqCst) == 0
-                && self.sync.active_passes() == 0
+                && !self.has_active_background_work()
             {
                 let _ = self.shutdown_tx.send(true);
                 return;
@@ -594,7 +615,8 @@ fn main() -> std::process::ExitCode {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let (tray_action_tx, tray_action_rx) = mpsc::unbounded_channel();
             let activity_notify = Arc::new(Notify::new());
-            let (watch_tx, watch_rx) = mpsc::channel(256);
+            let (watch_tx, mut watch_rx) = mpsc::channel(256);
+            let (sync_watch_tx, sync_watch_rx) = mpsc::channel(256);
             let indexer = local_index.map(|idx| {
                 IndexerCoordinator::start_with_watch_forwarder(
                     idx,
@@ -606,10 +628,47 @@ fn main() -> std::process::ExitCode {
                 Arc::clone(&local_storage),
                 profile_for_server.clone(),
                 indexer.clone(),
-                Some(watch_rx),
+                Some(sync_watch_rx),
                 shutdown_rx.clone(),
                 Arc::clone(&activity_notify),
             );
+            let webdav = WebDavSyncCoordinator::start(
+                Arc::clone(&local_storage),
+                profile_for_server.clone(),
+                indexer.clone(),
+                shutdown_rx.clone(),
+                Arc::clone(&activity_notify),
+            );
+            let backup = BackupCoordinator::start(
+                Arc::clone(&local_storage),
+                profile_for_server.clone(),
+                indexer.clone(),
+                shutdown_rx.clone(),
+                Arc::clone(&activity_notify),
+            );
+            // Fan out filesystem watcher hints to both self-hosted sync and WebDAV sync.
+            {
+                let webdav_watch = Arc::clone(&webdav);
+                let mut fanout_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            changed = fanout_shutdown.changed() => {
+                                if changed.is_err() || *fanout_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            hint = watch_rx.recv() => {
+                                let Some(hint) = hint else {
+                                    break;
+                                };
+                                webdav_watch.handle_watch_hint(&hint).await;
+                                let _ = sync_watch_tx.try_send(hint);
+                            }
+                        }
+                    }
+                });
+            }
             let state = Arc::new(DaemonState::new(
                 profile_for_server,
                 local_storage,
@@ -617,6 +676,8 @@ fn main() -> std::process::ExitCode {
                 memory_service,
                 indexer,
                 sync,
+                webdav,
+                backup,
                 index_init_error,
                 initial_idle_timeout,
                 idle_timeout_override,
@@ -635,6 +696,8 @@ fn main() -> std::process::ExitCode {
                     .await;
             state.stop_tray();
             state.sync.cancel_all();
+            state.webdav.cancel_all();
+            state.backup.cancel_all();
             if let Some(coord) = &state.indexer {
                 coord.cancel_all();
             }
@@ -713,7 +776,7 @@ async fn run_windows_server(
                 }
                 if idle_state.active_clients.load(Ordering::SeqCst) == 0
                     && idle_state.pending_operations.load(Ordering::SeqCst) == 0
-                    && idle_state.sync.active_passes() == 0
+                    && !idle_state.has_active_background_work()
                 {
                     let idle_dur = Duration::from_secs(timeout_secs);
                     let notified = idle_state.activity_notify.notified();
@@ -726,7 +789,7 @@ async fn run_windows_server(
                                 && !idle_state.is_tray_active()
                                 && idle_state.active_clients.load(Ordering::SeqCst) == 0
                                 && idle_state.pending_operations.load(Ordering::SeqCst) == 0
-                                && idle_state.sync.active_passes() == 0
+                                && !idle_state.has_active_background_work()
                             {
                                 info!(
                                     idle_secs = latest_timeout,
@@ -1295,6 +1358,30 @@ async fn handle_envelope(
                 None,
             );
         }
+        ServiceRequest::WaitForSyncChange {
+            vault_id,
+            generation,
+        } => {
+            let is_webdav = state
+                .local_storage
+                .state_db()
+                .get_webdav_sync_binding(vault_id)
+                .ok()
+                .flatten()
+                .is_some();
+            let next = if is_webdav {
+                state.webdav.wait_for_change(vault_id, generation).await
+            } else {
+                state.sync.wait_for_change(vault_id, generation).await
+            };
+            return (
+                Envelope::new(
+                    request_id,
+                    MessagePayload::Response(ServiceResponse::SyncChangeGeneration(next)),
+                ),
+                None,
+            );
+        }
         ServiceRequest::TriggerSyncNow { vault_id } => {
             let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
             let res = state.sync.trigger_sync_now(vault_id).await;
@@ -1321,6 +1408,137 @@ async fn handle_envelope(
                         request_id,
                         MessagePayload::Response(ServiceResponse::SyncVaultUnbound { vault_id }),
                     ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::TestWebDavConnection(test_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.webdav.test_connection(test_req).await;
+            return (
+                match res {
+                    Ok(resp) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::WebDavConnectionTested(resp)),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::ConfigureWebDavSync(cfg_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.webdav.configure(cfg_req).await;
+            return (
+                match res {
+                    Ok(status) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::WebDavSyncStatusLoaded(
+                            Box::new(status),
+                        )),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::TriggerWebDavSyncNow { vault_id } => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.webdav.trigger_sync_now(vault_id).await;
+            return (
+                match res {
+                    Ok(report) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::WebDavSyncTriggered(Box::new(
+                            report,
+                        ))),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::CreateBackupNow(create_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state
+                .backup
+                .create_backup(create_req, weftleaf_core::BackupTriggerKind::Manual)
+                .await;
+            return (
+                match res {
+                    Ok(resp) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::BackupCreated(Box::new(resp))),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::ListBackups(list_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.backup.list_backups(list_req).await;
+            return (
+                match res {
+                    Ok(resp) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::BackupsListed(Box::new(resp))),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::DeleteBackup(del_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.backup.delete_backup(del_req).await;
+            return (
+                match res {
+                    Ok(resp) => Envelope::new(
+                        request_id,
+                        MessagePayload::Response(ServiceResponse::BackupDeleted(resp)),
+                    ),
+                    Err(err) => Envelope::new(
+                        request_id,
+                        MessagePayload::Error(err.with_request_id(request_id)),
+                    ),
+                },
+                None,
+            );
+        }
+        ServiceRequest::RestoreBackup(restore_req) => {
+            let _op_guard = PendingOpGuard::enter(Arc::clone(&state));
+            let res = state.backup.restore_backup(restore_req).await;
+            return (
+                match res {
+                    Ok(resp) => {
+                        state.notify_local_vault_change(resp.vault_id);
+                        Envelope::new(
+                            request_id,
+                            MessagePayload::Response(ServiceResponse::BackupRestored(Box::new(
+                                resp,
+                            ))),
+                        )
+                    }
                     Err(err) => Envelope::new(
                         request_id,
                         MessagePayload::Error(err.with_request_id(request_id)),
@@ -1403,6 +1621,9 @@ fn dispatch_storage_request(
         }
         ServiceRequest::RemoveVault { vault_id } => {
             state.sync.stop_vault(vault_id);
+            state.webdav.stop_vault(vault_id);
+            state.profile.remove_webdav_sync_password(vault_id);
+            state.profile.remove_webdav_backup_password(vault_id);
             state.profile.remove_sync_token(vault_id);
             if let Some(coord) = &state.indexer {
                 coord.unwatch_and_clear_vault(vault_id);
@@ -1423,6 +1644,10 @@ fn dispatch_storage_request(
             let listing = storage.list_directory(vault_id, &relative_dir, offset, limit)?;
             Ok(ServiceResponse::DirectoryListed(listing))
         }
+        ServiceRequest::ListVaultDirectories { vault_id } => {
+            let dirs = storage.list_vault_directories(vault_id)?;
+            Ok(ServiceResponse::VaultDirectoriesListed(dirs))
+        }
         ServiceRequest::OpenDocument {
             vault_id,
             relative_path,
@@ -1435,7 +1660,7 @@ fn dispatch_storage_request(
             if let Some(coord) = &state.indexer {
                 coord.enqueue_high_priority_path(doc.vault_id, doc.relative_path.clone());
             }
-            state.sync.notify_local_change(doc.vault_id);
+            state.notify_local_vault_change(doc.vault_id);
             Ok(ServiceResponse::DocumentCreated(Box::new(doc)))
         }
         ServiceRequest::SaveDocument(save_req) => {
@@ -1454,7 +1679,7 @@ fn dispatch_storage_request(
                     } else {
                         IndexState::Unavailable
                     };
-                    state.sync.notify_local_change(vault_id);
+                    state.notify_local_vault_change(vault_id);
                     SaveDocumentOutcome::Saved {
                         source_id: saved_sid,
                         new_revision,
@@ -1473,7 +1698,7 @@ fn dispatch_storage_request(
                     } else {
                         IndexState::Unavailable
                     };
-                    state.sync.notify_local_change(vault_id);
+                    state.notify_local_vault_change(vault_id);
                     SaveDocumentOutcome::CommittedWithConflict {
                         source_id: saved_sid,
                         new_revision,
@@ -1497,8 +1722,65 @@ fn dispatch_storage_request(
                 }
                 coord.enqueue_high_priority_path(vault_id, res.new_relative_path.clone());
             }
-            state.sync.notify_local_change(vault_id);
+            state.notify_local_vault_change(vault_id);
             Ok(ServiceResponse::DocumentRenamed(Box::new(res)))
+        }
+        ServiceRequest::MoveDocument(move_req) => {
+            let vault_id = move_req.vault_id;
+            let res = storage.move_document(move_req)?;
+            if let Some(coord) = &state.indexer {
+                if !res
+                    .old_relative_path
+                    .eq_ignore_ascii_case(&res.new_relative_path)
+                {
+                    coord.enqueue_high_priority_path(vault_id, res.old_relative_path.clone());
+                }
+                coord.enqueue_high_priority_path(vault_id, res.new_relative_path.clone());
+            }
+            state.notify_local_vault_change(vault_id);
+            Ok(ServiceResponse::DocumentMoved(Box::new(res)))
+        }
+        ServiceRequest::MergeDocuments(mut merge_req) => {
+            let vault_id = merge_req.vault_id;
+            let want_delete_source = merge_req.delete_source;
+            let memory_source_id = if want_delete_source {
+                memory
+                    .list_memory_entries(&weftleaf_core::ListMemoryEntriesRequest {
+                        vault_id: Some(vault_id),
+                        ..Default::default()
+                    })
+                    .ok()
+                    .and_then(|entries| {
+                        entries
+                            .into_iter()
+                            .find(|e| {
+                                e.relative_path == merge_req.source_relative_path
+                                    || e.relative_path
+                                        .eq_ignore_ascii_case(&merge_req.source_relative_path)
+                            })
+                            .map(|e| e.memory_id)
+                    })
+            } else {
+                None
+            };
+            if memory_source_id.is_some() {
+                merge_req.delete_source = false;
+            }
+            let mut res = storage.merge_documents(merge_req)?;
+            if let Some(mem_id) = memory_source_id
+                && memory.trash_memory(mem_id).is_ok()
+            {
+                res.source_deleted = true;
+                res.source_moved_to_trash = true;
+            }
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(vault_id, res.target_relative_path.clone());
+                if res.source_deleted {
+                    coord.enqueue_high_priority_path(vault_id, res.source_relative_path.clone());
+                }
+            }
+            state.notify_local_vault_change(vault_id);
+            Ok(ServiceResponse::DocumentsMerged(Box::new(res)))
         }
         ServiceRequest::DeleteDocument(delete_req) => {
             let vault_id = delete_req.vault_id;
@@ -1537,8 +1819,35 @@ fn dispatch_storage_request(
             if let Some(coord) = &state.indexer {
                 coord.enqueue_high_priority_path(vault_id, res.relative_path.clone());
             }
-            state.sync.notify_local_change(vault_id);
+            state.notify_local_vault_change(vault_id);
             Ok(ServiceResponse::DocumentDeleted(res))
+        }
+        ServiceRequest::ListDocumentHistory {
+            vault_id,
+            relative_path,
+        } => {
+            let res = storage.list_document_history(vault_id, &relative_path)?;
+            Ok(ServiceResponse::DocumentHistoryListed(Box::new(res)))
+        }
+        ServiceRequest::ReadDocumentSnapshot {
+            vault_id,
+            snapshot_id,
+        } => {
+            let res = storage.read_document_snapshot(vault_id, snapshot_id)?;
+            Ok(ServiceResponse::DocumentSnapshotLoaded(Box::new(res)))
+        }
+        ServiceRequest::CreateDocumentSnapshot(snap_req) => {
+            let res = storage.create_document_snapshot(snap_req)?;
+            Ok(ServiceResponse::DocumentSnapshotCreated(res))
+        }
+        ServiceRequest::RestoreDocumentSnapshot(restore_req) => {
+            let vault_id = restore_req.vault_id;
+            let res = storage.restore_document_snapshot(restore_req)?;
+            if let Some(coord) = &state.indexer {
+                coord.enqueue_high_priority_path(vault_id, res.relative_path.clone());
+            }
+            state.notify_local_vault_change(vault_id);
+            Ok(ServiceResponse::DocumentSnapshotRestored(Box::new(res)))
         }
         ServiceRequest::SaveRecoveryDraft(draft_req) => {
             let summary = storage.save_recovery_draft(draft_req)?;
@@ -1648,7 +1957,7 @@ fn dispatch_storage_request(
         ServiceRequest::SaveLocalImage(image_req) => {
             let vault_id = image_req.vault_id;
             let saved = storage.save_local_image(image_req)?;
-            state.sync.notify_local_change(vault_id);
+            state.notify_local_vault_change(vault_id);
             Ok(ServiceResponse::LocalImageSaved(saved))
         }
         ServiceRequest::ImportFiles(import_req) => {
@@ -1672,7 +1981,7 @@ fn dispatch_storage_request(
                 }
             }
             if !outcome.imported.is_empty() {
-                state.sync.notify_local_change(vault_id);
+                state.notify_local_vault_change(vault_id);
             }
             Ok(ServiceResponse::FilesImported(outcome))
         }
@@ -1856,7 +2165,7 @@ fn dispatch_storage_request(
             if let Some(coord) = &state.indexer {
                 coord.enqueue_high_priority_path(vault_id, resp.document.relative_path.clone());
             }
-            state.sync.notify_local_change(vault_id);
+            state.notify_local_vault_change(vault_id);
             Ok(ServiceResponse::QuickNoteCaptured(Box::new(resp)))
         }
         ServiceRequest::ListInboxNotes(list_req) => {
@@ -1889,6 +2198,26 @@ fn dispatch_storage_request(
             let resp = LocalVaultStorage::clear_evictable_cache_dirs(vault_id, &cache_dirs)?;
             Ok(ServiceResponse::SyncCacheCleared(resp))
         }
+        ServiceRequest::GetWebDavSyncStatus { vault_id } => {
+            let status = state.webdav.get_status(vault_id)?;
+            Ok(ServiceResponse::WebDavSyncStatusLoaded(Box::new(status)))
+        }
+        ServiceRequest::SetWebDavSyncEnabled(toggle_req) => {
+            let status = state.webdav.set_enabled(toggle_req)?;
+            Ok(ServiceResponse::WebDavSyncStatusLoaded(Box::new(status)))
+        }
+        ServiceRequest::UnbindWebDavSync(unbind_req) => {
+            let vault_id = state.webdav.unbind(unbind_req)?;
+            Ok(ServiceResponse::WebDavSyncUnbound { vault_id })
+        }
+        ServiceRequest::GetBackupConfig { vault_id } => {
+            let cfg = state.backup.get_config(vault_id)?;
+            Ok(ServiceResponse::BackupConfigLoaded(Box::new(cfg)))
+        }
+        ServiceRequest::ConfigureBackup(cfg_req) => {
+            let cfg = state.backup.configure(cfg_req)?;
+            Ok(ServiceResponse::BackupConfigLoaded(Box::new(cfg)))
+        }
         ServiceRequest::Health
         | ServiceRequest::GetStatus
         | ServiceRequest::RebuildIndex { .. }
@@ -1898,7 +2227,15 @@ fn dispatch_storage_request(
         | ServiceRequest::ShutdownDaemon
         | ServiceRequest::PairSyncVault(_)
         | ServiceRequest::TriggerSyncNow { .. }
-        | ServiceRequest::UnbindSyncVault(_) => {
+        | ServiceRequest::WaitForSyncChange { .. }
+        | ServiceRequest::UnbindSyncVault(_)
+        | ServiceRequest::TestWebDavConnection(_)
+        | ServiceRequest::ConfigureWebDavSync(_)
+        | ServiceRequest::TriggerWebDavSyncNow { .. }
+        | ServiceRequest::CreateBackupNow(_)
+        | ServiceRequest::ListBackups(_)
+        | ServiceRequest::DeleteBackup(_)
+        | ServiceRequest::RestoreBackup(_) => {
             unreachable!("handled directly before blocking dispatch")
         }
     }

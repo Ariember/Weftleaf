@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_bindings_ui;
+mod backup_ui;
 mod canvas_state;
 mod canvas_view;
 mod commands;
+mod doc_ops;
 mod editor_adapter;
 mod file_preview_view;
 mod graph_sim;
@@ -37,7 +39,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use tracing::error;
+use tracing::{error, warn};
 use weftleaf_markdown::MermaidDisplayMode;
 use weftleaf_protocol::ProfilePaths;
 
@@ -49,18 +51,22 @@ use crate::views::{StartupOptions, WeftleafApp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliViewMode {
+    Reading,
     Source,
-    Split,
     Preview,
     Graph,
+    /// Legacy alias kept hidden from `--help` so existing scripts/commands using
+    /// `--mode split` still launch smoothly after single-view toggle replaced split mode.
+    #[value(hide = true)]
+    Split,
 }
 
 impl From<CliViewMode> for ViewMode {
     fn from(value: CliViewMode) -> Self {
         match value {
+            CliViewMode::Reading => Self::Reading,
             CliViewMode::Source => Self::Source,
-            CliViewMode::Split => Self::Split,
-            CliViewMode::Preview => Self::Preview,
+            CliViewMode::Preview | CliViewMode::Split => Self::Preview,
             CliViewMode::Graph => Self::Source,
         }
     }
@@ -117,7 +123,7 @@ struct Args {
     #[arg(long)]
     file: Vec<String>,
 
-    /// Optional initial workspace view mode (source, split, preview, graph).
+    /// Optional initial workspace view mode (source, preview, graph).
     #[arg(long, value_enum)]
     mode: Option<CliViewMode>,
 
@@ -156,6 +162,11 @@ fn main() {
         .try_init();
 
     let args = Args::parse();
+    if matches!(args.mode, Some(CliViewMode::Split)) {
+        warn!(
+            "legacy '--mode split' has been removed; falling back to '--mode preview' (press Ctrl+Shift+V to toggle source/preview)"
+        );
+    }
     let profile = match ProfilePaths::resolve(args.profile_dir.as_deref()) {
         Ok(p) => p,
         Err(err) => {
@@ -198,6 +209,8 @@ fn main() {
         open_empty_tab: false,
     };
 
+    // Connect to the daemon while GPUI initializes the graphics device.
+    let initial_status = service_client.request_status(0);
     gpui_kit::application()
         .with_assets(WeftleafAssets)
         .run(move |cx| {
@@ -216,6 +229,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(680.0), px(460.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Weftleaf · 笺织".into()),
                     appears_transparent: true,
@@ -229,7 +243,15 @@ fn main() {
             let client_for_window = service_client.clone();
             let startup_for_window = startup_options.clone();
             if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| WeftleafApp::new(client_for_window, startup_for_window, window, cx))
+                cx.new(|cx| {
+                    WeftleafApp::new(
+                        client_for_window,
+                        initial_status,
+                        startup_for_window,
+                        window,
+                        cx,
+                    )
+                })
             }) {
                 error!(error = ?err, "failed to open Weftleaf main window");
                 service_client.shutdown();
@@ -256,5 +278,31 @@ mod tests {
             assert_eq!(restarted.profile_dir, profile.profile_dir);
             assert_eq!(restarted.pipe_name, profile.pipe_name);
         }
+    }
+
+    #[test]
+    fn legacy_split_mode_falls_back_to_preview_and_stays_hidden_in_help() {
+        use clap::CommandFactory as _;
+
+        let reading_args = Args::try_parse_from(["weftleaf", "--mode", "reading"]).unwrap();
+        assert_eq!(reading_args.mode, Some(CliViewMode::Reading));
+        assert_eq!(ViewMode::from(reading_args.mode.unwrap()), ViewMode::Reading);
+
+        let args = Args::try_parse_from(["weftleaf", "--mode", "split"]).unwrap();
+        assert_eq!(args.mode, Some(CliViewMode::Split));
+        assert_eq!(ViewMode::from(args.mode.unwrap()), ViewMode::Preview);
+
+        let mode_arg = Args::command()
+            .get_arguments()
+            .find(|arg| arg.get_id() == "mode")
+            .cloned()
+            .expect("--mode argument should exist");
+        let visible_values: Vec<String> = mode_arg
+            .get_possible_values()
+            .into_iter()
+            .filter(|v| !v.is_hide_set())
+            .map(|v| v.get_name().to_string())
+            .collect();
+        assert_eq!(visible_values, vec!["reading", "source", "preview", "graph"]);
     }
 }

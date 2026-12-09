@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -221,7 +222,7 @@ impl WeftleafApp {
         let cursor_line = self.editor.cursor_line(cx);
         match self.view_mode {
             ViewMode::Source => active_heading_for_line(headings, cursor_line),
-            ViewMode::Preview | ViewMode::Split => self
+            ViewMode::Reading | ViewMode::Preview => self
                 .preview_scroll
                 .active_heading_index()
                 .filter(|&idx| idx < headings.len())
@@ -1072,6 +1073,9 @@ impl WeftleafApp {
     fn render_properties_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette;
         let has_note = self.session.is_some();
+        let can_add_property = self.session.as_ref().is_some_and(|s| {
+            !s.is_readonly() && weftleaf_core::is_markdown_path(&s.relative_path)
+        });
         let frontmatter = self
             .current_parsed_markdown(cx)
             .and_then(|parsed| parsed.frontmatter.clone());
@@ -1095,6 +1099,17 @@ impl WeftleafApp {
             .pb(px(6.0))
             .border_b_1()
             .border_color(p.border_subtle)
+            .child(
+                toolbar_icon_button(
+                    "inspector-props-add",
+                    WeftleafIcon::CirclePlus,
+                    "增加笔记属性",
+                )
+                .disabled(!can_add_property)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_add_property_dialog(window, cx);
+                })),
+            )
             .child(
                 toolbar_icon_button(
                     "inspector-props-search",
@@ -1319,11 +1334,31 @@ impl WeftleafApp {
                 }
             }
         } else {
-            list_body = list_body.child(inspector_empty_state(
-                "当前笔记暂无属性",
-                "可在笔记顶部使用 YAML frontmatter（---）定义 aliases、tags 等属性",
-                p,
-            ));
+            list_body = list_body
+                .child(inspector_empty_state(
+                    "当前笔记暂无属性",
+                    "可在笔记顶部使用 YAML frontmatter（---）定义 aliases、tags 等属性",
+                    p,
+                ))
+                .when(can_add_property, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_center()
+                            .pt(px(2.0))
+                            .child(
+                                Button::new("inspector-props-empty-add")
+                                    .ghost()
+                                    .compact()
+                                    .icon(sized_icon(WeftleafIcon::CirclePlus, 14.0))
+                                    .label("增加笔记属性")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_add_property_dialog(window, cx);
+                                    })),
+                            ),
+                    )
+                });
         }
 
         div()

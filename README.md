@@ -184,7 +184,7 @@ $WeftleafDemoVault  = Join-Path (Get-Location) "fixtures\demo-vault"
 .\target\debug\weftleaf-cli.exe --profile-dir "$WeftleafDevProfile" search --vault "$WeftleafDemoVault" "索引" --json
 
 # 3. 启动桌面端并打开示例库（支持 --file / --mode / --theme / --inspector / --mermaid-mode / --settings）
-.\target\debug\weftleaf.exe --profile-dir "$WeftleafDevProfile" --vault "$WeftleafDemoVault" --file "S2-本地知识库演示.md" --mode split
+.\target\debug\weftleaf.exe --profile-dir "$WeftleafDevProfile" --vault "$WeftleafDemoVault" --file "S2-本地知识库演示.md" --mode preview
 ```
 
 > [!TIP]
@@ -192,7 +192,7 @@ $WeftleafDemoVault  = Join-Path (Get-Location) "fixtures\demo-vault"
 > ```powershell
 > cargo run -p weftleaf-markdown --example showcase --locked
 > ```
-> 在示例命令末尾加上 `-- --sample 6` 可直接打开「扩展 / HTML」，查看上下标、键帽、高亮和脚本源码。桌面端的「S2-本地知识库演示」也可按 `Ctrl+Shift+V` 分栏对照。
+> 在示例命令末尾加上 `-- --sample 6` 可直接打开「扩展 / HTML」，查看上下标、键帽、高亮和脚本源码。桌面端的「S2-本地知识库演示」也可按 `Ctrl+Shift+V` 在源码与预览视图间切换。
 > 或以关系图谱视图直接启动示例库：`--mode graph`。
 
 <details>
@@ -208,8 +208,8 @@ cargo build -p weftleaf-daemon --locked
 # 若修改或拉取了 core/storage/protocol/daemon 代码，请先结束旧的 weftleafd.exe 并重新构建 daemon：
 # Stop-Process -Name weftleafd -ErrorAction SilentlyContinue; cargo build -p weftleaf-daemon --locked
 
-# 监听桌面端源码，保存 .rs 后自动增量重编译并重启窗口（默认打开 S2 演示文档分栏模式）
-cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked -- --profile-dir $env:LOCALAPPDATA\weftleaf-dev\ui-dev --vault fixtures\demo-vault --file S2-本地知识库演示.md --mode split --inspector"
+# 监听桌面端源码，保存 .rs 后自动增量重编译并重启窗口（默认打开 S2 演示文档预览模式）
+cargo watch -w crates/weftleaf-desktop/src -x "run -p weftleaf-desktop --locked -- --profile-dir $env:LOCALAPPDATA\weftleaf-dev\ui-dev --vault fixtures\demo-vault --file S2-本地知识库演示.md --mode preview --inspector"
 ```
 
 </details>
@@ -242,7 +242,7 @@ cargo build --workspace --release --locked
 
 | 快捷键 | 功能 | 快捷键 | 功能 |
 | :--- | :--- | :--- | :--- |
-| <kbd>Ctrl</kbd>+<kbd>P</kbd> / <kbd>Ctrl</kbd>+<kbd>K</kbd> | 快速打开笔记 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> | 切换源码 / 分栏 / 预览视图 |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> / <kbd>Ctrl</kbd>+<kbd>K</kbd> | 快速打开笔记 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> | 切换源码 / 预览视图 |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | 全库检索 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | 展开 / 折叠左侧栏 |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> | 打开命令面板 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> | 展开 / 折叠右侧大纲与反链面板 |
 | <kbd>Ctrl</kbd>+<kbd>N</kbd> | 新建笔记 | <kbd>Ctrl</kbd>+<kbd>G</kbd> | 打开 / 关闭关系图谱 |
@@ -253,7 +253,7 @@ cargo build --workspace --release --locked
 
 ## 开发进度与路线图
 
-> 严格遵守功能边界诚实原则：未实现阶段不提供假数据或伪装入口。
+>严格遵守功能边界诚实原则：未实现阶段不提供假数据或伪装入口。
 
 | 阶段 | 目标内容 | 当前状态 |
 | :--- | :--- | :--- |

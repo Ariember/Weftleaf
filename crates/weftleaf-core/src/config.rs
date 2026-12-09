@@ -277,7 +277,7 @@ impl Default for UserConfig {
             preview_load_remote_images: false,
             auto_save_file: true,
             auto_save_delay_ms: 200,
-            sync_filename_with_title: true,
+            sync_filename_with_title: false,
             recovery_drafts_enabled: true,
             close_to_tray: true,
             inbox_folder: DEFAULT_INBOX_FOLDER.to_string(),
@@ -325,7 +325,7 @@ impl UserConfig {
         };
 
         self.default_view_mode = match self.default_view_mode.trim().to_ascii_lowercase().as_str() {
-            "split" => "split".to_string(),
+            "reading" => "reading".to_string(),
             "preview" => "preview".to_string(),
             _ => "source".to_string(),
         };
@@ -651,7 +651,7 @@ mod tests {
             ui_font_family: Some("   ".to_string()),
             text_font_family: Some("  Microsoft YaHei UI  ".to_string()),
             mono_font_family: Some("".to_string()),
-            default_view_mode: "SPLIT".to_string(),
+            default_view_mode: "PREVIEW".to_string(),
             editor_font_size: f32::NAN,
             editor_line_height: 0.2,
             editor_tab_size: 12,
@@ -676,7 +676,7 @@ mod tests {
         assert_eq!(cfg.ui_font_family, None);
         assert_eq!(cfg.text_font_family.as_deref(), Some("Microsoft YaHei UI"));
         assert_eq!(cfg.mono_font_family, None);
-        assert_eq!(cfg.default_view_mode, "split");
+        assert_eq!(cfg.default_view_mode, "preview");
         assert_eq!(cfg.editor_font_size, 16.0);
         assert_eq!(cfg.editor_line_height, EDITOR_LINE_HEIGHT_MIN);
         assert_eq!(cfg.editor_tab_size, EDITOR_TAB_SIZE_MAX);
@@ -689,6 +689,22 @@ mod tests {
         assert_eq!(cfg.update_download_source, "auto");
         assert_eq!(cfg.window_width, None);
         assert_eq!(cfg.window_height, None);
+
+        // `reading` view mode is preserved cleanly in lowercase.
+        let mut reading = UserConfig {
+            default_view_mode: "READING".to_string(),
+            ..UserConfig::default()
+        };
+        reading.sanitize();
+        assert_eq!(reading.default_view_mode, "reading");
+
+        // Legacy `split` view mode falls back cleanly to `source`.
+        let mut legacy = UserConfig {
+            default_view_mode: "SPLIT".to_string(),
+            ..UserConfig::default()
+        };
+        legacy.sanitize();
+        assert_eq!(legacy.default_view_mode, "source");
     }
 
     #[test]

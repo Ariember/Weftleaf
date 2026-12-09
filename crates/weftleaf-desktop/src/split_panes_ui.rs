@@ -20,15 +20,17 @@ use weftleaf_core::{
     BufferRevision, FilePreviewCategory, SourceId, SourceRevision, is_markdown_path,
     strip_canvas_ext,
 };
-use weftleaf_markdown::MermaidDisplayMode;
+use weftleaf_markdown::{MarkdownTheme, MermaidDisplayMode};
 
 use crate::commands::effective_shortcut_label_display;
 use crate::file_preview_view::category_icon;
-use crate::icons::{WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon};
-use crate::image_paste::PasteInsertTarget;
-use crate::split_panes::{
-    MAX_SPLIT_PANES, PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry,
+use crate::icons::{
+    WeftleafIcon, compact_icon_button, icon_size, labeled_icon_button, sized_icon,
+    sized_icon_button,
 };
+use crate::image_paste::PasteInsertTarget;
+use crate::inline_edit::note_file_stem;
+use crate::split_panes::{PaneId, PaneState, SplitAxis, SplitNode, WindowRegistry};
 use crate::tabs::{TabId, TabManager, TabTarget, WorkspaceTab};
 use crate::theme::{radius, resolve_text_font, ui_rem};
 use crate::ui::Segmented;
@@ -142,6 +144,7 @@ impl WeftleafApp {
         std::mem::swap(&mut self.file_preview, &mut incoming.file_preview);
         std::mem::swap(&mut self.preview_loading, &mut incoming.preview_loading);
         std::mem::swap(&mut self.preview_scroll, &mut incoming.preview_scroll);
+        std::mem::swap(&mut self.preview_selection, &mut incoming.preview_selection);
         std::mem::swap(&mut self.preview_cache, &mut incoming.preview_cache);
         std::mem::swap(
             &mut self.active_source_mirror_scroll,
@@ -245,10 +248,6 @@ impl WeftleafApp {
             self.activate_pane(source_pane, window, cx);
         }
         if !self.split_layout.can_split() {
-            self.info_notice = Some(format!(
-                "最多同时打开 {MAX_SPLIT_PANES} 个分屏窗格，请先关闭部分分屏"
-            ));
-            cx.notify();
             return;
         }
 
@@ -309,9 +308,6 @@ impl WeftleafApp {
         cx: &mut Context<Self>,
     ) {
         if !self.split_layout.can_split() {
-            self.info_notice = Some(format!(
-                "最多同时打开 {MAX_SPLIT_PANES} 个分屏窗格，已在当前标签页打开"
-            ));
             self.request_open_path_in_new_tab(relative_path, None, true, window, cx);
             return;
         }
@@ -579,6 +575,7 @@ impl WeftleafApp {
         let bounds = Bounds::new(popout_origin, popout_size);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(480.0), px(360.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title_str.into()),
                 appears_transparent: true,
@@ -591,7 +588,8 @@ impl WeftleafApp {
 
         let client = self.service_client.clone();
         match gpui_kit::open_window(options, cx, move |win, cx| {
-            cx.new(|cx| WeftleafApp::new(client, startup, win, cx))
+            let initial_status = client.request_status(0);
+            cx.new(|cx| WeftleafApp::new(client, initial_status, startup, win, cx))
         }) {
             Ok(_) => {
                 if let Some((source_pane, source_tab)) = close_source {
@@ -603,7 +601,10 @@ impl WeftleafApp {
             }
             Err(err) => {
                 tracing::error!(error = ?err, "failed to open popout Weftleaf window");
-                self.info_notice = Some(format!("无法打开新窗口：{err}"));
+                self.banner_error = Some(weftleaf_core::CoreError::new(
+                    weftleaf_core::ErrorCode::Internal,
+                    format!("无法打开新窗口：{err}"),
+                ));
                 cx.notify();
             }
         }
@@ -654,8 +655,6 @@ impl WeftleafApp {
             return;
         };
         if move_tab && tab.pinned {
-            self.info_notice = Some("已锁定的标签页无法移动至新窗口，请先取消锁定".to_string());
-            cx.notify();
             return;
         }
         let close_source = move_tab.then_some((pane_id, tab_id));
@@ -1087,14 +1086,41 @@ impl WeftleafApp {
         let inspector_enabled =
             !self.graph_open && (self.session.is_some() || self.vault.is_some());
         let show_inspector_btn = !self.is_popout && is_top_right;
+        let show_tab_list_btn = !tabs_ref.is_empty();
+        let app_for_tab_list = app_weak.clone();
 
         let right_controls = div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
+            .gap(px(2.0))
             .h_full()
-            .pl(px(2.0))
+            .pl(px(4.0))
+            .when(!show_inspector_btn && !is_touching_top, |el| el.pr(px(4.0)))
+            .when(show_tab_list_btn, |el| {
+                el.child(
+                    sized_icon_button(
+                        ("tab-bar-list-menu", pane_id.0),
+                        WeftleafIcon::ChevronDown,
+                        "标签页列表",
+                        icon_size::TOOLBAR,
+                        icon_size::COMPACT_BUTTON,
+                    )
+                    .dropdown_menu_with_anchor(
+                        Anchor::TopRight,
+                        move |popup: PopupMenu, window, cx| {
+                            Self::build_pane_tab_list_menu(
+                                app_for_tab_list.clone(),
+                                pane_id,
+                                popup,
+                                window,
+                                cx,
+                            )
+                        },
+                    ),
+                )
+            })
             .when(show_inspector_btn, |el| {
                 el.child(
                     compact_icon_button(
@@ -1318,7 +1344,6 @@ impl WeftleafApp {
             .min_w_0()
             .max_width(px(210.0))
             .track_scroll(scroll_ref)
-            .menu(true)
             .last_empty_space(new_tab_and_drag)
             .children(tab_elements)
             .on_click(cx.listener(move |view, ix: &usize, window, cx| {
@@ -1381,10 +1406,10 @@ impl WeftleafApp {
         let readonly = self.session.as_ref().is_none_or(EditorSession::is_readonly);
         let show_preview = !self.graph_open
             && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Split | ViewMode::Preview);
+            && self.view_mode.is_rendered();
         let show_editor = !self.graph_open
             && self.session.is_some()
-            && matches!(self.view_mode, ViewMode::Source | ViewMode::Split);
+            && self.view_mode.is_source();
 
         let graph_pane = if self.graph_open {
             Some(self.render_graph_workspace(window, cx))
@@ -1426,7 +1451,7 @@ impl WeftleafApp {
             .when(!self.graph_open && !canvas_open, |el| {
                 el.px(px(18.0)).py(px(12.0)).gap(px(10.0))
             })
-            .child(self.render_banners(cx))
+            .when_some(self.render_banners(cx), |el, banners| el.child(banners))
             .when_some(graph_pane, |el, graph| el.child(graph))
             .when_some(canvas_pane, |el, canvas_el| el.child(canvas_el))
             .when(!self.graph_open && !canvas_open, |el| {
@@ -1473,44 +1498,75 @@ impl WeftleafApp {
                             })
                             .when(show_editor, |row| {
                                 let weak_for_paste = cx.entity().downgrade();
-                                let compact_title = self.view_mode == ViewMode::Split;
+                                let max_source_width =
+                                    self.user_config.preview_max_width * self.user_config.ui_zoom;
                                 row.child(
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .items_center()
                                         .flex_1()
                                         .min_w_0()
                                         .min_h_0()
                                         .h_full()
-                                        .child(self.render_source_document_title(
-                                            session,
-                                            &p,
-                                            compact_title,
-                                            cx,
-                                        ))
+                                        .w_full()
+                                        .px(px(40.0))
+                                        .pt(px(12.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, window, cx| {
+                                                view.editor.focus(window, cx);
+                                            }),
+                                        )
                                         .child(
-                                            div().flex_1().min_w_0().min_h_0().w_full().child(
-                                                self.editor
-                                                    .render_editor(
-                                                        &p,
-                                                        readonly,
-                                                        editor_font_family,
-                                                        editor_font_size,
-                                                        self.user_config.editor_line_height,
-                                                    )
-                                                    .on_paste(move |clipboard, window, cx| {
-                                                        weak_for_paste
-                                                            .update(cx, |view, cx| {
-                                                                view.handle_editor_paste(
-                                                                    clipboard,
-                                                                    PasteInsertTarget::MainEditor,
-                                                                    window,
-                                                                    cx,
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .w_full()
+                                                .max_w(px(max_source_width))
+                                                .mx_auto()
+                                                .min_w_0()
+                                                .min_h_0()
+                                                .h_full()
+                                                .child(self.render_source_document_title(
+                                                    session, &p, cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .min_h_0()
+                                                        .w_full()
+                                                        .child(
+                                                            self.editor
+                                                                .render_editor(
+                                                                    &p,
+                                                                    readonly,
+                                                                    editor_font_family,
+                                                                    editor_font_size,
+                                                                    self.user_config
+                                                                        .editor_line_height,
                                                                 )
-                                                            })
-                                                            .unwrap_or(false)
-                                                    }),
-                                            ),
+                                                                .on_paste(
+                                                                    move |clipboard, window, cx| {
+                                                                        weak_for_paste
+                                                                            .update(
+                                                                                cx,
+                                                                                |view, cx| {
+                                                                                    view.handle_editor_paste(
+                                                                                        clipboard,
+                                                                                        PasteInsertTarget::MainEditor,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .unwrap_or(false)
+                                                                    },
+                                                                ),
+                                                        ),
+                                                ),
                                         ),
                                 )
                             })
@@ -1521,9 +1577,6 @@ impl WeftleafApp {
                                         .min_w_0()
                                         .min_h_0()
                                         .h_full()
-                                        .when(show_editor, |d| {
-                                            d.border_l_1().border_color(p.border)
-                                        })
                                         .child(prev),
                                 )
                             })
@@ -1673,8 +1726,8 @@ impl WeftleafApp {
                 )
                 .into_any_element()
         } else if let Some(session) = pane.session.clone() {
-            let show_preview = matches!(pane.view_mode, ViewMode::Split | ViewMode::Preview);
-            let show_editor = matches!(pane.view_mode, ViewMode::Source | ViewMode::Split);
+            let show_preview = pane.view_mode.is_rendered();
+            let show_editor = pane.view_mode.is_source();
 
             let live_text = self
                 .editor
@@ -1701,12 +1754,13 @@ impl WeftleafApp {
                 Some(self.render_markdown_preview_with(
                     pane_id,
                     false,
+                    pane.view_mode,
                     &session,
                     parsed,
-                    pane.view_mode,
                     pane.mermaid_preview_mode,
                     pane.mermaid_mode_generation,
                     pane.preview_scroll.clone(),
+                    pane.preview_selection.clone(),
                     window,
                     cx,
                 ))
@@ -1728,7 +1782,6 @@ impl WeftleafApp {
                     pane_id,
                     &session,
                     &live_text,
-                    pane.view_mode == ViewMode::Split,
                     &pane.source_mirror_scroll,
                     cx,
                 )
@@ -1762,7 +1815,6 @@ impl WeftleafApp {
                                     .min_w_0()
                                     .min_h_0()
                                     .h_full()
-                                    .when(show_editor, |d| d.border_l_1().border_color(p.border))
                                     .child(prev),
                             )
                         }),
@@ -1832,15 +1884,20 @@ impl WeftleafApp {
     ) -> impl IntoElement + use<> {
         let p = self.palette;
         let save_badge = Some(&session.save_state).filter(|s| !matches!(s, SaveState::Saved));
-        let selected_mode = ViewMode::ALL.iter().position(|m| *m == mode);
+        let next_mode = mode.toggle_editable();
         let app_for_more = cx.entity().downgrade();
 
+        let full_path_tip: gpui_kit::SharedString = session.relative_path.clone().into();
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .w_full()
+            .min_w_0()
+            .gap_x(px(10.0))
+            .gap_y(px(6.0))
             .pb(px(8.0))
             .border_b_1()
             .border_color(p.border)
@@ -1848,9 +1905,12 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
+                    .flex_1()
+                    .flex_basis(px(180.0))
                     .min_w_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
@@ -1887,39 +1947,57 @@ impl WeftleafApp {
                                 )),
                             ),
                     )
-                    .child(div().w(px(1.0)).h(px(14.0)).bg(p.border))
-                    .child(sized_icon(WeftleafIcon::FileText, icon_size::INLINE).text_color(p.icon))
-                    .when_some(
-                        session
-                            .relative_path
-                            .rsplit_once('/')
-                            .map(|(dir, _)| dir.replace('/', " / ")),
-                        |el, dir| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{dir} /")),
-                            )
-                        },
-                    )
+                    .child(div().flex_none().w(px(1.0)).h(px(14.0)).bg(p.border))
+                    .child(div().flex_none().flex().items_center().child(
+                        sized_icon(WeftleafIcon::FileText, icon_size::INLINE).text_color(p.icon),
+                    ))
                     .child(
                         div()
+                            .id(("inactive-note-header-path", pane_id.0))
+                            .flex()
+                            .flex_row()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(full_path_tip.clone()).build(window, cx)
+                            })
+                            .when_some(
+                                session
+                                    .relative_path
+                                    .rsplit_once('/')
+                                    .map(|(dir, _)| dir.replace('/', " / ")),
+                                |el, dir| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_shrink(10.0)
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_secondary)
+                                            .child(format!("{dir} /")),
+                                    )
+                                },
+                            )
                             .child(
-                                display_note_name(
-                                    session
-                                        .relative_path
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&session.relative_path),
-                                )
-                                .to_string(),
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(
+                                        display_note_name(
+                                            session
+                                                .relative_path
+                                                .rsplit('/')
+                                                .next()
+                                                .unwrap_or(&session.relative_path),
+                                        )
+                                        .to_string(),
+                                    ),
                             ),
                     )
                     .when(session.dirty, |el| {
@@ -1936,7 +2014,9 @@ impl WeftleafApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .flex_none()
+                    .max_w_full()
                     .items_center()
                     .gap(px(8.0))
                     .when_some(save_badge, |el, state| {
@@ -2009,40 +2089,44 @@ impl WeftleafApp {
                         )
                     })
                     .child(
-                        ViewMode::ALL.iter().copied().fold(
-                            Segmented::new(("note-view-mode", pane_id.0), p)
-                                .compact()
-                                .selected(selected_mode),
-                            |seg, m| {
-                                seg.icon_item(
-                                    m.icon(),
-                                    format!("{} (Ctrl+Shift+V)", m.label()),
-                                    cx.listener(move |view, _, window, cx| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                compact_icon_button(
+                                    ("note-view-mode", pane_id.0),
+                                    mode.header_toggle_icon(),
+                                    mode.header_toggle_tooltip(),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         view.activate_pane(pane_id, window, cx);
-                                        view.set_view_mode(m, window, cx);
-                                    }),
+                                        view.set_view_mode(next_mode, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                compact_icon_button(
+                                    ("note-header-more", pane_id.0),
+                                    WeftleafIcon::EllipsisVertical,
+                                    "更多选项",
                                 )
-                            },
-                        ),
-                    )
-                    .child(
-                        compact_icon_button(
-                            ("note-header-more", pane_id.0),
-                            WeftleafIcon::EllipsisVertical,
-                            "更多选项",
-                        )
-                        .dropdown_menu_with_anchor(
-                            Anchor::TopRight,
-                            move |popup: PopupMenu, window, cx| {
-                                Self::build_pane_note_more_menu(
-                                    app_for_more.clone(),
-                                    pane_id,
-                                    popup,
-                                    window,
-                                    cx,
-                                )
-                            },
-                        ),
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopRight,
+                                    move |popup: PopupMenu, window, cx| {
+                                        Self::build_pane_note_more_menu(
+                                            app_for_more.clone(),
+                                            pane_id,
+                                            popup,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            ),
                     ),
             )
     }
@@ -2054,31 +2138,23 @@ impl WeftleafApp {
         pane_id: PaneId,
         session: &EditorSession,
         text: &str,
-        compact_title: bool,
         scroll_handle: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
         let editor_font_family = resolve_text_font(&self.user_config, cx);
-        let editor_font_size = self.user_config.editor_font_size * self.user_config.ui_zoom;
+        let zoom = self.user_config.ui_zoom;
+        let editor_font_size = self.user_config.editor_font_size * zoom;
         let show_line_numbers = self.user_config.editor_line_numbers;
-        let file_name = session
-            .relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&session.relative_path);
-        let display_title = display_note_name(file_name).to_string();
-        let title_font_size = if compact_title {
-            editor_font_size * 1.48
-        } else {
-            editor_font_size * 1.68
-        };
+        let display_title = note_file_stem(&session.relative_path).to_string();
+        let title_font_size = self.user_config.preview_font_size * zoom * 1.72;
+        let title_color = MarkdownTheme::for_dark(p.is_dark).text_heading;
 
         let mut lines_col = div()
             .flex()
             .flex_col()
             .w_full()
-            .font_family(editor_font_family)
+            .font_family(editor_font_family.clone())
             .text_size(px(editor_font_size))
             .line_height(relative(self.user_config.editor_line_height))
             .text_color(p.text_primary);
@@ -2130,13 +2206,18 @@ impl WeftleafApp {
             );
         }
 
+        let max_source_width = self.user_config.preview_max_width * zoom;
         div()
             .flex()
             .flex_col()
+            .items_center()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
+            .w_full()
+            .px(px(40.0))
+            .pt(px(12.0))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -2147,23 +2228,40 @@ impl WeftleafApp {
             )
             .child(
                 div()
-                    .w_full()
-                    .pb(px(10.0))
-                    .text_size(px(title_font_size))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text_primary)
-                    .child(display_title),
-            )
-            .child(
-                div()
-                    .id(("inactive-source-scroll", pane_id.0))
+                    .flex()
+                    .flex_col()
                     .flex_1()
+                    .w_full()
+                    .max_w(px(max_source_width))
+                    .mx_auto()
                     .min_w_0()
                     .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(scroll_handle)
-                    .child(lines_col),
+                    .h_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .px(px(4.0))
+                            .pt(px(8.0))
+                            .pb(px(10.0))
+                            .font_family(editor_font_family)
+                            .text_size(px(title_font_size))
+                            .line_height(relative(1.28))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(title_color)
+                            .child(display_title),
+                    )
+                    .child(
+                        div()
+                            .id(("inactive-source-scroll", pane_id.0))
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(scroll_handle)
+                            .child(lines_col),
+                    ),
             )
             .into_any_element()
     }

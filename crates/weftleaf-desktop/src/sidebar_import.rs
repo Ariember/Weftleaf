@@ -171,21 +171,15 @@ impl WeftleafApp {
         self.sidebar_drop_hover = None;
 
         let Some(vault_id) = self.vault.as_ref().map(|v| v.vault_id) else {
-            self.info_notice = Some("请先打开一个笔记目录，再拖拽导入文件".to_string());
-            cx.notify();
             return;
         };
 
         if self.active_file_imports >= MAX_CONCURRENT_FILE_IMPORTS {
-            self.info_notice = Some("已有文件正在导入，请稍候再试".to_string());
-            cx.notify();
             return;
         }
 
         let source_paths = extract_drop_source_paths(paths);
         if source_paths.is_empty() {
-            self.info_notice = Some("未检测到可导入的本地文件路径".to_string());
-            cx.notify();
             return;
         }
 
@@ -193,7 +187,7 @@ impl WeftleafApp {
         let client = self.service_client.clone();
         self.active_file_imports = self.active_file_imports.saturating_add(1);
         self.banner_error = None;
-        self.info_notice = Some(format!("正在导入 {total_items} 个项目…"));
+        let _ = total_items;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -238,13 +232,12 @@ impl WeftleafApp {
                             }
                         }
                         view.banner_error = None;
-                        view.info_notice = Some(format_import_summary(&res));
+                        tracing::info!("{}", format_import_summary(&res));
                     }
                     Err(err) => {
                         if err.code == weftleaf_core::ErrorCode::TransportDisconnected {
                             view.refresh_browsed_directory(vault_id, &target_dir, window, cx);
                         }
-                        view.info_notice = None;
                         view.banner_error = Some(err);
                     }
                 }

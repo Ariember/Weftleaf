@@ -31,6 +31,7 @@ actions!(
         CloseOverlay,
         // Notes & Files (default unassigned)
         NewCanvas,
+        AddNoteProperty,
         ExportPdf,
         DuplicateActiveNote,
         ReloadActiveTab,
@@ -49,8 +50,8 @@ actions!(
         SwitchFirstTab,
         SwitchLastTab,
         // View & Layout (default unassigned)
+        ModeReading,
         ModeSource,
-        ModeSplit,
         ModePreview,
         SplitRight,
         SplitDown,
@@ -105,6 +106,8 @@ actions!(
         OpenAiMemoryBindings,
         OpenCloudSyncSettings,
         TriggerCloudSync,
+        OpenBackupSettings,
+        CreateBackupNow,
         OpenShortcutsSettings,
         TriggerIndexScan,
         RebuildIndex,
@@ -283,6 +286,14 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         NewCanvas
     ),
     shortcut_cmd!(
+        "add_note_property",
+        NotesAndFiles,
+        "增加笔记属性 (YAML Frontmatter)",
+        "property frontmatter metadata yaml tags aliases 属性 元数据 增加 添加",
+        &[],
+        AddNoteProperty
+    ),
+    shortcut_cmd!(
         "export_pdf",
         NotesAndFiles,
         "导出当前笔记为 PDF",
@@ -455,8 +466,8 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
     shortcut_cmd!(
         "toggle_preview_mode",
         ViewAndLayout,
-        "循环切换视图（源码 / 分栏 / 预览）",
-        "toggle view mode source split preview 视图 源码 分栏 预览",
+        "切换阅读视图 / 编辑模式",
+        "toggle view mode reading preview edit 视图 阅读 实时阅览 编辑 切换",
         &["ctrl-shift-v"],
         TogglePreviewMode
     ),
@@ -477,26 +488,26 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
         ToggleGraph
     ),
     shortcut_cmd!(
+        "mode_reading",
+        ViewAndLayout,
+        "切换到阅读视图",
+        "reading view mode readonly copy 阅读 视图 只读 复制",
+        &[],
+        ModeReading
+    ),
+    shortcut_cmd!(
         "mode_source",
         ViewAndLayout,
-        "切换到源码视图",
-        "source view mode edit 源码 视图 编辑",
+        "切换到源码模式",
+        "source view mode raw markdown 源码 模式 视图",
         &[],
         ModeSource
     ),
     shortcut_cmd!(
-        "mode_split",
-        ViewAndLayout,
-        "切换到分栏视图",
-        "split view mode 分栏 视图",
-        &[],
-        ModeSplit
-    ),
-    shortcut_cmd!(
         "mode_preview",
         ViewAndLayout,
-        "切换到预览视图",
-        "preview view mode read 预览 视图 阅读",
+        "切换到实时阅览",
+        "preview live edit view mode 预览 实时阅览 编辑 视图",
         &[],
         ModePreview
     ),
@@ -866,18 +877,34 @@ pub const SHORTCUT_COMMANDS: &[ShortcutCommandMeta] = &[
     shortcut_cmd!(
         "open_cloud_sync_settings",
         VaultAndSystem,
-        "打开云同步与冲突恢复中心",
-        "cloud sync pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
+        "打开云同步、WebDAV 与冲突恢复中心",
+        "cloud sync webdav pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
         &[],
         OpenCloudSyncSettings
     ),
     shortcut_cmd!(
         "trigger_cloud_sync",
         VaultAndSystem,
-        "立即同步当前笔记库",
-        "cloud sync now push pull 立即 同步 云同步",
+        "立即同步当前笔记库（云同步 / WebDAV）",
+        "cloud sync webdav now push pull 立即 同步 云同步",
         &[],
         TriggerCloudSync
+    ),
+    shortcut_cmd!(
+        "open_backup_settings",
+        VaultAndSystem,
+        "打开备份与恢复设置",
+        "backup restore zip webdav schedule retention 备份 恢复 定时 轮转 压缩包",
+        &[],
+        OpenBackupSettings
+    ),
+    shortcut_cmd!(
+        "create_backup_now",
+        VaultAndSystem,
+        "立即备份当前笔记库",
+        "backup now zip export snapshot webdav 立即 备份 导出 快照",
+        &[],
+        CreateBackupNow
     ),
     shortcut_cmd!(
         "open_shortcuts_settings",

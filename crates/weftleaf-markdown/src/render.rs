@@ -12,9 +12,10 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, canvas, div, px, relative,
+    AnyElement, App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, ElementId, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, canvas, div, px, quad, relative, transparent_black,
 };
 
 use crate::code_block::{CodeBlockView, CodeClickCallback, CodeCopyCallback};
@@ -27,6 +28,9 @@ use crate::parser::{
     Block, Frontmatter, FrontmatterValue, Inline, ListItem, MarkdownDocument, SourceSpan,
 };
 use crate::scroll::MarkdownScrollController;
+use crate::selection::{
+    MarkdownSelectionController, SelectableLine, SelectableSegment, SelectableSegmentKind,
+};
 use crate::table::{MarkdownTableView, TableCellSpec};
 use crate::theme::{CalloutKind, MarkdownTheme, radius};
 
@@ -79,6 +83,7 @@ pub struct MarkdownView<'a> {
     document_title: Option<String>,
     document_title_element: Option<AnyElement>,
     on_title_activate: Option<TitleActivateCallback>,
+    on_add_property: Option<TitleActivateCallback>,
     show_frontmatter: bool,
     compact_padding: bool,
     mermaid_scope: u64,
@@ -95,6 +100,8 @@ pub struct MarkdownView<'a> {
     on_copy_code: Option<CodeCopyCallback>,
     image_renderer: Option<ImageRenderer>,
     scroll_controller: Option<MarkdownScrollController>,
+    selection_controller: Option<MarkdownSelectionController>,
+    on_selection_focus: Option<BackgroundMouseDownCallback>,
 }
 
 impl<'a> MarkdownView<'a> {
@@ -110,6 +117,7 @@ impl<'a> MarkdownView<'a> {
             document_title: None,
             document_title_element: None,
             on_title_activate: None,
+            on_add_property: None,
             show_frontmatter: true,
             compact_padding: false,
             mermaid_scope: 0,
@@ -126,6 +134,8 @@ impl<'a> MarkdownView<'a> {
             on_copy_code: None,
             image_renderer: None,
             scroll_controller: None,
+            selection_controller: None,
+            on_selection_focus: None,
         }
     }
 
@@ -148,6 +158,12 @@ impl<'a> MarkdownView<'a> {
     /// Invoked when the user clicks the rendered top-level note title to edit it inline.
     pub fn on_title_activate(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_title_activate = Some(Rc::new(handler));
+        self
+    }
+
+    /// Invoked when the user clicks the "+ 添加属性" action on the frontmatter panel header.
+    pub fn on_add_property(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_add_property = Some(Rc::new(handler));
         self
     }
 
@@ -258,6 +274,20 @@ impl<'a> MarkdownView<'a> {
     /// heading tracking.
     pub fn scroll_controller(mut self, controller: MarkdownScrollController) -> Self {
         self.scroll_controller = Some(controller);
+        self
+    }
+
+    /// Attaches a [`MarkdownSelectionController`] to enable native read-only rendered text
+    /// selection & clipboard copy (used by Reading view).
+    pub fn selection_controller(mut self, controller: MarkdownSelectionController) -> Self {
+        self.selection_controller = Some(controller);
+        self
+    }
+
+    /// Invoked on mouse press inside a selectable Reading view so the host can focus its
+    /// keybinding target (enabling `Ctrl+C` / `Ctrl+A`) and activate split panes.
+    pub fn on_selection_focus(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_selection_focus = Some(Rc::new(f));
         self
     }
 
@@ -404,6 +434,43 @@ impl<'a> MarkdownView<'a> {
 
         *id_counter += 1;
         let fm_id = *id_counter;
+        let on_add_property = self.on_add_property.clone();
+        let hover_bg = t.alias_chip_hover;
+        let mut header_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .mb(px(3.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.property_label)
+                    .child("笔记属性"),
+            );
+        if let Some(cb) = on_add_property {
+            header_row = header_row.child(
+                div()
+                    .id(("md-fm-add-prop", fm_id))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(radius::SM)
+                    .text_size(px(12.0))
+                    .text_color(t.property_label)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cb(window, cx);
+                    })
+                    .child("+ 添加属性"),
+            );
+        }
+
         let mut panel = div()
             .id(("md-frontmatter", fm_id))
             .flex()
@@ -414,14 +481,7 @@ impl<'a> MarkdownView<'a> {
             .mb(px(6.0))
             .border_b_1()
             .border_color(t.border_subtle)
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.property_label)
-                    .mb(px(3.0))
-                    .child("笔记属性"),
-            );
+            .child(header_row);
 
         for prop in &fm.properties {
             let key_lower = prop.key.to_ascii_lowercase();
@@ -597,20 +657,8 @@ impl<'a> MarkdownView<'a> {
                     *c += 1;
                     idx
                 });
-                let h1_scale = if self.compact_padding { 1.46 } else { 1.56 };
-                let (font_px, mt_px, mb_px, weight) = match level {
-                    1 => (t.base_font_size * h1_scale, 18.0, 8.0, FontWeight::BOLD),
-                    2 => (t.base_font_size * 1.28, 18.0, 6.0, FontWeight::BOLD),
-                    3 => (t.base_font_size * 1.12, 14.0, 5.0, FontWeight::SEMIBOLD),
-                    4 => (t.base_font_size * 1.03, 12.0, 4.0, FontWeight::SEMIBOLD),
-                    5 => (t.base_font_size * 0.96, 10.0, 4.0, FontWeight::SEMIBOLD),
-                    _ => (t.base_font_size * 0.90, 8.0, 4.0, FontWeight::MEDIUM),
-                };
-                let heading_color = if *level <= 4 {
-                    t.text_heading
-                } else {
-                    t.text_secondary
-                };
+                let (font_px, mt_px, mb_px, weight, heading_color) =
+                    t.heading_metrics(*level, self.compact_padding);
                 let flow = InlineFlowElement::new(
                     ("md-h-flow", block_id),
                     inlines,
@@ -621,7 +669,8 @@ impl<'a> MarkdownView<'a> {
                     inline_handler.clone(),
                 )
                 .with_line_height(1.38)
-                .with_inline_math_click(inline_math_click);
+                .with_inline_math_click(inline_math_click)
+                .with_selection(self.selection_controller.clone());
 
                 let mut el = div()
                     .id(("md-h", block_id))
@@ -679,7 +728,8 @@ impl<'a> MarkdownView<'a> {
                         FontWeight::NORMAL,
                         inline_handler.clone(),
                     )
-                    .with_inline_math_click(inline_math_click);
+                    .with_inline_math_click(inline_math_click)
+                    .with_selection(self.selection_controller.clone());
                     col = col.child(flow);
                 }
 
@@ -720,7 +770,60 @@ impl<'a> MarkdownView<'a> {
                         .hover_bg(t.surface_subtle)
                         .on_mouse_down(cb);
                 }
-                scroll_box.into_any_element()
+                if let Some(sel) = self.selection_controller.clone() {
+                    let latex_copy = format!("$$\n{}\n$$", latex.trim());
+                    let sel_bg = t.link.opacity(if t.is_dark { 0.34 } else { 0.22 });
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(scroll_box)
+                        .child(
+                            canvas(
+                                move |bounds: Bounds<gpui_kit::Pixels>, _, _| {
+                                    let bid = sel.next_block_id();
+                                    let x_left: f32 = bounds.origin.x.into();
+                                    let x_right: f32 =
+                                        (bounds.origin.x + bounds.size.width).into();
+                                    let y_top: f32 = bounds.origin.y.into();
+                                    let y_bottom: f32 =
+                                        (bounds.origin.y + bounds.size.height).into();
+                                    let len = latex_copy.len();
+                                    let line_idx = sel.push_line(SelectableLine {
+                                        block_id: bid,
+                                        y_top,
+                                        y_bottom,
+                                        plain_text: latex_copy.clone(),
+                                        separator_after: "\n",
+                                        segments: vec![SelectableSegment {
+                                            x_left,
+                                            x_right,
+                                            byte_start: 0,
+                                            byte_end: len,
+                                            kind: SelectableSegmentKind::Atomic,
+                                        }],
+                                    });
+                                    (sel.clone(), line_idx)
+                                },
+                                move |bounds, (sel, line_idx), window, _| {
+                                    if sel.highlight_x_range(line_idx).is_some() {
+                                        window.paint_quad(quad(
+                                            bounds,
+                                            Corners::all(radius::MD),
+                                            sel_bg,
+                                            Edges::all(px(0.0)),
+                                            transparent_black(),
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .into_any_element()
+                } else {
+                    scroll_box.into_any_element()
+                }
             }
             Block::Mermaid { code, .. } => {
                 let mut view = MermaidBlockView::new(("md-mermaid", block_id), code.clone(), t)
@@ -749,7 +852,8 @@ impl<'a> MarkdownView<'a> {
 
                 let mut view =
                     CodeBlockView::new(("md-code", block_id), language.clone(), code.clone(), t)
-                        .notice(notice.clone());
+                        .notice(notice.clone())
+                        .selection_controller(self.selection_controller.clone());
 
                 if let Some(cb) = &self.on_copy_code {
                     view = view.on_copy(cb.clone());
@@ -778,7 +882,8 @@ impl<'a> MarkdownView<'a> {
                     inline_handler.clone(),
                 )
                 .with_line_height(1.4)
-                .with_inline_math_click(inline_math_click);
+                .with_inline_math_click(inline_math_click)
+                .with_selection(self.selection_controller.clone());
 
                 let header = div()
                     .flex()
@@ -983,6 +1088,7 @@ impl<'a> MarkdownView<'a> {
                     rows: row_specs,
                     inline_math_click,
                     on_block_activate: self.on_block_activate.clone(),
+                    selection: self.selection_controller.clone(),
                 }
                 .into_any_element()
             }
@@ -1150,6 +1256,7 @@ impl<'a> MarkdownView<'a> {
                 inline_handler.clone(),
             )
             .with_inline_math_click(self.inline_math_click_enabled())
+            .with_selection(self.selection_controller.clone())
             .into_any_element();
         }
         let mut no_cell_edit = None;
@@ -1383,6 +1490,9 @@ impl<'a> IntoElement for MarkdownView<'a> {
         if let Some(ctrl) = &self.scroll_controller {
             ctrl.prepare_frame(self.document.headings.len(), self.document.blocks.len());
         }
+        if let Some(sel) = &self.selection_controller {
+            sel.begin_frame();
+        }
 
         let (pad_x, pad_top, pad_bottom) = if self.compact_padding {
             (20.0, 18.0, 36.0)
@@ -1403,26 +1513,48 @@ impl<'a> IntoElement for MarkdownView<'a> {
             column = column.child(title_el);
         } else if let Some(title) = &self.document_title {
             let title_scale = if self.compact_padding { 1.56 } else { 1.72 };
-            let mut title_div = div()
-                .id("md-document-title")
-                .w_full()
-                .mb(px(10.0))
-                .font_family(t.body_font_family.clone())
-                .text_size(px(t.base_font_size * title_scale))
-                .line_height(relative(1.28))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.text_heading)
-                .child(SharedString::from(title.clone()));
-            if let Some(on_title_activate) = self.on_title_activate.take() {
-                title_div = title_div.cursor_text().on_mouse_down(
-                    MouseButton::Left,
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_title_activate(window, cx);
-                    },
+            if self.selection_controller.is_some() && self.on_title_activate.is_none() {
+                let title_inlines = [Inline::Text(title.clone())];
+                let title_flow = InlineFlowElement::new(
+                    "md-document-title-flow",
+                    &title_inlines,
+                    t,
+                    t.base_font_size * title_scale,
+                    t.text_heading,
+                    FontWeight::BOLD,
+                    None,
+                )
+                .with_line_height(1.28)
+                .with_selection(self.selection_controller.clone());
+                column = column.child(
+                    div()
+                        .id("md-document-title")
+                        .w_full()
+                        .mb(px(10.0))
+                        .child(title_flow),
                 );
+            } else {
+                let mut title_div = div()
+                    .id("md-document-title")
+                    .w_full()
+                    .mb(px(10.0))
+                    .font_family(t.body_font_family.clone())
+                    .text_size(px(t.base_font_size * title_scale))
+                    .line_height(relative(1.28))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.text_heading)
+                    .child(SharedString::from(title.clone()));
+                if let Some(on_title_activate) = self.on_title_activate.take() {
+                    title_div = title_div.cursor_text().on_mouse_down(
+                        MouseButton::Left,
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_title_activate(window, cx);
+                        },
+                    );
+                }
+                column = column.child(title_div);
             }
-            column = column.child(title_div);
         }
 
         // Frontmatter "笔记属性" panel (or inline source editor when active)
@@ -1516,9 +1648,20 @@ impl<'a> IntoElement for MarkdownView<'a> {
         {
             column = column.child(editor_el);
         } else if self.document.blocks.is_empty()
-            && self.document.frontmatter.is_none()
             && active_span.is_none()
-            && let Some(cb) = self.top_level_click_callback(SourceSpan::new(0, 0), 1, false)
+            && let Some(cb) = self.top_level_click_callback(
+                self.document
+                    .frontmatter
+                    .as_ref()
+                    .map_or(SourceSpan::new(0, 0), |fm| {
+                        SourceSpan::new(fm.span.end, fm.span.end)
+                    }),
+                self.document
+                    .frontmatter
+                    .as_ref()
+                    .map_or(1, |fm| fm.range.end_line + 1),
+                false,
+            )
         {
             column = column.child(
                 div()
@@ -1662,6 +1805,61 @@ impl<'a> IntoElement for MarkdownView<'a> {
             root = root.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 bg_cb(window, cx);
             });
+        }
+
+        if let Some(sel) = self.selection_controller.take() {
+            let on_focus = self.on_selection_focus.take();
+            let sel_down = sel.clone();
+            let sel_move = sel.clone();
+            let sel_up = sel.clone();
+            root = root.relative().child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |bounds: Bounds<gpui_kit::Pixels>, _, window, _cx| {
+                        let sel_d = sel_down.clone();
+                        let focus_d = on_focus.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && bounds.contains(&event.position)
+                            {
+                                sel_d.on_mouse_down(
+                                    event.position,
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                );
+                                if let Some(cb) = &focus_d {
+                                    cb(window, cx);
+                                }
+                                window.refresh();
+                            }
+                        });
+
+                        let sel_m = sel_move.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble
+                                && sel_m.is_dragging()
+                                && sel_m.on_mouse_move(event.position)
+                            {
+                                window.refresh();
+                            }
+                        });
+
+                        let sel_u = sel_up.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && sel_u.is_dragging()
+                            {
+                                sel_u.on_mouse_up(event.position);
+                                window.refresh();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
 
         root.into_any_element()

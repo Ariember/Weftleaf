@@ -1236,3 +1236,131 @@ async fn daemon_rename_and_delete_document_sync_heading_and_converge_index() {
             .unwrap_or(false)
     });
 }
+
+#[tokio::test]
+async fn move_merge_and_version_history_flow_through_daemon_ipc_and_converge_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile_dir = dir.path().join("profile");
+    let vault_dir = dir.path().join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+
+    let profile = ProfilePaths::resolve(Some(&profile_dir)).unwrap();
+    let _daemon = DaemonProcessGuard::spawn(&profile, 30);
+    let mut conn = wait_connect(&profile, ClientKind::Desktop).await;
+    let vault = conn
+        .client
+        .open_vault(vault_dir.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    let src = conn
+        .client
+        .create_document(weftleaf_core::CreateDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "草稿.md".to_string(),
+            content: "# 草稿\n\n源笔记独特关键词。\n".to_string(),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
+        })
+        .await
+        .unwrap();
+    let dst = conn
+        .client
+        .create_document(weftleaf_core::CreateDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "总览.md".to_string(),
+            content: "# 总览\n\n目标初版内容。\n".to_string(),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
+        })
+        .await
+        .unwrap();
+
+    // Move `草稿.md` into a newly created folder via daemon IPC.
+    let moved = conn
+        .client
+        .move_document(weftleaf_core::MoveDocumentRequest {
+            vault_id: vault.vault_id,
+            relative_path: "草稿.md".to_string(),
+            target_dir: "归档/2026".to_string(),
+            expected_revision: Some(src.revision.clone()),
+            create_missing_dirs: true,
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(moved.new_relative_path, "归档/2026/草稿.md");
+    assert!(moved.created_dir);
+
+    let dirs = conn.client.list_vault_directories(vault.vault_id).await.unwrap();
+    assert!(dirs.contains(&"".to_string()));
+    assert!(dirs.contains(&"归档".to_string()));
+    assert!(dirs.contains(&"归档/2026".to_string()));
+
+    // Merge moved note into `总览.md` (keeping source in test to avoid polluting OS Recycle Bin).
+    let merged = conn
+        .client
+        .merge_documents(weftleaf_core::MergeDocumentsRequest {
+            vault_id: vault.vault_id,
+            source_relative_path: "归档/2026/草稿.md".to_string(),
+            target_relative_path: "总览.md".to_string(),
+            expected_source_revision: moved.new_revision.clone(),
+            expected_target_revision: Some(dst.revision.clone()),
+            delete_source: false,
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert!(merged.target_updated_content.contains("目标初版内容"));
+    assert!(merged.target_updated_content.contains("源笔记独特关键词"));
+
+    // Version history of `总览.md` contains the `before_merge` snapshot and can restore cleanly.
+    let history = conn
+        .client
+        .list_document_history(vault.vault_id, "总览.md".to_string())
+        .await
+        .unwrap();
+    assert_eq!(history.snapshots.len(), 1);
+    assert_eq!(history.snapshots[0].reason, "before_merge");
+    let snap_id = history.snapshots[0].snapshot_id;
+
+    let snap_detail = conn
+        .client
+        .read_document_snapshot(vault.vault_id, snap_id)
+        .await
+        .unwrap();
+    assert_eq!(snap_detail.content, "# 总览\n\n目标初版内容。\n");
+
+    let restored = conn
+        .client
+        .restore_document_snapshot(weftleaf_core::RestoreDocumentSnapshotRequest {
+            vault_id: vault.vault_id,
+            relative_path: "总览.md".to_string(),
+            snapshot_id: snap_id,
+            expected_revision: Some(merged.target_new_revision.clone()),
+            operation_id: OperationId::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.restored_content, "# 总览\n\n目标初版内容。\n");
+    assert!(restored.backup_snapshot_id.is_some());
+
+    // Manual snapshot creation also succeeds via daemon IPC.
+    let manual = conn
+        .client
+        .create_document_snapshot(weftleaf_core::CreateDocumentSnapshotRequest {
+            vault_id: vault.vault_id,
+            relative_path: "总览.md".to_string(),
+            reason: Some("manual".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(manual.reason, "manual");
+
+    let history_after = conn
+        .client
+        .list_document_history(vault.vault_id, "总览.md".to_string())
+        .await
+        .unwrap();
+    assert_eq!(history_after.snapshots.len(), 3);
+}

@@ -3,9 +3,12 @@ use std::sync::atomic::AtomicBool;
 
 use crate::config::{ConfigLoadOutcome, UserConfig};
 use crate::document::{
-    CreateDocumentRequest, DeleteDocumentRequest, DeleteDocumentResponse, DocumentExternalState,
-    OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary, RenameDocumentRequest,
-    RenameDocumentResponse, SaveDocumentOutcome, SaveDocumentRequest,
+    CreateDocumentRequest, CreateDocumentSnapshotRequest, DeleteDocumentRequest,
+    DeleteDocumentResponse, DocumentExternalState, DocumentHistoryResponse, DocumentSnapshotDetail,
+    DocumentSnapshotSummary, MergeDocumentsRequest, MergeDocumentsResponse, MoveDocumentRequest,
+    MoveDocumentResponse, OpenedDocument, RecoveryDraftRequest, RecoveryDraftSummary,
+    RenameDocumentRequest, RenameDocumentResponse, RestoreDocumentSnapshotRequest,
+    RestoreDocumentSnapshotResponse, SaveDocumentOutcome, SaveDocumentRequest,
 };
 use crate::error::CoreError;
 use crate::file_preview::OpenedFilePreview;
@@ -26,7 +29,9 @@ use crate::memory::{
     SetMemoryProtectedRequest, UndoMemoryActivityResponse, UpdateMemoryRequest,
     UpdateMemoryResponse,
 };
-use crate::model::{ActivityId, ClientId, MemoryId, SourceId, SourceRevision, VaultId};
+use crate::model::{
+    ActivityId, ClientId, MemoryId, SnapshotId, SourceId, SourceRevision, VaultId,
+};
 use crate::vault::{
     CreateVaultRequest, DirectoryListing, ImportFilesRequest, ImportFilesResponse, MemoryScope,
     VaultKind, VaultSummary,
@@ -54,6 +59,7 @@ pub trait VaultStoragePort: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<DirectoryListing, CoreError>;
+    fn list_vault_directories(&self, vault_id: VaultId) -> Result<Vec<String>, CoreError>;
 
     fn open_document(
         &self,
@@ -66,10 +72,33 @@ pub trait VaultStoragePort: Send + Sync {
         &self,
         req: RenameDocumentRequest,
     ) -> Result<RenameDocumentResponse, CoreError>;
+    fn move_document(&self, req: MoveDocumentRequest) -> Result<MoveDocumentResponse, CoreError>;
+    fn merge_documents(
+        &self,
+        req: MergeDocumentsRequest,
+    ) -> Result<MergeDocumentsResponse, CoreError>;
     fn delete_document(
         &self,
         req: DeleteDocumentRequest,
     ) -> Result<DeleteDocumentResponse, CoreError>;
+    fn list_document_history(
+        &self,
+        vault_id: VaultId,
+        relative_path: &str,
+    ) -> Result<DocumentHistoryResponse, CoreError>;
+    fn read_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    ) -> Result<DocumentSnapshotDetail, CoreError>;
+    fn create_document_snapshot(
+        &self,
+        req: CreateDocumentSnapshotRequest,
+    ) -> Result<DocumentSnapshotSummary, CoreError>;
+    fn restore_document_snapshot(
+        &self,
+        req: RestoreDocumentSnapshotRequest,
+    ) -> Result<RestoreDocumentSnapshotResponse, CoreError>;
     fn save_recovery_draft(
         &self,
         req: RecoveryDraftRequest,

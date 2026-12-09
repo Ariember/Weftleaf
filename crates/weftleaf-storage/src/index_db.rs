@@ -29,7 +29,7 @@ use weftleaf_core::{
 use crate::path_security::{resolve_within_vault, validate_relative_path};
 use crate::state_db::now_unix_ms;
 
-pub const INDEX_SCHEMA_VERSION: u32 = 2;
+pub const INDEX_SCHEMA_VERSION: u32 = 3;
 pub const INDEX_PARSER_VERSION: u32 = 1;
 const READ_POOL_SIZE: usize = 2;
 const SNIPPET_MAX_CHARS: usize = 220;
@@ -45,9 +45,59 @@ pub struct IndexedFingerprint {
 #[derive(Debug, Clone)]
 pub struct PreparedChunk {
     pub chunk: MarkdownChunk,
+    pub heading_path_json: String,
     pub heading_tokens: String,
     pub symbol_tokens: String,
     pub body_tokens: String,
+}
+
+/// CPU-prepared, identity-independent derived payload built off the SQLite writer and generation lock.
+#[derive(Debug, Clone)]
+pub struct PreparedSourcePayload {
+    pub vault_id: VaultId,
+    pub relative_path: String,
+    pub filename_lower: String,
+    pub stem_lower: String,
+    pub title: String,
+    pub title_tokens: String,
+    pub path_tokens: String,
+    pub revision: SourceRevision,
+    pub file_size: u64,
+    pub modified_at_ms: Option<i64>,
+    pub headings: Vec<HeadingEntry>,
+    pub heading_path_jsons: Vec<String>,
+    pub tags: Vec<String>,
+    pub tags_lower: Vec<(String, String)>,
+    pub tag_fts_tokens: String,
+    pub links: Vec<ExtractedLinkContext>,
+    pub link_heading_path_jsons: Vec<String>,
+    pub chunks: Vec<PreparedChunk>,
+}
+
+impl PreparedSourcePayload {
+    pub fn attach_source_id(self, source_id: SourceId) -> PreparedSourceIndex {
+        PreparedSourceIndex {
+            source_id,
+            vault_id: self.vault_id,
+            relative_path: self.relative_path,
+            filename_lower: self.filename_lower,
+            stem_lower: self.stem_lower,
+            title: self.title,
+            title_tokens: self.title_tokens,
+            path_tokens: self.path_tokens,
+            revision: self.revision,
+            file_size: self.file_size,
+            modified_at_ms: self.modified_at_ms,
+            headings: self.headings,
+            heading_path_jsons: self.heading_path_jsons,
+            tags: self.tags,
+            tags_lower: self.tags_lower,
+            tag_fts_tokens: self.tag_fts_tokens,
+            links: self.links,
+            link_heading_path_jsons: self.link_heading_path_jsons,
+            chunks: self.chunks,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,8 +114,12 @@ pub struct PreparedSourceIndex {
     pub file_size: u64,
     pub modified_at_ms: Option<i64>,
     pub headings: Vec<HeadingEntry>,
+    pub heading_path_jsons: Vec<String>,
     pub tags: Vec<String>,
+    pub tags_lower: Vec<(String, String)>,
+    pub tag_fts_tokens: String,
     pub links: Vec<ExtractedLinkContext>,
+    pub link_heading_path_jsons: Vec<String>,
     pub chunks: Vec<PreparedChunk>,
 }
 
@@ -289,10 +343,21 @@ impl IndexDb {
     }
 
     /// Atomically replaces derived index records (sources, chunks, headings, tags, links, FTS5)
-    /// for a small batch of sources and bumps `index_generation`.
+    /// for a batch of sources and bumps `index_generation`.
     pub fn upsert_source_batch(
         &self,
         batch: &[PreparedSourceIndex],
+    ) -> Result<IndexGeneration, CoreError> {
+        self.upsert_source_batch_with_mode(batch, false)
+    }
+
+    /// Atomically writes derived index records for a batch of sources. When `assume_clean_vault`
+    /// is true (during an exclusive `force_rebuild` right after `clear_vault`), skips redundant
+    /// per-file existence `SELECT`s while keeping `WAL + NORMAL` durability and FK checks intact.
+    pub fn upsert_source_batch_with_mode(
+        &self,
+        batch: &[PreparedSourceIndex],
+        assume_clean_vault: bool,
     ) -> Result<IndexGeneration, CoreError> {
         if batch.is_empty() {
             return self.current_generation();
@@ -365,44 +430,56 @@ impl IndexDb {
                 )
                 .map_err(map_index_sql_err)?;
 
+            let mut cached_vid: Option<(VaultId, String, String)> = None;
+
             for item in batch {
                 let sid = item.source_id.to_string();
-                let vid = item.vault_id.to_string();
-                let vtok = vault_fts_token(item.vault_id);
-                let tag_toks = join_tag_fts_tokens(&item.tags);
+                let (vid, vtok) = match &cached_vid {
+                    Some((cv, vs, vt)) if *cv == item.vault_id => (vs.as_str(), vt.as_str()),
+                    _ => {
+                        let vs = item.vault_id.to_string();
+                        let vt = vault_fts_token(item.vault_id);
+                        cached_vid = Some((item.vault_id, vs, vt));
+                        let Some((_, vs, vt)) = cached_vid.as_ref() else {
+                            unreachable!("just populated cached_vid");
+                        };
+                        (vs.as_str(), vt.as_str())
+                    }
+                };
+                let tag_toks = item.tag_fts_tokens.as_str();
 
-                let existing_by_path: Option<String> = find_source_by_path
-                    .query_row(params![&vid, &item.relative_path], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()
-                    .map_err(map_index_sql_err)?;
-                if let Some(old_sid) = existing_by_path.as_deref() {
-                    del_fts
-                        .execute(params![old_sid])
-                        .map_err(map_index_sql_err)?;
-                    del_source
-                        .execute(params![old_sid])
-                        .map_err(map_index_sql_err)?;
-                }
-
-                if existing_by_path.as_deref() != Some(sid.as_str())
-                    && source_exists_by_id
-                        .query_row(params![&sid], |r| r.get::<_, i64>(0))
+                if !assume_clean_vault {
+                    let existing_by_path: Option<String> = find_source_by_path
+                        .query_row(params![vid, &item.relative_path], |r| r.get::<_, String>(0))
                         .optional()
-                        .map_err(map_index_sql_err)?
-                        .is_some()
-                {
-                    del_fts.execute(params![&sid]).map_err(map_index_sql_err)?;
-                    del_source
-                        .execute(params![&sid])
                         .map_err(map_index_sql_err)?;
+                    if let Some(old_sid) = existing_by_path.as_deref() {
+                        del_fts
+                            .execute(params![old_sid])
+                            .map_err(map_index_sql_err)?;
+                        del_source
+                            .execute(params![old_sid])
+                            .map_err(map_index_sql_err)?;
+                    }
+
+                    if existing_by_path.as_deref() != Some(sid.as_str())
+                        && source_exists_by_id
+                            .query_row(params![&sid], |r| r.get::<_, i64>(0))
+                            .optional()
+                            .map_err(map_index_sql_err)?
+                            .is_some()
+                    {
+                        del_fts.execute(params![&sid]).map_err(map_index_sql_err)?;
+                        del_source
+                            .execute(params![&sid])
+                            .map_err(map_index_sql_err)?;
+                    }
                 }
 
                 ins_source
                     .execute(params![
                         &sid,
-                        &vid,
+                        vid,
                         &item.relative_path,
                         &item.filename_lower,
                         &item.stem_lower,
@@ -415,12 +492,15 @@ impl IndexDb {
                     .map_err(map_index_sql_err)?;
 
                 for (ord, h) in item.headings.iter().enumerate() {
-                    let hp_json =
-                        serde_json::to_string(&h.heading_path).unwrap_or_else(|_| "[]".into());
+                    let hp_json = item
+                        .heading_path_jsons
+                        .get(ord)
+                        .map(String::as_str)
+                        .unwrap_or("[]");
                     ins_heading
                         .execute(params![
                             &sid,
-                            &vid,
+                            vid,
                             ord as i64,
                             h.level as i64,
                             &h.text,
@@ -434,19 +514,22 @@ impl IndexDb {
                         .map_err(map_index_sql_err)?;
                 }
 
-                for tag in &item.tags {
+                for (tag, tag_lower) in &item.tags_lower {
                     ins_tag
-                        .execute(params![&sid, &vid, tag, tag.to_lowercase()])
+                        .execute(params![&sid, vid, tag, tag_lower])
                         .map_err(map_index_sql_err)?;
                 }
 
-                for lctx in &item.links {
-                    let hp_json =
-                        serde_json::to_string(&lctx.heading_path).unwrap_or_else(|_| "[]".into());
+                for (idx, lctx) in item.links.iter().enumerate() {
+                    let hp_json = item
+                        .link_heading_path_jsons
+                        .get(idx)
+                        .map(String::as_str)
+                        .unwrap_or("[]");
                     ins_link
                         .execute(params![
                             &sid,
-                            &vid,
+                            vid,
                             link_kind_to_str(lctx.link.kind),
                             &lctx.link.raw_target,
                             &lctx.link.target_path,
@@ -466,7 +549,7 @@ impl IndexDb {
                     ins_chunk
                         .execute(params![
                             &sid,
-                            &vid,
+                            vid,
                             0i64,
                             "paragraph",
                             "[]",
@@ -482,8 +565,8 @@ impl IndexDb {
                     ins_fts
                         .execute(params![
                             chunk_id,
-                            &vtok,
-                            &tag_toks,
+                            vtok,
+                            tag_toks,
                             &item.title_tokens,
                             &item.path_tokens,
                             "",
@@ -493,15 +576,13 @@ impl IndexDb {
                         .map_err(map_index_sql_err)?;
                 } else {
                     for (idx, pc) in item.chunks.iter().enumerate() {
-                        let hp_json = serde_json::to_string(&pc.chunk.heading_path)
-                            .unwrap_or_else(|_| "[]".into());
                         ins_chunk
                             .execute(params![
                                 &sid,
-                                &vid,
+                                vid,
                                 idx as i64,
                                 pc.chunk.kind.as_str(),
-                                hp_json,
+                                &pc.heading_path_json,
                                 pc.chunk.range.start_byte as i64,
                                 pc.chunk.range.end_byte as i64,
                                 pc.chunk.range.start_line as i64,
@@ -524,8 +605,8 @@ impl IndexDb {
                         ins_fts
                             .execute(params![
                                 chunk_id,
-                                &vtok,
-                                &tag_toks,
+                                vtok,
+                                tag_toks,
                                 title_toks,
                                 path_toks,
                                 &pc.heading_tokens,
@@ -630,14 +711,7 @@ impl IndexDb {
         let conn = self.lock_writer()?;
         let tx = conn.unchecked_transaction().map_err(map_index_sql_err)?;
         let vid = vault_id.to_string();
-        let has_other_vaults: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id != ?1 LIMIT 1)",
-                params![&vid],
-                |r| r.get::<_, i64>(0).map(|v| v != 0),
-            )
-            .map_err(map_index_sql_err)?;
-        if has_other_vaults {
+        if has_other_vaults(&tx, &vid)? {
             tx.execute(
                 "DELETE FROM fts_chunks WHERE rowid IN (SELECT chunk_id FROM chunks WHERE vault_id = ?1)",
                 params![&vid],
@@ -655,6 +729,42 @@ impl IndexDb {
         let generation = bump_generation(&tx)?;
         tx.commit().map_err(map_index_sql_err)?;
         Ok(generation)
+    }
+
+    /// Temporarily expands the writer's page cache and defers FTS5 background merges during a
+    /// bulk rebuild while preserving `WAL + NORMAL` crash safety and `foreign_keys = ON`.
+    pub fn begin_bulk_rebuild(&self) -> Result<(), CoreError> {
+        let conn = self.lock_writer()?;
+        conn.execute_batch(
+            "PRAGMA cache_size = -32768;
+             PRAGMA temp_store = MEMORY;
+             INSERT INTO fts_chunks(fts_chunks, rank) VALUES('automerge', 0);",
+        )
+        .map_err(map_index_sql_err)?;
+        Ok(())
+    }
+
+    /// Restores steady-state low-memory pragmas and default FTS5 automerge after a bulk rebuild,
+    /// optionally merging FTS5 inverted-index segments while the larger cache is still warm.
+    pub fn end_bulk_rebuild(&self, optimize: bool) -> Result<(), CoreError> {
+        let conn = self.lock_writer()?;
+        let opt_res = if optimize {
+            conn.execute("INSERT INTO fts_chunks(fts_chunks) VALUES('optimize')", [])
+                .map_err(map_index_sql_err)
+        } else {
+            Ok(0)
+        };
+        let restore_res = conn
+            .execute_batch(
+                "INSERT INTO fts_chunks(fts_chunks, rank) VALUES('automerge', 4);
+                 PRAGMA cache_size = -4096;
+                 PRAGMA temp_store = DEFAULT;
+                 PRAGMA shrink_memory;",
+            )
+            .map_err(map_index_sql_err);
+        opt_res?;
+        restore_res?;
+        Ok(())
     }
 
     /// Merges FTS5 inverted-index segments after a full rebuild for tighter disk footprint and faster queries.
@@ -744,15 +854,8 @@ impl IndexDb {
 
         let cand_limit = (offset + limit * 5 + 80).clamp(120, 400);
         let candidates = if let Some(fts_expr) = &normalized.fts_match {
-            let has_other_vaults: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id != ?1 LIMIT 1)",
-                    params![&vid],
-                    |r| r.get::<_, i64>(0).map(|v| v != 0),
-                )
-                .map_err(map_index_sql_err)?;
             let mut clauses = Vec::with_capacity(3);
-            if has_other_vaults {
+            if has_other_vaults(&conn, &vid)? {
                 clauses.push(format!("vault_tok : \"{}\"", vault_fts_token(req.vault_id)));
             }
             if let Some(tf) = tag_filter_norm.as_deref() {
@@ -2786,15 +2889,14 @@ fn compute_cursor_mac(
     hasher.finalize().to_hex()[..16].to_string()
 }
 
-pub fn prepare_source_index(
+pub fn prepare_source_payload(
     vault_id: VaultId,
-    source_id: SourceId,
     relative_path: String,
     revision: SourceRevision,
     file_size: u64,
     modified_at_ms: Option<i64>,
     parsed: weftleaf_core::markdown::ParsedMarkdown,
-) -> PreparedSourceIndex {
+) -> PreparedSourcePayload {
     let filename = relative_path
         .rsplit('/')
         .next()
@@ -2814,16 +2916,52 @@ pub fn prepare_source_index(
     let title_tokens = tokenize_for_index(&title);
     let path_tokens = tokenize_for_index(&relative_path);
 
+    let heading_path_jsons: Vec<String> = parsed
+        .headings
+        .iter()
+        .map(|h| serde_json::to_string(&h.heading_path).unwrap_or_else(|_| "[]".into()))
+        .collect();
+    let link_heading_path_jsons: Vec<String> = parsed
+        .links
+        .iter()
+        .map(|l| serde_json::to_string(&l.heading_path).unwrap_or_else(|_| "[]".into()))
+        .collect();
+    let tags_lower: Vec<(String, String)> = parsed
+        .tags
+        .iter()
+        .map(|t| (t.clone(), t.to_lowercase()))
+        .collect();
+    let tag_fts_tokens = join_tag_fts_tokens(&parsed.tags);
+
+    let mut last_hp: Option<Vec<String>> = None;
+    let mut last_hp_json = String::from("[]");
+    let mut last_hp_tokens = String::new();
+
     let chunks = parsed
         .chunks
         .into_iter()
         .map(|chunk| {
-            let heading_joined = chunk.heading_path.join(" ");
-            let heading_tokens = tokenize_for_index(&heading_joined);
+            let (heading_path_json, heading_tokens) =
+                if last_hp.as_ref() == Some(&chunk.heading_path) {
+                    (last_hp_json.clone(), last_hp_tokens.clone())
+                } else {
+                    let json =
+                        serde_json::to_string(&chunk.heading_path).unwrap_or_else(|_| "[]".into());
+                    let tokens = if chunk.heading_path.is_empty() {
+                        String::new()
+                    } else {
+                        tokenize_for_index(&chunk.heading_path.join(" "))
+                    };
+                    last_hp = Some(chunk.heading_path.clone());
+                    last_hp_json = json.clone();
+                    last_hp_tokens = tokens.clone();
+                    (json, tokens)
+                };
             let symbol_tokens = extract_symbol_tokens(&chunk.raw_text);
             let body_tokens = tokenize_for_index(&chunk.raw_text);
             PreparedChunk {
                 chunk,
+                heading_path_json,
                 heading_tokens,
                 symbol_tokens,
                 body_tokens,
@@ -2831,8 +2969,7 @@ pub fn prepare_source_index(
         })
         .collect();
 
-    PreparedSourceIndex {
-        source_id,
+    PreparedSourcePayload {
         vault_id,
         relative_path,
         filename_lower,
@@ -2844,10 +2981,34 @@ pub fn prepare_source_index(
         file_size,
         modified_at_ms,
         headings: parsed.headings,
+        heading_path_jsons,
         tags: parsed.tags,
+        tags_lower,
+        tag_fts_tokens,
         links: parsed.links,
+        link_heading_path_jsons,
         chunks,
     }
+}
+
+pub fn prepare_source_index(
+    vault_id: VaultId,
+    source_id: SourceId,
+    relative_path: String,
+    revision: SourceRevision,
+    file_size: u64,
+    modified_at_ms: Option<i64>,
+    parsed: weftleaf_core::markdown::ParsedMarkdown,
+) -> PreparedSourceIndex {
+    prepare_source_payload(
+        vault_id,
+        relative_path,
+        revision,
+        file_size,
+        modified_at_ms,
+        parsed,
+    )
+    .attach_source_id(source_id)
 }
 
 fn open_and_init_writer(db_path: &Path) -> Result<(Connection, Option<String>), CoreError> {
@@ -2905,13 +3066,21 @@ fn open_and_init_writer(db_path: &Path) -> Result<(Connection, Option<String>), 
 
 fn configure_writer_connection(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
+        "PRAGMA page_size = 8192;
+         PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
          PRAGMA cache_size = -4096;",
     )
     .map_err(map_index_sql_err)?;
+
+    // Keep automatic WAL checkpoints at the same byte interval for old and new indexes.
+    let page_size: u32 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(map_index_sql_err)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 4_096_000 / page_size)
+        .map_err(map_index_sql_err)?;
 
     let fk: i64 = conn
         .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -3024,7 +3193,7 @@ fn create_index_schema(conn: &Connection) -> Result<(), CoreError> {
             content='',
             contentless_delete=1,
             detail=column,
-            tokenize = 'unicode61 remove_diacritics 2 tokenchars ''_'''
+            tokenize = 'ascii tokenchars ''_'''
         );
 
         INSERT INTO fts_chunks(fts_chunks, rank)
@@ -3081,6 +3250,17 @@ fn verify_fts5_table(conn: &Connection) -> Result<(), CoreError> {
         .query_row("SELECT COUNT(*) FROM fts_chunks", [], |r| r.get(0))
         .map_err(map_index_sql_err)?;
     Ok(())
+}
+
+fn has_other_vaults(conn: &Connection, vault_id: &str) -> Result<bool, CoreError> {
+    // Two index seeks also bound the common case where every source is in this vault.
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE vault_id < ?1)
+             OR EXISTS(SELECT 1 FROM sources WHERE vault_id > ?1)",
+        [vault_id],
+        |r| r.get(0),
+    )
+    .map_err(map_index_sql_err)
 }
 
 fn read_generation(conn: &Connection) -> Result<IndexGeneration, CoreError> {
@@ -3175,6 +3355,29 @@ fn map_index_sql_err(err: rusqlite::Error) -> CoreError {
 mod tests {
     use super::*;
     use weftleaf_core::markdown::parse_markdown;
+
+    #[test]
+    fn reopening_an_existing_index_preserves_its_generation_and_page_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA page_size = 4096").unwrap();
+        create_index_schema(&conn).unwrap();
+        conn.execute(
+            "UPDATE index_meta SET value = '7' WHERE key = 'generation'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let index = IndexDb::open(&path).unwrap();
+        let conn = index.lock_writer().unwrap();
+        assert_eq!(read_generation(&conn).unwrap().value(), 7);
+        let page_size: u32 = conn
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page_size, 4096);
+    }
 
     #[test]
     fn fts_candidate_limit_keeps_first_chunks_with_equal_rank() {

@@ -28,17 +28,32 @@ impl SyncHttpClient {
         base_url: impl Into<String>,
         device_token: Option<String>,
     ) -> Result<Self, SyncError> {
+        Self::pooled(base_url, device_token, &std::sync::OnceLock::new())
+    }
+
+    pub(crate) fn pooled(
+        base_url: impl Into<String>,
+        device_token: Option<String>,
+        pool: &std::sync::OnceLock<Client>,
+    ) -> Result<Self, SyncError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .user_agent("weftleaf-sync/0.2")
-            .build()
-            .map_err(|err| SyncError::Transport(format!("failed to build HTTP client: {err}")))?;
+        let http = if let Some(client) = pool.get() {
+            client
+        } else {
+            let client = Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(120))
+                .user_agent("weftleaf-sync/0.2")
+                .build()
+                .map_err(|err| {
+                    SyncError::Transport(format!("failed to build HTTP client: {err}"))
+                })?;
+            pool.get_or_init(|| client)
+        };
         Ok(Self {
             base_url,
             device_token,
-            http,
+            http: http.clone(),
         })
     }
 
@@ -423,16 +438,19 @@ impl SyncHttpClient {
     ) -> Result<mpsc::Receiver<SyncEventNotification>, SyncError> {
         let sse_client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(65))
             .user_agent("weftleaf-sync/0.2")
             .build()
             .map_err(|err| SyncError::Transport(format!("failed to build SSE client: {err}")))?;
 
-        let resp = sse_client
+        let request = sse_client
             .get(self.url(&format!("/v1/vaults/{vault_id}/events")))
             .headers(self.auth_headers()?)
             .header("Accept", "text/event-stream")
-            .send()
+            .send();
+        let resp = tokio::time::timeout(Duration::from_secs(15), request)
             .await
+            .map_err(|_| SyncError::Transport("timed out opening sync event stream".to_string()))?
             .map_err(|err| SyncError::Transport(err.to_string()))?;
 
         if !resp.status().is_success() {
@@ -443,7 +461,12 @@ impl SyncHttpClient {
         let mut stream = resp.bytes_stream();
         tokio::spawn(async move {
             let mut buffer = String::new();
-            while let Some(Ok(chunk)) = stream.next().await {
+            loop {
+                let chunk = tokio::select! {
+                    _ = tx.closed() => return,
+                    chunk = stream.next() => chunk,
+                };
+                let Some(Ok(chunk)) = chunk else { return };
                 if let Ok(text) = std::str::from_utf8(&chunk) {
                     buffer.push_str(text);
                     while let Some(pos) = buffer.find("\n\n") {

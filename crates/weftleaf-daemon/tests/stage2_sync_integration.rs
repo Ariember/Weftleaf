@@ -86,8 +86,8 @@ impl DaemonProcessGuard {
             .arg("--idle-timeout-secs")
             .arg(idle_timeout_secs.to_string())
             .arg("--no-tray")
-            .env("WEFTLEAF_SYNC_DEBOUNCE_MS", "200")
-            .env("WEFTLEAF_SYNC_POLL_MS", "2000")
+            .env_remove("WEFTLEAF_SYNC_DEBOUNCE_MS")
+            .env_remove("WEFTLEAF_SYNC_POLL_MS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -158,6 +158,16 @@ async fn wait_until_file_bytes(path: &Path, expected: &[u8], timeout: Duration) 
 
 #[tokio::test]
 async fn dual_daemon_realtime_sync_sse_search_and_security_boundaries() {
+    verify_realtime_sync(1).await;
+}
+
+#[tokio::test]
+#[ignore = "measures 20 settled saves across two real daemons"]
+async fn measure_online_note_latency() {
+    verify_realtime_sync(20).await;
+}
+
+async fn verify_realtime_sync(samples: usize) {
     let server = TestServer::start().await;
     let remote_vault = server
         .db
@@ -299,12 +309,16 @@ async fn dual_daemon_realtime_sync_sse_search_and_security_boundaries() {
 
     // Wait briefly for SSE channels to establish on both daemons.
     let sse_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < sse_deadline {
+    loop {
         let sa = conn_a.client.get_sync_status(va.vault_id).await.unwrap();
         let sb = conn_b.client.get_sync_status(vb.vault_id).await.unwrap();
         if sa.sse_connected && sb.sse_connected {
             break;
         }
+        assert!(
+            Instant::now() < sse_deadline,
+            "both peers must have an SSE subscription"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -395,7 +409,127 @@ async fn dual_daemon_realtime_sync_sse_search_and_security_boundaries() {
         "Daemon B FTS5 index should reflect pulled remote note"
     );
 
-    // 7. Unbind Vault A with remote revocation -> local notes MUST remain intact!
+    let mut watch = wait_connect(&profile_b, ClientKind::Desktop).await;
+    let mut timings = Vec::new();
+    let mut expected_md_bytes = expected_md_bytes;
+    let SaveDocumentOutcome::Saved {
+        mut new_revision, ..
+    } = save_out
+    else {
+        unreachable!()
+    };
+    for sample in 0..samples {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let status = watch
+            .client
+            .send_request(weftleaf_protocol::ServiceRequest::WaitForSyncChange {
+                vault_id: vb.vault_id,
+                generation: None,
+            })
+            .await
+            .unwrap();
+        let weftleaf_protocol::ServiceResponse::SyncChangeGeneration(Some(current)) = status else {
+            panic!("expected live sync watch");
+        };
+        let mut generation = Some(current);
+        let content = format!("第 {sample} 次修改");
+        expected_md_bytes = encode_utf8_document(&content, encoding, None).unwrap();
+        let start = Instant::now();
+        let outcome = conn_a
+            .client
+            .save_document(SaveDocumentRequest {
+                vault_id: va.vault_id,
+                source_id: created_doc.source_id,
+                expected_revision: new_revision,
+                content,
+                encoding,
+                operation_id: OperationId::new(),
+                options: DocumentWriteOptions {
+                    line_ending_override: None,
+                    sync_filename_with_title: false,
+                },
+            })
+            .await
+            .unwrap();
+        let SaveDocumentOutcome::Saved {
+            new_revision: rev, ..
+        } = outcome
+        else {
+            panic!("settled save conflicted")
+        };
+        new_revision = rev;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let update = watch
+                    .client
+                    .send_request(weftleaf_protocol::ServiceRequest::WaitForSyncChange {
+                        vault_id: vb.vault_id,
+                        generation,
+                    })
+                    .await
+                    .unwrap();
+                let weftleaf_protocol::ServiceResponse::SyncChangeGeneration(Some(next)) = update
+                else {
+                    panic!("watch ended")
+                };
+                assert_ne!(Some(next), generation);
+                generation = Some(next);
+                let opened = conn_b
+                    .client
+                    .open_document(vb.vault_id, "notes/realtime.md".into())
+                    .await
+                    .unwrap();
+                if opened.revision == new_revision {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("remote desktop should be notified and read the saved revision");
+        timings.push(start.elapsed().as_millis());
+    }
+    if samples == 20 {
+        timings.sort_unstable();
+        println!(
+            "save to notified peer read (ms), n=20: median={} p95={}",
+            (timings[9] + timings[10]) / 2,
+            timings[18]
+        );
+    }
+
+    // No further event is published after this save. Reconnecting must fetch the missed change.
+    server.app_state.close_event_channels();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let status = conn_b.client.get_sync_status(vb.vault_id).await.unwrap();
+            if !status.sse_connected && status.state == SyncStateKind::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer should observe the disconnected stream");
+    conn_a
+        .client
+        .create_document(CreateDocumentRequest {
+            vault_id: va.vault_id,
+            relative_path: "missed.md".into(),
+            content: "断线期间的改动\n".into(),
+            operation_id: OperationId::new(),
+            auto_rename_on_conflict: false,
+        })
+        .await
+        .unwrap();
+    let missed = std::fs::read(vault_dir_a.join("missed.md")).unwrap();
+    wait_until_file_bytes(
+        &vault_dir_b.join("missed.md"),
+        &missed,
+        Duration::from_secs(8),
+    )
+    .await;
+
+    // Unbinding with remote revocation preserves the last saved local bytes.
     conn_a
         .client
         .unbind_sync_vault(SyncUnbindRequest {

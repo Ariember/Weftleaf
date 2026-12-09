@@ -4,8 +4,7 @@
 //! - Runs `SyncEngine<LocalVaultSyncAdapter>` inside the daemon's bounded Tokio runtime.
 //! - Maintains per-vault SSE wake-up listeners (`GET /v1/vaults/{vault_id}/events`) with jittered
 //!   exponential backoff and periodic fallback polling when SSE is unavailable.
-//! - Coalesces local saves and external filesystem watcher hints with a configurable debounce
-//!   window (default 3.5s) while suppressing downlink remote-write watcher echoes.
+//! - Batches local saves and watcher hints in a short fixed window from the first change.
 //! - Keeps non-tray idle shutdown compatible: only active sync passes (`SyncPassGuard`) block
 //!   idle exit; idle SSE listeners and offline backoff timers never keep the daemon alive forever.
 
@@ -26,12 +25,12 @@ use weftleaf_storage::path_security::resolve_within_vault;
 use weftleaf_storage::{LocalVaultStorage, SyncBindingRecord, VaultWatchHint};
 use weftleaf_sync::{
     AttachmentSyncPolicy, LocalVaultSyncAdapter, OutboxStatus, PairDeviceRequest, PairingQrPayload,
-    SyncEngine, SyncError, SyncHttpClient, SyncPassReport, SyncStore,
+    SyncEngine, SyncError, SyncPassReport, SyncStore,
 };
 
 use crate::indexer_worker::IndexerCoordinator;
 
-const DEFAULT_LOCAL_DEBOUNCE_MS: u64 = 3_500;
+const DEFAULT_LOCAL_DEBOUNCE_MS: u64 = 120;
 const DEFAULT_FALLBACK_POLL_MS: u64 = 30_000;
 const SSE_SAFETY_RECONCILE_SECS: u64 = 300;
 
@@ -42,6 +41,7 @@ enum SyncWake {
 }
 
 struct VaultSyncRuntime {
+    content_generation: watch::Sender<u64>,
     pass_lock: Arc<AsyncMutex<()>>,
     wake_tx: mpsc::Sender<SyncWake>,
     stop_tx: watch::Sender<bool>,
@@ -178,6 +178,25 @@ impl SyncCoordinator {
         self.active_passes.load(Ordering::SeqCst)
     }
 
+    pub async fn wait_for_change(&self, vault_id: VaultId, generation: Option<u64>) -> Option<u64> {
+        let mut changes = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&vault_id)?
+            .content_generation
+            .subscribe();
+        let mut shutdown = self.shutdown_rx.clone();
+        if Some(*changes.borrow_and_update()) == generation {
+            tokio::select! {
+                res = changes.changed() => { res.ok()?; }
+                _ = shutdown.changed() => return None,
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+        }
+        Some(*changes.borrow())
+    }
+
     pub fn cancel_all(&self) {
         let guard = self
             .runtimes
@@ -289,6 +308,7 @@ impl SyncCoordinator {
         let auth_required = Arc::new(AtomicBool::new(false));
 
         let rt = VaultSyncRuntime {
+            content_generation: watch::channel(0).0,
             pass_lock: Arc::clone(&pass_lock),
             wake_tx: wake_tx.clone(),
             stop_tx,
@@ -465,6 +485,17 @@ impl SyncCoordinator {
                 "一期云同步仅支持普通笔记库（Notes），AI 记忆库暂不支持云同步",
             ));
         }
+        if self
+            .storage
+            .state_db()
+            .get_webdav_sync_binding(req.vault_id)?
+            .is_some()
+        {
+            return Err(CoreError::new(
+                ErrorCode::RevisionConflict,
+                "当前笔记库已绑定 WebDAV 双向同步，请先解绑后再配对自托管云同步服务",
+            ));
+        }
 
         let (server_url, pairing_code, expected_server_id) = parse_pairing_input(&req)?;
         let device_name = req
@@ -475,7 +506,10 @@ impl SyncCoordinator {
             .map(ToOwned::to_owned)
             .unwrap_or_else(default_device_name);
 
-        let client = SyncHttpClient::new(&server_url, None).map_err(map_sync_err)?;
+        let client = self
+            .engine
+            .http_client(&server_url, None)
+            .map_err(map_sync_err)?;
         let paired = client
             .pair_device(&PairDeviceRequest {
                 code: pairing_code,
@@ -638,7 +672,7 @@ impl SyncCoordinator {
         if req.revoke_remote_device
             && let Ok(Some(binding)) = self.storage.state_db().get_sync_binding(req.vault_id)
             && let Ok(Some(token)) = self.profile.load_sync_token(req.vault_id)
-            && let Ok(client) = SyncHttpClient::new(&binding.server_url, Some(token))
+            && let Ok(client) = self.engine.http_client(&binding.server_url, Some(token))
             && let Err(err) = client.revoke_device(&binding.device_id).await
         {
             warn!(
@@ -692,7 +726,10 @@ impl SyncCoordinator {
             ));
         };
 
-        let client = SyncHttpClient::new(&binding.server_url, Some(token)).map_err(map_sync_err)?;
+        let client = self
+            .engine
+            .http_client(&binding.server_url, Some(token))
+            .map_err(map_sync_err)?;
         let _pass_guard = SyncPassGuard::enter(
             Arc::clone(&self.active_passes),
             Arc::clone(&vault_syncing),
@@ -707,6 +744,17 @@ impl SyncCoordinator {
         match res {
             Ok(report) => {
                 auth_required.store(false, Ordering::SeqCst);
+                if (report.applied_cursor != binding.applied_cursor
+                    || report.vault_epoch != binding.vault_epoch)
+                    && let Some(rt) = self
+                        .runtimes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&vault_id)
+                {
+                    rt.content_generation
+                        .send_modify(|n| *n = n.wrapping_add(1));
+                }
                 if (report.pulled_changes > 0 || report.bootstrapped || report.auto_merged > 0)
                     && let Some(indexer) = &self.indexer
                     && let Err(err) = indexer.trigger_scan(vault_id)
@@ -793,63 +841,33 @@ async fn run_vault_sync_loop(
                 let Some(wake) = wake else {
                     break;
                 };
-                match wake {
-                    SyncWake::LocalChanged => {
-                        debounce_deadline = Some(tokio::time::Instant::now() + coord.debounce_duration);
-                    }
-                    SyncWake::Immediate => {
-                        debounce_deadline = None;
-                        if !auth_required.load(Ordering::SeqCst)
-                            && let Err(err) = coord
-                                .execute_sync_pass(
-                                    vault_id,
-                                    Arc::clone(&pass_lock),
-                                    Arc::clone(&cancel_flag),
-                                    Arc::clone(&syncing),
-                                    Arc::clone(&auth_required),
-                                )
-                                .await
-                        {
-                            warn!(vault_id = %vault_id, error = %err, "background immediate sync pass failed");
-                        }
-                        next_poll_at = next_poll_deadline(&coord, sse_connected.load(Ordering::SeqCst));
-                    }
+                if matches!(wake, SyncWake::LocalChanged) {
+                    debounce_deadline.get_or_insert_with(|| tokio::time::Instant::now() + coord.debounce_duration);
+                    continue;
                 }
             }
-            _ = debounce_fut => {
-                debounce_deadline = None;
-                if !auth_required.load(Ordering::SeqCst)
-                    && let Err(err) = coord
-                        .execute_sync_pass(
-                            vault_id,
-                            Arc::clone(&pass_lock),
-                            Arc::clone(&cancel_flag),
-                            Arc::clone(&syncing),
-                            Arc::clone(&auth_required),
-                        )
-                        .await
-                {
-                    warn!(vault_id = %vault_id, error = %err, "debounced uplink sync pass failed");
-                }
-                next_poll_at = next_poll_deadline(&coord, sse_connected.load(Ordering::SeqCst));
-            }
-            _ = tokio::time::sleep_until(next_poll_at) => {
-                if !auth_required.load(Ordering::SeqCst)
-                    && let Err(err) = coord
-                        .execute_sync_pass(
-                            vault_id,
-                            Arc::clone(&pass_lock),
-                            Arc::clone(&cancel_flag),
-                            Arc::clone(&syncing),
-                            Arc::clone(&auth_required),
-                        )
-                        .await
-                {
-                    debug!(vault_id = %vault_id, error = %err, "periodic fallback sync pass failed");
-                }
-                next_poll_at = next_poll_deadline(&coord, sse_connected.load(Ordering::SeqCst));
-            }
+            _ = debounce_fut => {}
+            _ = tokio::time::sleep_until(next_poll_at) => {}
         }
+        // One pass sees all hints already queued. Hints arriving during it stay queued.
+        for _ in 0..wake_rx.len() {
+            let _ = wake_rx.try_recv();
+        }
+        debounce_deadline = None;
+        if !auth_required.load(Ordering::SeqCst)
+            && let Err(err) = coord
+                .execute_sync_pass(
+                    vault_id,
+                    Arc::clone(&pass_lock),
+                    Arc::clone(&cancel_flag),
+                    Arc::clone(&syncing),
+                    Arc::clone(&auth_required),
+                )
+                .await
+        {
+            warn!(vault_id = %vault_id, error = %err, "background sync pass failed");
+        }
+        next_poll_at = next_poll_deadline(&coord, sse_connected.load(Ordering::SeqCst));
     }
 
     sse_connected.store(false, Ordering::SeqCst);
@@ -899,7 +917,7 @@ async fn run_vault_sse_loop(
             auth_required.store(true, Ordering::SeqCst);
             continue;
         };
-        let Ok(client) = SyncHttpClient::new(&binding.server_url, Some(token)) else {
+        let Ok(client) = coord.engine.http_client(&binding.server_url, Some(token)) else {
             break;
         };
 
@@ -912,6 +930,8 @@ async fn run_vault_sse_loop(
         match connect_res {
             Ok(mut rx) => {
                 sse_connected.store(true, Ordering::SeqCst);
+                // Reconcile changes committed before the SSE subscription was established.
+                let _ = wake_tx.try_send(SyncWake::Immediate);
                 backoff_secs = 2;
                 debug!(vault_id = %vault_id, %remote_vault_id, "sync SSE channel connected");
                 loop {
@@ -946,6 +966,8 @@ async fn run_vault_sse_loop(
                     }
                 }
                 sse_connected.store(false, Ordering::SeqCst);
+                // Switch from the five-minute safety timer to the offline polling cadence.
+                let _ = wake_tx.try_send(SyncWake::Immediate);
             }
             Err(SyncError::Unauthorized(_)) => {
                 sse_connected.store(false, Ordering::SeqCst);

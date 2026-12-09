@@ -9,7 +9,6 @@ members = [
     "crates/weftleaf-markdown",
     "crates/weftleaf-pdf",
     "crates/weftleaf-desktop",
-    "crates/weftleaf-mobile-core",
     "crates/weftleaf-sync",
     "crates/weftleaf-server",
 ]
@@ -34,7 +33,6 @@ harfrust = "=0.12.0"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 notify = "9.0.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-qrcode = { version = "0.15.0", default-features = false }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream", "http2", "charset"] }
 resvg = { version = "=0.49.0", default-features = false, features = ["raster-images", "svgz", "system-fonts", "text"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
@@ -55,7 +53,6 @@ ttf-parser = "=0.25.1"
 unicode-bidi = "=0.3.18"
 unicode-normalization = "=0.1.26"
 unicode-segmentation = "=1.13.3"
-uniffi = "0.33.0"
 uuid = { version = "1.29", features = ["serde", "v4"] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
@@ -87,12 +84,3 @@ debug = "line-tables-only"
 # Compile external UI/storage dependencies once at -O1 so debug GPUI rendering stays smooth.
 [profile.dev.package."*"]
 opt-level = 1
-
-# Mobile release profile (Android/iOS): thin LTO, symbol stripping, and size optimization
-# while preserving default `panic = "unwind"` for UniFFI FFI panic safety.
-[profile.release-mobile]
-inherits = "release"
-opt-level = "s"
-lto = "thin"
-codegen-units = 1
-strip = "symbols"

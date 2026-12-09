@@ -31,7 +31,7 @@ impl SyncStateKind {
 /// Request sent by desktop/CLI to pair a local `VaultKind::Notes` vault with a sync server.
 ///
 /// Either `server_url` + `pairing_code` may be supplied separately, OR `pairing_code` may contain
-/// the full JSON QR payload emitted by `weftleaf-server pair --qr` (in which case `server_url` can
+/// the full JSON pairing payload emitted by `weftleaf-server pair` (in which case `server_url` can
 /// be left blank and will be populated from the payload).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPairingRequest {
@@ -134,7 +134,7 @@ pub struct SyncTriggerReport {
 /// Maximum attachment entries returned in a single governance inspection frame.
 pub const MAX_ATTACHMENT_GOVERNANCE_ENTRIES: usize = 200;
 
-/// Filter applied to attachment governance inspection results across desktop, CLI, and mobile.
+/// Filter applied to attachment governance inspection results across desktop and CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentGovernanceFilter {
@@ -187,7 +187,7 @@ pub struct AttachmentGovernanceEntry {
     /// Number of files in the vault sharing identical content bytes (>1 indicates duplicate).
     pub duplicate_group_size: usize,
     /// `true` when the attachment original bytes currently exist on local vault storage;
-    /// `false` for mobile lazy `MetadataOnly` entries whose analysis used synced metadata (0 B downloaded).
+    /// `false` for lazy `MetadataOnly` entries whose analysis used synced metadata (0 B downloaded).
     #[serde(default = "default_materialized_locally")]
     pub materialized_locally: bool,
 }
@@ -198,7 +198,7 @@ pub struct AttachmentGovernanceEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentGovernanceReport {
     pub vault_id: VaultId,
-    /// Evictable local cache bytes under `<profile>/cache/` or mobile `cacheDir/{blobs,thumbnails}`
+    /// Evictable local cache bytes under `<profile>/cache/`
     /// (safe to clear without losing Vault originals).
     pub evictable_cache_bytes: u64,
     pub evictable_cache_files: usize,
@@ -250,7 +250,7 @@ pub fn filter_attachment_governance_entries(
         .collect()
 }
 
-/// Sorts attachment governance entries deterministically across desktop, CLI, and mobile.
+/// Sorts attachment governance entries deterministically across desktop and CLI.
 pub fn sort_attachment_governance_entries(
     entries: &mut [AttachmentGovernanceEntry],
     sort: AttachmentGovernanceSort,

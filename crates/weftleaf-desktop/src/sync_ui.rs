@@ -2,25 +2,31 @@
 //! & Local Cache Space Governance (Stage 2, CLOUD_SYNC_SPEC §05, §07.1, §07.3, §08).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Div, ElementId, Entity, FontWeight, Hsla,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use weftleaf_core::{
     AttachmentGovernanceEntry, AttachmentGovernanceFilter, AttachmentGovernanceReport,
     DeleteDocumentRequest, OperationId, RecoveryDraftSummary, RecoveryKind, SyncBindingStatus,
     SyncPairingRequest, SyncSetEnabledRequest, SyncStateKind, SyncUnbindRequest, VaultKind,
-    filter_attachment_governance_entries, format_file_size, is_canvas_path, is_markdown_path,
+    WEBDAV_SYNC_INTERVAL_SECS_DEFAULT, WebDavCredentialScope, WebDavSyncConfigureRequest,
+    WebDavSyncSetEnabledRequest, WebDavSyncStatus, WebDavSyncUnbindRequest,
+    WebDavTestConnectionRequest, filter_attachment_governance_entries, format_file_size,
+    is_canvas_path, is_markdown_path,
 };
 
 use crate::ai_bindings_ui::format_relative_time_zh;
-use crate::icons::{WeftleafIcon, icon_size, labeled_icon_button, sized_icon};
-use crate::settings_panel::{pill_badge, settings_section_card};
-use crate::theme::{WeftleafPalette, radius, ui_rem};
+use crate::icons::{
+    WeftleafIcon, icon_size, labeled_icon_button, sized_icon, status_bar_icon_button,
+};
+use crate::settings_panel::{pill_badge, settings_section_card, status_pill};
+use crate::theme::{WeftleafPalette, radius, resolve_mono_font, ui_rem};
+use crate::ui::Segmented;
 use crate::view_models::{ActiveOverlay, FilePreviewSession, SettingsSection};
 use crate::views::WeftleafApp;
 
@@ -29,13 +35,28 @@ pub type AttachmentFilter = AttachmentGovernanceFilter;
 /// UI state owned by [`WeftleafApp`] for Settings → 云同步 and the status bar indicator.
 pub struct CloudSyncUiState {
     pub status: Option<SyncBindingStatus>,
+    pub webdav_status: Option<WebDavSyncStatus>,
+    /// Unbound provider selector: `false` = Self-hosted server, `true` = WebDAV bi-directional sync.
+    pub use_webdav_tab: bool,
+    change_watch: Option<gpui_kit::Task<()>>,
     pub recoveries: Vec<RecoveryDraftSummary>,
     pub governance: Option<AttachmentGovernanceReport>,
     pub attachment_filter: AttachmentFilter,
     pub server_url_input: Entity<InputState>,
     pub pairing_code_input: Entity<InputState>,
+    /// Multi-line field for `weftleaf-server pair` JSON, so it stays readable.
+    pub pairing_json_input: Entity<TextareaState>,
+    /// Pairing form mode: `true` = paste JSON, `false` = one-time code + server URL.
+    pub pair_with_json: bool,
     pub device_name_input: Entity<InputState>,
+    // WebDAV bi-directional sync inputs
+    pub webdav_url_input: Entity<InputState>,
+    pub webdav_username_input: Entity<InputState>,
+    pub webdav_password_input: Entity<InputState>,
+    pub webdav_remote_path_input: Entity<InputState>,
+    pub webdav_interval_input: Entity<InputState>,
     pub confirm_unbind: bool,
+    pub confirm_unbind_webdav: bool,
     pub revoke_remote_on_unbind: bool,
     pub loading: bool,
     pub governance_loading: bool,
@@ -47,25 +68,59 @@ pub struct CloudSyncUiState {
 impl CloudSyncUiState {
     pub fn new(window: &mut Window, cx: &mut Context<WeftleafApp>) -> Self {
         let server_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("服务端地址，例如 https://sync.example.com（粘贴配对 JSON 时可留空）")
+            InputState::new(window, cx).placeholder("服务端地址，例如 https://sync.example.com")
         });
-        let pairing_code_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("粘贴一次性配对码或 `weftleaf-server pair --qr` 输出的 JSON")
+        let pairing_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴一次性配对码"));
+        let pairing_json_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(6, 14)
+                .placeholder("粘贴 `weftleaf-server pair` 输出的 JSON")
         });
         let device_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选设备名称（留空则自动使用本机主机名）")
         });
+        let webdav_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 https://dav.jianguoyun.com/dav 或 Nextcloud WebDAV 地址")
+        });
+        let webdav_username_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("WebDAV 账号（邮箱或用户名）"));
+        let webdav_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("应用密码（更新配置时留空则保留现有密码）")
+        });
+        let webdav_remote_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("Weftleaf/Notes")
+                .placeholder("远端目录，例如 Weftleaf/Notes（首次同步自动创建）")
+        });
+        let webdav_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(WEBDAV_SYNC_INTERVAL_SECS_DEFAULT.to_string())
+                .placeholder("轮询间隔秒数（范围 30–86400，默认 300）")
+        });
         Self {
             status: None,
+            webdav_status: None,
+            use_webdav_tab: false,
+            change_watch: None,
             recoveries: Vec::new(),
             governance: None,
             attachment_filter: AttachmentFilter::All,
             server_url_input,
             pairing_code_input,
+            pairing_json_input,
+            pair_with_json: true,
             device_name_input,
+            webdav_url_input,
+            webdav_username_input,
+            webdav_password_input,
+            webdav_remote_path_input,
+            webdav_interval_input,
             confirm_unbind: false,
+            confirm_unbind_webdav: false,
             revoke_remote_on_unbind: true,
             loading: false,
             governance_loading: false,
@@ -76,10 +131,13 @@ impl CloudSyncUiState {
     }
 
     pub fn clear_for_vault_switch(&mut self) {
+        self.change_watch = None;
         self.status = None;
+        self.webdav_status = None;
         self.recoveries.clear();
         self.governance = None;
         self.confirm_unbind = false;
+        self.confirm_unbind_webdav = false;
         self.error_message = None;
         self.notice_message = None;
     }
@@ -92,7 +150,59 @@ pub fn filter_governance_entries(
     filter_attachment_governance_entries(entries, filter)
 }
 
+pub(crate) fn sync_cursor_advanced(
+    prev: Option<&SyncBindingStatus>,
+    next: &SyncBindingStatus,
+) -> bool {
+    prev.is_some_and(|old| {
+        old.bound
+            && next.bound
+            && (old.applied_cursor != next.applied_cursor || old.vault_epoch != next.vault_epoch)
+    })
+}
+
 impl WeftleafApp {
+    fn watch_synced_content(
+        &mut self,
+        vault_id: weftleaf_core::VaultId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_ui.change_watch.is_some()
+            || !self
+                .daemon_capabilities
+                .iter()
+                .any(|cap| cap == weftleaf_protocol::CAPABILITY_SYNC_WATCH)
+        {
+            return;
+        }
+        let client = self.service_client.clone();
+        self.sync_ui.change_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut changes = client.subscribe_sync_changes(vault_id).await;
+            while changes.recv().await.is_some() {
+                if !this
+                    .update_in(cx, |view, window, cx| {
+                        if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
+                            return false;
+                        }
+                        view.refresh_synced_content(window, cx);
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |view, _| view.sync_ui.change_watch = None);
+        }));
+    }
+
+    pub(crate) fn refresh_synced_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_file_tree(window, cx);
+        self.check_active_document_external_state_with_rename_check(window, cx, true);
+        self.check_active_canvas_external_state(window, cx);
+    }
+
     /// Opens Settings directly to the **云同步** section and loads live status, conflicts, and
     /// attachment space governance data from `weftleafd`.
     pub(crate) fn open_settings_cloud_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -113,12 +223,14 @@ impl WeftleafApp {
         };
         if vault.kind != VaultKind::Notes {
             self.sync_ui.status = None;
+            self.sync_ui.webdav_status = None;
             return;
         }
         let vault_id = vault.vault_id;
         let client = self.service_client.clone();
         let task = cx.spawn(async move |this, cx| {
             let status_res = client.get_sync_status(vault_id).await;
+            let webdav_res = client.get_webdav_sync_status(vault_id).await;
             let _ = this.update(cx, |view, cx| {
                 if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
                     return;
@@ -126,14 +238,78 @@ impl WeftleafApp {
                 if let Ok(st) = status_res {
                     view.unresolved_recoveries = st.unresolved_recovery_count;
                     view.sync_ui.status = Some(st);
-                    cx.notify();
                 }
+                if let Ok(wst) = webdav_res {
+                    view.unresolved_recoveries = view
+                        .unresolved_recoveries
+                        .max(wst.unresolved_recovery_count);
+                    view.sync_ui.webdav_status = Some(wst);
+                }
+                cx.notify();
             });
         });
         self._sync_status_task = Some(task);
     }
 
-    /// Loads full Cloud Sync status, unresolved recoveries, and attachment governance report.
+    /// Window-aware lightweight sync poll: whenever the daemon's `applied_cursor` or `vault_epoch`
+    /// advances, refreshes the file tree and reloads the active document/canvas (including remote
+    /// renames) so side-by-side or background windows update automatically.
+    pub(crate) fn refresh_sync_status_lightweight_in_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        if vault.kind != VaultKind::Notes {
+            self.sync_ui.status = None;
+            self.sync_ui.webdav_status = None;
+            return;
+        }
+        let vault_id = vault.vault_id;
+        let client = self.service_client.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let status_res = client.get_sync_status(vault_id).await;
+            let webdav_res = client.get_webdav_sync_status(vault_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.vault.as_ref().map(|v| v.vault_id) != Some(vault_id) {
+                    return;
+                }
+                let mut should_watch = false;
+                let mut advanced = false;
+                if let Ok(st) = status_res {
+                    advanced = sync_cursor_advanced(view.sync_ui.status.as_ref(), &st);
+                    if st.bound && st.sync_enabled {
+                        should_watch = true;
+                    }
+                    view.unresolved_recoveries = st.unresolved_recovery_count;
+                    view.sync_ui.status = Some(st);
+                }
+                if let Ok(wst) = webdav_res {
+                    if wst.bound && wst.enabled {
+                        should_watch = true;
+                    }
+                    view.unresolved_recoveries = view
+                        .unresolved_recoveries
+                        .max(wst.unresolved_recovery_count);
+                    view.sync_ui.webdav_status = Some(wst);
+                }
+                if should_watch {
+                    view.watch_synced_content(vault_id, window, cx);
+                } else {
+                    view.sync_ui.change_watch = None;
+                }
+                if advanced {
+                    view.refresh_synced_content(window, cx);
+                }
+                cx.notify();
+            });
+        });
+        self._sync_status_task = Some(task);
+    }
+
+    /// Loads full Cloud Sync & WebDAV status, unresolved recoveries, and attachment governance report.
     pub(crate) fn refresh_cloud_sync_panel(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.as_ref() else {
             self.sync_ui.clear_for_vault_switch();
@@ -151,6 +327,11 @@ impl WeftleafApp {
         let task = cx.spawn(async move |this, cx| {
             let status_res = if is_notes {
                 Some(client.get_sync_status(vault_id).await)
+            } else {
+                None
+            };
+            let webdav_res = if is_notes {
+                Some(client.get_webdav_sync_status(vault_id).await)
             } else {
                 None
             };
@@ -182,6 +363,18 @@ impl WeftleafApp {
                     }
                 } else {
                     view.sync_ui.status = None;
+                }
+
+                if let Some(Ok(wst)) = webdav_res {
+                    if wst.bound {
+                        view.sync_ui.use_webdav_tab = true;
+                    }
+                    view.unresolved_recoveries = view
+                        .unresolved_recoveries
+                        .max(wst.unresolved_recovery_count);
+                    view.sync_ui.webdav_status = Some(wst);
+                } else if !is_notes {
+                    view.sync_ui.webdav_status = None;
                 }
 
                 if let Ok(recs) = recoveries_res {
@@ -217,20 +410,34 @@ impl WeftleafApp {
             return;
         };
         let vault_id = vault.vault_id;
-        let server_url = self
-            .sync_ui
-            .server_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let pairing_code = self
-            .sync_ui
-            .pairing_code_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
+        let with_json = self.sync_ui.pair_with_json;
+        // JSON already carries the server URL; an empty URL lets the daemon use it.
+        let (server_url, pairing_code) = if with_json {
+            (
+                String::new(),
+                self.sync_ui
+                    .pairing_json_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            )
+        } else {
+            (
+                self.sync_ui
+                    .server_url_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                self.sync_ui
+                    .pairing_code_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            )
+        };
         let raw_dev = self
             .sync_ui
             .device_name_input
@@ -241,8 +448,11 @@ impl WeftleafApp {
         let device_name = (!raw_dev.is_empty()).then_some(raw_dev);
 
         if pairing_code.is_empty() {
-            self.sync_ui.error_message =
-                Some("请先粘贴一次性配对码或服务端输出的配对 JSON".to_string());
+            self.sync_ui.error_message = Some(if with_json {
+                "请先粘贴服务端输出的配对 JSON".to_string()
+            } else {
+                "请先粘贴一次性配对码".to_string()
+            });
             cx.notify();
             return;
         }
@@ -270,6 +480,9 @@ impl WeftleafApp {
                         view.sync_ui
                             .pairing_code_input
                             .update(cx, |i, cx| i.set_value("", window, cx));
+                        view.sync_ui
+                            .pairing_json_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
                         view.sync_ui.notice_message =
                             Some("已完成设备配对并启动云同步（已执行首次冷启动同步）".to_string());
                         view.refresh_file_tree(window, cx);
@@ -286,6 +499,19 @@ impl WeftleafApp {
         cx.notify();
     }
 
+    pub(crate) fn trigger_active_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .sync_ui
+            .webdav_status
+            .as_ref()
+            .is_some_and(|st| st.bound)
+        {
+            self.trigger_webdav_sync_now(window, cx);
+        } else {
+            self.trigger_cloud_sync_now(window, cx);
+        }
+    }
+
     pub(crate) fn trigger_cloud_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sync_ui.busy {
             return;
@@ -294,8 +520,6 @@ impl WeftleafApp {
             return;
         };
         if vault.kind != VaultKind::Notes {
-            self.info_notice = Some("当前处于 AI 记忆库，一期云同步仅支持普通笔记库".to_string());
-            cx.notify();
             return;
         }
         let vault_id = vault.vault_id;
@@ -318,10 +542,7 @@ impl WeftleafApp {
                             rep.conflicts_recorded,
                             rep.applied_cursor,
                         );
-                        view.sync_ui.notice_message = Some(summary.clone());
-                        if !matches!(view.active_overlay, Some(ActiveOverlay::Settings)) {
-                            view.info_notice = Some(summary);
-                        }
+                        view.sync_ui.notice_message = Some(summary);
                         if rep.pulled_changes > 0 || rep.bootstrapped || rep.auto_merged > 0 {
                             view.refresh_file_tree(window, cx);
                             view.check_active_document_external_state(window, cx);
@@ -331,9 +552,6 @@ impl WeftleafApp {
                     }
                     Err(err) => {
                         view.sync_ui.error_message = Some(format!("立即同步失败：{err}"));
-                        if !matches!(view.active_overlay, Some(ActiveOverlay::Settings)) {
-                            view.info_notice = Some(format!("云同步失败：{err}"));
-                        }
                         view.refresh_sync_status_lightweight(cx);
                     }
                 }
@@ -535,7 +753,6 @@ impl WeftleafApp {
         let seq = self.latest_open_seq;
         self.preview_loading = true;
         self.banner_error = None;
-        self.info_notice = None;
         cx.notify();
 
         let client = self.service_client.clone();
@@ -583,9 +800,338 @@ impl WeftleafApp {
         cx.notify();
     }
 
+    fn test_webdav_sync_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let url = self
+            .sync_ui
+            .webdav_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            self.sync_ui.error_message = Some("请先填写 WebDAV 服务器地址。".to_string());
+            cx.notify();
+            return;
+        }
+        let username = self
+            .sync_ui
+            .webdav_username_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let pw_raw = self
+            .sync_ui
+            .webdav_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let remote_path = self
+            .sync_ui
+            .webdav_remote_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let req = WebDavTestConnectionRequest {
+            server_url: url,
+            username,
+            password: (!pw_raw.is_empty()).then_some(pw_raw),
+            remote_path,
+            fallback_vault_id: Some(vault.vault_id),
+            fallback_scope: Some(WebDavCredentialScope::Sync),
+        };
+
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        self.sync_ui.notice_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.test_webdav_connection(req).await;
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(resp) => {
+                        let exists_hint = if resp.remote_path_exists {
+                            "远端目录已存在"
+                        } else {
+                            "远端目录将在首次同步时自动创建"
+                        };
+                        view.sync_ui.notice_message = Some(format!(
+                            "WebDAV 连接成功（{} ms · {exists_hint}）",
+                            resp.latency_ms
+                        ));
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("WebDAV 连接测试失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn submit_configure_webdav_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let url = self
+            .sync_ui
+            .webdav_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            self.sync_ui.error_message = Some("请先填写 WebDAV 服务器地址。".to_string());
+            cx.notify();
+            return;
+        }
+        let username = self
+            .sync_ui
+            .webdav_username_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let pw_raw = self
+            .sync_ui
+            .webdav_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let remote_path = self
+            .sync_ui
+            .webdav_remote_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let interval_secs = self
+            .sync_ui
+            .webdav_interval_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(WEBDAV_SYNC_INTERVAL_SECS_DEFAULT);
+
+        let vault_id = vault.vault_id;
+        let req = WebDavSyncConfigureRequest {
+            vault_id,
+            server_url: url,
+            username,
+            password: (!pw_raw.is_empty()).then_some(pw_raw),
+            remote_path,
+            enabled: true,
+            sync_interval_secs: interval_secs,
+        };
+
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        self.sync_ui.notice_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.configure_webdav_sync(req).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(status) => {
+                        view.sync_ui.webdav_password_input.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                        });
+                        view.sync_ui.webdav_status = Some(status);
+                        view.sync_ui.notice_message =
+                            Some("WebDAV 双向同步已绑定并启动首次同步。".to_string());
+                        view.watch_synced_content(vault_id, window, cx);
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message =
+                            Some(format!("绑定 WebDAV 同步失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn trigger_webdav_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let vault_id = vault.vault_id;
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        self.sync_ui.notice_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = client.trigger_webdav_sync_now(vault_id).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(rep) => {
+                        view.sync_ui.notice_message = Some(format!(
+                            "WebDAV 同步完成（{} ms）：上传 {} · 下载 {} · 合并 {} · 冲突 {}",
+                            rep.elapsed_ms,
+                            rep.uploaded,
+                            rep.downloaded,
+                            rep.merged,
+                            rep.conflicts_recorded
+                        ));
+                        if rep.downloaded > 0 || rep.merged > 0 || rep.deleted_local > 0 {
+                            view.refresh_synced_content(window, cx);
+                        }
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("WebDAV 同步失败：{err}"));
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn toggle_webdav_sync_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let req = WebDavSyncSetEnabledRequest {
+            vault_id: vault.vault_id,
+            enabled,
+        };
+        self.sync_ui.busy = true;
+        self.sync_ui.error_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.set_webdav_sync_enabled(req).await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(st) => {
+                        view.sync_ui.webdav_status = Some(st);
+                        view.sync_ui.notice_message = Some(if enabled {
+                            "已恢复 WebDAV 自动同步。".to_string()
+                        } else {
+                            "已暂停 WebDAV 自动同步（本地笔记与基线保留）。".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("切换 WebDAV 同步状态失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
+    fn confirm_unbind_webdav_sync(&mut self, cx: &mut Context<Self>) {
+        if self.sync_ui.busy {
+            return;
+        }
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let req = WebDavSyncUnbindRequest {
+            vault_id: vault.vault_id,
+        };
+        self.sync_ui.busy = true;
+        self.sync_ui.confirm_unbind_webdav = false;
+        self.sync_ui.error_message = None;
+        let client = self.service_client.clone();
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let res = client.unbind_webdav_sync(req).await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_ui.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.sync_ui.change_watch = None;
+                        view.sync_ui.webdav_status = None;
+                        view.sync_ui.notice_message =
+                            Some("已解除 WebDAV 同步绑定，所有本地笔记与附件均原样保留。".to_string());
+                        view.refresh_cloud_sync_panel(cx);
+                    }
+                    Err(err) => {
+                        view.sync_ui.error_message = Some(format!("解绑 WebDAV 失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._sync_task = Some(task);
+    }
+
     /// Compact pill displayed in the bottom status bar when the active Notes vault is bound
-    /// or has unresolved conflict recoveries.
+    /// (to either self-hosted sync or WebDAV) or has unresolved conflict recoveries.
     pub(crate) fn status_bar_sync_badge(&self) -> Option<(String, SyncStateKind, String)> {
+        if let Some(wst) = self.sync_ui.webdav_status.as_ref().filter(|s| s.bound) {
+            let label = if wst.unresolved_recovery_count > 0 {
+                format!("同步冲突 {}", wst.unresolved_recovery_count)
+            } else {
+                match wst.state {
+                    SyncStateKind::Syncing => "WebDAV 同步中…".to_string(),
+                    SyncStateKind::Paused => "WebDAV 已暂停".to_string(),
+                    SyncStateKind::AuthRequired => "WebDAV 凭据失效".to_string(),
+                    SyncStateKind::Error => "WebDAV 异常".to_string(),
+                    SyncStateKind::Idle => "WebDAV 已同步".to_string(),
+                    SyncStateKind::Unbound => return None,
+                }
+            };
+            let mut tip = Vec::new();
+            tip.push(format!("WebDAV 同步状态：{}", wst.state.label_zh()));
+            if let Some(url) = &wst.server_url {
+                tip.push(format!("服务器：{url}"));
+            }
+            if let Some(path) = &wst.remote_path
+                && !path.is_empty()
+            {
+                tip.push(format!("远端目录：{path}"));
+            }
+            tip.push(format!(
+                "已追踪 {} 个文件 · 冲突恢复 {}",
+                wst.tracked_file_count, wst.unresolved_recovery_count
+            ));
+            if let Some(ts) = wst.last_synced_at_ms {
+                tip.push(format!("上次同步：{}", format_relative_time_zh(ts)));
+            }
+            if let Some(err) = &wst.last_error {
+                tip.push(format!("最近错误：{err}"));
+            }
+            tip.push("点击打开「设置 → 云同步」".to_string());
+            return Some((label, wst.state, tip.join("\n")));
+        }
+
         let st = self.sync_ui.status.as_ref()?;
         if !st.bound && st.unresolved_recovery_count == 0 {
             return None;
@@ -650,44 +1196,12 @@ impl WeftleafApp {
 
         if let Some(err) = &self.sync_ui.error_message {
             sections.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(radius::MD)
-                    .bg(p.status_err.opacity(0.12))
-                    .border_1()
-                    .border_color(p.status_err.opacity(0.35))
-                    .text_size(ui_rem(12.5))
-                    .text_color(p.status_err)
-                    .child(sized_icon(WeftleafIcon::TriangleAlert, icon_size::BADGE))
-                    .child(div().min_w_0().flex_1().child(err.clone()))
-                    .into_any_element(),
+                banner(WeftleafIcon::TriangleAlert, err.clone(), p.status_err).into_any_element(),
             );
         }
 
         if let Some(notice) = &self.sync_ui.notice_message {
-            sections.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(radius::MD)
-                    .bg(p.accent_soft)
-                    .border_1()
-                    .border_color(p.accent.opacity(0.3))
-                    .text_size(ui_rem(12.5))
-                    .text_color(p.accent)
-                    .child(sized_icon(WeftleafIcon::Check, icon_size::BADGE))
-                    .child(div().min_w_0().flex_1().child(notice.clone()))
-                    .into_any_element(),
-            );
+            sections.push(banner(WeftleafIcon::Check, notice.clone(), p.accent).into_any_element());
         }
 
         let Some(vault) = self.vault.as_ref() else {
@@ -780,49 +1294,296 @@ impl WeftleafApp {
     ) -> AnyElement {
         let busy = self.sync_ui.busy;
         let bound_status = self.sync_ui.status.as_ref().filter(|st| st.bound);
+        let bound_webdav = self.sync_ui.webdav_status.as_ref().filter(|st| st.bound);
+        let mono = resolve_mono_font(&self.user_config, cx);
+        let with_json = self.sync_ui.pair_with_json;
+        let use_webdav = self.sync_ui.use_webdav_tab;
 
-        if let Some(st) = bound_status {
-            let (badge_bg, badge_fg) = match st.state {
-                SyncStateKind::Idle => (p.status_ok.opacity(0.16), p.status_ok),
-                SyncStateKind::Syncing => (p.accent_soft, p.accent),
-                SyncStateKind::Paused => (p.selected_bg, p.text_secondary),
-                SyncStateKind::AuthRequired | SyncStateKind::Error => {
-                    (p.status_err.opacity(0.16), p.status_err)
-                }
-                SyncStateKind::Unbound => (p.selected_bg, p.text_secondary),
+        if let Some(wst) = bound_webdav {
+            let state_color = match wst.state {
+                SyncStateKind::Idle => p.status_ok,
+                SyncStateKind::Syncing => p.accent,
+                SyncStateKind::Paused | SyncStateKind::Unbound => p.text_secondary,
+                SyncStateKind::AuthRequired | SyncStateKind::Error => p.status_err,
             };
-            let sse_badge = if st.sse_connected {
-                pill_badge("SSE 实时通道已连接", p.status_ok.opacity(0.15), p.status_ok)
-            } else {
-                pill_badge("轮询兜底模式", p.selected_bg, p.text_secondary)
-            };
-
-            let server_url_str = st.server_url.clone().unwrap_or_else(|| "—".to_string());
-            let remote_vault_str = st
-                .remote_vault_id
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "—".to_string());
-            let device_id_str = st.device_id.clone().unwrap_or_else(|| "—".to_string());
-            let last_sync_str = st
+            let last_sync_str = wst
                 .last_synced_at_ms
                 .map(format_relative_time_zh)
                 .unwrap_or_else(|| "尚未完成".to_string());
+            let enabled = wst.enabled;
 
-            let header_row = div()
+            let hero_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .px(px(20.0))
+                .py(px(16.0))
+                .child(icon_tile(WeftleafIcon::Network, state_color))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rem(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(vault_name.to_string()),
+                                )
+                                .child(pill_badge("WebDAV", p.accent_soft, p.accent))
+                                .child(status_pill(wst.state.label_zh(), state_color)),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child(format!("上次同步：{last_sync_str}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("webdav-sync-now-btn")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .label(if busy { "同步中…" } else { "立即同步" })
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.trigger_webdav_sync_now(window, cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("webdav-sync-enabled-switch")
+                                .checked(enabled)
+                                .on_click(cx.listener(|view, checked, _, cx| {
+                                    view.toggle_webdav_sync_enabled(*checked, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+
+            let stats_row = div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .px(px(20.0))
+                .pb(px(14.0))
+                .child(stat_tile(
+                    "已追踪文件",
+                    format!("{}", wst.tracked_file_count),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "同步周期",
+                    format!("{} 秒", wst.sync_interval_secs),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "待处理冲突",
+                    format!("{}", wst.unresolved_recovery_count),
+                    if wst.unresolved_recovery_count > 0 {
+                        Some(p.status_warn)
+                    } else {
+                        None
+                    },
+                    p,
+                ))
+                .into_any_element();
+
+            let details_row = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .px(px(20.0))
+                .py(px(12.0))
+                .child(copyable_kv_row(
+                    "webdav-url-copy",
+                    "WebDAV 地址",
+                    wst.server_url.clone().unwrap_or_default(),
+                    mono.clone(),
+                    p,
+                    cx,
+                ))
+                .child(copyable_kv_row(
+                    "webdav-path-copy",
+                    "远端目录",
+                    wst.remote_path
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string()),
+                    mono.clone(),
+                    p,
+                    cx,
+                ))
+                .when_some(wst.last_error.clone(), |el, err| {
+                    el.child(banner(WeftleafIcon::TriangleAlert, err, p.status_err))
+                })
+                .into_any_element();
+
+            let unbind_row = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .px(px(20.0))
-                .py(px(14.0))
+                .py(px(12.0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(2.0))
                         .min_w_0()
                         .flex_1()
+                        .child(
+                            div()
+                                .text_size(ui_rem(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child("解除 WebDAV 同步绑定"),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child("仅移除本机 WebDAV 绑定、基线与密码，绝不删除本地或远端笔记。"),
+                        ),
+                )
+                .child(if self.sync_ui.confirm_unbind_webdav {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("webdav-unbind-cancel")
+                                .ghost()
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.sync_ui.confirm_unbind_webdav = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("webdav-unbind-confirm")
+                                .danger()
+                                .small()
+                                .label("确认解绑")
+                                .loading(busy)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.confirm_unbind_webdav_sync(cx);
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    Button::new("webdav-unbind-trigger")
+                        .outline()
+                        .small()
+                        .label("解除绑定…")
+                        .disabled(busy)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.sync_ui.confirm_unbind_webdav = true;
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .into_any_element();
+
+            return settings_section_card(
+                "WebDAV 双向同步状态",
+                Some("支持三方 Markdown 合并 · 冲突保留原扩展名副本"),
+                p,
+                vec![hero_row, stats_row, details_row, unbind_row],
+            )
+            .into_any_element();
+        }
+
+        if let Some(st) = bound_status {
+            let state_color = match st.state {
+                SyncStateKind::Idle => p.status_ok,
+                SyncStateKind::Syncing => p.accent,
+                SyncStateKind::Paused | SyncStateKind::Unbound => p.text_secondary,
+                SyncStateKind::AuthRequired | SyncStateKind::Error => p.status_err,
+            };
+            let channel_badge = if st.sse_connected {
+                status_pill("实时通道", p.status_ok)
+            } else {
+                status_pill("轮询兜底", p.text_secondary)
+            };
+            let last_sync_str = st
+                .last_synced_at_ms
+                .map(format_relative_time_zh)
+                .unwrap_or_else(|| "尚未完成".to_string());
+
+            let hero_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .px(px(20.0))
+                .py(px(16.0))
+                .child(icon_tile(WeftleafIcon::Network, state_color))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_rem(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(vault_name.to_string()),
+                                )
+                                .child(status_pill(st.state.label_zh(), state_color))
+                                .child(channel_badge),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child(format!("上次同步：{last_sync_str}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(14.0))
                         .child(
                             div()
                                 .flex()
@@ -831,30 +1592,20 @@ impl WeftleafApp {
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(ui_rem(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(format!("笔记库「{vault_name}」")),
+                                        .text_size(ui_rem(12.0))
+                                        .text_color(p.text_secondary)
+                                        .child("自动同步"),
                                 )
-                                .child(pill_badge(st.state.label_zh(), badge_bg, badge_fg))
-                                .child(sse_badge),
+                                .child(
+                                    Switch::new("sync-enabled-switch")
+                                        .checked(st.sync_enabled)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                            view.toggle_cloud_sync_enabled(*checked, cx);
+                                        })),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_size(ui_rem(12.0))
-                                .text_color(p.text_secondary)
-                                .child(format!(
-                                    "服务端：{server_url_str} · 游标 #{} · 上次同步：{last_sync_str}",
-                                    st.applied_cursor
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
+                        .child(div().w(px(1.0)).h(px(20.0)).bg(p.border_subtle))
                         .child(
                             labeled_icon_button(
                                 "sync-now-btn",
@@ -866,44 +1617,84 @@ impl WeftleafApp {
                             .primary()
                             .small()
                             .disabled(busy || !st.sync_enabled)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.trigger_cloud_sync_now(window, cx);
-                            })),
-                        )
-                        .child(
-                            Switch::new("sync-enabled-switch")
-                                .checked(st.sync_enabled)
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                                    view.toggle_cloud_sync_enabled(*checked, cx);
-                                })),
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.trigger_cloud_sync_now(window, cx);
+                                },
+                            )),
                         ),
                 )
                 .into_any_element();
 
-            let details_row = div()
+            let conflicts = st.conflict_outbox_count;
+            let stats_row = div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .px(px(20.0))
+                .py(px(14.0))
+                .child(stat_tile(
+                    "待发队列",
+                    format!("{} 条", st.pending_outbox_count),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "待处理冲突",
+                    format!("{conflicts} 条"),
+                    (conflicts > 0).then_some(p.status_warn),
+                    p,
+                ))
+                .child(stat_tile(
+                    "同步游标",
+                    format!("#{}", st.applied_cursor),
+                    None,
+                    p,
+                ))
+                .child(stat_tile(
+                    "加密模式",
+                    st.enc_mode
+                        .clone()
+                        .unwrap_or_else(|| "plain_v1".to_string()),
+                    None,
+                    p,
+                ))
+                .into_any_element();
+
+            let dash = || "—".to_string();
+            let kv = [
+                ("服务端地址", st.server_url.clone().unwrap_or_else(dash)),
+                (
+                    "远端库 ID",
+                    st.remote_vault_id
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(dash),
+                ),
+                ("设备 ID", st.device_id.clone().unwrap_or_else(dash)),
+            ];
+            let mut details = div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(2.0))
                 .px(px(20.0))
-                .py(px(12.0))
-                .text_size(ui_rem(12.0))
-                .text_color(p.text_secondary)
-                .child(format!(
-                    "待发 Outbox：{} 条 · 冲突待处理：{} 条 · 加密模式：{}",
-                    st.pending_outbox_count,
-                    st.conflict_outbox_count,
-                    st.enc_mode.as_deref().unwrap_or("plain_v1")
-                ))
-                .child(format!("远端库 ID：{remote_vault_str}"))
-                .child(format!("设备 ID：{device_id_str}"))
+                .py(px(10.0));
+            for (i, (label, value)) in kv.into_iter().enumerate() {
+                details = details.child(copyable_kv_row(
+                    ("sync-kv-copy", i),
+                    label,
+                    value,
+                    mono.clone(),
+                    p,
+                    cx,
+                ));
+            }
+            let details_row = details
                 .when_some(st.last_error.clone(), |el, err| {
-                    el.child(
-                        div()
-                            .mt(px(4.0))
-                            .text_color(p.status_err)
-                            .child(format!("最近同步错误：{err}")),
-                    )
+                    el.child(div().pt(px(8.0)).child(banner(
+                        WeftleafIcon::TriangleAlert,
+                        format!("最近同步错误：{err}"),
+                        p.status_err,
+                    )))
                 })
                 .into_any_element();
 
@@ -965,7 +1756,7 @@ impl WeftleafApp {
                         .into_any_element()
                 } else {
                     Button::new("sync-unbind-trigger")
-                        .ghost()
+                        .outline()
                         .small()
                         .label("解除绑定…")
                         .disabled(busy)
@@ -981,90 +1772,250 @@ impl WeftleafApp {
                 "云同步状态",
                 Some("本地文件优先 · 后台自动防抖同步"),
                 p,
-                vec![header_row, details_row, unbind_row],
+                vec![hero_row, stats_row, details_row, unbind_row],
             )
             .into_any_element();
         }
 
-        // Unbound state: show explicit privacy notice + pairing form.
-        let privacy_row = div()
+        // Unbound state: choose between Self-Hosted Cloud Sync and WebDAV bi-directional sync.
+        let provider_switch_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
             .px(px(20.0))
             .py(px(12.0))
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(radius::SM)
-                    .bg(p.sidebar_bg)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(ui_rem(12.0))
-                    .text_color(p.text_secondary)
-                    .child("隐私边界说明：一期为显式开启的「可信自托管模式」（HTTPS 传输 + 可撤销设备令牌 + Vault 级隔离），自托管服务器管理员可读库内数据；二期将按协议预留支持端到端加密（E2EE）。"),
+                    .text_size(ui_rem(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .child("同步方式（同一笔记库二选一）"),
+            )
+            .child(
+                Segmented::new("sync-provider-mode", p)
+                    .compact()
+                    .item(
+                        "自托管服务",
+                        cx.listener(|view, _, _, cx| {
+                            view.sync_ui.use_webdav_tab = false;
+                            cx.notify();
+                        }),
+                    )
+                    .item(
+                        "WebDAV 双向同步",
+                        cx.listener(|view, _, _, cx| {
+                            view.sync_ui.use_webdav_tab = true;
+                            cx.notify();
+                        }),
+                    )
+                    .selected(Some(if use_webdav { 1 } else { 0 })),
             )
             .into_any_element();
 
-        let form_row = div()
+        if use_webdav {
+            let webdav_form = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .px(px(20.0))
+                .py(px(14.0))
+                .child(form_field(
+                    "WebDAV 服务器地址",
+                    "支持坚果云、Nextcloud、群晖、Alist 等标准 RFC 4918 服务",
+                    Input::new(&self.sync_ui.webdav_url_input).small(),
+                    p,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(div().flex_1().child(form_field(
+                            "用户名",
+                            "WebDAV 账号或邮箱",
+                            Input::new(&self.sync_ui.webdav_username_input).small(),
+                            p,
+                        )))
+                        .child(div().flex_1().child(form_field(
+                            "应用密码",
+                            "独立保存于本机配置目录",
+                            Input::new(&self.sync_ui.webdav_password_input).small(),
+                            p,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(div().flex_1().child(form_field(
+                            "远端同步目录",
+                            "例如 Weftleaf/Notes",
+                            Input::new(&self.sync_ui.webdav_remote_path_input).small(),
+                            p,
+                        )))
+                        .child(div().flex_1().child(form_field(
+                            "轮询间隔（秒）",
+                            "30–86400 秒，本地编辑自动防抖上行",
+                            Input::new(&self.sync_ui.webdav_interval_input).small(),
+                            p,
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("webdav-test-conn-btn")
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .label("测试连接")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.test_webdav_sync_connection(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("webdav-configure-submit-btn")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .label(if busy { "连接中…" } else { "绑定并开启 WebDAV 同步" })
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.submit_configure_webdav_sync(window, cx);
+                                })),
+                        ),
+                )
+                .child(banner(
+                    WeftleafIcon::Eye,
+                    format!("目标本地库：{vault_name} · 双向同步跳过 .weftleaf/ 内部目录，Markdown 并发修改支持自动三方合并，冲突时保留原扩展名副本。"),
+                    p.text_secondary,
+                ))
+                .into_any_element();
+
+            return settings_section_card(
+                "连接同步服务",
+                Some("支持自托管服务与标准 WebDAV 双向同步"),
+                p,
+                vec![provider_switch_row, webdav_form],
+            )
+            .into_any_element();
+        }
+
+        // Unbound state (Self-Hosted): guided pairing steps + explicit privacy notice.
+        let step_server = div()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .px(px(20.0))
             .py(px(14.0))
+            .child(step_title(1, "在服务端生成一次性配对码", p))
+            .child(div().ml(px(30.0)).child(copyable_kv_row(
+                "sync-pair-cmd-copy",
+                "命令",
+                "weftleaf-server pair --vault <name>".to_string(),
+                mono.clone(),
+                p,
+                cx,
+            )))
+            .into_any_element();
+
+        let step_form = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .child(step_title(2, "填写配对信息", p))
             .child(
                 div()
+                    .ml(px(30.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(12.0))
                     .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("自托管服务端地址"),
+                        Segmented::new("sync-pair-mode", p)
+                            .compact()
+                            .item(
+                                "配对 JSON",
+                                cx.listener(|view, _, _, cx| {
+                                    view.sync_ui.pair_with_json = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .item(
+                                "配对码",
+                                cx.listener(|view, _, _, cx| {
+                                    view.sync_ui.pair_with_json = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .selected(Some(if with_json { 0 } else { 1 })),
                     )
-                    .child(Input::new(&self.sync_ui.server_url_input).small()),
+                    .when(with_json, |d| {
+                        let json_input = self.sync_ui.pairing_json_input.clone();
+                        d.child(form_field(
+                            "配对 JSON",
+                            "粘贴 `weftleaf-server pair` 输出的 JSON，已包含服务端地址",
+                            Textarea::new(&self.sync_ui.pairing_json_input)
+                                .small()
+                                .w_full()
+                                .font_family(mono.clone())
+                                .on_paste(move |clipboard, window, cx| {
+                                    let Some(pretty) =
+                                        clipboard.text().and_then(|t| pretty_json(&t))
+                                    else {
+                                        return false;
+                                    };
+                                    json_input.update(cx, |i, cx| i.set_value(pretty, window, cx));
+                                    true
+                                }),
+                            p,
+                        ))
+                    })
+                    .when(!with_json, |d| {
+                        d.child(form_field(
+                            "一次性配对码",
+                            "服务端 pair 命令输出的配对码",
+                            Input::new(&self.sync_ui.pairing_code_input).small(),
+                            p,
+                        ))
+                        .child(form_field(
+                            "服务端地址",
+                            "例如 https://sync.example.com",
+                            Input::new(&self.sync_ui.server_url_input).small(),
+                            p,
+                        ))
+                    })
+                    .child(form_field(
+                        "本机设备名称",
+                        "可选，便于在服务端识别与撤销",
+                        Input::new(&self.sync_ui.device_name_input).small(),
+                        p,
+                    )),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("一次性配对码或配对 JSON"),
-                    )
-                    .child(Input::new(&self.sync_ui.pairing_code_input).small()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("本机设备名称（可选）"),
-                    )
-                    .child(Input::new(&self.sync_ui.device_name_input).small()),
-            )
+            .into_any_element();
+
+        let step_submit = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(14.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .pt(px(4.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(11.5))
-                            .text_color(p.text_secondary)
-                            .child(format!("目标本地库：{vault_name}")),
-                    )
+                    .gap(px(12.0))
+                    .child(step_title(3, "配对并开启同步", p))
                     .child(
                         labeled_icon_button(
                             "sync-pair-submit",
@@ -1081,13 +2032,27 @@ impl WeftleafApp {
                         })),
                     ),
             )
+            .child(
+                div()
+                    .ml(px(30.0))
+                    .text_size(ui_rem(11.5))
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "目标本地库：{vault_name} · 配对后立即执行首次同步"
+                    )),
+            )
+            .child(div().ml(px(30.0)).child(banner(
+                WeftleafIcon::Eye,
+                "隐私边界：一期为显式开启的「可信自托管模式」（HTTPS 传输 + 可撤销设备令牌 + Vault 级隔离），自托管服务器管理员可读库内数据；二期将按协议预留支持端到端加密（E2EE）。".to_string(),
+                p.text_secondary,
+            )))
             .into_any_element();
 
         settings_section_card(
-            "配对自托管同步服务",
-            Some("在服务端运行 `weftleaf-server pair --vault <name> --qr` 获取一次性配对码"),
+            "连接同步服务",
+            Some("支持自托管服务与标准 WebDAV 双向同步"),
             p,
-            vec![privacy_row, form_row],
+            vec![provider_switch_row, step_server, step_form, step_submit],
         )
         .into_any_element()
     }
@@ -1102,20 +2067,14 @@ impl WeftleafApp {
 
         if recoveries.is_empty() {
             rows.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .text_color(p.text_secondary)
-                            .child("当前没有待处理的同步冲突或恢复副本。多端改不同段落会自动无损合并，有歧义冲突与二进制冲突将保留原扩展名副本在此列出。"),
-                    )
-                    .into_any_element(),
+                empty_state(
+                    WeftleafIcon::Check,
+                    p.status_ok,
+                    "没有待处理的冲突",
+                    "多端修改不同段落会自动无损合并；有歧义的文本冲突与二进制冲突会保留原扩展名副本在此列出。",
+                    p,
+                )
+                .into_any_element(),
             );
         } else {
             rows.push(
@@ -1132,9 +2091,8 @@ impl WeftleafApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(pill_badge(
+                            .child(status_pill(
                                 format!("{} 条待处理", recoveries.len()),
-                                p.status_warn.opacity(0.16),
                                 p.status_warn,
                             ))
                             .child(
@@ -1145,10 +2103,15 @@ impl WeftleafApp {
                             ),
                     )
                     .child(
-                        Button::new("sync-resolve-all-recoveries")
-                            .ghost()
-                            .small()
-                            .label("全部标记已解决")
+                        labeled_icon_button(
+                            "sync-resolve-all-recoveries",
+                            WeftleafIcon::Check,
+                            "全部标记已解决",
+                            icon_size::BUTTON_LABEL,
+                            false,
+                        )
+                        .outline()
+                        .small()
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.resolve_recovery_from_center(None, window, cx);
                             })),
@@ -1162,11 +2125,9 @@ impl WeftleafApp {
                     RecoveryKind::Draft => "未保存草稿",
                     RecoveryKind::UnfinishedOperation => "未完成写入恢复",
                 };
-                let (kind_bg, kind_fg) = match rec.kind {
-                    RecoveryKind::ConflictCopy | RecoveryKind::UnfinishedOperation => {
-                        (p.status_warn.opacity(0.16), p.status_warn)
-                    }
-                    RecoveryKind::Draft => (p.accent_soft, p.accent),
+                let kind_color = match rec.kind {
+                    RecoveryKind::ConflictCopy | RecoveryKind::UnfinishedOperation => p.status_warn,
+                    RecoveryKind::Draft => p.accent,
                 };
                 let rel_path = rec.relative_path.clone();
                 let rec_id_preview = rec.recovery_id.clone();
@@ -1199,7 +2160,7 @@ impl WeftleafApp {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .child(pill_badge(kind_label, kind_bg, kind_fg))
+                                        .child(status_pill(kind_label, kind_color))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -1227,43 +2188,64 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    Button::new(("rec-open-orig", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("原文件")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("rec-open-orig", idx),
+                                        WeftleafIcon::FileText,
+                                        "原文件",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.open_recovery_original_path(
                                                 rel_path.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new(("rec-preview-copy", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("预览副本")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("rec-preview-copy", idx),
+                                        WeftleafIcon::Eye,
+                                        "预览副本",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.open_recovery_preview_now(
                                                 rec_id_preview.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new(("rec-resolve-one", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("已解决")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("rec-resolve-one", idx),
+                                        WeftleafIcon::Check,
+                                        "已解决",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .outline()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.resolve_recovery_from_center(
                                                 Some(rec_id_resolve.clone()),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                         .into_any_element(),
@@ -1295,27 +2277,36 @@ impl WeftleafApp {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px(px(20.0))
-                    .py(px(14.0))
+                    .gap(px(12.0))
+                    .pr(px(20.0))
                     .child(
-                        div()
-                            .text_size(ui_rem(12.5))
-                            .text_color(p.text_secondary)
-                            .child(if self.sync_ui.governance_loading {
+                        empty_state(
+                            WeftleafIcon::Database,
+                            p.accent,
+                            "附件与缓存占用",
+                            if self.sync_ui.governance_loading {
                                 "正在统计本机同步缓存与库内附件原件占用…"
                             } else {
-                                "点击刷新扫描当前笔记库的附件与缓存占用。"
-                            }),
+                                "扫描当前笔记库的附件原件与本机缓存占用。"
+                            },
+                            p,
+                        )
+                        .flex_1(),
                     )
                     .child(
-                        Button::new("gov-refresh-empty")
-                            .ghost()
-                            .small()
-                            .label("重新扫描")
-                            .loading(self.sync_ui.governance_loading)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.refresh_cloud_sync_panel(cx);
-                            })),
+                        labeled_icon_button(
+                            "gov-refresh-empty",
+                            WeftleafIcon::RefreshCw,
+                            "扫描",
+                            icon_size::BUTTON_LABEL,
+                            false,
+                        )
+                        .outline()
+                        .small()
+                        .loading(self.sync_ui.governance_loading)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.refresh_cloud_sync_panel(cx);
+                        })),
                     )
                     .into_any_element(),
             );
@@ -1361,7 +2352,7 @@ impl WeftleafApp {
                             )
                             .child(
                                 Button::new("gov-clear-cache")
-                                    .ghost()
+                                    .outline()
                                     .xsmall()
                                     .label("清理缓存")
                                     .disabled(busy || gov.evictable_cache_files == 0)
@@ -1454,25 +2445,23 @@ impl WeftleafApp {
             .gap(px(10.0))
             .px(px(20.0))
             .py(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(AttachmentFilter::ALL.iter().enumerate().map(|(i, &f)| {
-                        let selected = f == active_filter;
-                        Button::new(("gov-filter", i))
-                            .xsmall()
-                            .when(selected, |b| b.primary())
-                            .when(!selected, |b| b.ghost())
-                            .label(f.label_zh())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.sync_ui.attachment_filter = f;
-                                cx.notify();
-                            }))
-                    })),
-            )
+            .child(div().flex().flex_row().items_center().gap(px(6.0)).child({
+                let mut seg = Segmented::new("gov-filter", p).compact();
+                for &f in AttachmentFilter::ALL.iter() {
+                    seg = seg.item(
+                        f.label_zh(),
+                        cx.listener(move |view, _, _, cx| {
+                            view.sync_ui.attachment_filter = f;
+                            cx.notify();
+                        }),
+                    );
+                }
+                seg.selected(
+                    AttachmentFilter::ALL
+                        .iter()
+                        .position(|&f| f == active_filter),
+                )
+            }))
             .child(
                 div()
                     .text_size(ui_rem(11.5))
@@ -1501,11 +2490,7 @@ impl WeftleafApp {
                 let ref_badge = if item.referenced_by_count == 0 {
                     pill_badge("未被正文引用", p.selected_bg, p.text_secondary)
                 } else {
-                    pill_badge(
-                        format!("被 {} 篇引用", item.referenced_by_count),
-                        p.accent_soft,
-                        p.accent,
-                    )
+                    status_pill(format!("被 {} 篇引用", item.referenced_by_count), p.accent)
                 };
 
                 rows.push(
@@ -1541,9 +2526,8 @@ impl WeftleafApp {
                                         )
                                         .child(ref_badge)
                                         .when(item.duplicate_group_size > 1, |el| {
-                                            el.child(pill_badge(
+                                            el.child(status_pill(
                                                 format!("重复 ×{}", item.duplicate_group_size),
-                                                p.status_warn.opacity(0.16),
                                                 p.status_warn,
                                             ))
                                         }),
@@ -1566,11 +2550,17 @@ impl WeftleafApp {
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    Button::new(("gov-preview", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("预览")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("gov-preview", idx),
+                                        WeftleafIcon::Eye,
+                                        "预览",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.close_active_overlay(window, cx);
                                             view.open_file_preview_now(
                                                 preview_path.clone(),
@@ -1578,21 +2568,29 @@ impl WeftleafApp {
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new(("gov-trash", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("移入回收站")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    labeled_icon_button(
+                                        ("gov-trash", idx),
+                                        WeftleafIcon::Archive,
+                                        "移入回收站",
+                                        icon_size::BUTTON_LABEL,
+                                        false,
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.trash_attachment_from_governance(
                                                 trash_path.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                         .into_any_element(),
@@ -1628,6 +2626,247 @@ impl WeftleafApp {
         )
         .into_any_element()
     }
+}
+
+/// Tinted inline message box (errors, notices, privacy hints).
+pub(crate) fn banner(icon: WeftleafIcon, text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(radius::MD)
+        .bg(color.opacity(0.08))
+        .border_1()
+        .border_color(color.opacity(0.24))
+        .text_size(ui_rem(12.0))
+        .text_color(color)
+        .child(
+            div()
+                .flex_none()
+                .pt(px(1.0))
+                .child(sized_icon(icon, icon_size::BADGE)),
+        )
+        .child(div().min_w_0().flex_1().child(text.into()))
+}
+
+/// Rounded tinted square holding a section icon (status hero, empty states).
+pub(crate) fn icon_tile(icon: WeftleafIcon, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(40.0))
+        .rounded(radius::MD)
+        .bg(color.opacity(0.12))
+        .text_color(color)
+        .child(sized_icon(icon, 20.0))
+}
+
+/// Compact metric tile: small caption above a bold value.
+pub(crate) fn stat_tile(
+    label: &'static str,
+    value: impl Into<SharedString>,
+    emphasis: Option<Hsla>,
+    p: WeftleafPalette,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(radius::MD)
+        .bg(emphasis.map_or(p.sidebar_bg, |c| c.opacity(0.08)))
+        .border_1()
+        .border_color(emphasis.map_or(p.border_subtle, |c| c.opacity(0.3)))
+        .child(
+            div()
+                .text_size(ui_rem(11.5))
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(ui_rem(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(emphasis.unwrap_or(p.text_primary))
+                .child(value.into()),
+        )
+}
+
+/// `label   value-in-mono   [copy]` row; copying a placeholder dash is disabled.
+fn copyable_kv_row(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    value: String,
+    mono: SharedString,
+    p: WeftleafPalette,
+    cx: &mut Context<WeftleafApp>,
+) -> AnyElement {
+    let copy_value = value.clone();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .py(px(3.0))
+        .child(
+            div()
+                .flex_none()
+                .w(px(76.0))
+                .text_size(ui_rem(12.0))
+                .text_color(p.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(radius::SM)
+                .bg(p.sidebar_bg)
+                .border_1()
+                .border_color(p.border_subtle)
+                .truncate()
+                .font_family(mono)
+                .text_size(ui_rem(12.0))
+                .text_color(p.text_primary)
+                .child(value.clone()),
+        )
+        .child(
+            status_bar_icon_button(id, WeftleafIcon::Copy, format!("复制{label}"))
+                .disabled(value == "—")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
+                    view.sync_ui.notice_message = Some(format!("已复制{label}"));
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+/// Numbered step heading for the pairing guide.
+fn step_title(step: u8, title: &'static str, p: WeftleafPalette) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(20.0))
+                .rounded_full()
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.accent.opacity(0.3))
+                .text_size(ui_rem(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.accent)
+                .child(step.to_string()),
+        )
+        .child(
+            div()
+                .text_size(ui_rem(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .child(title),
+        )
+}
+
+/// Label + hint line above an input.
+/// Pretty-prints pasted pairing JSON; `None` keeps the default paste for non-JSON text.
+fn pretty_json(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    serde_json::to_string_pretty(&value).ok()
+}
+
+pub(crate) fn form_field(
+    label: &'static str,
+    hint: impl Into<SharedString>,
+    input: impl IntoElement,
+    p: WeftleafPalette,
+) -> Div {
+    let hint_text: SharedString = hint.into();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(ui_rem(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(label),
+                )
+                .when(!hint_text.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_rem(11.5))
+                            .text_color(p.text_secondary)
+                            .child(hint_text),
+                    )
+                }),
+        )
+        .child(input)
+}
+
+/// Centered-left empty state with an icon tile, title and explanation.
+pub(crate) fn empty_state(
+    icon: WeftleafIcon,
+    color: Hsla,
+    title: &'static str,
+    description: &'static str,
+    p: WeftleafPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .px(px(20.0))
+        .py(px(16.0))
+        .child(icon_tile(icon, color))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(ui_rem(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.text_secondary)
+                        .child(description),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -1680,5 +2919,73 @@ mod tests {
         let unref = filter_governance_entries(&entries, AttachmentFilter::Unreferenced);
         assert_eq!(unref.len(), 1);
         assert_eq!(unref[0].relative_path, "assets/orphan.pdf");
+    }
+
+    #[test]
+    fn sync_cursor_advanced_detects_cursor_and_epoch_changes() {
+        let base = SyncBindingStatus {
+            vault_id: weftleaf_core::VaultId::new(),
+            bound: true,
+            state: SyncStateKind::Idle,
+            sync_enabled: true,
+            server_url: Some("https://paper.ariember.com".to_string()),
+            server_id: Some("srv_1".to_string()),
+            remote_vault_id: Some(weftleaf_core::VaultId::new()),
+            device_id: Some("dev_1".to_string()),
+            vault_epoch: Some("ep_1".to_string()),
+            enc_mode: Some("plain_v1".to_string()),
+            applied_cursor: 5,
+            sse_connected: true,
+            pending_outbox_count: 0,
+            conflict_outbox_count: 0,
+            unresolved_recovery_count: 0,
+            last_synced_at_ms: None,
+            last_error: None,
+        };
+        assert!(!sync_cursor_advanced(None, &base));
+        assert!(!sync_cursor_advanced(Some(&base), &base));
+
+        let mut next_cursor = base.clone();
+        next_cursor.applied_cursor = 6;
+        assert!(sync_cursor_advanced(Some(&base), &next_cursor));
+
+        let mut next_epoch = base.clone();
+        next_epoch.vault_epoch = Some("ep_2".to_string());
+        assert!(sync_cursor_advanced(Some(&base), &next_epoch));
+
+        let mut unbound = base.clone();
+        unbound.bound = false;
+        assert!(!sync_cursor_advanced(Some(&unbound), &next_cursor));
+    }
+
+    #[test]
+    fn window_size_changed_ignores_move_only_and_subpixel_jitter() {
+        use crate::views::window_size_changed;
+
+        assert!(window_size_changed(None, None, 1280.0, 800.0));
+        assert!(!window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1280.0,
+            800.0
+        ));
+        assert!(!window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1280.4,
+            799.6
+        ));
+        assert!(window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1281.0,
+            800.0
+        ));
+        assert!(window_size_changed(
+            Some(1280.0),
+            Some(800.0),
+            1280.0,
+            798.5
+        ));
     }
 }

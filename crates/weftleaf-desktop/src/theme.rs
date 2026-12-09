@@ -261,7 +261,7 @@ impl ThemePreset {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Self::Weftleaf => "内置默认 · 素纸靛青",
+            Self::Weftleaf => "内置默认 · 灰白素雅",
             Self::Paper => "温润纸感 · 琥珀墨韵",
             Self::Pine => "清雅护眼 · 松烟青岚",
             Self::Graphite => "纯净中性 · 静谧深蓝",
@@ -311,27 +311,27 @@ impl WeftleafPalette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            window_bg: rgb(0xF7F8FA).into(),
+            window_bg: rgb(0xF7F7F8).into(),
             panel_bg: rgb(0xFFFFFF).into(),
-            sidebar_bg: rgb(0xF0F2F5).into(),
-            text_primary: rgb(0x1F2937).into(),
-            text_secondary: rgb(0x657083).into(),
-            icon: rgb(0x8D96A8).into(),
-            icon_hover: rgb(0x4B5568).into(),
-            icon_active: rgb(0x4F5FD5).into(),
-            border: rgb(0xE2E6EC).into(),
-            accent: rgb(0x4F5FD5).into(),
-            accent_soft: rgb(0xEEF0FC).into(),
-            hover_bg: rgb(0xE6E9F0).into(),
-            selected_bg: rgb(0xE2E7FA).into(),
+            sidebar_bg: rgb(0xF3F3F4).into(),
+            text_primary: rgb(0x1F1F23).into(),
+            text_secondary: rgb(0x6B6B73).into(),
+            icon: rgb(0x8E8E96).into(),
+            icon_hover: rgb(0x4A4A52).into(),
+            icon_active: rgb(0x3F3F46).into(),
+            border: rgb(0xE4E4E7).into(),
+            accent: rgb(0x3F3F46).into(),
+            accent_soft: rgb(0xF0F0F2).into(),
+            hover_bg: rgb(0xEBEBED).into(),
+            selected_bg: rgb(0xE4E4E7).into(),
             status_ok: rgb(0x1F8A5B).into(),
             status_warn: rgb(0xB4690E).into(),
             status_warn_bg: rgb(0xFEF6E7).into(),
             status_err: rgb(0xC63838).into(),
             status_err_bg: rgb(0xFDECEC).into(),
-            canvas: rgb(0xF5F6F9).into(),
+            canvas: rgb(0xF5F5F6).into(),
             surface: rgb(0xFFFFFF).into(),
-            border_subtle: rgb(0xEAEDF2).into(),
+            border_subtle: rgb(0xECECEE).into(),
             segment_thumb: rgb(0xFFFFFF).into(),
             status_warn_border: rgb(0xF2DDB4).into(),
             status_err_border: rgb(0xF3CACA).into(),
@@ -341,28 +341,28 @@ impl WeftleafPalette {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            window_bg: rgb(0x14171C).into(),
-            panel_bg: rgb(0x1B1F26).into(),
-            sidebar_bg: rgb(0x171B21).into(),
-            text_primary: rgb(0xE4E8EF).into(),
-            text_secondary: rgb(0x9BA6B5).into(),
-            icon: rgb(0x8C96A8).into(),
-            icon_hover: rgb(0xCDD5E2).into(),
-            icon_active: rgb(0x8B9CF7).into(),
-            border: rgb(0x2B323C).into(),
-            accent: rgb(0x8B9CF7).into(),
-            accent_soft: rgb(0x242B42).into(),
-            hover_bg: rgb(0x222833).into(),
-            selected_bg: rgb(0x26304A).into(),
+            window_bg: rgb(0x141416).into(),
+            panel_bg: rgb(0x1C1C1F).into(),
+            sidebar_bg: rgb(0x18181A).into(),
+            text_primary: rgb(0xE6E6EA).into(),
+            text_secondary: rgb(0x9D9DA6).into(),
+            icon: rgb(0x8C8C95).into(),
+            icon_hover: rgb(0xD4D4DA).into(),
+            icon_active: rgb(0xD4D4D8).into(),
+            border: rgb(0x2C2C31).into(),
+            accent: rgb(0xD4D4D8).into(),
+            accent_soft: rgb(0x2A2A2E).into(),
+            hover_bg: rgb(0x252528).into(),
+            selected_bg: rgb(0x303035).into(),
             status_ok: rgb(0x4AC28B).into(),
             status_warn: rgb(0xE5A94C).into(),
             status_warn_bg: rgb(0x332A19).into(),
             status_err: rgb(0xF07178).into(),
             status_err_bg: rgb(0x361E22).into(),
-            canvas: rgb(0x161A20).into(),
-            surface: rgb(0x1F242C).into(),
-            border_subtle: rgb(0x29303A).into(),
-            segment_thumb: rgb(0x3A4352).into(),
+            canvas: rgb(0x161618).into(),
+            surface: rgb(0x212124).into(),
+            border_subtle: rgb(0x28282C).into(),
+            segment_thumb: rgb(0x3A3A40).into(),
             status_warn_border: rgb(0x5A4724).into(),
             status_err_border: rgb(0x5A2E34).into(),
         }
@@ -616,6 +616,19 @@ pub fn apply_theme(
     theme.tokens.secondary_hover = palette.hover_bg.into();
     theme.tokens.secondary_active = palette.selected_bg.into();
     theme.tokens.button_active = palette.selected_bg.into();
+    // Primary buttons, checkboxes and pills follow the preset accent instead of the kit's indigo.
+    let on_accent: Hsla = if palette.accent.l > 0.6 {
+        palette.panel_bg
+    } else {
+        rgb(0xFFFFFF).into()
+    };
+    theme.colors.primary_foreground = on_accent;
+    theme.colors.button_primary = palette.accent;
+    theme.colors.button_primary_foreground = on_accent;
+    theme.tokens.button_primary = palette.accent.into();
+    theme.tokens.button_primary_hover = palette.accent.opacity(0.88).into();
+    theme.tokens.button_primary_active = palette.accent.opacity(0.78).into();
+    theme.tokens.button_primary_foreground = on_accent.into();
     theme.tokens.slider_bar = palette.accent.into();
     theme.tokens.slider_thumb = Hsla::from(rgb(0xFFFFFF)).into();
     theme.tokens.switch = Hsla::from(if palette.is_dark {

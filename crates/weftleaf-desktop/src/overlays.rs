@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
@@ -12,15 +13,28 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Window, div, img, px,
 };
-use weftleaf_core::{ImageDimensions, ResolvedLinkTarget, SearchHit, ShortcutSettings};
+use weftleaf_core::{
+    ExistingPropertyShape, ImageDimensions, ResolvedLinkTarget, SearchHit, ShortcutSettings,
+    find_existing_frontmatter_property, format_file_size, format_property_yaml_preview,
+    validate_property_key,
+};
 
+use crate::ai_bindings_ui::format_relative_time_zh;
 use crate::commands::effective_shortcut_label_compact;
+use crate::doc_ops::{
+    DiffLineKind, PROPERTY_PRESETS, build_note_property_value, compute_line_diff,
+    display_folder_label, filtered_move_folders, format_snapshot_reason,
+};
 use crate::icons::{WeftleafIcon, sized_icon};
-use crate::theme::{WeftleafPalette, radius, ui_rem};
-use crate::ui::{HoverFill, elevation, motion};
+use crate::theme::{WeftleafPalette, radius, resolve_mono_font, ui_rem};
+use crate::ui::{HoverFill, Segmented, elevation, motion};
 use crate::vault_manager::VaultManagerPage;
-use crate::view_models::{ActiveOverlay, ImageLightboxState, ViewMode};
-use crate::views::WeftleafApp;
+use crate::view_models::{
+    ActiveOverlay, AddPropertyModalState, ImageLightboxState, MergeNoteModalState,
+    MoveDocumentModalState, PropertyValueKind, VersionHistoryModalState, VersionHistoryViewMode,
+    ViewMode,
+};
+use crate::views::{WeftleafApp, display_note_name};
 
 /// Header height reserved above the image inside the lightbox modal.
 const LIGHTBOX_HEADER_HEIGHT: f32 = 44.0;
@@ -45,14 +59,15 @@ pub enum PaletteCommandId {
     NextTab,
     PrevTab,
     SaveNote,
+    AddNoteProperty,
     ExportPdf,
     OpenVault,
     ManageVaults,
     ToggleSidebar,
     ToggleInspector,
     ToggleGraph,
+    ModeReading,
     ModeSource,
-    ModeSplit,
     ModePreview,
     SplitRight,
     SplitDown,
@@ -66,6 +81,8 @@ pub enum PaletteCommandId {
     OpenAiMemoryBindings,
     OpenCloudSyncSettings,
     TriggerCloudSync,
+    OpenBackupSettings,
+    CreateBackupNow,
     CheckForUpdates,
     TriggerIndexScan,
     RebuildIndex,
@@ -154,6 +171,12 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "save write 保存",
     },
     PaletteCommandEntry {
+        id: PaletteCommandId::AddNoteProperty,
+        shortcut_id: "add_note_property",
+        label: "增加笔记属性 (YAML Frontmatter)",
+        keywords: "property frontmatter metadata yaml tags aliases 属性 元数据 增加 添加",
+    },
+    PaletteCommandEntry {
         id: PaletteCommandId::ExportPdf,
         shortcut_id: "export_pdf",
         label: "导出当前笔记为 PDF",
@@ -190,22 +213,22 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
         keywords: "graph network relation links 关系 图谱 网络 链接",
     },
     PaletteCommandEntry {
-        id: PaletteCommandId::ModeSource,
-        shortcut_id: "mode_source",
-        label: "视图：源码",
-        keywords: "source edit mode 源码 编辑",
+        id: PaletteCommandId::ModeReading,
+        shortcut_id: "mode_reading",
+        label: "视图：阅读视图",
+        keywords: "reading view mode readonly copy 阅读 视图 只读 复制",
     },
     PaletteCommandEntry {
-        id: PaletteCommandId::ModeSplit,
-        shortcut_id: "mode_split",
-        label: "视图：分栏",
-        keywords: "split preview mode 分栏 预览",
+        id: PaletteCommandId::ModeSource,
+        shortcut_id: "mode_source",
+        label: "视图：源码模式",
+        keywords: "source edit mode raw markdown 源码 模式 编辑",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::ModePreview,
         shortcut_id: "mode_preview",
-        label: "视图：预览",
-        keywords: "preview readonly markdown 预览 只读",
+        label: "视图：实时阅览",
+        keywords: "preview live edit markdown 预览 实时阅览 编辑",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::SplitRight,
@@ -270,14 +293,26 @@ pub const PALETTE_COMMANDS: &[PaletteCommandEntry] = &[
     PaletteCommandEntry {
         id: PaletteCommandId::OpenCloudSyncSettings,
         shortcut_id: "open_cloud_sync_settings",
-        label: "打开云同步、冲突恢复中心与附件治理",
-        keywords: "cloud sync pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
+        label: "打开云同步、WebDAV 与冲突恢复中心",
+        keywords: "cloud sync webdav pair conflict recovery attachment cache 云同步 配对 冲突 恢复 附件 缓存",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::TriggerCloudSync,
         shortcut_id: "trigger_cloud_sync",
-        label: "立即云同步当前笔记库",
-        keywords: "cloud sync now push pull 立即 同步 云同步",
+        label: "立即同步当前笔记库（云同步 / WebDAV）",
+        keywords: "cloud sync webdav now push pull 立即 同步 云同步",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::OpenBackupSettings,
+        shortcut_id: "open_backup_settings",
+        label: "打开备份与恢复设置",
+        keywords: "backup restore zip webdav schedule retention 备份 恢复 定时 轮转 压缩包",
+    },
+    PaletteCommandEntry {
+        id: PaletteCommandId::CreateBackupNow,
+        shortcut_id: "create_backup_now",
+        label: "立即备份当前笔记库",
+        keywords: "backup now zip export snapshot webdav 立即 备份 导出 快照",
     },
     PaletteCommandEntry {
         id: PaletteCommandId::CheckForUpdates,
@@ -365,6 +400,7 @@ impl WeftleafApp {
             PaletteCommandId::NextTab => self.cycle_tab(1, window, cx),
             PaletteCommandId::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteCommandId::SaveNote => self.save_active_document(false, window, cx),
+            PaletteCommandId::AddNoteProperty => self.open_add_property_dialog(window, cx),
             PaletteCommandId::ExportPdf => self.open_export_pdf_for_active_note(window, cx),
             PaletteCommandId::OpenVault => self.prompt_open_vault(window, cx),
             PaletteCommandId::ManageVaults => {
@@ -373,8 +409,8 @@ impl WeftleafApp {
             PaletteCommandId::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteCommandId::ToggleInspector => self.toggle_inspector(cx),
             PaletteCommandId::ToggleGraph => self.toggle_graph_view(window, cx),
+            PaletteCommandId::ModeReading => self.set_view_mode(ViewMode::Reading, window, cx),
             PaletteCommandId::ModeSource => self.set_view_mode(ViewMode::Source, window, cx),
-            PaletteCommandId::ModeSplit => self.set_view_mode(ViewMode::Split, window, cx),
             PaletteCommandId::ModePreview => self.set_view_mode(ViewMode::Preview, window, cx),
             PaletteCommandId::SplitRight => {
                 self.split_active_pane(crate::split_panes::SplitAxis::Horizontal, window, cx)
@@ -393,7 +429,9 @@ impl WeftleafApp {
             PaletteCommandId::OpenShortcutsSettings => self.open_settings_shortcuts(window, cx),
             PaletteCommandId::OpenAiMemoryBindings => self.open_settings_ai_bindings(window, cx),
             PaletteCommandId::OpenCloudSyncSettings => self.open_settings_cloud_sync(window, cx),
-            PaletteCommandId::TriggerCloudSync => self.trigger_cloud_sync_now(window, cx),
+            PaletteCommandId::TriggerCloudSync => self.trigger_active_sync_now(window, cx),
+            PaletteCommandId::OpenBackupSettings => self.open_settings_backup(window, cx),
+            PaletteCommandId::CreateBackupNow => self.trigger_backup_now(window, cx),
             PaletteCommandId::CheckForUpdates => {
                 self.open_settings_about_updates(window, cx);
                 self.check_for_updates(true, window, cx);
@@ -422,6 +460,10 @@ impl WeftleafApp {
                 | ActiveOverlay::VaultManager
                 | ActiveOverlay::QuickCapture
                 | ActiveOverlay::RenameDocument { .. }
+                | ActiveOverlay::MoveDocument(_)
+                | ActiveOverlay::MergeNote(_)
+                | ActiveOverlay::VersionHistory(_)
+                | ActiveOverlay::AddProperty(_)
                 | ActiveOverlay::ConfirmDeleteDocument { .. }
                 | ActiveOverlay::ExportPdf(_)
         );
@@ -437,6 +479,10 @@ impl WeftleafApp {
             ActiveOverlay::AmbiguousLink { .. } => "overlay-enter-ambiguous",
             ActiveOverlay::UnresolvedLink { .. } => "overlay-enter-unresolved",
             ActiveOverlay::RenameDocument { .. } => "overlay-enter-rename",
+            ActiveOverlay::MoveDocument(_) => "overlay-enter-move",
+            ActiveOverlay::MergeNote(_) => "overlay-enter-merge",
+            ActiveOverlay::VersionHistory(_) => "overlay-enter-version-history",
+            ActiveOverlay::AddProperty(_) => "overlay-enter-add-property",
             ActiveOverlay::ConfirmDeleteDocument { .. } => "overlay-enter-confirm-delete",
             ActiveOverlay::ExportPdf(_) => "overlay-enter-export-pdf",
         };
@@ -467,6 +513,10 @@ impl WeftleafApp {
                 p,
                 cx,
             ),
+            ActiveOverlay::MoveDocument(state) => self.render_move_document_card(state, p, cx),
+            ActiveOverlay::MergeNote(state) => self.render_merge_note_card(state, p, cx),
+            ActiveOverlay::VersionHistory(state) => self.render_version_history_card(state, p, cx),
+            ActiveOverlay::AddProperty(state) => self.render_add_property_card(state, p, cx),
             ActiveOverlay::ConfirmDeleteDocument { relative_path } => {
                 self.render_confirm_delete_card(relative_path, p, cx)
             }
@@ -1288,7 +1338,7 @@ impl WeftleafApp {
         let subtitle = if is_memory_vault && is_markdown {
             "将同时更新记忆文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
         } else if is_markdown {
-            "将同时更新文件名和正文中的首个一级标题（# 标题），保留原有目录与扩展名。"
+            "仅更新笔记标题与文件名，不会修改正文内容，保留原有目录与扩展名。"
         } else {
             "将修改当前文件名称，保留原有目录与扩展名。"
         };
@@ -1366,6 +1416,1415 @@ impl WeftleafApp {
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.confirm_rename_dialog(window, cx);
                             })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_move_document_card(
+        &self,
+        state: &MoveDocumentModalState,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let query = self.move_modal_input.read(cx).value().to_string();
+        let options = filtered_move_folders(&state.folders, &query);
+        let selected_idx = state.selected.min(options.len().saturating_sub(1));
+        let source_rel = state.relative_path.clone();
+
+        let mut list = div()
+            .id("move-folder-list")
+            .flex()
+            .flex_col()
+            .max_h(px(320.0))
+            .gap(px(3.0))
+            .overflow_y_scroll();
+
+        if state.loading {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_size(ui_rem(12.5))
+                    .text_color(p.text_secondary)
+                    .child("正在加载笔记库文件夹…"),
+            );
+        } else if options.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_size(ui_rem(12.5))
+                    .text_color(p.text_secondary)
+                    .child("未找到匹配的文件夹，可输入有效相对路径（如 归档/2026）自动创建"),
+            );
+        } else {
+            for (idx, opt) in options.iter().enumerate() {
+                let target_dir = opt.target_dir().to_string();
+                let create_new = opt.is_create_new();
+                let is_current = !create_new && target_dir.eq_ignore_ascii_case(&state.current_dir);
+                let label = if create_new {
+                    format!("创建并移动到新文件夹：{target_dir}")
+                } else {
+                    display_folder_label(&target_dir)
+                };
+                let rel = source_rel.clone();
+                let busy = state.busy;
+                let row_icon = if create_new {
+                    WeftleafIcon::FolderPlus
+                } else {
+                    WeftleafIcon::Folder
+                };
+
+                list = list.child(HoverFill::new(
+                    ("move-folder-row-fill", idx),
+                    div()
+                        .id(("move-folder-row", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .when(!busy, |el| el.cursor_pointer())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !busy {
+                                view.execute_move_document(
+                                    rel.clone(),
+                                    target_dir.clone(),
+                                    create_new,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_color(if create_new { p.accent } else { p.icon })
+                                        .child(sized_icon(row_icon, 15.0)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ui_rem(13.0))
+                                        .font_weight(if create_new || idx == selected_idx {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if create_new {
+                                            p.accent
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                        .when(is_current, |el| {
+                            el.child(
+                                div()
+                                    .text_size(ui_rem(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child("当前位置"),
+                            )
+                        }),
+                    if idx == selected_idx {
+                        p.selected_bg
+                    } else {
+                        p.hover_bg.opacity(0.0)
+                    },
+                    p.hover_bg,
+                ));
+            }
+        }
+
+        let opt_count = options.len();
+        div()
+            .id("move-document-card")
+            .w(px(540.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                if view.move_modal_input.read(cx).is_composing()
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => Some(-1),
+                    "down" => Some(1),
+                    _ => None,
+                };
+                if let Some(delta) = delta
+                    && let Some(ActiveOverlay::MoveDocument(s)) = view.active_overlay.as_mut()
+                {
+                    s.selected = step_selection_index(s.selected, opt_count, delta);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(sized_icon(WeftleafIcon::FolderMove, 15.0))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("将文件移动到…"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "文件：{} · ↑↓ 选择 · Enter 移动",
+                                        state.relative_path
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("move-doc-close")
+                            .ghost()
+                            .compact()
+                            .label("Esc 关闭")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.move_modal_input))
+            .child(list)
+            .when_some(state.error.as_deref(), |el, msg| {
+                el.child(
+                    div()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_err)
+                        .child(msg.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("move-doc-cancel")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .disabled(state.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("move-doc-confirm")
+                            .primary()
+                            .compact()
+                            .label(if state.busy {
+                                "移动中…"
+                            } else {
+                                "移动到此处"
+                            })
+                            .disabled(state.busy || state.loading || options.is_empty())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.confirm_move_document_selected(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_merge_note_card(
+        &self,
+        state: &MergeNoteModalState,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let selected_idx = state.selected.min(state.candidates.len().saturating_sub(1));
+        let source_rel = state.source_relative_path.clone();
+        let delete_source = state.delete_source;
+        let busy = state.busy;
+
+        let mut list = div()
+            .id("merge-target-list")
+            .flex()
+            .flex_col()
+            .max_h(px(300.0))
+            .gap(px(3.0))
+            .overflow_y_scroll();
+
+        if state.loading {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_size(ui_rem(12.5))
+                    .text_color(p.text_secondary)
+                    .child("正在检索可合并的目标笔记…"),
+            );
+        } else if state.candidates.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(12.0))
+                    .text_size(ui_rem(12.5))
+                    .text_color(p.text_secondary)
+                    .child("未找到其他可合并的 Markdown 笔记"),
+            );
+        } else {
+            for (idx, item) in state.candidates.iter().enumerate() {
+                let target_rel = item.relative_path.clone();
+                let src = source_rel.clone();
+                list = list.child(HoverFill::new(
+                    ("merge-note-row-fill", idx),
+                    div()
+                        .id(("merge-note-row", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .when(!busy, |el| el.cursor_pointer())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !busy {
+                                view.execute_merge_note(
+                                    src.clone(),
+                                    target_rel.clone(),
+                                    delete_source,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_size(ui_rem(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(item.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.0))
+                                .text_color(p.text_secondary)
+                                .child(item.relative_path.clone()),
+                        ),
+                    if idx == selected_idx {
+                        p.selected_bg
+                    } else {
+                        p.hover_bg.opacity(0.0)
+                    },
+                    p.hover_bg,
+                ));
+            }
+        }
+
+        let cand_count = state.candidates.len();
+        let source_name = display_note_name(
+            state
+                .source_relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&state.source_relative_path),
+        );
+
+        div()
+            .id("merge-note-card")
+            .w(px(560.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                if view.merge_modal_input.read(cx).is_composing()
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "up" => Some(-1),
+                    "down" => Some(1),
+                    _ => None,
+                };
+                if let Some(delta) = delta
+                    && let Some(ActiveOverlay::MergeNote(s)) = view.active_overlay.as_mut()
+                {
+                    s.selected = step_selection_index(s.selected, cand_count, delta);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(sized_icon(WeftleafIcon::GitMerge, 15.0))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(format!("将〈{source_name}〉合并到…")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child(
+                                        "会将源笔记正文追加到目标笔记末尾，并自动为目标笔记保存合并前版本快照",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("merge-note-close")
+                            .ghost()
+                            .compact()
+                            .label("Esc 关闭")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.merge_modal_input))
+            .child(list)
+            .child(
+                div()
+                    .id("merge-delete-source-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(radius::SM)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_merge_delete_source(cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if delete_source { p.accent } else { p.border })
+                            .bg(if delete_source {
+                                p.accent
+                            } else {
+                                p.surface
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(delete_source, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(p.surface)
+                                        .child(sized_icon(WeftleafIcon::Check, 11.0)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .text_color(p.text_primary)
+                            .child("合并完成后将原笔记移至回收站"),
+                    ),
+            )
+            .when_some(state.error.as_deref(), |el, msg| {
+                el.child(
+                    div()
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_err)
+                        .child(msg.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("merge-note-cancel")
+                            .ghost()
+                            .compact()
+                            .label("取消")
+                            .disabled(state.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("merge-note-confirm")
+                            .primary()
+                            .compact()
+                            .label(if state.busy { "合并中…" } else { "合并到选中笔记" })
+                            .disabled(state.busy || state.loading || state.candidates.is_empty())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.confirm_merge_note_selected(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_version_history_card(
+        &self,
+        state: &VersionHistoryModalState,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let file_name = state
+            .relative_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&state.relative_path);
+        let display_name = display_note_name(file_name);
+
+        let mut timeline = div()
+            .id("version-history-timeline")
+            .w(px(250.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .pr(px(10.0))
+            .border_r_1()
+            .border_color(p.border_subtle)
+            .overflow_y_scroll();
+
+        if state.loading_list {
+            timeline = timeline.child(
+                div()
+                    .p(px(10.0))
+                    .text_size(ui_rem(12.0))
+                    .text_color(p.text_secondary)
+                    .child("正在加载版本历史…"),
+            );
+        } else if state.snapshots.is_empty() {
+            timeline = timeline.child(
+                div()
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("暂无历史版本"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.5))
+                            .text_color(p.text_secondary)
+                            .child(
+                                "后续修改保存、合并或恢复时会自动记录修改前快照，你也可以手动创建当前版本快照。",
+                            ),
+                    ),
+            );
+        } else {
+            for (idx, snap) in state.snapshots.iter().enumerate() {
+                let snap_id = snap.snapshot_id;
+                let is_selected = state.selected_id == Some(snap_id);
+                let time_label = format_relative_time_zh(snap.created_at_ms);
+                let reason_label = format_snapshot_reason(&snap.reason);
+                let size_label = format_file_size(snap.size_bytes);
+                let rev_short: String = snap.revision.as_str().chars().take(10).collect();
+
+                timeline = timeline.child(HoverFill::new(
+                    ("vh-snap-fill", idx),
+                    div()
+                        .id(("vh-snap-row", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.select_version_history_snapshot(snap_id, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(ui_rem(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(time_label),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(99.0))
+                                        .bg(p.accent_soft)
+                                        .text_size(ui_rem(10.5))
+                                        .text_color(p.accent)
+                                        .child(reason_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.0))
+                                .text_color(p.text_secondary)
+                                .child(format!("{size_label} · {rev_short}")),
+                        ),
+                    if is_selected {
+                        p.selected_bg
+                    } else {
+                        p.hover_bg.opacity(0.0)
+                    },
+                    p.hover_bg,
+                ));
+            }
+        }
+
+        let right_body = if state.loading_snapshot {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(ui_rem(12.5))
+                .text_color(p.text_secondary)
+                .child("正在读取所选快照内容…")
+                .into_any_element()
+        } else if let Some(ref snap_text) = state.selected_content {
+            match state.view_mode {
+                VersionHistoryViewMode::Preview => {
+                    let mut lines_box = div()
+                        .id("vh-preview-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(px(12.0))
+                        .rounded(radius::MD)
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .overflow_y_scroll();
+                    if snap_text.is_empty() {
+                        lines_box = lines_box.child(
+                            div()
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_secondary)
+                                .child("（此版本为空白文档）"),
+                        );
+                    } else {
+                        for (i, line) in snap_text.lines().take(2000).enumerate() {
+                            lines_box = lines_box.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_size(ui_rem(11.0))
+                                            .text_color(p.text_secondary)
+                                            .child(format!("{}", i + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(ui_rem(12.5))
+                                            .text_color(p.text_primary)
+                                            .child(if line.is_empty() {
+                                                " ".to_string()
+                                            } else {
+                                                line.to_string()
+                                            }),
+                                    ),
+                            );
+                        }
+                    }
+                    lines_box.into_any_element()
+                }
+                VersionHistoryViewMode::Diff => {
+                    let (diff_lines, truncated) =
+                        compute_line_diff(snap_text, &state.current_content);
+                    let has_changes = diff_lines.iter().any(|l| l.kind != DiffLineKind::Context);
+                    let mut diff_box = div()
+                        .id("vh-diff-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .p(px(10.0))
+                        .rounded(radius::MD)
+                        .bg(p.canvas)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .overflow_y_scroll();
+                    if !has_changes {
+                        diff_box = diff_box.child(
+                            div()
+                                .p(px(8.0))
+                                .text_size(ui_rem(12.5))
+                                .text_color(p.text_secondary)
+                                .child("此快照与当前文档内容完全一致，无差异。"),
+                        );
+                    } else {
+                        for line in diff_lines {
+                            let (prefix, bg, fg) = match line.kind {
+                                DiffLineKind::Added => {
+                                    ("+", p.status_ok.opacity(0.14), p.status_ok)
+                                }
+                                DiffLineKind::Removed => ("-", p.status_err_bg, p.status_err),
+                                DiffLineKind::Context => {
+                                    (" ", p.canvas.opacity(0.0), p.text_primary)
+                                }
+                            };
+                            diff_box = diff_box.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(bg)
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .flex_none()
+                                            .text_size(ui_rem(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(prefix),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(ui_rem(12.0))
+                                            .text_color(fg)
+                                            .child(if line.text.is_empty() {
+                                                " ".to_string()
+                                            } else {
+                                                line.text
+                                            }),
+                                    ),
+                            );
+                        }
+                        if truncated {
+                            diff_box = diff_box.child(
+                                div()
+                                    .pt(px(6.0))
+                                    .text_size(ui_rem(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child("（差异行数较多，仅展示前 1500 行）"),
+                            );
+                        }
+                    }
+                    diff_box.into_any_element()
+                }
+            }
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius::MD)
+                .bg(p.canvas)
+                .border_1()
+                .border_color(p.border_subtle)
+                .text_size(ui_rem(12.5))
+                .text_color(p.text_secondary)
+                .child("从左侧选择一个历史版本以查看内容或对比差异")
+                .into_any_element()
+        };
+
+        let copy_content = state.selected_content.clone();
+        let can_restore = state.selected_id.is_some()
+            && state.selected_content.is_some()
+            && !state.busy
+            && !state.read_only;
+
+        div()
+            .id("version-history-card")
+            .w(px(860.0))
+            .h(px(580.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(16.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(sized_icon(WeftleafIcon::History, 16.0))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(format!("版本历史 · {display_name}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "{} · 共 {} 个本地快照（最多保留 50 个）",
+                                        state.relative_path,
+                                        state.snapshots.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("vh-create-snapshot")
+                                    .compact()
+                                    .icon(sized_icon(WeftleafIcon::Plus, 13.0))
+                                    .label("创建当前快照")
+                                    .disabled(state.busy)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.create_manual_version_snapshot(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("vh-close")
+                                    .ghost()
+                                    .compact()
+                                    .label("Esc 关闭")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.close_active_overlay(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(state.notice.as_deref(), |el, msg| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(radius::SM)
+                        .bg(p.accent_soft)
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.accent)
+                        .child(msg.to_string()),
+                )
+            })
+            .when_some(state.error.as_deref(), |el, msg| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(radius::SM)
+                        .bg(p.status_err_bg)
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_err)
+                        .child(msg.to_string()),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .child(timeline)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        Segmented::new("vh-view-mode", p)
+                                            .compact()
+                                            .selected(Some(match state.view_mode {
+                                                VersionHistoryViewMode::Preview => 0,
+                                                VersionHistoryViewMode::Diff => 1,
+                                            }))
+                                            .item(
+                                                "内容预览",
+                                                cx.listener(|view, _, _, cx| {
+                                                    view.set_version_history_view_mode(
+                                                        VersionHistoryViewMode::Preview,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .item(
+                                                "对比当前差异",
+                                                cx.listener(|view, _, _, cx| {
+                                                    view.set_version_history_view_mode(
+                                                        VersionHistoryViewMode::Diff,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                Button::new("vh-copy-snap")
+                                                    .ghost()
+                                                    .compact()
+                                                    .icon(sized_icon(WeftleafIcon::Copy, 13.0))
+                                                    .label("复制此版本")
+                                                    .disabled(copy_content.is_none())
+                                                    .on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            if let Some(text) = copy_content.clone()
+                                                            {
+                                                                view.copy_text_with_notice(
+                                                                    text,
+                                                                    "已复制所选历史版本内容",
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("vh-restore-snap")
+                                                    .primary()
+                                                    .compact()
+                                                    .icon(sized_icon(WeftleafIcon::RotateCcw, 13.0))
+                                                    .label(if state.busy {
+                                                        "恢复中…"
+                                                    } else {
+                                                        "恢复此版本"
+                                                    })
+                                                    .disabled(!can_restore)
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.restore_selected_version_snapshot(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(right_body),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_add_property_card(
+        &self,
+        state: &AddPropertyModalState,
+        p: WeftleafPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let note_name = display_note_name(
+            state
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&state.relative_path),
+        );
+        let key_raw = self.property_key_input.read(cx).value().to_string();
+        let val_raw = self.property_value_input.read(cx).value().to_string();
+        let doc_text = self.editor.current_text(cx);
+        let existing = find_existing_frontmatter_property(&doc_text, &key_raw);
+        let existing_is_list = matches!(
+            existing.as_ref().map(|e| e.shape),
+            Some(ExistingPropertyShape::BlockList | ExistingPropertyShape::InlineList)
+        );
+
+        let key_trimmed = key_raw.trim();
+        let preview_yaml = if !key_trimmed.is_empty() && validate_property_key(key_trimmed).is_ok()
+        {
+            let preview_key = existing
+                .as_ref()
+                .map(|e| e.key.as_str())
+                .unwrap_or(key_trimmed);
+            let val = build_note_property_value(
+                preview_key,
+                state.value_kind,
+                &val_raw,
+                state.bool_value,
+            );
+            Some(
+                format_property_yaml_preview(preview_key, &val)
+                    .trim_end()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        let value_placeholder = match state.value_kind {
+            PropertyValueKind::Text => "输入文本值（留空将写入空字符串 \"\"）…",
+            PropertyValueKind::List => "输入多个值，使用逗号分隔（如 Rust, GPUI, 笔记）…",
+            PropertyValueKind::Boolean => "",
+            PropertyValueKind::Number => "输入数字（如 10 或 3.14）…",
+        };
+        let value_label = match state.value_kind {
+            PropertyValueKind::Text => "属性值（文本）",
+            PropertyValueKind::List => "属性值（列表项，逗号分隔）",
+            PropertyValueKind::Boolean => "属性值（布尔）",
+            PropertyValueKind::Number => "属性值（数字）",
+        };
+        let mono_font = resolve_mono_font(&self.user_config, cx);
+
+        let mut presets_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for (idx, preset) in PROPERTY_PRESETS.iter().copied().enumerate() {
+            let active = key_trimmed.eq_ignore_ascii_case(preset.key);
+            presets_row = presets_row.child(
+                div()
+                    .id(("add-prop-preset", idx))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.border_subtle })
+                    .bg(if active { p.selected_bg } else { p.panel_bg })
+                    .text_size(ui_rem(11.5))
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover_bg))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.apply_property_preset(preset, window, cx);
+                    }))
+                    .child(preset.label),
+            );
+        }
+
+        let existing_notice = existing.as_ref().map(|ex| {
+            let detail = match ex.shape {
+                ExistingPropertyShape::BlockList | ExistingPropertyShape::InlineList => {
+                    if state.value_kind == PropertyValueKind::List && state.append_to_existing_list
+                    {
+                        format!(
+                            "该笔记已存在列表属性 `{}`（当前 {} 项），将自动去重追加新项。",
+                            ex.key,
+                            ex.existing_items.len()
+                        )
+                    } else {
+                        format!(
+                            "该笔记已存在列表属性 `{}`（当前 {} 项），确认后将替换原值。",
+                            ex.key,
+                            ex.existing_items.len()
+                        )
+                    }
+                }
+                ExistingPropertyShape::Nested => {
+                    format!("该笔记已存在嵌套属性 `{}`，确认后将替换为新值。", ex.key)
+                }
+                ExistingPropertyShape::Scalar | ExistingPropertyShape::Empty => {
+                    format!("该笔记已存在属性 `{}`，确认后将更新其值。", ex.key)
+                }
+            };
+            let show_append_toggle =
+                existing_is_list && state.value_kind == PropertyValueKind::List;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(radius::SM)
+                .bg(p.selected_bg.opacity(0.65))
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(ui_rem(11.5))
+                        .text_color(p.text_primary)
+                        .child(detail),
+                )
+                .when(show_append_toggle, |el| {
+                    el.child(
+                        Segmented::new("add-prop-list-mode", p)
+                            .compact()
+                            .selected(Some(if state.append_to_existing_list { 0 } else { 1 }))
+                            .item(
+                                "追加到列表",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_append_mode(true, cx);
+                                }),
+                            )
+                            .item(
+                                "覆盖原列表",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_append_mode(false, cx);
+                                }),
+                            ),
+                    )
+                })
+        });
+
+        let kind_idx = PropertyValueKind::ALL
+            .iter()
+            .position(|k| *k == state.value_kind)
+            .unwrap_or(0);
+        let mut kind_segmented = Segmented::new("add-prop-kind", p)
+            .compact()
+            .selected(Some(kind_idx));
+        for kind in PropertyValueKind::ALL.iter().copied() {
+            kind_segmented = kind_segmented.item(
+                kind.label(),
+                cx.listener(move |view, _, window, cx| {
+                    view.set_add_property_kind(kind, window, cx);
+                }),
+            );
+        }
+
+        let confirm_label = if existing.is_some() {
+            "更新属性"
+        } else {
+            "添加属性"
+        };
+
+        div()
+            .id("add-property-card")
+            .w(px(520.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(18.0))
+            .rounded(radius::XL)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(elevation::floating(&p))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(sized_icon(WeftleafIcon::CirclePlus, 16.0).text_color(p.accent))
+                                    .child(
+                                        div()
+                                            .text_size(ui_rem(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("增加笔记属性"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_rem(12.0))
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "为「{note_name}」写入 YAML frontmatter，无损保留原有属性与正文"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("add-prop-close")
+                            .ghost()
+                            .compact()
+                            .label("Esc")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.close_active_overlay(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child("常用属性"),
+                    )
+                    .child(presets_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("属性名"),
+                    )
+                    .child(Input::new(&self.property_key_input).cleanable(true)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("值类型"),
+                    )
+                    .child(kind_segmented),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(value_label),
+                    )
+                    .child(if state.value_kind == PropertyValueKind::Boolean {
+                        Segmented::new("add-prop-bool", p)
+                            .compact()
+                            .selected(Some(if state.bool_value { 0 } else { 1 }))
+                            .item(
+                                "true（是）",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_bool(true, cx);
+                                }),
+                            )
+                            .item(
+                                "false（否）",
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_add_property_bool(false, cx);
+                                }),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(Input::new(&self.property_value_input).cleanable(true))
+                            .child(
+                                div()
+                                    .text_size(ui_rem(11.0))
+                                    .text_color(p.text_secondary)
+                                    .child(value_placeholder),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            .when_some(existing_notice, |el, notice| el.child(notice))
+            .when_some(preview_yaml, |el, yaml| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(radius::SM)
+                        .bg(p.panel_bg)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .text_size(ui_rem(11.0))
+                                .text_color(p.text_secondary)
+                                .child("YAML 写入预览"),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font)
+                                .text_size(ui_rem(12.0))
+                                .text_color(p.text_primary)
+                                .child(yaml),
+                        ),
+                )
+            })
+            .when_some(state.error.as_ref(), |el, err| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(radius::SM)
+                        .bg(p.status_err.opacity(0.12))
+                        .text_size(ui_rem(12.0))
+                        .text_color(p.status_err)
+                        .child(err.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_size(ui_rem(11.0))
+                            .text_color(p.text_secondary)
+                            .child("支持 Ctrl+Z 撤销"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("add-prop-cancel")
+                                    .ghost()
+                                    .compact()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.close_active_overlay(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-prop-confirm")
+                                    .primary()
+                                    .compact()
+                                    .label(confirm_label)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.confirm_add_property_dialog(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()

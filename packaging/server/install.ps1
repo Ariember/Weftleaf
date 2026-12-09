@@ -35,13 +35,12 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Generating initial one-time pairing code & QR for vault '$VaultName':"
+    Write-Host "Generating initial one-time pairing code & JSON for vault '$VaultName':"
     docker exec weftleaf-server weftleaf-server pair `
         --vault $VaultName `
         --create-if-missing `
         --ttl 10m `
-        --public-url $PublicUrl `
-        --qr
+        --public-url $PublicUrl
 } finally {
     Pop-Location
 }

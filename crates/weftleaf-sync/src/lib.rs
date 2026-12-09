@@ -7,8 +7,12 @@ pub mod store;
 pub mod client;
 #[cfg(feature = "client")]
 pub mod engine;
+#[cfg(feature = "client")]
+pub mod webdav_client;
 #[cfg(feature = "local-storage")]
 pub mod local_adapter;
+#[cfg(feature = "local-storage")]
+pub mod webdav_engine;
 
 pub use error::SyncError;
 pub use merge::{
@@ -28,12 +32,16 @@ pub use protocol::{
 pub use store::{
     AttachmentSyncPolicy, ConflictCopyInput, LocalScanResult, LocalVaultFile, MaterializedState,
     OutboxStatus, SyncBinding, SyncObject, SyncOutboxItem, SyncStore, SyncTransfer, TransferStatus,
-    is_eager_mobile_path, is_text_sync_path,
+    is_eager_document_path, is_text_sync_path,
 };
 
 #[cfg(feature = "client")]
 pub use client::SyncHttpClient;
 #[cfg(feature = "client")]
 pub use engine::{FaultPoint, NoopFaultInjector, SyncEngine, SyncFaultInjector, SyncPassReport};
+#[cfg(feature = "client")]
+pub use webdav_client::{WebDavClient, WebDavRemoteEntry};
 #[cfg(feature = "local-storage")]
 pub use local_adapter::LocalVaultSyncAdapter;
+#[cfg(feature = "local-storage")]
+pub use webdav_engine::WebDavSyncEngine;

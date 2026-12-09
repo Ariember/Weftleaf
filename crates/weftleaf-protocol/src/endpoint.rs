@@ -225,6 +225,92 @@ impl ProfilePaths {
         let path = self.sync_tokens_dir().join(format!("{vault_id}.token"));
         let _ = std::fs::remove_file(path);
     }
+
+    /// Directory holding per-vault WebDAV credentials (kept outside `state.sqlite`, `config.toml`, and Vault folders).
+    pub fn webdav_credentials_dir(&self) -> PathBuf {
+        self.profile_dir.join("sync").join("webdav")
+    }
+
+    /// Default root directory holding managed local vault ZIP backups (`<profile_dir>/backups`).
+    pub fn default_backups_dir(&self) -> PathBuf {
+        self.profile_dir.join("backups")
+    }
+
+    /// Default local backup directory for a specific vault.
+    pub fn default_vault_backups_dir(&self, vault_id: VaultId) -> PathBuf {
+        self.default_backups_dir().join(vault_id.to_string())
+    }
+
+    pub fn save_webdav_sync_password(
+        &self,
+        vault_id: VaultId,
+        password: &str,
+    ) -> Result<PathBuf, CoreError> {
+        self.save_webdav_secret(format!("{vault_id}.sync.secret"), password)
+    }
+
+    pub fn load_webdav_sync_password(&self, vault_id: VaultId) -> Result<Option<String>, CoreError> {
+        self.load_webdav_secret(&format!("{vault_id}.sync.secret"))
+    }
+
+    pub fn remove_webdav_sync_password(&self, vault_id: VaultId) {
+        let path = self
+            .webdav_credentials_dir()
+            .join(format!("{vault_id}.sync.secret"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    pub fn save_webdav_backup_password(
+        &self,
+        vault_id: VaultId,
+        password: &str,
+    ) -> Result<PathBuf, CoreError> {
+        self.save_webdav_secret(format!("{vault_id}.backup.secret"), password)
+    }
+
+    pub fn load_webdav_backup_password(
+        &self,
+        vault_id: VaultId,
+    ) -> Result<Option<String>, CoreError> {
+        self.load_webdav_secret(&format!("{vault_id}.backup.secret"))
+    }
+
+    pub fn remove_webdav_backup_password(&self, vault_id: VaultId) {
+        let path = self
+            .webdav_credentials_dir()
+            .join(format!("{vault_id}.backup.secret"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn save_webdav_secret(&self, filename: String, secret: &str) -> Result<PathBuf, CoreError> {
+        let dir = self.webdav_credentials_dir();
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed to create webdav credential directory: {err}"),
+            )
+        })?;
+        let path = dir.join(filename);
+        std::fs::write(&path, secret).map_err(|err| {
+            CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("failed to write webdav credential file: {err}"),
+            )
+        })?;
+        Ok(path)
+    }
+
+    fn load_webdav_secret(&self, filename: &str) -> Result<Option<String>, CoreError> {
+        let path = self.webdav_credentials_dir().join(filename);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CoreError::new(
+                ErrorCode::PermissionDenied,
+                format!("unable to read webdav credential `{filename}`: {err}"),
+            )),
+        }
+    }
 }
 
 fn default_profile_dir() -> Result<PathBuf, CoreError> {

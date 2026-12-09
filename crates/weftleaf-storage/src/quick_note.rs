@@ -1,7 +1,6 @@
 //! Cross-platform offline fleeting-thought capture & inbox listing (`CLOUD_SYNC_SPEC` §07.3).
 //!
-//! Shared by Desktop (`weftleafd` + `weftleaf-desktop`), CLI (`weftleaf-cli`), and Mobile
-//! (`weftleaf-mobile-core` / Android):
+//! Shared by Desktop (`weftleafd` + `weftleaf-desktop`) and CLI (`weftleaf-cli`):
 //! - Streams local attachment file paths with bounded 64 KiB memory + BLAKE3 hashing into
 //!   `<inbox_folder>/assets/`, preserving exact bytes without re-compression.
 //! - Also accepts validated inline clipboard images (`QuickNoteInlineImage`) for desktop screenshots.

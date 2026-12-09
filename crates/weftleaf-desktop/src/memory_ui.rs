@@ -148,7 +148,6 @@ impl WeftleafApp {
 
         if domain == WorkspaceDomain::Memory {
             let client = self.service_client.clone();
-            self.info_notice = Some("正在初始化统一记忆库（全局分区）…".to_string());
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = client
                     .ensure_memory_partition(EnsureMemoryPartitionRequest {
@@ -163,11 +162,9 @@ impl WeftleafApp {
                             view.refresh_known_vaults(window, cx);
                             if view.workspace_domain == WorkspaceDomain::Memory {
                                 view.request_open_vault(root, window, cx);
-                                view.info_notice = Some("已打开全局记忆分区".to_string());
                             }
                         }
                         Err(err) => {
-                            view.info_notice = None;
                             view.banner_error = Some(err);
                         }
                     }
@@ -180,7 +177,6 @@ impl WeftleafApp {
         }
 
         self.open_vault_manager(VaultManagerPage::Home, window, cx);
-        self.info_notice = Some("当前尚未注册本地笔记库，可在此新建或打开目录".to_string());
         cx.notify();
     }
 
@@ -297,12 +293,7 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
-                    Ok(entry) => {
-                        view.info_notice = Some(if entry.protected {
-                            "已开启保护：外部 AI 仅可读，不可修改或删除".to_string()
-                        } else {
-                            "已解除保护：外部 AI 可在读到新版后自主维护".to_string()
-                        });
+                    Ok(_entry) => {
                         view.refresh_active_memory_detail(vault_id, source_id, window, cx);
                     }
                     Err(err) => view.banner_error = Some(err),
@@ -325,7 +316,6 @@ impl WeftleafApp {
             return;
         };
         let memory_id = detail.entry.memory_id;
-        let title = detail.entry.title.clone();
         self.memory_gov.action_busy = true;
         self.memory_gov.move_picker_open = false;
         let client = self.service_client.clone();
@@ -341,19 +331,7 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
-                    Ok(resp) => {
-                        let target_label = match resp.entry.scope {
-                            MemoryScope::Global => "全局记忆".to_string(),
-                            MemoryScope::Project => resp
-                                .entry
-                                .project_name
-                                .clone()
-                                .unwrap_or_else(|| "项目记忆".to_string()),
-                        };
-                        view.info_notice = Some(format!(
-                            "已将〈{title}〉移至 {target_label}（ID {} 与历史保持不变）",
-                            resp.entry.short_id
-                        ));
+                    Ok(_resp) => {
                         view.session = None;
                         view.memory_gov.clear();
                         view.refresh_known_vaults(window, cx);
@@ -376,7 +354,6 @@ impl WeftleafApp {
             return;
         };
         let memory_id = detail.entry.memory_id;
-        let title = detail.entry.title.clone();
         self.memory_gov.action_busy = true;
         let client = self.service_client.clone();
 
@@ -386,8 +363,6 @@ impl WeftleafApp {
                 view.memory_gov.action_busy = false;
                 match res {
                     Ok(_) => {
-                        view.info_notice =
-                            Some(format!("已将〈{title}〉移入回收站，可在侧栏「回收站」恢复"));
                         view.session = None;
                         view.memory_gov.clear();
                         view.refresh_memory_workspace_lists(cx);
@@ -429,7 +404,6 @@ impl WeftleafApp {
                 view.memory_gov.action_busy = false;
                 match res {
                     Ok(_) => {
-                        view.info_notice = Some("已回滚到上一版本快照".to_string());
                         view.open_document_now(rel_path, None, false, window, cx);
                         view.refresh_memory_workspace_lists(cx);
                     }
@@ -458,8 +432,7 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
-                    Ok(resp) => {
-                        view.info_notice = Some(resp.summary_zh);
+                    Ok(_resp) => {
                         view.refresh_memory_workspace_lists(cx);
                         if let Some(vault) = view.vault.clone() {
                             view.request_open_vault(vault.root_path, window, cx);
@@ -490,8 +463,7 @@ impl WeftleafApp {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.memory_gov.action_busy = false;
                 match res {
-                    Ok(entry) => {
-                        view.info_notice = Some(format!("已恢复记忆〈{}〉", entry.title));
+                    Ok(_entry) => {
                         view.refresh_memory_workspace_lists(cx);
                         if let Some(vault) = view.vault.clone() {
                             view.request_open_vault(vault.root_path, window, cx);
@@ -518,7 +490,6 @@ impl WeftleafApp {
                 view.memory_gov.action_busy = false;
                 match res {
                     Ok(()) => {
-                        view.info_notice = Some("已彻底清除该回收站记忆".to_string());
                         view.refresh_memory_workspace_lists(cx);
                     }
                     Err(err) => view.banner_error = Some(err),

@@ -3,17 +3,25 @@
 //! Can be embedded independently inside any GPUI application without pulling in the full
 //! Markdown parser or Weftleaf workspace.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, ClipboardItem, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Window, div, px, relative,
+    App, BorderStyle, Bounds, ClipboardItem, Corners, CursorStyle, Edges, Element, ElementId,
+    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, MouseButton, ParentElement as _, Pixels,
+    ShapedLine, SharedString, StatefulInteractiveElement as _, Style, Styled as _, StyledText,
+    TextAlign, Window, div, point, px, quad, relative, size, transparent_black,
 };
 
 use crate::hscroll::HorizontalScrollBox;
 use crate::icons::MdIcon;
-use crate::syntax::{Language, highlight_code};
+use crate::inline_flow::mono_font_spec;
+use crate::selection::{
+    MarkdownSelectionController, SelectableLine, SelectableSegment, SelectableSegmentKind,
+};
+use crate::syntax::{HighlightedLine, Language, highlight_code};
+use crate::text_shaper::{GpuiTextShaper, TextRunSpec, TextShaper};
 use crate::theme::{MarkdownTheme, radius};
 
 pub type CodeCopyCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
@@ -30,6 +38,7 @@ pub struct CodeBlockView {
     show_line_numbers: bool,
     on_copy: Option<CodeCopyCallback>,
     on_click: Option<CodeClickCallback>,
+    selection: Option<MarkdownSelectionController>,
 }
 
 impl CodeBlockView {
@@ -48,6 +57,7 @@ impl CodeBlockView {
             show_line_numbers: theme.show_code_line_numbers,
             on_copy: None,
             on_click: None,
+            selection: None,
         }
     }
 
@@ -68,6 +78,11 @@ impl CodeBlockView {
 
     pub fn on_click(mut self, f: CodeClickCallback) -> Self {
         self.on_click = Some(f);
+        self
+    }
+
+    pub fn selection_controller(mut self, selection: Option<MarkdownSelectionController>) -> Self {
+        self.selection = selection;
         self
     }
 }
@@ -104,6 +119,9 @@ impl IntoElement for CodeBlockView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.text_secondary)
             .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
@@ -164,19 +182,12 @@ impl IntoElement for CodeBlockView {
             .line_height(relative(1.58))
             .text_color(t.syntax.plain);
 
-        for (idx, hl_line) in lines.iter().enumerate() {
-            let line_text = if hl_line.text.is_empty() {
-                SharedString::from(" ")
-            } else {
-                SharedString::from(hl_line.text.clone())
-            };
-            let gpui_hl = hl_line.to_gpui_highlights(&t.syntax);
-            let styled = if gpui_hl.is_empty() {
-                StyledText::new(line_text)
-            } else {
-                StyledText::new(line_text).with_highlights(gpui_hl)
-            };
+        let code_font_size = (t.base_font_size - 2.0).max(12.5);
+        let code_line_height = code_font_size * 1.58;
+        let sel_bg = t.link.opacity(if t.is_dark { 0.34 } else { 0.22 });
+        let code_block_sel_id = self.selection.as_ref().map(|s| s.next_block_id());
 
+        for (idx, hl_line) in lines.iter().enumerate() {
             let mut row = div().flex().flex_row().items_start().whitespace_nowrap();
             if show_gutter {
                 row = row.child(
@@ -190,7 +201,33 @@ impl IntoElement for CodeBlockView {
                         .child(format!("{}", idx + 1)),
                 );
             }
-            row = row.child(div().flex_shrink_0().child(styled));
+            if let (Some(sel), Some(block_id)) = (&self.selection, code_block_sel_id) {
+                row = row.child(
+                    div().flex_shrink_0().child(SelectableCodeLine::new(
+                        ElementId::Name(SharedString::from(format!("{}-ln-{}", self.id, idx))),
+                        hl_line,
+                        t,
+                        code_font_size,
+                        code_line_height,
+                        sel_bg,
+                        block_id,
+                        sel.clone(),
+                    )),
+                );
+            } else {
+                let line_text = if hl_line.text.is_empty() {
+                    SharedString::from(" ")
+                } else {
+                    SharedString::from(hl_line.text.clone())
+                };
+                let gpui_hl = hl_line.to_gpui_highlights(&t.syntax);
+                let styled = if gpui_hl.is_empty() {
+                    StyledText::new(line_text)
+                } else {
+                    StyledText::new(line_text).with_highlights(gpui_hl)
+                };
+                row = row.child(div().flex_shrink_0().child(styled));
+            }
             code_rows = code_rows.child(row);
         }
 
@@ -236,5 +273,212 @@ impl IntoElement for CodeBlockView {
         }
 
         card.into_any_element()
+    }
+}
+
+struct SelectableCodeLine {
+    id: ElementId,
+    text: String,
+    runs: Vec<TextRunSpec>,
+    font_size: f32,
+    line_height: f32,
+    selection_bg: Hsla,
+    block_id: usize,
+    selection: MarkdownSelectionController,
+    shaped: Rc<RefCell<Option<Box<ShapedLine>>>>,
+}
+
+impl SelectableCodeLine {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        id: ElementId,
+        hl: &HighlightedLine,
+        theme: &MarkdownTheme,
+        font_size: f32,
+        line_height: f32,
+        selection_bg: Hsla,
+        block_id: usize,
+        selection: MarkdownSelectionController,
+    ) -> Self {
+        let base_font = mono_font_spec(theme);
+        let mut runs = Vec::new();
+        let text = hl.text.clone();
+        if !text.is_empty() {
+            let mut cursor = 0usize;
+            for (range, kind) in &hl.spans {
+                let start = range.start.min(text.len());
+                let end = range.end.min(text.len());
+                if start > cursor && text.is_char_boundary(cursor) && text.is_char_boundary(start) {
+                    runs.push(TextRunSpec {
+                        text: text[cursor..start].to_string(),
+                        font: base_font.clone(),
+                        color: theme.syntax.plain,
+                        background: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+                if end > start && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    let style = kind.highlight_style(&theme.syntax);
+                    let mut font = base_font.clone();
+                    if let Some(w) = style.font_weight {
+                        font.weight = w;
+                    }
+                    if matches!(style.font_style, Some(gpui_kit::FontStyle::Italic)) {
+                        font.italic = true;
+                    }
+                    runs.push(TextRunSpec {
+                        text: text[start..end].to_string(),
+                        font,
+                        color: style.color.unwrap_or(theme.syntax.plain),
+                        background: style.background_color,
+                        underline: style.underline,
+                        strikethrough: style.strikethrough,
+                    });
+                    cursor = end;
+                }
+            }
+            if cursor < text.len() && text.is_char_boundary(cursor) {
+                runs.push(TextRunSpec {
+                    text: text[cursor..].to_string(),
+                    font: base_font,
+                    color: theme.syntax.plain,
+                    background: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+        }
+        Self {
+            id,
+            text,
+            runs,
+            font_size,
+            line_height,
+            selection_bg,
+            block_id,
+            selection,
+            shaped: Rc::new(RefCell::new(None)),
+        }
+    }
+}
+
+struct SelectableCodeLinePrepaint {
+    hitbox: Hitbox,
+    line_idx: usize,
+}
+
+impl Element for SelectableCodeLine {
+    type RequestLayoutState = ();
+    type PrepaintState = SelectableCodeLinePrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let shaped = GpuiTextShaper(window).shape_runs(&self.runs, self.font_size);
+        let width = f32::from(shaped.width).max(4.0);
+        *self.shaped.borrow_mut() = Some(shaped);
+
+        let mut style = Style::default();
+        style.size.width = px(width).into();
+        style.size.height = px(self.line_height).into();
+        (window.request_layout(style, [], _cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let ox = f32::from(bounds.origin.x);
+        let oy = f32::from(bounds.origin.y);
+        let oh = f32::from(bounds.size.height);
+
+        let mut segments = Vec::new();
+        if let Some(shaped) = self.shaped.borrow().as_ref() {
+            if self.text.is_empty() {
+                segments.push(SelectableSegment {
+                    x_left: ox,
+                    x_right: ox + 4.0,
+                    byte_start: 0,
+                    byte_end: 0,
+                    kind: SelectableSegmentKind::Atomic,
+                });
+            } else {
+                let mut stops = Vec::with_capacity(self.text.len() + 1);
+                for (b, _) in self.text.char_indices() {
+                    stops.push((b, ox + f32::from(shaped.x_for_index(b))));
+                }
+                let end_x = ox + f32::from(shaped.x_for_index(self.text.len()));
+                stops.push((self.text.len(), end_x));
+                segments.push(SelectableSegment {
+                    x_left: ox,
+                    x_right: end_x.max(ox + 4.0),
+                    byte_start: 0,
+                    byte_end: self.text.len(),
+                    kind: SelectableSegmentKind::Shaped(stops),
+                });
+            }
+        }
+
+        let line_idx = self.selection.push_line(SelectableLine {
+            block_id: self.block_id,
+            y_top: oy,
+            y_bottom: oy + oh,
+            plain_text: self.text.clone(),
+            separator_after: "\n",
+            segments,
+        });
+        SelectableCodeLinePrepaint { hitbox, line_idx }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if prepaint.hitbox.is_hovered(window) {
+            window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+        }
+        if let Some((sx1, sx2)) = self.selection.highlight_x_range(prepaint.line_idx) {
+            let sel_rect = Bounds::new(
+                point(px(sx1), bounds.origin.y),
+                size(px((sx2 - sx1).max(2.0)), bounds.size.height),
+            );
+            window.paint_quad(quad(
+                sel_rect,
+                Corners::all(px(2.0)),
+                self.selection_bg,
+                Edges::all(px(0.0)),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+        if let Some(shaped) = self.shaped.borrow().as_ref() {
+            let lh = px(self.line_height);
+            let _ = shaped.paint(bounds.origin, lh, TextAlign::Left, None, window, cx);
+        }
     }
 }

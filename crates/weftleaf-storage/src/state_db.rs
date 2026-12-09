@@ -6,14 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 use weftleaf_core::{
-    BufferRevision, CoreError, ErrorCode, MemoryScope, OperationId, RecoveryDraftSummary,
-    RecoveryKind, SourceId, SourceRevision, VAULT_MANIFEST_FILE, VAULT_MARKER_DIR, VaultId,
-    VaultKind, VaultStatus, VaultSummary, compute_path_fold_key, validate_vault_kind_and_scope,
+    BufferRevision, CoreError, DocumentSnapshotSummary, ErrorCode, MemoryScope, OperationId,
+    RecoveryDraftSummary, RecoveryKind, SnapshotId, SourceId, SourceRevision, VAULT_MANIFEST_FILE,
+    VAULT_MARKER_DIR, VaultId, VaultKind, VaultStatus, VaultSummary, compute_path_fold_key,
+    validate_vault_kind_and_scope,
 };
 
 use crate::path_security::{canonicalize_vault_root, path_is_within_root};
 
-pub const STATE_SCHEMA_VERSION: u32 = 6;
+pub const STATE_SCHEMA_VERSION: u32 = 8;
 
 pub struct StateDb {
     conn: Mutex<Connection>,
@@ -291,6 +292,51 @@ impl StateDb {
             return Ok(());
         }
 
+        tx.execute(
+            "DELETE FROM webdav_sync_entries WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM webdav_sync_bindings WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM backup_records WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM backup_configs WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_transfers WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_objects WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM sync_bindings WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM document_snapshots WHERE vault_id = ?1",
+            params![&vid],
+        )
+        .map_err(map_sql_err)?;
         tx.execute(
             "DELETE FROM recovery_records WHERE vault_id = ?1",
             params![&vid],
@@ -1114,6 +1160,160 @@ impl StateDb {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        relative_path: &str,
+        revision: &SourceRevision,
+        size_bytes: u64,
+        snapshot_path: &str,
+        reason: &str,
+        max_keep: usize,
+    ) -> Result<(DocumentSnapshotSummary, Vec<String>), CoreError> {
+        let snapshot_id = SnapshotId::new();
+        let now = now_unix_ms();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO document_snapshots (
+                snapshot_id, vault_id, source_id, relative_path, revision,
+                size_bytes, snapshot_path, reason, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                snapshot_id.to_string(),
+                vault_id.to_string(),
+                source_id.to_string(),
+                relative_path,
+                revision.as_str(),
+                size_bytes as i64,
+                snapshot_path,
+                reason,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT snapshot_id, snapshot_path
+                 FROM document_snapshots
+                 WHERE vault_id = ?1 AND source_id = ?2
+                 ORDER BY created_at_ms DESC, rowid DESC",
+            )
+            .map_err(map_sql_err)?;
+        let all: Vec<(String, String)> = stmt
+            .query_map(params![vault_id.to_string(), source_id.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sql_err)?;
+        drop(stmt);
+
+        let mut pruned = Vec::new();
+        for (old_id, old_path) in all.into_iter().skip(max_keep) {
+            conn.execute(
+                "DELETE FROM document_snapshots WHERE snapshot_id = ?1",
+                params![old_id],
+            )
+            .map_err(map_sql_err)?;
+            pruned.push(old_path);
+        }
+
+        Ok((
+            DocumentSnapshotSummary {
+                snapshot_id,
+                vault_id,
+                source_id,
+                relative_path: relative_path.to_string(),
+                revision: revision.clone(),
+                size_bytes,
+                reason: reason.to_string(),
+                created_at_ms: now,
+            },
+            pruned,
+        ))
+    }
+
+    pub fn latest_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+    ) -> Result<Option<DocumentSnapshotSummary>, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT snapshot_id, vault_id, source_id, relative_path, revision,
+                    size_bytes, reason, created_at_ms
+             FROM document_snapshots
+             WHERE vault_id = ?1 AND source_id = ?2
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT 1",
+            params![vault_id.to_string(), source_id.to_string()],
+            parse_document_snapshot_row,
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .transpose()
+    }
+
+    pub fn list_document_snapshots(
+        &self,
+        vault_id: VaultId,
+        source_id: SourceId,
+        limit: usize,
+    ) -> Result<Vec<DocumentSnapshotSummary>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT snapshot_id, vault_id, source_id, relative_path, revision,
+                        size_bytes, reason, created_at_ms
+                 FROM document_snapshots
+                 WHERE vault_id = ?1 AND source_id = ?2
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT ?3",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![vault_id.to_string(), source_id.to_string(), limit as i64],
+                parse_document_snapshot_row,
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(map_sql_err)??);
+        }
+        Ok(out)
+    }
+
+    pub fn get_document_snapshot(
+        &self,
+        vault_id: VaultId,
+        snapshot_id: SnapshotId,
+    ) -> Result<Option<(DocumentSnapshotSummary, String)>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT snapshot_id, vault_id, source_id, relative_path, revision,
+                        size_bytes, reason, created_at_ms, snapshot_path
+                 FROM document_snapshots
+                 WHERE vault_id = ?1 AND snapshot_id = ?2",
+                params![vault_id.to_string(), snapshot_id.to_string()],
+                |r| {
+                    let summary = parse_document_snapshot_row(r)?;
+                    let path: String = r.get(8)?;
+                    Ok((summary, path))
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        match row {
+            Some((summary_res, path)) => Ok(Some((summary_res?, path))),
+            None => Ok(None),
+        }
+    }
+
     /// Rejects configuring a unified memory root that overlaps any active Notes vault
     /// (same directory, ancestor/descendant, or via symlinks / NTFS junctions).
     pub fn check_root_overlaps_active_notes_vault(
@@ -1737,6 +1937,111 @@ fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         tx.commit().map_err(map_sql_err)?;
     }
 
+    if current < 7 {
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE document_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                source_id TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                snapshot_path TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX idx_document_snapshots_source
+                ON document_snapshots(vault_id, source_id, created_at_ms DESC);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (7, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
+    if current < 8 {
+        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+        tx.execute_batch(
+            "CREATE TABLE webdav_sync_bindings (
+                vault_id TEXT PRIMARY KEY REFERENCES vaults(vault_id),
+                server_url TEXT NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                remote_path TEXT NOT NULL DEFAULT '',
+                sync_interval_secs INTEGER NOT NULL DEFAULT 300,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_synced_at_ms INTEGER,
+                last_error TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE webdav_sync_entries (
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                relative_path TEXT NOT NULL,
+                path_fold_key TEXT NOT NULL,
+                last_local_hash TEXT,
+                last_local_size INTEGER,
+                last_remote_etag TEXT,
+                last_remote_modified TEXT,
+                last_remote_size INTEGER,
+                ancestor_blob_id TEXT,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (vault_id, relative_path)
+            );
+
+            CREATE TABLE backup_configs (
+                vault_id TEXT PRIMARY KEY REFERENCES vaults(vault_id),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                target_kind TEXT NOT NULL DEFAULT 'local',
+                local_dir TEXT NOT NULL DEFAULT '',
+                include_attachments INTEGER NOT NULL DEFAULT 1,
+                interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                max_retention INTEGER NOT NULL DEFAULT 10,
+                webdav_url TEXT,
+                webdav_username TEXT,
+                webdav_remote_path TEXT,
+                last_backup_at_ms INTEGER,
+                last_error TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE backup_records (
+                backup_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
+                vault_name TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                location TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                storage_path TEXT NOT NULL,
+                archive_size_bytes INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                markdown_count INTEGER NOT NULL,
+                canvas_count INTEGER NOT NULL,
+                attachment_count INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX idx_webdav_sync_entries_fold
+                ON webdav_sync_entries(vault_id, path_fold_key);
+            CREATE INDEX idx_backup_records_vault_loc
+                ON backup_records(vault_id, location, created_at_ms DESC);",
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (8, ?1)",
+            params![now_unix_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+
     Ok(())
 }
 
@@ -1933,6 +2238,31 @@ fn parse_recovery_row(
         })
     })();
     Ok(parsed)
+}
+
+fn parse_document_snapshot_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<DocumentSnapshotSummary, CoreError>> {
+    let snapshot_id_str: String = row.get(0)?;
+    let vault_id_str: String = row.get(1)?;
+    let source_id_str: String = row.get(2)?;
+    let relative_path: String = row.get(3)?;
+    let revision: String = row.get(4)?;
+    let size_bytes: i64 = row.get(5)?;
+    let reason: String = row.get(6)?;
+    let created_at_ms: i64 = row.get(7)?;
+    Ok((|| {
+        Ok(DocumentSnapshotSummary {
+            snapshot_id: SnapshotId::from_str(&snapshot_id_str)?,
+            vault_id: VaultId::from_str(&vault_id_str)?,
+            source_id: SourceId::from_str(&source_id_str)?,
+            relative_path,
+            revision: SourceRevision::parse(revision)?,
+            size_bytes: size_bytes.max(0) as u64,
+            reason,
+            created_at_ms,
+        })
+    })())
 }
 
 fn recovery_kind_str(kind: RecoveryKind) -> &'static str {
@@ -2285,7 +2615,7 @@ mod tests {
     fn schema_v6_sync_tables_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let db = StateDb::open(&dir.path().join("state.sqlite")).unwrap();
-        assert_eq!(db.schema_version(), 6);
+        assert_eq!(db.schema_version(), STATE_SCHEMA_VERSION);
 
         let vault_root = dir.path().join("vault");
         std::fs::create_dir_all(&vault_root).unwrap();
@@ -2373,5 +2703,75 @@ mod tests {
         assert!(db.get_sync_binding(vault.vault_id).unwrap().is_none());
         assert!(db.list_sync_outbox(vault.vault_id).unwrap().is_empty());
         assert!(db.list_sync_objects(vault.vault_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_v7_document_snapshots_insert_list_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join("state.sqlite")).unwrap();
+        assert_eq!(db.schema_version(), STATE_SCHEMA_VERSION);
+
+        let vault_root = dir.path().join("vault");
+        std::fs::create_dir_all(&vault_root).unwrap();
+        let vault = db.upsert_vault(&vault_root).unwrap();
+        let sid = SourceId::new();
+
+        let (s1, pruned1) = db
+            .insert_document_snapshot(
+                vault.vault_id,
+                sid,
+                "notes/a.md",
+                &SourceRevision::from_bytes(b"v1"),
+                2,
+                "/tmp/s1.md",
+                "auto_save",
+                2,
+            )
+            .unwrap();
+        assert!(pruned1.is_empty());
+
+        let (s2, pruned2) = db
+            .insert_document_snapshot(
+                vault.vault_id,
+                sid,
+                "notes/a.md",
+                &SourceRevision::from_bytes(b"v2"),
+                2,
+                "/tmp/s2.md",
+                "manual",
+                2,
+            )
+            .unwrap();
+        assert!(pruned2.is_empty());
+
+        let (s3, pruned3) = db
+            .insert_document_snapshot(
+                vault.vault_id,
+                sid,
+                "notes/a.md",
+                &SourceRevision::from_bytes(b"v3"),
+                2,
+                "/tmp/s3.md",
+                "before_merge",
+                2,
+            )
+            .unwrap();
+        assert_eq!(pruned3, vec!["/tmp/s1.md".to_string()]);
+
+        let listed = db.list_document_snapshots(vault.vault_id, sid, 10).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].snapshot_id, s3.snapshot_id);
+        assert_eq!(listed[1].snapshot_id, s2.snapshot_id);
+        assert!(
+            db.get_document_snapshot(vault.vault_id, s1.snapshot_id)
+                .unwrap()
+                .is_none()
+        );
+        let (got, path) = db
+            .get_document_snapshot(vault.vault_id, s3.snapshot_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.reason, "before_merge");
+        assert_eq!(path, "/tmp/s3.md");
     }
 }

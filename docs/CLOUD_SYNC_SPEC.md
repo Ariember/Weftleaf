@@ -1,18 +1,17 @@
-# Weftleaf · 笺织：云同步、一键部署服务端与跨端内核开发规范（Sync v1）
+# Weftleaf · 笺织：PC 端云同步、一键部署服务端与备份规范（Sync v1）
 
 > 面向开发工程师与开发 AI 的正式执行规范（对应 [ADR-011](adr/011-cloud-sync-and-android-native.md)）。  
-> 本规范约束 **Stage 0（存储前置改造）→ Stage 1（`weftleaf-sync` + `weftleaf-server` 单容器）→ Stage 2（桌面端 `weftleafd` / `weftleaf-desktop` 接入）→ Stage 3（`weftleaf-mobile-core` 供 Android 端消费）**。  
-> Android 客户端专属架构与开发规范见独立仓库：`E:\code\WeftLeaf_android\docs\ANDROID_SPEC.md`。
+> 本规范约束 **Stage 0（存储前置改造）→ Stage 1（`weftleaf-sync` + `weftleaf-server` 单容器）→ Stage 2（PC 桌面端 `weftleafd` / `weftleaf-desktop` / `weftleaf-cli` 接入自托管同步、WebDAV 同步与本地/WebDAV 备份恢复）**。  
+> **2026-12-09 范围修订**：不再支持 Android 等移动端，已移除原 Stage 3 与 `crates/weftleaf-mobile-core`，云同步与备份仅面向 PC 端。
 
 | 项目 | 约定 |
 | --- | --- |
-| 文档版本 | 1.0 |
-| 创建日期 | 2026-12-07 |
-| 同步协议版本 | `Sync Protocol v1`（HTTP/JSON + CAS Blob + 可选 SSE 唤醒） |
-| 服务端首发形态 | `crates/weftleaf-server`（Rust / Axum + SQLite WAL + 本地 Blob，单容器 Docker） |
-| 跨端共享内核 | `crates/weftleaf-sync` + `crates/weftleaf-mobile-core`（UniFFI） |
-| 移动端首发平台 | Android 原生（Kotlin + Jetpack Compose，独立仓库 `WeftLeaf_android`） |
-| 当前交付性质 | 开发规格与实施合同；尚未进入代码实现或真机压测 |
+| 文档版本 | 1.1 |
+| 更新日期 | 2026-12-09 |
+| 同步协议版本 | `Sync Protocol v1`（HTTP/JSON + CAS Blob + 可选 SSE 唤醒）与 RFC 4918 WebDAV 双向同步（互斥） |
+| 服务端形态 | `crates/weftleaf-server`（Rust / Axum + SQLite WAL + 本地 Blob，单容器 Docker） |
+| 客户端形态 | PC 桌面端（`weftleafd` + `weftleaf-desktop` + `weftleaf-cli`，同步内核 `crates/weftleaf-sync`） |
+| 备份形态 | PC 端本地目录 / WebDAV ZIP64 手动与定时轮转备份、带恢复前保护快照的安全恢复 |
 
 约束等级沿用 [WEFTLEAF_SPEC.md](WEFTLEAF_SPEC.md) 第 00 节：**必须** / **应当** / **可选** / **后续**。
 
@@ -43,19 +42,12 @@
 
 ```mermaid
 flowchart TB
-  subgraph Desktop["桌面端 (Windows)"]
+  subgraph Desktop["PC 桌面端 (Windows)"]
     GUI["weftleaf (GPUI)"] --> IPC["weftleaf-protocol (Named Pipe)"]
     CLI["weftleaf-cli / MCP"] --> IPC
     IPC --> DAEMON["weftleafd"]
     DAEMON --> SYNC_D["weftleaf-sync"]
     DAEMON --> STORE_D["weftleaf-storage"]
-  end
-
-  subgraph Mobile["移动端 (Android 首发)"]
-    AND["WeftLeaf_android (Kotlin + Compose)"] --> UNIFFI["UniFFI 边界"]
-    UNIFFI --> MCORE["weftleaf-mobile-core"]
-    MCORE --> SYNC_M["weftleaf-sync"]
-    MCORE --> STORE_M["weftleaf-storage"]
   end
 
   subgraph Server["一键部署服务端"]
@@ -65,16 +57,14 @@ flowchart TB
   end
 
   SYNC_D <-->|"HTTPS + SSE (/v1/*)"| SRV
-  SYNC_M <-->|"HTTPS + WorkManager (/v1/*)"| SRV
 ```
 
 ### 新增 Crate 边界
 
 | Crate | 类型 | 职责 | 允许的内部依赖 | 禁止的依赖 |
 | --- | --- | --- | --- | --- |
-| `weftleaf-sync` | lib | Sync Protocol v1 类型与 HTTP/SSE 客户端、Outbox 调度器、bootstrap 清单+补拉状态机、客户端三方合并、CAS 分片上传/Range 下载、跨平台路径折叠校验 | `weftleaf-core`（及窄存储 trait） | `gpui-kit`、`weftleaf-desktop`、Win32/Android/iOS UI API |
+| `weftleaf-sync` | lib | Sync Protocol v1 类型与 HTTP/SSE 客户端、RFC 4918 WebDAV 客户端与双向同步引擎、Outbox 调度器、bootstrap 清单+补拉状态机、客户端三方合并、CAS 分片上传/Range 下载、跨平台路径折叠校验 | `weftleaf-core`（及可选 `weftleaf-storage`） | `gpui-kit`、`weftleaf-desktop`、Win32 UI API |
 | `weftleaf-server` | bin + lib | Axum HTTP/SSE 服务端、SQLite 迁移与原子提交实现、本地 BlobStore（预留 S3 Trait）、设备配对码签发、两阶段 GC、在线一致备份/恢复 CLI | `weftleaf-core`、`weftleaf-sync`（仅协议类型） | `gpui-kit`、`notify`、`weftleaf-desktop` |
-| `weftleaf-mobile-core` | lib (`cdylib`/`staticlib`) | 移动端进程内组合层与薄 UniFFI 门面：组装 `weftleaf-storage`（沙盒目录 + FTS5）与 `weftleaf-sync`，暴露批处理、取消令牌与文件路径句柄 | `weftleaf-core`、`weftleaf-storage`、`weftleaf-sync` | `gpui-kit`、`weftleaf-protocol` (Win32 IPC)、`weftleaf-daemon` |
 
 > `weftleaf-cli` **必须**继续保持零 GPUI、零 SQLite 依赖；同步状态查询/触发命令同样经 `weftleaf-protocol` 调用 `weftleafd`。
 
@@ -224,7 +214,7 @@ flowchart TB
 - **一键部署资产**（放入 `packaging/server/`）：
   - `docker-compose.yml`：单服务 + 单卷 `./data:/data` + `HEALTHCHECK`（`/healthz` 区分进程、SQLite、Blob 存储就绪）+ 默认仅监听 `127.0.0.1:8787`（文档明示搭配 Caddy/Nginx/Tailscale 提供 HTTPS）。
   - `install.sh` / `install.ps1`：自动生成管理员口令、拉起容器、打印首条配对命令。
-  - 配对 CLI：`docker exec weftleaf-server weftleaf-server pair --vault <name> --ttl 10m --qr`，终端输出一次性配对码与二维码（含 `server_url`、`server_id`、一次性 `code`）。
+  - 配对 CLI：`docker exec weftleaf-server weftleaf-server pair --vault <name> --ttl 10m`，终端输出一次性配对码与可直接粘贴至桌面端的配对 JSON（含 `server_url`、`server_id`、一次性 `code`）。
 - **在线一致备份与恢复演练**：
   - 提供 `weftleaf-server backup --out <dir>`：使用 SQLite Online Backup API 导出一致库快照，同时拷贝可达 Blob 清单与 `server.key`；**禁止热拷贝主库文件而忽略 WAL**。
   - 提供 `weftleaf-server restore --from <dir>`：恢复后自动校验全部活跃对象 Blob 完整性，并**强制为每个 Vault 轮换生成新 `vault_epoch`**，确保旧设备自动感知回档并安全重引导。
@@ -304,7 +294,7 @@ CREATE TABLE sync_transfers (
     part_size INTEGER,
     completed_parts_json TEXT,
     temp_file_path TEXT NOT NULL,
-    os_task_id TEXT,                 -- Android WorkManager UUID / iOS URLSession task id
+    os_task_id TEXT,                 -- 预留外部后台任务 ID
     status TEXT NOT NULL,            -- queued | running | paused | completed | failed
     expires_at_ms INTEGER,
     updated_at_ms INTEGER NOT NULL
@@ -338,8 +328,8 @@ CREATE INDEX idx_sync_objects_vault_fold
 
 ### 5.3 同步触发与节流策略（桌面端）
 
-- **上行**：本地保存完成后与 `state.sqlite` 落账同事务入队 Outbox；连续编辑按文档防抖（默认 `3–5s` 合并为单次快照上传，避免每敲一次停顿都打满服务端历史），大附件分片上传与小文本提交走独立并发通道（文本优先）。
-- **下行**：连接 `GET /events` SSE 通道，收到 `{ latest_cursor > applied_cursor }` 后立即触发一次 `GET /changes` 补拉；网络重连、窗口重聚焦、系统休眠唤醒立即校准；SSE 不可用时退化为前台短轮询（如 `30s`）+ 后台指数退避加抖动。
+- **上行**：本机保存完成即通知同步工作线程。从首个变更起默认合并 120 ms 的保存与文件监听通知；连续变更不延后首次上传。同一引擎的同步批次复用 HTTP 连接池，按请求注入当前库凭据。每库串行执行，执行期间到达的变更留给下一批。可用 `WEFTLEAF_SYNC_DEBOUNCE_MS` 调整合并窗口。
+- **下行**：SSE 建连或重连后立即按持久游标补拉。在线变更通过 SSE 唤醒，断流后恢复默认 30 秒兜底轮询。同步落盘后，桌面窗口通过独立的本地 IPC 连接等待更新，复用编辑器的版本检查与光标保留逻辑。旧守护进程继续支持定时检查。
 - **进程空闲退出兼容**：`weftleafd` 在托盘常驻模式保持同步；非托盘空闲退出时仅等待活跃 Outbox 批次落完即退出，不为纯 SSE 监听或离线积压无限常驻。
 
 ---
@@ -367,7 +357,7 @@ CREATE INDEX idx_sync_objects_vault_fold
 4. **补齐非 Windows POSIX 同目录安全原子替换**
    - 目标文件：[win_replace.rs](../crates/weftleaf-storage/src/win_replace.rs#L100-L122)
    - 改动要求：
-     - 将跨平台替换层重构为 `safe_replace.rs`：Windows 保持 `ReplaceFileW`，非 Windows（Linux/Android/未来 macOS）实现同目录临时文件 `write + sync_all` → 保留备份 → `rename` → 对父目录 `fsync`，并在单测与后续 Android 真机上验证崩溃恢复语义。
+     - 将跨平台替换层重构为 `safe_replace.rs`：Windows 保持 `ReplaceFileW`，非 Windows（Linux / macOS）实现同目录临时文件 `write + sync_all` → 保留备份 → `rename` → 对父目录 `fsync`，并在单测上验证崩溃恢复语义。
 
 ---
 
@@ -382,28 +372,26 @@ CREATE INDEX idx_sync_objects_vault_fold
 - 二期 `VaultKind::Memory` 复用同一同步通道，但采用独立领域载荷（携带 `MemoryId`、逻辑项目 ID、`MemoryScope`、内容版本、保护开关与证据版本绑定——新内容不得继承旧版核准）；本机仓库绝对路径、本地 AI 客户端绑定与 API 凭据默认不漫游。
 
 ### 7.3 同步之外的高优先级产品优化（与同步分阶段落地）
-1. **P0 · 离线闪念收件箱**：桌面全局快捷键 + Android 系统分享/快捷入口直写本地 `.md` 与原图，断网可写、联网自动同步。
-2. **P0 · 附件空间治理与导入期可选压缩**：设置页分列「本机可清缓存」与「库中原件占用」，提供按大小/重复哈希/疑似孤立引用的可撤销清理；仅在新粘贴/拍照导入时可选客户端压缩，绝不静默改写既有原图。
+1. **P0 · 离线闪念收件箱**：桌面全局快捷键与托盘入口直写本地 `.md` 与原图，断网可写、联网自动同步。
+2. **P0 · 附件空间治理与导入期可选压缩**：设置页分列「本机可清缓存」与「库中原件占用」，提供按大小/重复哈希/疑似孤立引用的可撤销清理；仅在新粘贴导入时可选客户端压缩，绝不静默改写既有原图。
 3. **P1 · 可核对的迁移导入**：完善已有 Markdown 目录原地接入与 `.enex` 导入，输出包含重名/未解析链接的差异报告。
-4. **P1 · 可追溯的跨端 AI 记忆漫游与受控 Remote MCP**：先提供移动端只读记忆卡，再开放按 Vault/项目白名单授权的 Remote MCP。
+4. **P1 · 可追溯的跨设备 AI 记忆漫游与受控 Remote MCP**：后续按需开放按 Vault/项目白名单授权的跨 PC 记忆漫游与 Remote MCP。
 
 ---
 
 ## 08. 里程碑与黑盒验收矩阵
 
 ### 阶段计划
-- **Stage 0**：完成 `ADR-011`、本规范、`WeftLeaf_android` 开发文档，以及第 06 节全部 4 处代码前置改造与单测。
+- **Stage 0**：完成 `ADR-011`、本规范，以及第 06 节全部 4 处代码前置改造与单测。
 - **Stage 1**：实现 `crates/weftleaf-sync` + `crates/weftleaf-server` + 一键 Docker Compose 部署包 + 黑盒 Conformance Test Suite。
-- **Stage 2**：`weftleafd` 接入 `sync_worker`（SSE + Outbox），`weftleaf-desktop` 增加同步配对、冲突恢复中心与附件治理 UI，完成双桌面真机联调。
-- **Stage 3**：实现 `crates/weftleaf-mobile-core`（UniFFI + `cargo-ndk`）并与 `WeftLeaf_android` 完成 Android MVP 真机闭环。
+- **Stage 2**：`weftleafd` 接入 `sync_worker`（SSE + Outbox）、`webdav_worker` 与 `backup_worker`，`weftleaf-desktop` 与 `weftleaf-cli` 提供自托管同步、WebDAV 双向同步、本地/WebDAV 备份恢复、冲突恢复中心与附件治理 UI，完成多 PC 真机联调。
 
 ### 必过黑盒一致性与故障注入用例（Conformance Suite）
 所有测试通过 `base_url` 对真实启动的 `weftleaf-server` 运行（未来任何新后端如 Cloudflare Worker 必须跑通同一套件）：
-1. **零丢稿黄金场景**：电脑离线用 Git 移动目录，另一端离线改其中一篇；恢复联网并在**服务端已提交但回包前强杀客户端进程**；重开后仅产生一次有效提交、改名与改文自动收敛、有歧义冲突双方完整落 `.weftleaf/recovery/`，逐字节比对 BOM、混合换行、无末尾换行与附件字节 100% 一致。
+1. **零丢稿黄金场景**：电脑离线用 Git 移动目录，另一台 PC 离线改其中一篇；恢复联网并在**服务端已提交但回包前强杀客户端进程**；重开后仅产生一次有效提交、改名与改文自动收敛、有歧义冲突双方完整落 `.weftleaf/recovery/`，逐字节比对 BOM、混合换行、无末尾换行与附件字节 100% 一致。
 2. **并发与幂等**：双端同时提交同一 `expected_head_version` 只有一个成功、另一个收 `409` 并带当前状态；同一 `op_id` 同参重试回放原回执，同号异参被拒 `409`。
 3. **零误删防线**：Git 切分支造成 watcher 溢出、拔出外接盘/目录失联、包含点号目录（`assets.v2/`）批量改名、跨平台 NFC/大小写碰撞、bootstrap 翻页期间并发改删、服务端备份恢复换 `vault_epoch`、离线超出游标窗口收到 `410`、上传完成与 GC 并发竞争。
 4. **丝滑度压测目标（暂定验收口径，需实机测得后更新）**：
    - 压测样本：10,000 篇 Markdown + 10 GiB 附件。
    - 已有库离线启动至可输入：p95 `≤ 1 s`。
-   - 双活跃设备局域网/正常公网小文可见延迟：p95 `≤ 2 s`。
-   - 移动端打开笔记列表前自动下载的原附件字节数：`0 B`。
+   - 双活跃 PC 局域网/正常公网小文可见延迟：p95 `≤ 2 s`。
